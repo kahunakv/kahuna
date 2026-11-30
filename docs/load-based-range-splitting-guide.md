@@ -152,7 +152,7 @@ the same section of the sharding guide.
 
 ## 6. Monitoring
 
-Five counters are published under the **`Kahuna`** meter (OpenTelemetry / `dotnet-counters`), each tagged
+These counters are published under the **`Kahuna`** meter (OpenTelemetry / `dotnet-counters`), each tagged
 with `keyspace`:
 
 | Metric | Meaning | Watch for |
@@ -164,6 +164,8 @@ with `keyspace`:
 | `kahuna.range.split.incomplete_source_refusals` | Splits refused before the copy: the source leader held fewer committed heads than a replica at the same applied log id | **Any value = a replica divergence.** See the [leadership fencing and apply-fingerprint guide](leadership-fencing-and-apply-fingerprint-guide.md). |
 | `kahuna.range.move.unconfirmed_quiesce_refusals` | Splits and merges refused: the source leader did not confirm within 5 s that it enforces the quiesce | Occasional = an election or a slow node during a move, retried on the next pass. A value that keeps rising names a source leader whose apply of the meta partition lags. |
 | `kahuna.range.merge.warm_skips` | Merges skipped because a side is still warm | The oscillation guard working — merge declined to coalesce an active range. |
+| `kahuna.range.split.unhosted_load_skips` | Load splits skipped because the meta-partition leader does not host the hot range, and so has no write histogram for it | Any sustained value under replica placement = a hot range the load branch cannot split from the current meta leader. The count branch still splits it above `RangeSplitThreshold`. |
+| `kahuna.range.split.incomplete_samples` | Range evaluations (either branch) that made no decision because a page of the key walk was refused below the threshold; tagged also by `reason` (`must_retry`, `waiting_for_replication`, `errored`, `other`) | Occasional = an election on the range's partition. A value that keeps rising for one key space = a range that the meta leader cannot read. |
 
 ---
 
@@ -176,7 +178,8 @@ and that the cluster has a less-loaded node. This is the known limitation in sec
 **"It never splits a range I know is hot."** Most likely the balancer is off, so the trigger reads `0`
 for that (remotely-led) partition — enable it. Otherwise the **saturation** gate isn't met: a high rate
 with a shallow queue is "busy but keeping up," and Kahuna intentionally won't split it. Lower
-`RangeSplitLoadMinQueueDepth` only if you're sure the partition is backlogged.
+`RangeSplitLoadMinQueueDepth` only if you're sure the partition is backlogged. Under replica placement,
+also check `unhosted_load_skips`: the meta-partition leader does not host that range (see section 9).
 
 **"Ranges merge and re-split repeatedly."** Shouldn't happen — the merge trigger refuses to merge a warm
 range (`warm_skips`). If you see it, a side's rate is below `RangeSplitLoadThreshold` (so "cold" to the
@@ -211,6 +214,12 @@ validated constraint — see section 5.
   still land in place and relieve nothing. Mitigation: follow the section-2 rule (enable the balancer),
   and watch `no_relief_skips` and `splits`-without-improvement. A fully placement-aware relief loop is a
   planned enhancement.
+- **The meta leader must host a range to load-split it.** A load split puts its boundary at the write
+  centroid and refuses an indivisible range. Both read the range's write histogram, which a node records
+  only for partitions it hosts. Under replica placement (more nodes than the replication factor), the
+  load branch skips a hot range that the meta-partition leader does not host, logs one warning per range,
+  and counts each skip on `unhosted_load_skips`. The count branch reads such a range from its partition
+  leader, so it splits it by key count.
 - **No storage relief.** Splitting distributes Raft **leadership/coordination** (the write-throughput
   ceiling), not bytes. Every replica still holds all keys. Storage partitioning is a separate effort.
 - **Advisory and reversible.** The signals are advisory; a stale or imprecise value can at worst cause a

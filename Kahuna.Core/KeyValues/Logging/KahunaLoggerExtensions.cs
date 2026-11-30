@@ -315,6 +315,18 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "RangeSplitTrigger: {Space} P{PartitionId} load-hot but no active peer nodes visible — skipping split (no relocation target; split would add Raft overhead with zero relief)")]
     public static partial void LogRangeSplitTriggerLoadNoReliefTarget(this ILogger<IKahuna> logger, string space, int partitionId);
 
+    [LoggerMessage(Level = LogLevel.Information, Message = "RangeSplitTrigger: {Space} P{PartitionId} not evaluated: a page of its key walk was refused ({Refusal}) after {Keys} keys, below the threshold {Threshold}; the next pass walks it again")]
+    public static partial void LogRangeSplitTriggerSampleIncomplete(this ILogger<IKahuna> logger, string space, int partitionId, long keys, int threshold, KeyValueResponseType refusal);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RangeSplitTrigger: {Space} P{PartitionId} not split: walked {Keys} keys (threshold {Threshold}, minimum child size {MinRangeSize})")]
+    public static partial void LogRangeSplitTriggerNoSplitKey(this ILogger<IKahuna> logger, string space, int partitionId, long keys, int threshold, int minRangeSize);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "RangeSplitTrigger: {Space} P{PartitionId} is load-hot, but this node does not host it and has no write histogram for it; the load branch does not split it from this node (counted on kahuna.range.split.unhosted_load_skips, logged once per range)")]
+    public static partial void LogRangeSplitTriggerLoadUnhosted(this ILogger<IKahuna> logger, string space, int partitionId);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RangeSplitTrigger: {Space} P{PartitionId} is load-hot and still not hosted here; load split skipped")]
+    public static partial void LogRangeSplitTriggerLoadUnhostedAgain(this ILogger<IKahuna> logger, string space, int partitionId);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "RangeSplitLoadChecker: performed {Count} load-triggered split(s)")]
     public static partial void LogRangeSplitLoadCheckerPerformed(this ILogger<IKahuna> logger, int count);
 

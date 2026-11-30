@@ -1,5 +1,7 @@
 using System.Diagnostics.Metrics;
 
+using Kahuna.Shared.KeyValue;
+
 namespace Kahuna.Server.KeyValues.Ranges;
 
 /// <summary>
@@ -90,6 +92,38 @@ internal static class RangeSplitMetrics
     internal const string PartitionLimitReason = "partition_limit";
 
     internal const string KeySpaceQuotaReason = "key_space_quota";
+
+    /// <summary>
+    /// Range evaluations that made no decision because a page of the range's key walk was refused before the walk
+    /// counted the threshold, tagged by <c>keyspace</c> and by <c>reason</c>, the refused page's answer
+    /// (<c>must_retry</c>: no leader, or the leader could not be reached; <c>waiting_for_replication</c>;
+    /// <c>errored</c>; <c>other</c>). The range is walked again on the next pass. A count that keeps climbing for one
+    /// key space while <see cref="Splits"/> stays flat names a range that the split trigger cannot read.
+    /// </summary>
+    internal static readonly Counter<long> IncompleteSamples =
+        Meter.CreateCounter<long>(
+            "kahuna.range.split.incomplete_samples",
+            description: "Range evaluations that made no split decision because a page of the key walk was refused below the threshold, by reason.");
+
+    /// <summary>
+    /// Load splits skipped because this node, the meta-partition leader, does not host the hot range. A load split
+    /// needs the range's write-frequency histogram, which only a node that hosts the partition records. Each skip
+    /// re-arms the full load window. A count that keeps climbing means a hot range that the load branch cannot
+    /// split from this node; the count branch still splits it when it is above the key-count threshold.
+    /// </summary>
+    internal static readonly Counter<long> UnhostedLoadSkips =
+        Meter.CreateCounter<long>(
+            "kahuna.range.split.unhosted_load_skips",
+            description: "Load splits skipped because the meta-partition leader does not host the hot range and so has no write histogram for it.");
+
+    /// <summary>The <c>reason</c> tag of <see cref="IncompleteSamples"/> for a refused page's answer.</summary>
+    internal static string ReasonOf(KeyValueResponseType refusal) => refusal switch
+    {
+        KeyValueResponseType.MustRetry             => "must_retry",
+        KeyValueResponseType.WaitingForReplication => "waiting_for_replication",
+        KeyValueResponseType.Errored               => "errored",
+        _                                          => "other"
+    };
 
     /// <summary>
     /// Merge candidate pairs skipped because at least one partition's write rate meets or

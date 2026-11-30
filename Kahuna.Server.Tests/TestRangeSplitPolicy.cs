@@ -424,4 +424,155 @@ public sealed class TestRangeSplitPolicy
         Assert.False(RangeSplitPolicy.HasIndivisibleWriteConcentration(
             MakeSample(0), freq, imbalanceMax: 0.8, out _));
     }
+
+    // ── a sample with a stride ───────────────────────────────────────────────
+
+    /// <summary>
+    /// The split-key rule as it was before the policy took a key count and a stride, kept here as the reference
+    /// that a sample of every key (stride 1) must match. Valid for a minimum child size of at least 1.
+    /// </summary>
+    private static string? ReferenceSplitKey(
+        IReadOnlyList<(string Key, HLCTimestamp LastModified)> sample, int threshold, int minRangeSize,
+        IReadOnlyDictionary<string, long>? writeFrequency, out double achievableImbalance)
+    {
+        achievableImbalance = 0;
+        int n = sample.Count;
+
+        if (n < threshold || n < 2 * minRangeSize)
+            return null;
+
+        if (writeFrequency is { Count: > 0 })
+        {
+            long[] weights = new long[n];
+            long total = 0;
+            for (int i = 0; i < n; i++)
+            {
+                weights[i] = writeFrequency.TryGetValue(sample[i].Key, out long w) ? w : 0;
+                total += weights[i];
+            }
+
+            if (total >= n)
+            {
+                long left = 0;
+                for (int j = 0; j < minRangeSize; j++)
+                    left += weights[j];
+
+                long bestDiff = long.MaxValue;
+                int best = -1;
+                for (int i = minRangeSize; i <= n - minRangeSize; i++)
+                {
+                    long diff = Math.Abs(left - (total - left));
+                    if (diff < bestDiff)
+                    {
+                        bestDiff = diff;
+                        best = i;
+                    }
+
+                    left += weights[i];
+                }
+
+                if (best > 0 && best < n)
+                {
+                    long bestLeft = 0;
+                    for (int i = 0; i < best; i++)
+                        bestLeft += weights[i];
+
+                    achievableImbalance = (double)Math.Max(bestLeft, total - bestLeft) / total;
+                    return sample[best].Key;
+                }
+            }
+        }
+
+        int index = (int)Math.Round(n * (RangeSplitPolicy.IsMonotonicAppend(sample) ? 75 : 50) / 100.0);
+        index = Math.Clamp(index, minRangeSize, n - minRangeSize);
+
+        return index <= 0 || index >= n ? null : sample[index].Key;
+    }
+
+    [Fact]
+    public void StrideOne_GivesTheSameKeyAsTheRuleBeforeTheStride()
+    {
+        Random random = new(20261129);
+
+        for (int round = 0; round < 5_000; round++)
+        {
+            int count = random.Next(0, 160);
+            int threshold = random.Next(0, 120);
+            int minRangeSize = random.Next(1, 40);
+            bool appendShaped = random.Next(3) == 0;
+
+            var sample = new List<(string Key, HLCTimestamp LastModified)>(count);
+            for (int i = 0; i < count; i++)
+                sample.Add(($"k{i:D4}", new HLCTimestamp(0, appendShaped ? i : random.Next(1_000), 0)));
+
+            Dictionary<string, long>? frequency = random.Next(4) switch
+            {
+                0 => null,
+                1 => new Dictionary<string, long>(),
+                2 => sample.ToDictionary(s => s.Key, _ => (long)random.Next(0, 20)),
+                _ => sample.Count == 0 ? new Dictionary<string, long>() : new Dictionary<string, long> { [sample[random.Next(sample.Count)].Key] = 10_000 }
+            };
+
+            string? expected = ReferenceSplitKey(sample, threshold, minRangeSize, frequency, out double expectedImbalance);
+            string? actual = RangeSplitPolicy.ComputeSplitKey(sample, sample.Count, stride: 1, threshold, minRangeSize, frequency, out double actualImbalance);
+
+            Assert.Equal(expected, actual);
+            Assert.Equal(expectedImbalance, actualImbalance);
+        }
+    }
+
+    [Fact]
+    public void StridedSample_ComparesTheThresholdWithTheKeyCount_NotTheEntries()
+    {
+        // 10,000 keys, every fourth one sampled: 2,500 entries, below a threshold of 9,000 entries but not keys.
+        RangeKeySample sample = new(capacity: 4096, initialCapacity: 0);
+        for (int i = 0; i < 10_000; i++)
+            sample.Add($"k{i:D5}", new HLCTimestamp(0, i * 7919 % 10_007, 0));
+
+        Assert.Equal(4, sample.Stride);
+        Assert.Equal(2_500, sample.Entries.Count);
+
+        string? key = RangeSplitPolicy.ComputeSplitKey(sample.Entries, sample.KeyCount, sample.Stride, threshold: 9_000, minRangeSize: 10, null, out _);
+
+        // The median entry, 1,250, is the key at position 5,000.
+        Assert.Equal("k05000", key);
+        Assert.Null(RangeSplitPolicy.ComputeSplitKey(sample.Entries, sample.KeyCount, sample.Stride, threshold: 10_001, minRangeSize: 10, null, out _));
+    }
+
+    [Fact]
+    public void StridedSample_KeepsTheMinimumChildSizeInKeys()
+    {
+        // A hot tail picks the 75th percentile: entry 1,875, the key at position 7,500. A minimum child of 3,000
+        // keys bounds the split at position 7,000 (entry 1,750), so the right child keeps 3,000 keys.
+        var entries = new List<(string Key, HLCTimestamp LastModified)>(2_500);
+        for (int i = 0; i < 2_500; i++)
+            entries.Add(($"k{i * 4:D5}", new HLCTimestamp(0, i, 0)));
+
+        Assert.True(RangeSplitPolicy.IsMonotonicAppend(entries));
+
+        Assert.Equal("k07000", RangeSplitPolicy.ComputeSplitKey(entries, keyCount: 10_000, stride: 4, threshold: 100, minRangeSize: 3_000, null, out _));
+        Assert.Equal("k07500", RangeSplitPolicy.ComputeSplitKey(entries, keyCount: 10_000, stride: 4, threshold: 100, minRangeSize: 10, null, out _));
+
+        // The left bound rounds up: a minimum of 3,001 keys needs entry 751 (position 3,004), and the right bound
+        // rounds down: entry 1,749 (position 6,996) leaves 3,004 keys on the right.
+        Assert.True(RangeSplitPolicy.TryGetSplitIndexBounds(2_500, 10_000, 4, 3_001, out int lowest, out int highest));
+        Assert.Equal(751, lowest);
+        Assert.Equal(1_749, highest);
+
+        // No index leaves 5,001 keys on both sides of 10,000.
+        Assert.False(RangeSplitPolicy.TryGetSplitIndexBounds(2_500, 10_000, 4, 5_001, out _, out _));
+    }
+
+    [Fact]
+    public void NoMinimumChildSize_WithAWarmHistogram_StaysInsideTheSample()
+    {
+        // With a minimum of 0 the centroid sweep once read one entry past the end of the sample.
+        var sample = MakeSample(4);
+        var freq = new Dictionary<string, long> { ["k0000"] = 10, ["k0001"] = 10, ["k0002"] = 10, ["k0003"] = 10 };
+
+        Assert.Equal("k0002", RangeSplitPolicy.ComputeSplitKey(sample, threshold: 1, minRangeSize: 0, freq, out double imbalance));
+        Assert.Equal(0.5, imbalance);
+
+        Assert.Equal("k0002", RangeSplitPolicy.ComputeSplitKey(sample, threshold: 1, minRangeSize: -5, freq, out _));
+    }
 }

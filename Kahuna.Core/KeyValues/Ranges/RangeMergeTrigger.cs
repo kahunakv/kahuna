@@ -22,11 +22,9 @@ namespace Kahuna.Server.KeyValues.Ranges;
 /// </para>
 ///
 /// <para>
-/// <b>Local-node sampling.</b> <c>RangeMerger.CountRangeKeysAsync</c> reads the local node's
-/// actor state via <c>manager.GetByRange</c>. This is correct today because the persistence
-/// backend is node-global (every replica holds all keys). If storage is ever partitioned so that
-/// only the data-partition leader holds a range's rows, sampling must be redirected to that
-/// leader instead.
+/// <b>Counting on the range's leader.</b> <c>RangeMerger.CountRangeKeysAsync</c> reads each page
+/// through the locator, on the range's partition leader, so a range this node does not host is
+/// counted correctly. A count that a refused page ends is incomplete and never qualifies a pair.
 /// </para>
 ///
 /// <para>

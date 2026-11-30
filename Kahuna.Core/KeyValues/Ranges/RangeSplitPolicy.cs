@@ -96,18 +96,46 @@ internal static class RangeSplitPolicy
         int threshold,
         int minRangeSize,
         IReadOnlyDictionary<string, long>? writeFrequency,
+        out double achievableImbalance) =>
+        ComputeSplitKey(sample, sample.Count, stride: 1, threshold, minRangeSize, writeFrequency, out achievableImbalance);
+
+    /// <summary>
+    /// Computes the split key from an evenly spaced sample of the first <paramref name="keyCount"/> keys of a range.
+    /// With a stride of 1 the sample holds every key, and the result is the same as the overload without a stride.
+    /// </summary>
+    /// <param name="sample">
+    /// Keys in ordinal order, each paired with their <c>LastModified</c> timestamp. Entry <c>i</c> is the key at
+    /// position <c>i * stride</c> among the <paramref name="keyCount"/> keys (see <see cref="RangeKeySample"/>).
+    /// </param>
+    /// <param name="keyCount">The number of keys the sample stands for.</param>
+    /// <param name="stride">The number of keys each sample entry stands for; at least 1.</param>
+    /// <param name="threshold">
+    /// The minimum number of keys a range must contain before a split is triggered, compared with
+    /// <paramref name="keyCount"/>.
+    /// </param>
+    /// <param name="minRangeSize">Minimum keys each child must have after the split, in keys, not in sample entries.</param>
+    /// <param name="writeFrequency">See the overload without a stride. Only the writes of sampled keys count.</param>
+    /// <param name="achievableImbalance">See the overload without a stride.</param>
+    /// <returns>The split key, or <c>null</c> if the range should not be split.</returns>
+    public static string? ComputeSplitKey(
+        IReadOnlyList<(string Key, HLCTimestamp LastModified)> sample,
+        long keyCount,
+        int stride,
+        int threshold,
+        int minRangeSize,
+        IReadOnlyDictionary<string, long>? writeFrequency,
         out double achievableImbalance)
     {
         achievableImbalance = 0;
 
-        if (sample.Count < threshold)
+        if (keyCount < threshold || sample.Count == 0)
             return null;
 
-        // Guard: if the sample can't produce two halves each with minRangeSize keys,
-        // refuse to split. This can happen when threshold < 2*minRangeSize (misconfiguration)
-        // or when the sample is genuinely too small. Math.Clamp(x, lo, hi) throws when lo > hi,
-        // so we must check before reaching it.
-        if (sample.Count < 2 * minRangeSize)
+        // Guard: if the sample can't produce two children each with minRangeSize keys, refuse to
+        // split. This can happen when threshold < 2*minRangeSize (misconfiguration) or when the
+        // range is too small. Math.Clamp(x, lo, hi) throws when lo > hi, so the bounds are checked
+        // before it is reached.
+        if (!TryGetSplitIndexBounds(sample.Count, keyCount, stride, minRangeSize, out int lowest, out int highest))
             return null;
 
         // ── Write-centroid path ────────────────────────────────────────────────
@@ -117,7 +145,7 @@ internal static class RangeSplitPolicy
         if (writeFrequency is { Count: > 0 })
         {
             string? centroidKey = TryComputeWriteCentroid(
-                sample, minRangeSize, writeFrequency, out achievableImbalance);
+                sample, lowest, highest, writeFrequency, out achievableImbalance);
 
             if (centroidKey is not null)
                 return centroidKey;
@@ -133,14 +161,41 @@ internal static class RangeSplitPolicy
             ? ComputePercentileIndex(sample.Count, 75)
             : ComputePercentileIndex(sample.Count, 50);
 
-        // Clamp so both halves have at least minRangeSize keys.
-        splitIndex = Math.Clamp(splitIndex, minRangeSize, sample.Count - minRangeSize);
+        // Clamp so both children have at least minRangeSize keys.
+        splitIndex = Math.Clamp(splitIndex, lowest, highest);
 
         // After clamping, re-check feasibility.
         if (splitIndex <= 0 || splitIndex >= sample.Count)
             return null;
 
         return sample[splitIndex].Key;
+    }
+
+    /// <summary>
+    /// The lowest and the highest sample index a split can use so that each child keeps at least
+    /// <paramref name="minRangeSize"/> keys. A split at sample index <c>i</c> leaves <c>i * stride</c> keys in the
+    /// left child and <c>keyCount - i * stride</c> in the right child. Returns false when no index meets both
+    /// bounds. A negative minimum counts as 0. The highest index is also the last sample entry, so a minimum of 0
+    /// cannot name an entry past the end.
+    /// </summary>
+    internal static bool TryGetSplitIndexBounds(
+        int sampleCount, long keyCount, int stride, int minRangeSize, out int lowest, out int highest)
+    {
+        long minimum = Math.Max(minRangeSize, 0);
+        long step = Math.Max(stride, 1);
+
+        long lowestIndex  = (minimum + step - 1) / step;
+        long highestIndex = Math.Min((keyCount - minimum) / step, sampleCount - 1L);
+
+        if (keyCount < minimum || lowestIndex > highestIndex)
+        {
+            lowest = highest = 0;
+            return false;
+        }
+
+        lowest  = (int)lowestIndex;
+        highest = (int)highestIndex;
+        return true;
     }
 
     /// <summary>
@@ -213,7 +268,8 @@ internal static class RangeSplitPolicy
     /// </summary>
     private static string? TryComputeWriteCentroid(
         IReadOnlyList<(string Key, HLCTimestamp LastModified)> sample,
-        int minRangeSize,
+        int lowest,
+        int highest,
         IReadOnlyDictionary<string, long> writeFrequency,
         out double achievableImbalance)
     {
@@ -238,18 +294,18 @@ internal static class RangeSplitPolicy
         if (totalWrites < sample.Count)
             return null;
 
-        // Prefix-sum sweep: find the split index i (left = [0..i), right = [i..n)) that
-        // minimises |leftSum − rightSum|, i.e. puts the split at the write centroid.
-        // Pre-seed leftSum with the first minRangeSize elements so the invariant holds:
+        // Prefix-sum sweep: find the split index i (left = [0..i), right = [i..n)) in
+        // [lowest, highest] that minimises |leftSum − rightSum|, i.e. puts the split at the write
+        // centroid. Pre-seed leftSum with the first lowest elements so the invariant holds:
         // at the start of iteration i, leftSum = sum(weights[0..i-1]).
         long leftSum = 0;
-        for (int j = 0; j < minRangeSize; j++)
+        for (int j = 0; j < lowest; j++)
             leftSum += weights[j];
 
         long bestDiff = long.MaxValue;
         int bestIdx = -1;
 
-        for (int i = minRangeSize; i <= sample.Count - minRangeSize; i++)
+        for (int i = lowest; i <= highest; i++)
         {
             // At this point leftSum = sum(weights[0..i-1]) — the left half for split at i.
             long rightSum = totalWrites - leftSum;

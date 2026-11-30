@@ -961,6 +961,10 @@ public sealed class KahunaConfiguration
     /// <summary>
     /// Number of keys a KeyRange descriptor must contain before the auto-split trigger
     /// considers splitting it. 0 disables auto-split.
+    /// <para>On each <see cref="CollectionInterval"/> the meta-partition leader walks every range, keys and
+    /// values, until it has counted this many keys plus <see cref="RangeSplitMinRangeSize"/>, or reached the end
+    /// of the range. It reads a range it hosts from its own replica, and a range it does not host from that
+    /// range's partition leader, over the network. The cost of a pass grows with this value.</para>
     /// </summary>
     public int RangeSplitThreshold { get; set; } = 1_000;
 
@@ -1023,7 +1027,7 @@ public sealed class KahunaConfiguration
 
     /// <summary>
     /// How long to suppress count-branch re-sampling after an indivisibility refusal. During this
-    /// window the descriptor is skipped entirely, avoiding an expensive 4096-key scan every
+    /// window the descriptor is skipped entirely, avoiding an expensive walk of the range every
     /// <c>CollectionInterval</c> for a persistently hot-key range. Defaults to five minutes —
     /// roughly five collection passes at the default 60-second cadence.
     /// </summary>
