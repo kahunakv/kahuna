@@ -551,9 +551,11 @@ records its index: a WAL only trusts a checkpoint written as an ordinary entry w
 it is present, and the bootstrap WAL holds nothing below N, so an ordinary write would leave the node
 presenting at index 0 and the leader backfilling the whole log. The restored store is the proof for
 that prefix, exactly as a snapshot is. The bootstrap also records N as the store's
-application-durability floor, so the WAL and the store agree on what the node already holds. A
-restored directory with an empty WAL presents at index 0 instead, and the leader then installs a full
-snapshot over it. The bootstrap reads the chain as a restore does — the same storage
+application-durability floor, so the WAL and the store agree on what the node already holds. It first
+removes every floor that the full backup's image carries: the image keeps the floor that the live store
+had when the checkpoint was taken, and a flush between the capture of the ranges and the checkpoint puts
+that floor above the full's index. A restored directory with an empty WAL presents at index 0 instead,
+and the leader then installs a full snapshot over it. The bootstrap reads the chain as a restore does — the same storage
 target, the same backup-root permission check, every manifest authenticated against the configured
 key — and is stricter in one way: a chain stamped with a `BackupClusterId` other than the node's own
 is refused, because its indexes describe another cluster's log. A chain with no cluster id is
@@ -935,6 +937,15 @@ the local filesystem of the node receiving the request):
   to `targetDir`, replays incremental WAL segments up to the given time `T`, then returns.  The
   operator then starts a **fresh** node with `--storage-path=<targetDir>` to use the restored image.
   The restored node joins the cluster and catches up via normal Raft AppendEntries.
+  The restore removes the application-durability floors from the restored store. The floors count
+  entries of the source node's Raft log, but a node that starts on the restored directory with an
+  empty WAL starts a new log at index 1. At a restart, Kommander skips every committed entry at or
+  below the floor. A source floor kept in the store therefore hides the new entries from the replay,
+  and a crash before the flush loses acknowledged writes. With no floor, the restored node's floors
+  start at 0 and rise as it flushes. A directory restored by Kahuna.Core 1.19.2 or earlier still holds
+  the source floors; restore it again with a later build. A storage engine from an extension must
+  implement `RemoveAllDurabilityFloors` if it keeps floors: a restore onto an engine without it fails
+  and publishes nothing (see the storage engines guide).
 
 > **Decision — confine every restore target under a server-owned restore root, comparing paths
 > case-sensitively.** A restore writes files to a caller-supplied `targetDir`; left unchecked, a

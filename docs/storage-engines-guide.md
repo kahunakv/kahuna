@@ -307,4 +307,7 @@ row; it does not compact, and its file does not shrink. The `memory` store does 
 An engine added by an extension takes part through the same members: `GetFailStopReason` for the fail-stop,
 `KeepsDurabilityFloors` for the empty-store floor, and `SupportsStoreIdentity` / `GetStoreIdentity` /
 `WriteStoreIdentity` / `HoldsDurableState` for the identity check. The defaults opt an engine out of all of
-them.
+them. An engine that keeps floors also implements `RemoveAllDurabilityFloors`. An offline restore and a PITR
+seed call it on the store they build, because a backup image keeps the floors of the source node's Raft log.
+The default answers `false` for an engine that keeps floors, so a restore or a seed onto an engine without
+the method fails and publishes nothing.

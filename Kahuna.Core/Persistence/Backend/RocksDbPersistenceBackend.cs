@@ -1513,6 +1513,52 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
         }
     }
 
+    public bool RemoveAllDurabilityFloors()
+    {
+        // "false on failure" contract, as StoreDurabilityFloors: a fail-stopped store refuses the write.
+        try
+        {
+            EnterDbFence();
+        }
+        catch (StorageCorruptionException)
+        {
+            return false;
+        }
+
+        try
+        {
+            using WriteBatch batch = new();
+
+            using (Iterator iterator = db.NewIterator(cf: columnFamilyKeys))
+            {
+                iterator.Seek(DurabilityFloorKeyPrefixUtf8);
+
+                while (!IteratorEnded(iterator))
+                {
+                    ReadOnlySpan<byte> rawKey = iterator.GetKeySpan();
+                    if (!rawKey.StartsWith(DurabilityFloorKeyPrefixUtf8))
+                        break;
+
+                    batch.Delete(rawKey.ToArray(), cf: columnFamilyKeys);
+                    iterator.Next();
+                }
+            }
+
+            db.Write(batch, DefaultWriteOptions);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            NoteStoreFailure(ex);
+            logger.LogError(ex, "RocksDb removal of the durability floors failed");
+            return false;
+        }
+        finally
+        {
+            ExitDbFence();
+        }
+    }
+
     /// <summary>
     /// Stores a batch of lock-related items into the RocksDB database within the designated column family.
     /// </summary>

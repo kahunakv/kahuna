@@ -84,6 +84,12 @@ internal sealed class MemoryPersistenceBackend : IPersistenceBackend, IDisposabl
         return true;
     }
 
+    public bool RemoveAllDurabilityFloors()
+    {
+        durabilityFloors.Clear();
+        return true;
+    }
+
     public bool StoreLocks(List<PersistenceRequestItem> items)
     {
         foreach (ref readonly PersistenceRequestItem item in CollectionsMarshal.AsSpan(items))

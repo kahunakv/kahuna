@@ -436,6 +436,29 @@ internal sealed class SqlitePersistenceBackend : IPersistenceBackend, IDisposabl
         }
     }
 
+    public bool RemoveAllDurabilityFloors()
+    {
+        try
+        {
+            // Floors live in shard 0 (see StoreDurabilityFloors); a never-created shard has no row.
+            if (!File.Exists(Path.Combine(path, $"kahuna0_{dbRevision}.db")))
+                return true;
+
+            using (ShardWriteLease write = TryOpenDatabaseByShard(0).EnterWrite())
+            {
+                using SqliteCommand command = new("DELETE FROM durability_floor", write.Connection);
+                command.ExecuteNonQuery();
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is not ObjectDisposedException)
+        {
+            logger.LogError("RemoveAllDurabilityFloors: {Type} {Message}", ex.GetType().Name, ex.Message);
+            return false;
+        }
+    }
+
     public bool KeepsDurabilityFloors => true;
 
     public long GetDurabilityFloor(int partitionId)

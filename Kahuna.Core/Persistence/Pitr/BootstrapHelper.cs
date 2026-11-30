@@ -252,6 +252,17 @@ internal static class BootstrapHelper
             }
         }
 
+        // The floors inherited from the backup image go before anything is seeded, because the store only
+        // raises a floor and a partition that is not seeded must keep no floor of the image. A failure after
+        // the removal leaves no floor, which is stale-low: Kommander redelivers more, never less.
+        if (!backend.RemoveAllDurabilityFloors())
+            throw new BackupDriverException(
+                "Failed to remove the application-durability floors inherited from the backup image; bootstrap " +
+                "did not complete. The storage engine failed to write the removal, or it keeps floors and does not " +
+                "implement RemoveAllDurabilityFloors (an engine built against an earlier Kahuna.Core). The backend " +
+                "restore already applied is idempotent, so the bootstrap can be safely re-run once the engine " +
+                "supports the removal; do not start the node until it completes successfully.");
+
         if (safeWater.Count == 0)
             return;
 
@@ -295,11 +306,11 @@ internal static class BootstrapHelper
                 throw SeedFailed(partitionId, index, status, "stamp the WAL checkpoint with its timestamp");
 
             // The store holds every entry the chain delivered through this index, which is exactly what the
-            // application-durability floor certifies. A floor inherited from the full backup's checkpoint
-            // sits at the full's index, below the checkpoint seeded here, and Kommander then reads its
-            // restart replay window from the lower of the two. Never lowered: a floor the store already
-            // vouched for stays.
-            floors.Add((partitionId, Math.Max(backend.GetDurabilityFloor(partitionId), index)));
+            // application-durability floor certifies. The floor inherited from the full backup's image is not
+            // used: the image keeps the floor that the live store had when the checkpoint was taken, and a
+            // flush between the capture of the ranges and the checkpoint puts that floor above the full's
+            // index, over entries the trimmed image does not hold.
+            floors.Add((partitionId, index));
 
             // The checkpoint row stands in for every entry below it, so a replay must not take it as proof of
             // history: the index is recorded as the partition's install boundary.

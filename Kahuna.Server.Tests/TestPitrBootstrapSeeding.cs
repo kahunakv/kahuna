@@ -237,6 +237,89 @@ public sealed class TestPitrBootstrapSeeding : IDisposable
         AssertCertified(reopened, partition: 1, index: 5, term: 3, hlc: T(200));
     }
 
+    /// <summary>
+    /// A full backup captures its ranges before it flushes and takes the checkpoint. The flush persists entries
+    /// that committed after the capture and raises the store's floor above the full's index, and the image keeps
+    /// that floor although the trim removed those entries. The seed records the seeded index as the floor and
+    /// keeps no floor of the image, also for a partition that it does not seed.
+    /// </summary>
+    [Fact]
+    public async Task Seed_FloorInTheImageAboveTheFullsIndex_IsReplacedByTheSeededIndex()
+    {
+        string artifacts = Path.Combine(_tempRoot, "artifacts_image_floor");
+        BackupCatalog catalog = new(new LocalDirectoryStorageTarget(Path.Combine(_tempRoot, "cat_image_floor")));
+        InMemoryWAL sourceWal = BuildWal((1, KvLog(5, 200, "k1", "v1", 1, term: 3)));
+
+        string sourcePath = Path.Combine(_tempRoot, "source_image_floor");
+        Directory.CreateDirectory(sourcePath);
+
+        BackupManifest full;
+        using (RocksDbPersistenceBackend source = new(sourcePath, "v1"))
+        {
+            // Partition 9 stands for a partition that has a floor in the store and no range in the chain.
+            full = await BackupDriver.RunFullAsync(
+                sourceWal, [Part(1)], source, BackupTestStores.Artifacts(artifacts), catalog,
+                flushBeforeCheckpoint: () =>
+                {
+                    Assert.True(source.StoreDurabilityFloors([(1, 500), (9, 40)]));
+                    return Task.CompletedTask;
+                },
+                ct: TestContext.Current.CancellationToken);
+        }
+
+        IReadOnlyList<BackupManifest> chain = await catalog.ResolveAndValidateAsync(full.BackupId, TestContext.Current.CancellationToken);
+        Assert.Equal(5, Assert.Single(full.PartitionRanges).ToIndex);
+
+        // The base image step copies the checkpoint to where the node's store opens. The copy is opened, so the
+        // artifacts stay as the manifest records them for the seed's verification.
+        string storePath = Path.Combine(_tempRoot, "store_image_floor");
+        CopyDirectory(Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint"), Path.Combine(storePath, "v1"));
+        using RocksDbPersistenceBackend dst = new(storePath, "v1");
+        Assert.Equal(500, dst.GetDurabilityFloor(1));
+        Assert.Equal(40, dst.GetDurabilityFloor(9));
+
+        InMemoryWAL wal = new(Log);
+        await BootstrapHelper.BootstrapNodeAsync(chain, BackupTestStores.Artifacts(artifacts), T(200), dst, wal, TimeSpan.FromHours(1), NowUtc(300));
+
+        AssertCertified(wal, partition: 1, index: 5, term: 3, hlc: T(200));
+        Assert.Equal(5, dst.GetDurabilityFloor(1));
+        Assert.Equal(-1, dst.GetDurabilityFloor(9));
+    }
+
+    /// <summary>
+    /// A seed onto a storage engine that keeps floors and cannot remove them fails before the WAL is touched, so
+    /// the node does not join with a floor of the image above its seeded index.
+    /// </summary>
+    [Fact]
+    public async Task Seed_OntoAnEngineThatKeepsFloorsAndCannotRemoveThem_FailsBeforeTheWal()
+    {
+        (IReadOnlyList<BackupManifest> chain, string artifacts, MemoryPersistenceBackend image) =
+            await BuildBootstrap("engine_floor", (1, KvLog(5, 200, "k1", "v1", 1)));
+
+        using FloorKeepingEngineBackend dst = new(image, keepsFloors: true);
+        Assert.True(dst.StoreDurabilityFloors([(1, 500)]));
+
+        InMemoryWAL wal = new(Log);
+        BackupDriverException refusal = await Assert.ThrowsAsync<BackupDriverException>(() =>
+            BootstrapHelper.BootstrapNodeAsync(chain, BackupTestStores.Artifacts(artifacts), T(200), dst, wal, TimeSpan.FromHours(1), NowUtc(300)));
+
+        Assert.Contains("RemoveAllDurabilityFloors", refusal.Message, StringComparison.Ordinal);
+        Assert.Null(FindCheckpoint(wal, 1));
+        Assert.True(wal.GetLastCheckpoint(1) <= 0);
+        Assert.Equal(500, dst.GetDurabilityFloor(1));
+    }
+
+    private static void CopyDirectory(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+
+        foreach (string file in Directory.GetFiles(source))
+            File.Copy(file, Path.Combine(destination, Path.GetFileName(file)));
+
+        foreach (string directory in Directory.GetDirectories(source))
+            CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
+    }
+
     private static void AssertCertified(IWAL wal, int partition, long index, long term, HLCTimestamp hlc)
     {
         Assert.Equal(index, wal.GetLastCheckpoint(partition));

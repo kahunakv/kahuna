@@ -55,6 +55,22 @@ public interface IPersistenceBackend
     public bool RemoveDurabilityFloor(int partitionId) => true;
 
     /// <summary>
+    /// Removes the persisted application-durability floor of every partition. A restore calls it on the
+    /// store it builds from a backup image: the image's floors count entries of the source node's Raft
+    /// log, and the node that opens the restored store starts with a different log. A floor kept from
+    /// the source can be above every entry of the new log, and Kommander then skips the new entries at
+    /// the next restart. With no floor, a data partition answers 0 and every committed entry of the new
+    /// log is replayed.
+    /// <para>
+    /// The default returns true for a backend that keeps no floors, because it has nothing to remove. It
+    /// returns false for a backend that keeps floors (<see cref="KeepsDurabilityFloors"/>) and does not
+    /// override this method, for example a storage engine built against an earlier Kahuna.Core: the floors
+    /// stay, so the restore fails and publishes nothing.
+    /// </para>
+    /// </summary>
+    public bool RemoveAllDurabilityFloors() => !KeepsDurabilityFloors;
+
+    /// <summary>
     /// Attempts to bring the storage engine back into service after repeated store failures.
     /// RocksDB latches a background error after a failed WAL append (for example ENOSPC): every
     /// later write returns the cached error without any new I/O, so the background writer's

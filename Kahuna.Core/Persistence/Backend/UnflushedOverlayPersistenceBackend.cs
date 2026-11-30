@@ -57,6 +57,8 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
 
     public bool RemoveDurabilityFloor(int partitionId) => inner.RemoveDurabilityFloor(partitionId);
 
+    public bool RemoveAllDurabilityFloors() => inner.RemoveAllDurabilityFloors();
+
     // Explicit forwarding is required — the interface's default implementation would otherwise
     // answer "no reset performed" without ever reaching the real engine.
     public bool TryRecoverFromStorageFailure() => inner.TryRecoverFromStorageFailure();

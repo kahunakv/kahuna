@@ -688,6 +688,8 @@ internal sealed partial class BackupService : IDisposable
     /// <paramref name="targetTime"/>. The operator can then start a fresh standalone node with
     /// <c>--storage-path=targetDir --storage-revision={revision}</c> (omit revision for memory).
     /// No WAL seeding is performed; reads fall back to the persistence backend for durability=Persistent keys.
+    /// The restored store keeps no application-durability floor, because the node that opens it starts a new
+    /// Raft log: the floors start at 0 and rise as that node flushes.
     /// </summary>
     public async Task<KahunaRestoreResponse> RestoreToAsync(
         Guid leafBackupId,
@@ -783,6 +785,18 @@ internal sealed partial class BackupService : IDisposable
                 // segments read from the source artifacts.
                 result = await RestoreEngine.RestoreAsync(
                     chain, _artifacts, targetTime, targetBackend, pitrWindow, nowUtc: null, alreadyVerified: false, ct: ct).ConfigureAwait(false);
+
+                // The image keeps the source node's application-durability floors. They count entries of the
+                // source's Raft log, but the node that opens this directory starts a new log at index 1. A
+                // kept floor is above the new entries, so Kommander skips each committed entry at or below it
+                // at the next restart, and a crash before the flush loses acknowledged writes. With no floor,
+                // a data partition answers 0 and its whole new log is replayed.
+                if (!targetBackend.RemoveAllDurabilityFloors())
+                    throw new BackupDriverException(
+                        "Failed to remove the source node's application-durability floors from the restored store, so " +
+                        "nothing was published. The storage engine failed to write the removal, or it keeps floors and " +
+                        "does not implement RemoveAllDurabilityFloors (an engine built against an earlier Kahuna.Core). " +
+                        "A node started on a store with those floors loses acknowledged writes after a crash.");
 
                 // For memory backends, StoreKeyValues only updates the in-memory object; the files in
                 // staging are still the Full backup's state. Flush the merged result back to disk so a
