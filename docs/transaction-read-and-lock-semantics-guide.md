@@ -20,6 +20,18 @@ whole transaction HLC identity, including a nonzero logical counter. It also det
 absence followed by another transaction creating the key. Commit still validates the registered
 read dependencies; early detection does not replace final validation.
 
+An observed absence records the revision of the entry that the read found absent: a tombstone, or a
+value whose time to live had elapsed. A key with no entry records -1, and so does a read whose answer
+did not carry the revision, for example from a peer on an older build. A point lock grant records the
+same revision for an absent key. The staged-base fence and the one-phase commit gate compare an absent
+base with the key's committed head, which is the last transactional commit of the key. That head keeps
+no expiry, and a non-transactional write does not move it, so a key can be absent while its head is a
+value. A value head at or below the recorded revision is a write that the absence came after, and the
+insert commits. A value head above it was committed after the read, and the commit aborts with
+`StagedBaseMoved`. Two absent observations of one key agree, and the lower revision is kept. The
+external answers of an absent read keep revision 0; a forwarded read carries the revision in its own
+field.
+
 For example, with optimistic locking:
 
 ```text

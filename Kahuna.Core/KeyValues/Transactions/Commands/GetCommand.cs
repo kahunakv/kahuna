@@ -64,7 +64,7 @@ internal sealed class GetCommand : BaseCommand
         if (type != KeyValueResponseType.Get || readOnlyContext is null)
         {
             if (type == KeyValueResponseType.DoesNotExist && readTimestamp.IsNull())
-                RecordReadKey(context, keyName, durability, false, -1);
+                RecordReadKey(context, keyName, durability, false, ReadObservationRevision.OfAbsence(readOnlyContext));
 
             if (ast.rightAst is not null)
                 context.SetVariable(ast.rightAst, ast.rightAst.yytext!, KeyValueExpressionResult.Null);

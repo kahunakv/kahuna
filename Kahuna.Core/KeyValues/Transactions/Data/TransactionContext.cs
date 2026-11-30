@@ -894,9 +894,16 @@ internal class TransactionContext
 
     /// <summary>
     /// Caller must hold <see cref="registryLock"/>. Records the first base observation for a key and keeps
-    /// it stable: a later observation for the same key with a different existence or base revision means the
-    /// transaction saw two inconsistent snapshots of that key, which cannot both be valid — flag the read set
-    /// as conflicted so commit-time validation aborts. The first observation is retained (never overwritten).
+    /// it stable: a later observation for the same key with a different existence, or of a value at a different
+    /// revision, means the transaction saw two inconsistent snapshots of that key, which cannot both be valid —
+    /// flag the read set as conflicted so commit-time validation aborts. The first observation is retained,
+    /// with one exception for two absences.
+    ///
+    /// <para>Two absences agree, as commit-time validation of an absent read compares existence only. Their
+    /// revisions can differ: one read path or peer records the revision of the absence and another records -1
+    /// (see <see cref="ReadObservationRevision"/>), or the key was written and removed again between the reads.
+    /// The lower revision is kept, because the staged-base fence and the one-phase commit gate admit fewer
+    /// committed heads over a lower revision of an absence.</para>
     /// </summary>
     private void FoldReadObservationLocked(KeyValueTransactionReadKey observed, bool fromRead)
     {
@@ -922,8 +929,10 @@ internal class TransactionContext
 
         if (ReadKeys.TryGetValue(key, out KeyValueTransactionReadKey? existing))
         {
-            if (existing.Exists != observed.Exists || existing.Revision != observed.Revision)
+            if (existing.Exists != observed.Exists || (existing.Exists && existing.Revision != observed.Revision))
                 readObservationConflict = true;
+            else if (!existing.Exists && observed.Revision < existing.Revision)
+                ReadKeys[key] = observed;
 
             return;
         }

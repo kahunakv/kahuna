@@ -1167,7 +1167,8 @@ public sealed class EmbeddedKahunaOptions
     /// multi-process Raft group by validating the bundled commit at apply time, in log order, against the
     /// partition's replicated committed-head ledger. Off by default. Turn it on only when every node in the
     /// group runs a version that persists the ledger and applies the extended gate — an old node skips the
-    /// check and commits where a new node refuses, which forks the state machine. See
+    /// check and commits where a new node refuses, which forks the state machine. The same holds for a build
+    /// that does not admit a value head at or below the revision of an absent base. See
     /// <see cref="Server.Configuration.KahunaConfiguration.OnePhaseApplyTimeValidation"/>.
     /// </summary>
     public bool OnePhaseApplyTimeValidation { get; set; }

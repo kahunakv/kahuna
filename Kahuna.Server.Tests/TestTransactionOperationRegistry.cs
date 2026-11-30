@@ -270,6 +270,61 @@ public sealed class TestTransactionOperationRegistry
         Assert.False(ctx.ReadObservationConflict);
     }
 
+    /// <summary>
+    /// Two absences of one key agree whatever revisions they record: one read path records the revision of the
+    /// absence and another records -1, or the key was written and removed between the reads. The lower revision is
+    /// kept, in either order, because the commit-time checks admit fewer committed heads over it.
+    /// </summary>
+    [Theory]
+    [InlineData(7, -1)]
+    [InlineData(-1, 7)]
+    [InlineData(9, 4)]
+    [InlineData(4, 9)]
+    public void ReadObservation_TwoAbsencesForSameKey_AreNotAConflict_AndKeepTheLowerRevision(long first, long second)
+    {
+        TransactionContext ctx = NewContext();
+
+        ctx.BeginOperation(Op(1), OperationKind.Get, [1]);
+        ctx.CompleteOperation(
+            Op(1),
+            new OperationCompletionPayload { Read = new KeyValueTransactionReadKey { Key = "k", Durability = KeyValueDurability.Persistent, Exists = false, Revision = first } },
+            new CachedOperationResponse(KeyValueResponseType.DoesNotExist, 0, HLCTimestamp.Zero));
+
+        ctx.BeginOperation(Op(2), OperationKind.Get, [2]);
+        ctx.CompleteOperation(
+            Op(2),
+            new OperationCompletionPayload { Read = new KeyValueTransactionReadKey { Key = "k", Durability = KeyValueDurability.Persistent, Exists = false, Revision = second } },
+            new CachedOperationResponse(KeyValueResponseType.DoesNotExist, 0, HLCTimestamp.Zero));
+
+        Assert.False(ctx.ReadObservationConflict);
+        WorkingSetSnapshot snap = ctx.GetWorkingSetSnapshot();
+        KeyValueTransactionReadKey kept = snap.ReadKeys![("k", KeyValueDurability.Persistent)];
+        Assert.False(kept.Exists);
+        Assert.Equal(Math.Min(first, second), kept.Revision);
+    }
+
+    /// <summary>An absence and a value of one key are two inconsistent snapshots, whatever revision the absence
+    /// records.</summary>
+    [Fact]
+    public void ReadObservation_AbsenceThenValueForSameKey_FlagsConflict()
+    {
+        TransactionContext ctx = NewContext();
+
+        ctx.BeginOperation(Op(1), OperationKind.Get, [1]);
+        ctx.CompleteOperation(
+            Op(1),
+            new OperationCompletionPayload { Read = new KeyValueTransactionReadKey { Key = "k", Durability = KeyValueDurability.Persistent, Exists = false, Revision = 5 } },
+            new CachedOperationResponse(KeyValueResponseType.DoesNotExist, 0, HLCTimestamp.Zero));
+
+        ctx.BeginOperation(Op(2), OperationKind.Get, [2]);
+        ctx.CompleteOperation(
+            Op(2),
+            new OperationCompletionPayload { Read = new KeyValueTransactionReadKey { Key = "k", Durability = KeyValueDurability.Persistent, Exists = true, Revision = 5 } },
+            new CachedOperationResponse(KeyValueResponseType.Get, 5, HLCTimestamp.Zero));
+
+        Assert.True(ctx.ReadObservationConflict);
+    }
+
     [Fact]
     public void OperationDigest_Read_DiffersByReadTimestamp()
     {

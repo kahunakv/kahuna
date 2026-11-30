@@ -359,9 +359,9 @@ internal sealed partial class TransactionCoordinator
     /// <item>A foreign durable intent: its record decides. A committed winner whose revision is not this
     /// transaction's validated base is a moved-base conflict, even before it materializes into MVCC. Ordinary
     /// reads cannot answer this: they wait behind the intent or serve this transaction's own staged view. A
-    /// committed holder below an existing base is history that the base was written over, and an aborted holder
-    /// never materializes: both fall through to the committed read. An undecided holder is a retryable
-    /// unknown.</item>
+    /// committed holder below an existing base, or at or below the revision of an absent base, is history that the
+    /// base was written over, and an aborted holder never materializes: both fall through to the committed read.
+    /// An undecided holder is a retryable unknown.</item>
     /// <item>No intent: the key's actor compares the committed head's revision and existence to the base via the
     /// staged-base conflict probe. Unlike an ordinary read, the transaction's own prefix lock over the key's
     /// bucket does not refuse it.</item>
@@ -433,19 +433,19 @@ internal sealed partial class TransactionCoordinator
                         // later write moved the head past it. It is a valid base if it is the base this transaction
                         // validated against. That is the usual case under deferred settlement: the observed base
                         // was materialized by this holder, whose intent awaits removal. An existing base matches by
-                        // revision; an absent base matches by what the holder left behind, since an absent
-                        // observation records no revision.
+                        // revision; an absent base matches by what the holder left behind.
                         if (CommittedHolderIsTheValidatedBase(holder, staged, input.TransactionId))
                             continue;
 
-                        // A holder below an existing base is history that the base was written over: a write
-                        // staged over a value takes the next revision or keeps it, so no write that overtook the
-                        // base has a lower revision. Its intent is still here because its settlement has not applied on this
-                        // node, for example after a non-transactional write installed it and wrote the next
-                        // revision without a wait, or on a replica that is behind the leader of the key's
-                        // partition. The holder proves nothing about the base, so the key is judged as a key with
-                        // no intent: by the probe on its leader below, and again by the fence at the prepare's
-                        // apply position.
+                        // A holder below the base is history that the base was written over: a write staged over
+                        // a value takes the next revision or keeps it, so no write that overtook the base has a
+                        // lower revision. An absent base that records the revision of the absence takes a holder
+                        // at that revision too, which is the value whose time to live elapsed. Its intent is still
+                        // here because its settlement has not applied on this node, for example after a
+                        // non-transactional write installed it and wrote the next revision without a wait, or on a
+                        // replica that is behind the leader of the key's partition. The holder proves nothing
+                        // about the base, so the key is judged as a key with no intent: by the probe on its leader
+                        // below, and again by the fence at the prepare's apply position.
                         if (!CommittedHolderIsBelowTheValidatedBase(holder, staged))
                         {
                             logger.LogWarning(
@@ -520,12 +520,10 @@ internal sealed partial class TransactionCoordinator
 
     /// <summary>
     /// Whether a committed foreign intent still on a key is the base the staged write validated against, so the
-    /// write may commit over it. The base records a revision only when the key existed; an absent observation
-    /// does not say which mutation left the key absent. So an existing base matches by revision (and the holder
-    /// must be a value, not a tombstone at that revision). An absent base matches by effect: a committed delete,
-    /// or a committed value that expired before this transaction began, so every read it made saw the key
-    /// absent. Any other committed holder overtook the base, except one below an existing base
-    /// (<see cref="CommittedHolderIsBelowTheValidatedBase"/>).
+    /// write may commit over it. An existing base matches by revision (and the holder must be a value, not a
+    /// tombstone at that revision). An absent base matches by effect: a committed delete, or a committed value
+    /// that expired before this transaction began, so every read it made saw the key absent. Any other committed
+    /// holder overtook the base, except one below it (<see cref="CommittedHolderIsBelowTheValidatedBase"/>).
     /// </summary>
     private static bool CommittedHolderIsTheValidatedBase(PreparedIntent holder, PreparedIntent staged, HLCTimestamp transactionId)
     {
@@ -539,15 +537,21 @@ internal sealed partial class TransactionCoordinator
     }
 
     /// <summary>
-    /// Whether a committed foreign intent still on a key is older than the existing base the staged write validated
+    /// Whether a committed foreign intent still on a key is older than the base the staged write validated
     /// against. A set or a delete staged over an existing value takes the next revision and an extend keeps it, so
-    /// a key's revisions never go down, and a holder below the base was written before the base. An absent base
-    /// records no revision, so a holder is never shown older than it: a committed value under a later delete stays
-    /// a conflict until the holder settles. The probe on the key's leader cannot replace the comparison there,
-    /// because it compares the resident entry and does not see a committed intent that has not settled.
+    /// a key's revisions never go down, and a holder below an existing base was written before the base.
+    ///
+    /// <para>An absent base records the revision of the entry the read found absent, or -1 when the key had no
+    /// entry or the read did not carry the revision (see <see cref="ReadObservationRevision"/>). A holder at or
+    /// below that revision was written before the absence: a value that a later delete removed, or the value whose
+    /// time to live elapsed. With -1 no holder is shown older, and a committed value stays a conflict until the
+    /// holder settles. The probe on the key's leader cannot replace the comparison, because it compares the
+    /// resident entry and does not see a committed intent that has not settled.</para>
     /// </summary>
     private static bool CommittedHolderIsBelowTheValidatedBase(PreparedIntent holder, PreparedIntent staged) =>
-        staged.BaseState == KeyValueState.Set && holder.Revision < staged.BaseRevision;
+        staged.BaseState == KeyValueState.Set
+            ? holder.Revision < staged.BaseRevision
+            : holder.Revision <= staged.BaseRevision;
 
     /// <summary>
     /// Claims every staged intent of a two-phase finalize before its first proposal, and returns the highest

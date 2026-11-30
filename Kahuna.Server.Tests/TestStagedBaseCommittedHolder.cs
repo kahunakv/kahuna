@@ -17,9 +17,10 @@ namespace Kahuna.Server.Tests;
 /// base revision in another state, is a write the transaction did not see, and the commit must abort as a moved
 /// base.
 ///
-/// <para>An absent base records no revision. There the intent is compared by its effect: a committed delete is the
-/// absence the transaction read, and a committed value is a conflict, also when a later delete covers it, until
-/// the intent settles.</para>
+/// <para>An absent base records the revision of the entry the read found absent, and -1 when the key had no entry.
+/// There the intent is compared by its effect and by that revision: a committed delete is the absence the
+/// transaction read, a committed value at or below the revision is a value that a later delete removed, and a
+/// committed value above it is an insert that the transaction did not see.</para>
 /// </summary>
 public sealed class TestStagedBaseCommittedHolder
 {
@@ -259,12 +260,12 @@ public sealed class TestStagedBaseCommittedHolder
 
     /// <summary>
     /// A committed value stays on the key while its settlement is held, and a non-transactional delete removes the
-    /// key over it. A transaction reads the key as absent and inserts it. An absent base records no revision, so
-    /// the check cannot tell this value from an insert that the transaction did not see, and the commit aborts as
-    /// a moved base.
+    /// key over it at the next revision. A transaction reads the key as absent at the revision of the delete and
+    /// inserts it. The committed value is below that revision, so the check passes it as history, and the commit
+    /// goes through. When the settlement lands, the transaction's value is the key's value.
     /// </summary>
     [Fact]
-    public async Task AbsentBase_CommittedValueUnderANewerDelete_IsRefused()
+    public async Task AbsentBase_CommittedValueUnderANewerDelete_Commits()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using EmbeddedKahunaNode node = await StartNode(loggerFactory, ct);
@@ -280,21 +281,70 @@ public sealed class TestStagedBaseCommittedHolder
         TransactionHandle t1 = await StartTransaction(kahuna, bucket + "/t1", KeyValueTransactionLocking.Pessimistic, ct);
         await LockAndSet(kahuna, t1, key, "v1", ct);
         Assert.Equal(KeyValueResponseType.Committed, (await kahuna.LocateAndCommitTransaction(t1, ct)).Type);
-        Assert.Equal(t1.TransactionId, manager.DurablePreparedIntentStore.Get(key)?.TransactionId);
+        PreparedIntent? holder = manager.DurablePreparedIntentStore.Get(key);
+        Assert.Equal(t1.TransactionId, holder?.TransactionId);
 
         (KeyValueResponseType deleteType, _, _) = await kahuna.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, key, KeyValueDurability.Persistent, ct);
         Assert.Equal(KeyValueResponseType.Deleted, deleteType);
         Assert.Equal(t1.TransactionId, manager.DurablePreparedIntentStore.Get(key)?.TransactionId);
 
         TransactionHandle t2 = await StartTransaction(kahuna, bucket + "/t2", KeyValueTransactionLocking.Optimistic, ct);
-        Assert.Equal(KeyValueResponseType.DoesNotExist, (await TxGet(kahuna, t2, key, ct)).Type);
+        (KeyValueResponseType readType, ReadOnlyKeyValueEntry? read) = await TxGet(kahuna, t2, key, ct);
+        Assert.Equal(KeyValueResponseType.DoesNotExist, readType);
+        Assert.Equal(holder!.Revision + 1, ReadObservationRevision.OfAbsence(read));
         Assert.Equal(KeyValueResponseType.Set, await TxSet(kahuna, t2, key, "t2", ct));
 
-        TransactionCommitAnswer refused = await CommitRefusedByTheCheck(manager, t2, ct);
-        TestContext.Current.TestOutputHelper?.WriteLine($"commit: {refused.Type} ({refused.Refusal}: {refused.Reason})");
+        TransactionCommitAnswer answer;
+        using (CheckPasses passes = new(manager))
+        {
+            answer = await kahuna.LocateAndCommitTransaction(t2, ct);
+            Assert.True(passes.Count > 0, "the staged-base check must pass over the committed value below the delete");
+        }
 
-        Assert.Equal(KeyValueResponseType.Aborted, refused.Type);
-        Assert.Equal(CommitRefusalClass.StagedBaseMoved, refused.Refusal);
+        TestContext.Current.TestOutputHelper?.WriteLine($"commit: {answer.Type} ({answer.Refusal}: {answer.Reason})");
+
+        Assert.Equal(KeyValueResponseType.Committed, answer.Type);
+        Assert.Equal(CommitRefusalClass.None, answer.Refusal);
+
+        gate.Release();
+        await WaitUntil(() => manager.DurablePreparedIntentStore.Get(key) is null);
+        Assert.Equal("t2", await ReadCommitted(kahuna, key, ct));
+    }
+
+    /// <summary>
+    /// The transaction read the key as absent at the revision of a non-transactional delete, and a committed value
+    /// one revision above the delete is then on the key: an insert that the transaction did not see. The commit
+    /// aborts as a moved base, refused by this check.
+    /// </summary>
+    [Fact]
+    public async Task AbsentBaseAtARevision_CommittedValueHolderAbove_IsRefusedAsAMovedBase()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using EmbeddedKahunaNode node = await StartNode(loggerFactory, ct);
+        IKahuna kahuna = node.Kahuna;
+        KahunaManager manager = (KahunaManager)kahuna;
+
+        string bucket = Bucket("absent-rev-value");
+        string key = bucket + "/k";
+        await Seed(kahuna, key, "v0", ct);
+
+        (KeyValueResponseType deleteType, _, _) = await kahuna.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, key, KeyValueDurability.Persistent, ct);
+        Assert.Equal(KeyValueResponseType.Deleted, deleteType);
+
+        TransactionHandle t2 = await StartTransaction(kahuna, bucket + "/t2", KeyValueTransactionLocking.Optimistic, ct);
+        (KeyValueResponseType readType, ReadOnlyKeyValueEntry? read) = await TxGet(kahuna, t2, key, ct);
+        Assert.Equal(KeyValueResponseType.DoesNotExist, readType);
+        long absentRevision = ReadObservationRevision.OfAbsence(read);
+        Assert.True(absentRevision >= 0, "the read must record the revision of the delete");
+        Assert.Equal(KeyValueResponseType.Set, await TxSet(kahuna, t2, key, "t2", ct));
+
+        await ImportCommittedIntent(manager, key, KeyValueState.Set, revision: absentRevision + 1, ct);
+
+        TransactionCommitAnswer answer = await CommitRefusedByTheCheck(manager, t2, ct);
+        TestContext.Current.TestOutputHelper?.WriteLine($"commit: {answer.Type} ({answer.Refusal}: {answer.Reason})");
+
+        Assert.Equal(KeyValueResponseType.Aborted, answer.Type);
+        Assert.Equal(CommitRefusalClass.StagedBaseMoved, answer.Refusal);
     }
 
     /// <summary>

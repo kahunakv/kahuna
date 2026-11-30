@@ -654,11 +654,13 @@ internal abstract class BaseHandler
     /// the key, holds no live value. An entry the transaction staged a write on (a delete, or a value whose time to
     /// live ran out) is absent because of that write, and the answer says so (see
     /// <see cref="ReadOnlyKeyValueEntry.IsOwnStagedWrite"/>). A read pin, also one a lock or a delete that found
-    /// nothing left behind, is the committed absence it observed.
+    /// nothing left behind, is the committed absence it observed, and the answer carries the revision of the pinned
+    /// entry, so that the read observation records where the key was absent (see
+    /// <see cref="ReadObservationRevision"/>).
     /// </summary>
     protected static KeyValueResponse AbsentInOwnEntry(KeyValueMvccEntry own) =>
         own.StagedUnder is null
-            ? KeyValueStaticResponses.DoesNotExistContextResponse
+            ? ReadObservationRevision.AbsentAnswer(own.Revision)
             : KeyValueStaticResponses.DoesNotExistOwnStagedWriteResponse;
 
     /// <summary>

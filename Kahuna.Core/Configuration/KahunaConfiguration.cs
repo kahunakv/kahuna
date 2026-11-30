@@ -1152,6 +1152,12 @@ public sealed class KahunaConfiguration
     /// <para><see cref="StagedBaseFenceRetentionMs"/> must be identical on every node while this is on: the
     /// ledger's retention window and staleness horizon are judged at apply, so nodes with different horizons
     /// would judge the same bundle differently.</para>
+    ///
+    /// <para>The gate admits a value head at or below the revision that an absent base or an absent read
+    /// dependency records: the expired value itself, or a value that a later non-transactional delete removed.
+    /// A node on a build that does not record that revision judges every value head over an absence as a stale
+    /// base, so it rejects such a bundle where a current node admits it. Keep this off for the duration of a
+    /// rolling upgrade from such a build, and turn it on after the last node of that build is gone.</para>
     /// </summary>
     public bool OnePhaseApplyTimeValidation { get; set; }
 

@@ -354,7 +354,7 @@ public static class KeyValuesHandlers
                     ServedFrom = "",
                     Type = type,
                     Value = keyValueContext.Value,
-                    Revision = keyValueContext.Revision,
+                    Revision = ReadObservationRevision.Reported(type, keyValueContext),
                     Expires = keyValueContext.Expires,
                     LastModified = keyValueContext.LastModified,
                     Route = getRoute
@@ -401,7 +401,7 @@ public static class KeyValuesHandlers
                 {
                     ServedFrom = "",
                     Type = type,
-                    Revision = keyValueContext.Revision,
+                    Revision = ReadObservationRevision.Reported(type, keyValueContext),
                     Expires = keyValueContext.Expires,
                     LastModified = keyValueContext.LastModified,
                     Route = existsRoute
@@ -866,7 +866,7 @@ public static class KeyValuesHandlers
                 Key = key,
                 Type = type,
                 Value = includeValues ? entry?.Value : null,
-                Revision = entry?.Revision ?? 0,
+                Revision = entry is null ? 0 : ReadObservationRevision.Reported(type, entry),
                 LastModified = entry?.LastModified ?? HLCTimestamp.Zero,
                 Durability = durability,
                 RouteIndex = routes?.IndexOf(KahunaRoutingDomain.KeyValue, key) ?? 0

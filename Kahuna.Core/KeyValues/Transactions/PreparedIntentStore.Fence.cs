@@ -222,11 +222,22 @@ internal sealed partial class PreparedIntentStore
         // observed non-existent base to Undefined). PreparedIntent.UnknownBaseRevision (no base at all) never
         // reaches this method. A transactional delete recorded as the head keeps the key absent, so it is a
         // valid base for a validated-absent insert.
+        //
+        // An absent base carries the revision of the entry the read found absent: a tombstone, or a value whose
+        // time to live had elapsed (see ReadObservationRevision). It is -1 when the key had no entry, or when
+        // the read came through a path or a peer that does not record it. The head is the last transactional
+        // commit of the key. It keeps no expiry, and a non-transactional write does not move it, so a value head
+        // can stay on a key that is absent. A key's revisions only move forward, so a value head at or below the
+        // absent revision is a write the absence came after: the expired value itself, or a value that a later
+        // delete removed. Only a value head above it was committed after the read.
         if (baseState != KeyValueState.Set)
         {
-            return head.State == KeyValueState.Set
-                ? $"committed base for key {key} changed after validation: validated absent, committed head is now revision {head.Revision}"
-                : null;
+            if (head.State != KeyValueState.Set || head.Revision <= baseRevision)
+                return null;
+
+            return baseRevision >= 0
+                ? $"committed base for key {key} changed after validation: validated absent at revision {baseRevision}, committed head is now revision {head.Revision}"
+                : $"committed base for key {key} changed after validation: validated absent, committed head is now revision {head.Revision}";
         }
 
         // Only a head that moved PAST the validated base is a conflict. A head at the base is exactly the
@@ -334,8 +345,8 @@ internal sealed partial class PreparedIntentStore
     /// same atomic batch). When the command asks for apply-time validation, each co-bundled intent's validated
     /// base and staged revision and each carried read-only dependency are additionally judged against the
     /// partition's ledger slice: a foreign undecided or committed intent on a read key, a head above the
-    /// validated base or the observed revision, a head at or above the staged revision, a value where absence
-    /// was validated, or a transaction older than the slice's retention horizon or size floor rejects. Only replicated state is consulted — the intent map, the slice's heads and its
+    /// validated base or the observed revision, a head at or above the staged revision, a value above the revision
+    /// where absence was validated, or a transaction older than the slice's retention horizon or size floor rejects. Only replicated state is consulted — the intent map, the slice's heads and its
     /// watermark — so every replica of the partition reaches the same verdict for the same log entry.
     /// Evaluated under the apply gate so the (intents, heads, watermark) read is one consistent state.
     /// </summary>
@@ -409,7 +420,8 @@ internal sealed partial class PreparedIntentStore
                     continue;
 
                 // The same rule as a validated base: an observed value is stale once a head moved past its
-                // revision; an observed absence is stale once a head made the key a value.
+                // revision; an observed absence is stale once a head above the revision of the absence made the
+                // key a value.
                 string? conflict = JudgeBaseAgainstHead(
                     read.Key, read.ObservedRevision, read.ObservedExists ? KeyValueState.Set : KeyValueState.Undefined, head);
                 if (conflict is not null)

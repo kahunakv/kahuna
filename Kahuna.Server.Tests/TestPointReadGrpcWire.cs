@@ -101,6 +101,82 @@ public sealed class TestPointReadGrpcWire
     }
 
     /// <summary>
+    /// The revision of an absence that a transactional read found travels in its own field of the point get and of
+    /// the point exists, so the forwarding node records it in the read observation. The fields that an absent answer
+    /// had before keep their values: revision 0 and the undefined state. A shared absent answer, which carries no
+    /// revision, leaves the field unset.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(12)]
+    public async Task AbsentRevision_TravelsInItsOwnField(long revision)
+    {
+        KeyValuesService service = new(
+            new FixedPointReadKahuna(KeyValueResponseType.DoesNotExist, ReadObservationRevision.AbsentEntry(revision)),
+            NodeTransportGate.Disabled, NullLogger<IKahuna>.Instance);
+
+        GrpcTryGetKeyValueResponse get = GrpcTryGetKeyValueResponse.Parser.ParseFrom((await service.TryGetKeyValue(
+            new GrpcTryGetKeyValueRequest { Key = "greeting", Revision = -1 }, Context())).ToByteArray());
+
+        Assert.Equal(GrpcKeyValueResponseType.TypeDoesNotExist, get.Type);
+        Assert.True(get.HasAbsentRevision);
+        Assert.Equal(revision, get.AbsentRevision);
+        Assert.Equal(0, get.Revision);
+        Assert.Equal(GrpcKeyValueState.StateUndefined, get.State);
+
+        GrpcTryExistsKeyValueResponse exists = GrpcTryExistsKeyValueResponse.Parser.ParseFrom((await service.TryExistsKeyValue(
+            new GrpcTryExistsKeyValueRequest { Key = "greeting", Revision = -1 }, Context())).ToByteArray());
+
+        Assert.Equal(GrpcKeyValueResponseType.TypeDoesNotExist, exists.Type);
+        Assert.True(exists.HasAbsentRevision);
+        Assert.Equal(revision, exists.AbsentRevision);
+        Assert.Equal(0, exists.Revision);
+        Assert.Equal(GrpcKeyValueState.StateUndefined, exists.State);
+    }
+
+    [Fact]
+    public async Task AbsentRevision_IsUnsetOnASharedAbsentAnswer_AndOnAValue()
+    {
+        KeyValuesService absent = new(
+            new FixedPointReadKahuna(KeyValueResponseType.DoesNotExist, KeyValueStaticResponses.DoesNotExistContextResponse.Entry),
+            NodeTransportGate.Disabled, NullLogger<IKahuna>.Instance);
+
+        GrpcTryGetKeyValueResponse get = GrpcTryGetKeyValueResponse.Parser.ParseFrom((await absent.TryGetKeyValue(
+            new GrpcTryGetKeyValueRequest { Key = "greeting", Revision = -1 }, Context())).ToByteArray());
+        Assert.False(get.HasAbsentRevision);
+        Assert.Equal(0, get.Revision);
+
+        KeyValuesService present = new(
+            new FixedPointReadKahuna(KeyValueResponseType.Get, Entry(Value)), NodeTransportGate.Disabled, NullLogger<IKahuna>.Instance);
+
+        GrpcTryGetKeyValueResponse value = GrpcTryGetKeyValueResponse.Parser.ParseFrom((await present.TryGetKeyValue(
+            new GrpcTryGetKeyValueRequest { Key = "greeting", Revision = -1 }, Context())).ToByteArray());
+        Assert.False(value.HasAbsentRevision);
+        Assert.Equal(7, value.Revision);
+    }
+
+    /// <summary>A forwarded batch read item that carries the revision of an absence decodes to the entry the local
+    /// read answers, and the read observation records the revision. An item without it decodes to no entry.</summary>
+    [Fact]
+    public void AbsentRevision_OfABatchItem_DecodesToTheAbsentEntry()
+    {
+        GrpcTryGetManyValuesResponseItem withRevision = GrpcTryGetManyValuesResponseItem.Parser.ParseFrom(new GrpcTryGetManyValuesResponseItem
+        {
+            Type = GrpcKeyValueResponseType.TypeDoesNotExist,
+            Key = "greeting",
+            AbsentRevision = 9
+        }.ToByteArray());
+
+        ReadOnlyKeyValueEntry? entry = Kahuna.Server.Communication.Internode.GrpcInterNodeCommunication.GetReadOnlyKeyValueEntry(withRevision);
+        Assert.Equal(9, ReadObservationRevision.OfAbsence(entry));
+        Assert.Equal(9, ReadObservationRevision.Of(exists: false, entry));
+
+        GrpcTryGetManyValuesResponseItem withoutRevision = new() { Type = GrpcKeyValueResponseType.TypeDoesNotExist, Key = "greeting" };
+        Assert.Null(Kahuna.Server.Communication.Internode.GrpcInterNodeCommunication.GetReadOnlyKeyValueEntry(withoutRevision));
+        Assert.Equal(ReadObservationRevision.Unknown, ReadObservationRevision.Of(exists: false, null));
+    }
+
+    /// <summary>
     /// The wait behind a live foreign write intent crosses the wire on the point get and on the batched probe, so a
     /// forwarded read waits on the leader exactly as a local one does. A request without the fields does not wait.
     /// </summary>

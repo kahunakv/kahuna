@@ -288,17 +288,21 @@ write is a conflict. A foreign intent on the key is judged by its record:
 - An undecided holder decides nothing, and the attempt answers `MustRetry`.
 - A committed holder that is the validated base is accepted: the same revision for an existing base, and a
   committed delete or a value that expired before the transaction began for an absent base.
-- A committed holder above an existing base, at its revision in another state, or a committed value over an
-  absent base is a moved base, and the commit aborts with `StagedBaseMoved`.
-- A committed holder below an existing base is history that the base was written over. Its settlement has
-  not applied on this node yet, for example after a non-transactional write installed it and wrote the next
-  revision (§8.1), or on a replica behind the leader of the key's partition. The key is then judged as a key
-  with no intent, and `kahuna.durable_tx.staged_base_superseded_holders` counts it.
+- A committed holder above an existing base, at its revision in another state, or a committed value above
+  the revision of an absent base is a moved base, and the commit aborts with `StagedBaseMoved`.
+- A committed holder below an existing base, or a committed value at or below the revision of an absent
+  base, is history that the base was written over. Its settlement has not applied on this node yet, for
+  example after a non-transactional write installed it and wrote the next revision (§8.1), or on a replica
+  behind the leader of the key's partition. The key is then judged as a key with no intent, and
+  `kahuna.durable_tx.staged_base_superseded_holders` counts it.
 
-A key with no intent, or with an aborted holder, is compared on its leader by the staged-base conflict
-probe. An absent base records no revision, so a committed value on the key stays a conflict until it
-settles, also under a later delete. This check is an early one: the fence at the prepare's apply position
-and the bundled commit gate judge the base again.
+An absent base records the revision of the entry that the read found absent, a tombstone or a value whose
+time to live had elapsed, and -1 when the key had no entry or the read did not carry the revision (see the
+[read and lock semantics guide](transaction-read-and-lock-semantics-guide.md)). With -1 a committed value on
+the key stays a conflict until it settles. A key with no intent, or with an aborted holder, is compared on
+its leader by the staged-base conflict probe. This check is an early one: the fence at the prepare's apply
+position and the bundled commit gate judge the base again, by the same rule: a value head at or below the
+revision of an absent base is admitted, and a value head above it is a moved base.
 
 #### 6.3.1 The one-phase bundle and its gate
 
@@ -333,6 +337,10 @@ writes a row keeps the bundle open by naming the index key space in the row key 
 (the prefix before the first `|` in a key space — see the key-range sharding guide, §4). The node logs
 whether apply-time validation is enabled once at startup, so the setting can be confirmed without a
 metrics scrape.
+
+The gate admits a value head at or below the revision that an absent base or an absent read records. A
+build that does not record that revision rejects such a bundle where a current build admits it, so keep
+`OnePhaseApplyTimeValidation` off during a rolling upgrade from such a build.
 
 **A written key that another transaction's intent still holds.** The bundled prepare is refused over a held
 key, and the decision in the same batch cannot be withheld, so the attempt reads the intent store before it

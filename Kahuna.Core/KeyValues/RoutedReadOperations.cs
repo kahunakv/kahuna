@@ -257,7 +257,7 @@ internal sealed class RoutedReadOperations
         // dependency, so the transaction commits after the commit of the value it was served.
         OperationCompletionPayload payload = OperationCompletionPayloadPool.Rent();
         payload.Read = RecordsReadObservation(readTimestamp, readMode)
-            ? new KeyValueTransactionReadKey { Key = key, Durability = durability, Exists = exists, Revision = exists ? entry!.Revision : -1 }
+            ? new KeyValueTransactionReadKey { Key = key, Durability = durability, Exists = exists, Revision = ReadObservationRevision.Of(exists, entry) }
             : null;
         payload.ReadDependency = ReadDependencies.Of(readTimestamp, exists ? entry : null);
         payload.Durability = durability;
@@ -554,7 +554,7 @@ internal sealed class RoutedReadOperations
                 Key = keys[i],
                 Durability = durability,
                 Exists = exists,
-                Revision = exists ? result.Entry!.Revision : -1
+                Revision = ReadObservationRevision.Of(exists, result.Entry)
             });
         }
 
@@ -722,7 +722,7 @@ internal sealed class RoutedReadOperations
                     Key = key,
                     Durability = durability,
                     Exists = exists,
-                    Revision = exists ? entry!.Revision : -1
+                    Revision = ReadObservationRevision.Of(exists, entry)
                 });
             }
 

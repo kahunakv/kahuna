@@ -81,13 +81,17 @@ internal sealed class ExistsCommand : BaseCommand
             };
         }
 
+        bool exists = type == KeyValueResponseType.Exists;
+
         if (readTimestamp.IsNull())
-            RecordReadKey(context, keyName, durability, type == KeyValueResponseType.Exists, readOnlyContext.Revision);
+            RecordReadKey(context, keyName, durability, exists, ReadObservationRevision.Of(exists, readOnlyContext));
+
+        long reportedRevision = ReadObservationRevision.Reported(type, readOnlyContext);
         
         if (ast.rightAst is not null)
             context.SetVariable(ast.rightAst, ast.rightAst.yytext!, new(
-                type == KeyValueResponseType.Exists, 
-                readOnlyContext.Revision, 
+                exists, 
+                reportedRevision, 
                 readOnlyContext.Expires.L
             ));
             
@@ -100,7 +104,7 @@ internal sealed class ExistsCommand : BaseCommand
                 {
                     Key = keyName,
                     Value = readOnlyContext.Value,
-                    Revision = readOnlyContext.Revision,
+                    Revision = reportedRevision,
                     Expires = readOnlyContext.Expires,
                     LastModified = readOnlyContext.LastModified
                 }

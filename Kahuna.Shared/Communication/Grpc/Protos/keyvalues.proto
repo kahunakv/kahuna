@@ -271,6 +271,10 @@ message GrpcTryGetKeyValueResponse {
   // True when the answer, a value or an absence, came from the reading transaction's own staged write of
   // the key. An older peer leaves it unset, and the answer then counts as a read of committed state.
   bool OwnStagedWrite = 17;
+  // Set only on a TypeDoesNotExist answer of a transactional read that found an entry absent: the revision
+  // of that entry (a tombstone, or a value whose time to live had elapsed). Revision and State keep the
+  // values of an absent answer. An older peer leaves it unset, and the read then records no revision.
+  optional int64 AbsentRevision = 18;
 }
 
 message GrpcTryExistsKeyValueRequest {
@@ -308,6 +312,8 @@ message GrpcTryExistsKeyValueResponse {
   optional GrpcRouteHint Route = 15;
   // As in GrpcTryGetKeyValueResponse.
   bool OwnStagedWrite = 16;
+  // As in GrpcTryGetKeyValueResponse.
+  optional int64 AbsentRevision = 17;
 }
 
 message GrpcTryManyValuesRequestItem {
@@ -474,6 +480,8 @@ message GrpcTryGetManyValuesResponseItem {
   GrpcKeyValueState State = 15;
   // 1-based index into the response's Routes table; 0 when no route was resolved for this item.
   int32 RouteIndex = 16;
+  // As in GrpcTryGetKeyValueResponse.
+  optional int64 AbsentRevision = 17;
 }
 
 message GrpcTryExistsManyValuesRequest {
@@ -511,6 +519,8 @@ message GrpcTryExistsManyValuesResponseItem {
   GrpcKeyValueState State = 14;
   // 1-based index into the response's Routes table; 0 when no route was resolved for this item.
   int32 RouteIndex = 15;
+  // As in GrpcTryGetKeyValueResponse.
+  optional int64 AbsentRevision = 16;
 }
 
 message GrpcTryExecuteTransactionScriptRequest {

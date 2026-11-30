@@ -86,6 +86,13 @@ internal sealed class KeyValueReadHandler
         return response;
     }
 
+    /// <summary>The revision of the absence that a transactional read answered, or -1 for any other answer. An
+    /// absent answer keeps revision 0 and the undefined state on the wire, as it had before the revision was
+    /// recorded, and carries the revision in its own field for the forwarding node (see
+    /// <see cref="ReadObservationRevision"/>).</summary>
+    private static long AbsentRevisionOf(KeyValueResponseType type, ReadOnlyKeyValueEntry entry) =>
+        type == KeyValueResponseType.DoesNotExist ? ReadObservationRevision.OfAbsence(entry) : ReadObservationRevision.Unknown;
+
     /// <summary>
     /// Attempts to retrieve a key-value pair based on the specified request.
     /// </summary>
@@ -119,11 +126,13 @@ internal sealed class KeyValueReadHandler
         
         if (keyValueContext is not null)
         {
+            long absentRevision = AbsentRevisionOf(type, keyValueContext);
+
             GrpcTryGetKeyValueResponse response = new()
             {
                 ServedFrom = "",
                 Type = (GrpcKeyValueResponseType)type,
-                Revision = keyValueContext.Revision,
+                Revision = absentRevision >= 0 ? 0 : keyValueContext.Revision,
                 ExpiresNode = keyValueContext.Expires.N,
                 ExpiresPhysical = keyValueContext.Expires.L,
                 ExpiresCounter = keyValueContext.Expires.C,
@@ -133,13 +142,16 @@ internal sealed class KeyValueReadHandler
                 LastModifiedNode = keyValueContext.LastModified.N,
                 LastModifiedPhysical = keyValueContext.LastModified.L,
                 LastModifiedCounter = keyValueContext.LastModified.C,
-                State = (GrpcKeyValueState)keyValueContext.State,
+                State = (GrpcKeyValueState)(absentRevision >= 0 ? KeyValueState.Undefined : keyValueContext.State),
                 OwnStagedWrite = keyValueContext.IsOwnStagedWrite,
                 TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
             };
 
             if (keyValueContext.Value is not null)
                 response.Value = UnsafeByteOperations.UnsafeWrap(keyValueContext.Value);
+
+            if (absentRevision >= 0)
+                response.AbsentRevision = absentRevision;
 
             GrpcRouteHint? foundRoute = RouteHintWriter.Grpc(capture, KahunaRoutingDomain.KeyValue, request.Key);
             if (foundRoute is not null)
@@ -316,11 +328,13 @@ internal sealed class KeyValueReadHandler
         
         if (keyValueContext is not null)
         {
+            long absentRevision = AbsentRevisionOf(type, keyValueContext);
+
             GrpcTryExistsKeyValueResponse response = new()
             {
                 ServedFrom = "",
                 Type = (GrpcKeyValueResponseType)type,
-                Revision = keyValueContext.Revision,
+                Revision = absentRevision >= 0 ? 0 : keyValueContext.Revision,
                 ExpiresNode = keyValueContext.Expires.N,
                 ExpiresPhysical = keyValueContext.Expires.L,
                 ExpiresCounter = keyValueContext.Expires.C,
@@ -330,10 +344,13 @@ internal sealed class KeyValueReadHandler
                 LastModifiedNode = keyValueContext.LastModified.N,
                 LastModifiedPhysical = keyValueContext.LastModified.L,
                 LastModifiedCounter = keyValueContext.LastModified.C,
-                State = (GrpcKeyValueState)keyValueContext.State,
+                State = (GrpcKeyValueState)(absentRevision >= 0 ? KeyValueState.Undefined : keyValueContext.State),
                 OwnStagedWrite = keyValueContext.IsOwnStagedWrite,
                 TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
             };
+
+            if (absentRevision >= 0)
+                response.AbsentRevision = absentRevision;
 
             GrpcRouteHint? presentRoute = RouteHintWriter.Grpc(capture, KahunaRoutingDomain.KeyValue, request.Key);
             if (presentRoute is not null)
@@ -405,7 +422,11 @@ internal sealed class KeyValueReadHandler
 
             if (entry is not null)
             {
-                item.Revision = entry.Revision;
+                long absentRevision = AbsentRevisionOf(type, entry);
+                if (absentRevision >= 0)
+                    item.AbsentRevision = absentRevision;
+
+                item.Revision = absentRevision >= 0 ? 0 : entry.Revision;
                 item.ExpiresNode = entry.Expires.N;
                 item.ExpiresPhysical = entry.Expires.L;
                 item.ExpiresCounter = entry.Expires.C;
@@ -415,7 +436,7 @@ internal sealed class KeyValueReadHandler
                 item.LastModifiedNode = entry.LastModified.N;
                 item.LastModifiedPhysical = entry.LastModified.L;
                 item.LastModifiedCounter = entry.LastModified.C;
-                item.State = (GrpcKeyValueState)entry.State;
+                item.State = (GrpcKeyValueState)(absentRevision >= 0 ? KeyValueState.Undefined : entry.State);
 
                 if (entry.Value is not null)
                     item.Value = UnsafeByteOperations.UnsafeWrap(entry.Value);
@@ -447,7 +468,11 @@ internal sealed class KeyValueReadHandler
 
             if (entry is not null)
             {
-                item.Revision = entry.Revision;
+                long absentRevision = AbsentRevisionOf(type, entry);
+                if (absentRevision >= 0)
+                    item.AbsentRevision = absentRevision;
+
+                item.Revision = absentRevision >= 0 ? 0 : entry.Revision;
                 item.ExpiresNode = entry.Expires.N;
                 item.ExpiresPhysical = entry.Expires.L;
                 item.ExpiresCounter = entry.Expires.C;
@@ -457,7 +482,7 @@ internal sealed class KeyValueReadHandler
                 item.LastModifiedNode = entry.LastModified.N;
                 item.LastModifiedPhysical = entry.LastModified.L;
                 item.LastModifiedCounter = entry.LastModified.C;
-                item.State = (GrpcKeyValueState)entry.State;
+                item.State = (GrpcKeyValueState)(absentRevision >= 0 ? KeyValueState.Undefined : entry.State);
             }
 
             if (routes is not null)

@@ -381,6 +381,11 @@ public partial class GrpcInterNodeCommunication
         GrpcTryGetKeyValueResponse remoteResponse = response.TryGetKeyValue!;
         
         
+        // An absence the remote leader found at a revision is rebuilt as the local read answers it, so the read
+        // observation records the revision (see ReadObservationRevision).
+        if (remoteResponse.Type == GrpcKeyValueResponseType.TypeDoesNotExist && remoteResponse.HasAbsentRevision)
+            return (KeyValueResponseType.DoesNotExist, ReadObservationRevision.AbsentEntry(remoteResponse.AbsentRevision));
+
         // The remote leader leaves the field unset for a key that holds no value; decoding the field alone
         // would make a routed read report zero bytes where a local read of the same key reports null.
         byte[]? value = ByteStringPayload.GetArrayOrNull(remoteResponse.HasValue, remoteResponse.Value);
@@ -438,7 +443,9 @@ public partial class GrpcInterNodeCommunication
             return UnansweredResults.TryExistsValue;
 
         GrpcTryExistsKeyValueResponse remoteResponse = response.TryExistsKeyValue!;
-        
+
+        if (remoteResponse.Type == GrpcKeyValueResponseType.TypeDoesNotExist && remoteResponse.HasAbsentRevision)
+            return (KeyValueResponseType.DoesNotExist, ReadObservationRevision.AbsentEntry(remoteResponse.AbsentRevision));
         
         return ((KeyValueResponseType)remoteResponse.Type, new(
             null,
@@ -613,6 +620,9 @@ public partial class GrpcInterNodeCommunication
     /// </summary>
     internal static ReadOnlyKeyValueEntry? GetReadOnlyKeyValueEntry(GrpcTryGetManyValuesResponseItem item)
     {
+        if (item.Type == GrpcKeyValueResponseType.TypeDoesNotExist && item.HasAbsentRevision)
+            return ReadObservationRevision.AbsentEntry(item.AbsentRevision);
+
         if ((KeyValueResponseType)item.Type is not (KeyValueResponseType.Get or KeyValueResponseType.Exists))
             return null;
 
@@ -632,6 +642,9 @@ public partial class GrpcInterNodeCommunication
     /// </summary>
     private static ReadOnlyKeyValueEntry? GetReadOnlyKeyValueEntry(GrpcTryExistsManyValuesResponseItem item)
     {
+        if (item.Type == GrpcKeyValueResponseType.TypeDoesNotExist && item.HasAbsentRevision)
+            return ReadObservationRevision.AbsentEntry(item.AbsentRevision);
+
         if ((KeyValueResponseType)item.Type is not (KeyValueResponseType.Get or KeyValueResponseType.Exists))
             return null;
 

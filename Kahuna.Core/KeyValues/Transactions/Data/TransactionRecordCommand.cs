@@ -73,8 +73,9 @@ internal sealed record CommitTransactionCommand(
 
 /// <summary>
 /// One read-only point dependency carried by a one-phase bundled commit: the key and the committed state the
-/// transaction observed when it read it (<paramref name="ObservedExists"/> false means the key was absent, and
-/// <paramref name="ObservedRevision"/> is then not compared). Judged at apply by the bundled commit gate.
+/// transaction observed when it read it. <paramref name="ObservedExists"/> false means the key was absent, and
+/// <paramref name="ObservedRevision"/> is then the revision of the absence, or -1 when the read did not know it
+/// (see <c>ReadObservationRevision</c>). Judged at apply by the bundled commit gate.
 /// </summary>
 internal readonly record struct BundledReadDependency(string Key, long ObservedRevision, bool ObservedExists);
 

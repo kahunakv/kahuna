@@ -181,6 +181,9 @@ internal abstract class BaseCommand
         context.RaiseReadDependencyFloor(dependency);
     }
 
+    /// <summary>Records an optimistic script read in the read set. <paramref name="revision"/> is the value's
+    /// revision when the key exists, and the revision of the absence otherwise (see
+    /// <see cref="ReadObservationRevision"/>).</summary>
     internal static void RecordReadKey(
         ScriptTransactionContext context,
         string key,
@@ -198,7 +201,7 @@ internal abstract class BaseCommand
             Key = key,
             Durability = durability,
             Exists = exists,
-            Revision = exists ? revision : -1
+            Revision = revision
         };
     }
 }
