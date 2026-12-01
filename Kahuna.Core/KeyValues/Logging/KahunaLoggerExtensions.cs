@@ -288,8 +288,8 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "RangeSplitTrigger: SplitAsync failed for {Space} at {Key}: {Status}")]
     public static partial void LogRangeSplitTriggerSplitFailed(this ILogger<IKahuna> logger, string space, string key, string status);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "RangeSplitTrigger: {Space} P{PartitionId} descriptor stale (gen advanced); skipping split")]
-    public static partial void LogRangeSplitTriggerDescriptorStale(this ILogger<IKahuna> logger, string space, int partitionId);
+    [LoggerMessage(Level = LogLevel.Information, Message = "RangeSplitTrigger: the sampled {Sampled} is no longer in the range map, which holds {Live} at the split key; skipping this split, and the next pass samples the live ranges")]
+    public static partial void LogRangeSplitTriggerDescriptorStale(this ILogger<IKahuna> logger, string sampled, string live);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "RangeSplitTrigger: failed to remove orphaned P{PartitionId} after SplitAsync failure")]
     public static partial void LogRangeSplitTriggerOrphanRemoveFailed(this ILogger<IKahuna> logger, int partitionId, Exception ex);

@@ -476,15 +476,16 @@ internal sealed class RangeSplitTrigger : IDisposable
         SplitOutcome outcome = await ExecuteSplitCoreAsync(
             descriptor.KeySpace,
             splitKey,
-            // Stale-descriptor guard: if another branch already split this range its generation
-            // has advanced in the live map. Bail out before issuing CreatePartitionAsync.
+            // Stale-descriptor guard: if another branch split or merged this range after it was sampled, the range
+            // that covers the split key in the live map has other bounds or a later generation. Stop before
+            // CreatePartitionAsync.
             freshMap =>
             {
-                RangeDescriptor? live = freshMap.Descriptors.FirstOrDefault(d => d.PartitionId == descriptor.PartitionId);
-                if (live is not null && live.Generation == descriptor.Generation)
+                RangeDescriptor? live = freshMap.Find(descriptor.KeySpace, splitKey);
+                if (IsSameRange(live, descriptor))
                     return true;
 
-                logger.LogRangeSplitTriggerDescriptorStale(descriptor.KeySpace, descriptor.PartitionId);
+                RecordStaleDescriptor(descriptor, live);
                 return false;
             },
             duringQuiesce: null,
@@ -528,6 +529,34 @@ internal sealed class RangeSplitTrigger : IDisposable
         RangeSplitMetrics.Splits.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
 
         return true;
+    }
+
+    /// <summary>
+    /// True when <paramref name="live"/>, the range that the live map holds at the split key, is the range that
+    /// <paramref name="sampled"/> describes: the same key space, bounds, partition and generation. A partition holds
+    /// ranges of many key spaces, and the lower child of a split keeps its parent's partition, so the partition id
+    /// does not name a range. The quiesce fields are not compared, because a move stamps them without a new
+    /// generation.
+    /// </summary>
+    internal static bool IsSameRange(RangeDescriptor? live, RangeDescriptor sampled) =>
+        live is not null
+        && live.PartitionId == sampled.PartitionId
+        && live.Generation == sampled.Generation
+        && string.Equals(live.KeySpace, sampled.KeySpace, StringComparison.Ordinal)
+        && string.Equals(live.StartKey, sampled.StartKey, StringComparison.Ordinal)
+        && string.Equals(live.EndKey, sampled.EndKey, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Counts and logs an automatic split that the stale-descriptor guard refused. The live map changed the range
+    /// after this pass sampled it, so the next pass samples the ranges that the live map holds.
+    /// </summary>
+    private void RecordStaleDescriptor(RangeDescriptor sampled, RangeDescriptor? live)
+    {
+        RangeSplitMetrics.StaleDescriptorRefusals.Add(1, new KeyValuePair<string, object?>("keyspace", sampled.KeySpace));
+
+        // Both descriptors are formatted only when the line will be written.
+        if (logger.IsEnabled(LogLevel.Information))
+            logger.LogRangeSplitTriggerDescriptorStale(sampled.ToString(), live?.ToString() ?? "no range");
     }
 
     /// <summary>

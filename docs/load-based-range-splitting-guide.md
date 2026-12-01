@@ -166,6 +166,7 @@ with `keyspace`:
 | `kahuna.range.merge.warm_skips` | Merges skipped because a side is still warm | The oscillation guard working — merge declined to coalesce an active range. |
 | `kahuna.range.split.unhosted_load_skips` | Load splits skipped because the meta-partition leader does not host the hot range, and so has no write histogram for it | Any sustained value under replica placement = a hot range the load branch cannot split from the current meta leader. The count branch still splits it above `RangeSplitThreshold`. |
 | `kahuna.range.split.incomplete_samples` | Range evaluations (either branch) that made no decision because a page of the key walk was refused (a split key needs the whole range); tagged also by `reason` (`must_retry`, `waiting_for_replication`, `errored`, `other`) | Occasional = an election on the range's partition. A value that keeps rising for one key space = a range that the meta leader cannot read. |
+| `kahuna.range.split.stale_descriptor_refusals` | Automatic splits (either branch) refused before a partition was created, because another split or a merge changed the sampled range after the pass sampled it. The trigger finds the sampled range by its key space and bounds, and compares its partition and generation. Each refusal logs at Information with the sampled range and the range that the map holds at the split key | Rare = a manual split or a merge that ran during the pass. A value that keeps rising for one key space while `kahuna.range.splits` stays flat = a range that the trigger cannot match in the range map. |
 
 ---
 

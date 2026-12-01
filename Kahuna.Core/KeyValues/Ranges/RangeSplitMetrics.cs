@@ -116,6 +116,17 @@ internal static class RangeSplitMetrics
             "kahuna.range.split.unhosted_load_skips",
             description: "Load splits skipped because the meta-partition leader does not host the hot range and so has no write histogram for it.");
 
+    /// <summary>
+    /// Automatic splits refused before a partition was created because the range that the pass sampled is no longer
+    /// in the range map: another split or a merge changed its bounds or its generation after the sample. The next pass
+    /// samples the live ranges. A real race between two split entry points is rare, so a count that keeps climbing for
+    /// one key space while <see cref="Splits"/> stays flat names a range that the trigger cannot match in the map.
+    /// </summary>
+    internal static readonly Counter<long> StaleDescriptorRefusals =
+        Meter.CreateCounter<long>(
+            "kahuna.range.split.stale_descriptor_refusals",
+            description: "Automatic splits refused because the sampled range is no longer in the range map (another split or a merge changed it).");
+
     /// <summary>The <c>reason</c> tag of <see cref="IncompleteSamples"/> for a refused page's answer.</summary>
     internal static string ReasonOf(KeyValueResponseType refusal) => refusal switch
     {
