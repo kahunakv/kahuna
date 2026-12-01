@@ -73,15 +73,17 @@ public sealed class TestBackupService : IDisposable
         string? macKeyFile = null,
         Func<IReadOnlySet<int>, Func<string, bool>>? keyOwnership = null,
         Func<int, HLCTimestamp>? appliedHlcProbe = null,
-        int applyBarrierTimeoutMs = BackupDriver.DefaultApplyBarrierTimeoutMs)
+        int applyBarrierTimeoutMs = BackupDriver.DefaultApplyBarrierTimeoutMs,
+        IBackupStorageTarget? manifests = null,
+        IBackupArtifactStore? artifacts = null)
     {
         raft ??= MakeRaft(wal, 1);
         return new BackupService(
             raft,
             backend,
             BackupDir(tag),
-            BackupTestStores.Manifests(BackupDir(tag)),
-            BackupTestStores.Artifacts(BackupDir(tag)),
+            manifests ?? BackupTestStores.Manifests(BackupDir(tag)),
+            artifacts ?? BackupTestStores.Artifacts(BackupDir(tag)),
             storageType: "memory",
             storageRevision: "",
             flushBeforeCheckpoint: flush ?? (() => Task.CompletedTask),
@@ -1376,6 +1378,75 @@ public sealed class TestBackupService : IDisposable
         Assert.Equal(BackupManifest.CurrentFormatVersion, currentEntry.FormatVersion);
     }
 
+    // ── listing order ────────────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task ListBackups_OrdersByCreationTime_ThenUnreadable_ThenIncomplete()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = BackupDir("list_order");
+        InMemoryWAL wal = BuildWal((1, 1, 100));
+
+        // Both stores return every listing in descending backup id order, so the result does not
+        // depend on the order of the file system.
+        BackupService svc = MakeService(
+            "list_order", wal, new MemoryPersistenceBackend(),
+            manifests: new DescendingListingTarget(BackupTestStores.Manifests(root)),
+            artifacts: new DescendingListingArtifacts(BackupTestStores.Artifacts(root)));
+
+        List<Guid> taken = [];
+        for (int i = 0; i < 5; i++)
+            taken.Add((await svc.TakeFullAsync(ct: ct)).BackupId);
+
+        taken.Sort();
+        Guid a = taken[0], b = taken[1], c = taken[2], d = taken[3], e = taken[4];
+
+        // Creation times in an order that is neither ascending nor descending by id. b and d have the
+        // same time, so the backup id decides their order. e fails the structural check and keeps
+        // its place by time.
+        DateTime t0 = new(2026, 11, 30, 13, 51, 40, DateTimeKind.Utc);
+        MutateManifest(root, c, m => m.CreatedAtUtc = t0);
+        MutateManifest(root, e, m =>
+        {
+            m.CreatedAtUtc = t0.AddSeconds(1);
+            m.FormatVersion = BackupManifest.CurrentFormatVersion + 1;
+        });
+        MutateManifest(root, a, m => m.CreatedAtUtc = t0.AddSeconds(2));
+        MutateManifest(root, b, m => m.CreatedAtUtc = t0.AddSeconds(3));
+        MutateManifest(root, d, m => m.CreatedAtUtc = t0.AddSeconds(3));
+
+        // Unreadable manifests and incomplete backups are made after the last backup, because the
+        // garbage collection pass after a backup reclaims an artifact directory with no manifest.
+        List<Guid> unreadable = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
+        foreach (Guid id in unreadable)
+            File.WriteAllText(Path.Combine(root, id.ToString("N") + ".manifest"), "{ this is not valid json ");
+
+        List<Guid> incomplete = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
+        foreach (Guid id in incomplete)
+        {
+            string dir = Path.Combine(root, id.ToString("N"));
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "checkpoint"), "leftover");
+        }
+
+        unreadable.Sort();
+        incomplete.Sort();
+
+        List<Guid> expected = [c, e, a, b, d, .. unreadable, .. incomplete];
+
+        for (int call = 0; call < 3; call++)
+        {
+            IReadOnlyList<Kahuna.Shared.Communication.Rest.KahunaBackupInfo> listed = await svc.ListBackupsAsync(ct: ct);
+
+            Assert.Equal(expected, listed.Select(x => x.BackupId).ToList());
+
+            Assert.True(Entry(listed, e).IsInvalid);
+            Assert.False(Entry(listed, e).IsIncomplete);
+            Assert.All(unreadable, id => Assert.True(Entry(listed, id).IsInvalid && !Entry(listed, id).IsIncomplete));
+            Assert.All(incomplete, id => Assert.True(Entry(listed, id).IsIncomplete));
+        }
+    }
+
     // ── confine restore / atomic publish ─────────────────────────────────────────────────────
 
     [Fact]
@@ -1724,5 +1795,70 @@ public sealed class TestBackupService : IDisposable
         public IDisposable SetSnapshotInstallGateForTesting(int partitionId, SnapshotInstallPhase phase, Func<SnapshotInstallSignal, ValueTask> gate) => NoopDisposable.Instance;
         public Task<RaftOperationStatus> HoldConsumerAppliesForTesting(int partitionId, CancellationToken cancellationToken = default) => Task.FromResult(RaftOperationStatus.Errored);
         public Task<RaftOperationStatus> ResumeConsumerAppliesForTesting(int partitionId, CancellationToken cancellationToken = default) => Task.FromResult(RaftOperationStatus.Errored);
+    }
+
+    // A manifest target that returns its listings in descending backup id order.
+    private sealed class DescendingListingTarget(IBackupStorageTarget inner) : IBackupStorageTarget
+    {
+        public Task PutAsync(BackupManifest manifest, CancellationToken ct = default) => inner.PutAsync(manifest, ct);
+
+        public Task DeleteAsync(Guid backupId, CancellationToken ct = default) => inner.DeleteAsync(backupId, ct);
+
+        public Task<BackupManifest?> GetAsync(Guid backupId, CancellationToken ct = default) => inner.GetAsync(backupId, ct);
+
+        public async Task<IReadOnlyList<BackupManifest>> ListAsync(CancellationToken ct = default) =>
+            (await inner.ListAsync(ct)).OrderByDescending(m => m.BackupId).ToList();
+
+        public async Task<IReadOnlyList<(Guid backupId, string reason)>> ListCorruptAsync(CancellationToken ct = default) =>
+            (await inner.ListCorruptAsync(ct)).OrderByDescending(x => x.backupId).ToList();
+
+        public async Task<IReadOnlyList<Guid>> ListManifestIdsAsync(CancellationToken ct = default) =>
+            (await inner.ListManifestIdsAsync(ct)).OrderByDescending(id => id).ToList();
+    }
+
+    // An artifact store that returns its backup ids in descending order.
+    private sealed class DescendingListingArtifacts(IBackupArtifactStore inner) : IBackupArtifactStore
+    {
+        public BackupArtifactStoreCapabilities Capabilities => inner.Capabilities;
+
+        public Task<bool> BackupExistsAsync(Guid backupId, CancellationToken ct = default) => inner.BackupExistsAsync(backupId, ct);
+
+        public Task<bool> ExistsAsync(Guid backupId, string relativePath, CancellationToken ct = default) =>
+            inner.ExistsAsync(backupId, relativePath, ct);
+
+        public Task<IReadOnlyList<BackupArtifactEntry>> ListAsync(Guid backupId, CancellationToken ct = default) =>
+            inner.ListAsync(backupId, ct);
+
+        public Task<Stream> OpenReadAsync(
+            Guid backupId, string relativePath, long offset = 0, long? length = null, CancellationToken ct = default) =>
+            inner.OpenReadAsync(backupId, relativePath, offset, length, ct);
+
+        public Task<IBackupArtifactWriter> OpenWriteAsync(Guid backupId, string relativePath, CancellationToken ct = default) =>
+            inner.OpenWriteAsync(backupId, relativePath, ct);
+
+        public async Task<IReadOnlyList<Guid>> ListBackupIdsAsync(CancellationToken ct = default) =>
+            (await inner.ListBackupIdsAsync(ct)).OrderByDescending(id => id).ToList();
+
+        public Task<IReadOnlyList<BackupArtifactLeftover>> ListLeftoversAsync(CancellationToken ct = default) =>
+            inner.ListLeftoversAsync(ct);
+
+        public Task DeleteLeftoverAsync(BackupArtifactLeftover leftover, CancellationToken ct = default) =>
+            inner.DeleteLeftoverAsync(leftover, ct);
+
+        public Task DeleteAllAsync(Guid backupId, CancellationToken ct = default) => inner.DeleteAllAsync(backupId, ct);
+
+        public Task<IBackupCheckpointStagingArea> BeginCheckpointAsync(Guid backupId, CancellationToken ct = default) =>
+            inner.BeginCheckpointAsync(backupId, ct);
+
+        public Task<IBackupCheckpointStagingArea> BeginLiveCheckpointAsync(Guid backupId, CancellationToken ct = default) =>
+            inner.BeginLiveCheckpointAsync(backupId, ct);
+
+        public Task MaterializeAsync(
+            Guid backupId,
+            string relativePrefix,
+            string destinationDirectory,
+            long throttleBytesPerSec = 0,
+            CancellationToken ct = default) =>
+            inner.MaterializeAsync(backupId, relativePrefix, destinationDirectory, throttleBytesPerSec, ct);
     }
 }

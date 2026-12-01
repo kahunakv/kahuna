@@ -304,6 +304,37 @@ public sealed class TestBackupStackIntegration : IDisposable
     }
 
     [Fact]
+    public async Task ListBackupsAsync_ReturnsBackupsInCreationOrder()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string bakDir = BakDir("list_order");
+        await using EmbeddedKahunaNode node = new(new()
+        {
+            Storage = "memory",
+            WalStorage = "memory",
+            InitialPartitions = 1,
+            BackupDir = bakDir
+        }, loggerFactory);
+        await node.StartAsync(ct);
+
+        List<Guid> taken = [];
+        KahunaBackupInfo full = await node.Kahuna.TakeFullBackupAsync(ct);
+        taken.Add(full.BackupId);
+        taken.Add((await node.Kahuna.TakeIncrementalBackupAsync(full.BackupId, ct)).BackupId);
+        for (int i = 0; i < 4; i++)
+            taken.Add((await node.Kahuna.TakeFullBackupAsync(ct)).BackupId);
+
+        for (int call = 0; call < 3; call++)
+        {
+            IReadOnlyList<KahunaBackupInfo> all = await node.Kahuna.ListBackupsAsync(ct);
+
+            Assert.Equal(taken, all.Select(b => b.BackupId).ToList());
+            for (int i = 1; i < all.Count; i++)
+                Assert.True(all[i - 1].CreatedAtUtc < all[i].CreatedAtUtc);
+        }
+    }
+
+    [Fact]
     public async Task GetBackupChainAsync_ChainOrderFullFirst()
     {
         string bakDir = BakDir("chain");

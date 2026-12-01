@@ -713,7 +713,10 @@ public interface IKahuna
 
     /// <summary>
     /// Lists all backup manifests in the local catalog, marking structurally invalid or unsupported
-    /// entries (via a cheap, manifest-only check) without hiding them.
+    /// entries (via a cheap, manifest-only check) without hiding them. Backups with a readable
+    /// manifest come first, oldest <see cref="KahunaBackupInfo.CreatedAtUtc"/> first, then by backup
+    /// id. Entries with an unreadable manifest follow, then incomplete backups; each group is in
+    /// backup id order.
     /// </summary>
     public Task<IReadOnlyList<KahunaBackupInfo>> ListBackupsAsync(CancellationToken ct = default);
 

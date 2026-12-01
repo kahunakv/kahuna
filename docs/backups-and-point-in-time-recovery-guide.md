@@ -816,7 +816,7 @@ All endpoints return or consume JSON.  Responses use camelCase field names.
 | `POST` | `/v1/backups/full` | Take a full backup now. |
 | `POST` | `/v1/backups/incremental` | Take an incremental backup. Body: `{"parentBackupId":"<guid>"}`. |
 | `POST` | `/v1/backups/coordinated` | Take a cluster-wide coordinated full backup. |
-| `GET`  | `/v1/backups` | List all backups in the local catalog. |
+| `GET`  | `/v1/backups` | List all backups in the local catalog. Backups with a readable manifest come first, by `createdAtUtc` (oldest first), then by `backupId`. Entries with an unreadable manifest follow, then incomplete backups, each group by `backupId`. The gRPC `ListBackups` call returns the same order. |
 | `GET`  | `/v1/backups/{id}/chain` | Resolve and validate the chain ending at `id`. |
 | `POST` | `/v1/backups/validate-chain` | Validate a chain. Body: `{"leafBackupId":"<guid>","targetDir":"","targetTimeMs":0}`. |
 | `POST` | `/v1/restore` | Offline restore: copies Full checkpoint to `targetDir` and replays WAL to `targetTimeMs`. Body: `{"leafBackupId":"<guid>","targetDir":"/data/restored","targetTimeMs":0}`. |

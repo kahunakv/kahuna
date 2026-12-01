@@ -544,6 +544,11 @@ internal sealed partial class BackupService : IDisposable
     /// against its on-disk files and digests (the expensive path — cancellable via <paramref name="ct"/>).
     /// A single malformed entry never fails the whole list; manifests that fail to deserialize are
     /// surfaced as explicit invalid entries.
+    /// <para>
+    /// The order is fixed: parsed manifests by <see cref="KahunaBackupInfo.CreatedAtUtc"/> (oldest
+    /// first), then by backup id; then unreadable manifests by backup id; then incomplete backups by
+    /// backup id. A parsed manifest that fails the structural check keeps its place by creation time.
+    /// </para>
     /// </summary>
     public async Task<IReadOnlyList<KahunaBackupInfo>> ListBackupsAsync(
         bool verifyArtifacts = false, CancellationToken ct = default)
@@ -594,15 +599,41 @@ internal sealed partial class BackupService : IDisposable
             result.Add(dto);
         }
 
-        // Surface corrupt/unreadable (non-deserializable) manifests as explicit invalid entries too.
-        foreach ((Guid backupId, string reason) in await _catalog.ListCorruptAsync(ct).ConfigureAwait(false))
-            result.Add(new KahunaBackupInfo { BackupId = backupId, IsInvalid = true, InvalidReason = reason });
+        // The target lists manifests in no fixed order (directory or object-key order), so the
+        // entries are sorted here. This order is for the operator only: chain resolution and
+        // restore follow parent ids and do not read it.
+        result.Sort(CompareByCreationTime);
 
-        foreach (KahunaBackupInfo incomplete in await ListIncompleteAsync(ct).ConfigureAwait(false))
-            result.Add(incomplete);
+        // Surface corrupt/unreadable (non-deserializable) manifests as explicit invalid entries too.
+        // They have no creation time, so they go after every parsed manifest, in backup id order.
+        IReadOnlyList<(Guid backupId, string reason)> corrupt =
+            await _catalog.ListCorruptAsync(ct).ConfigureAwait(false);
+
+        List<KahunaBackupInfo> unreadable = new(corrupt.Count);
+        foreach ((Guid backupId, string reason) in corrupt)
+            unreadable.Add(new KahunaBackupInfo { BackupId = backupId, IsInvalid = true, InvalidReason = reason });
+
+        unreadable.Sort(CompareByBackupId);
+        result.AddRange(unreadable);
+
+        // Incomplete backups (artifacts with no manifest) go last, in backup id order.
+        List<KahunaBackupInfo> incomplete = await ListIncompleteAsync(ct).ConfigureAwait(false);
+        incomplete.Sort(CompareByBackupId);
+        result.AddRange(incomplete);
 
         return result;
     }
+
+    // Oldest first. Two manifests with the same creation time are ordered by backup id, so the
+    // order is the same on every call.
+    private static int CompareByCreationTime(KahunaBackupInfo x, KahunaBackupInfo y)
+    {
+        int byTime = x.CreatedAtUtc.CompareTo(y.CreatedAtUtc);
+        return byTime != 0 ? byTime : x.BackupId.CompareTo(y.BackupId);
+    }
+
+    private static int CompareByBackupId(KahunaBackupInfo x, KahunaBackupInfo y) =>
+        x.BackupId.CompareTo(y.BackupId);
 
     public async Task<IReadOnlyList<KahunaBackupInfo>> ResolveAndValidateAsync(
         Guid leafBackupId, CancellationToken ct = default)
@@ -650,7 +681,7 @@ internal sealed partial class BackupService : IDisposable
     /// needs the manifest), so a caller that only knows the older flag must still refuse them.
     /// </para>
     /// </summary>
-    private async Task<IReadOnlyList<KahunaBackupInfo>> ListIncompleteAsync(CancellationToken ct)
+    private async Task<List<KahunaBackupInfo>> ListIncompleteAsync(CancellationToken ct)
     {
         HashSet<Guid> withManifest =
             (await _catalog.ListManifestIdsAsync(ct).ConfigureAwait(false)).ToHashSet();
