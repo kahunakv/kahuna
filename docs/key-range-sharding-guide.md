@@ -393,8 +393,9 @@ Splitting range `R = [S, E)` on partition `P` at split key `K` (where `S < K < E
 
 Step by step:
 
-1. **Choose K.** Size-based (range exceeds a target key count) or load-based. K is sampled —
-   for an even split, the median key of the range. There's a special case for
+1. **Choose K.** Size-based (range exceeds a target key count) or load-based. The trigger reads
+   the whole range and keeps an evenly spaced sample of at most 4,096 of its keys, so K is a
+   percentile of the whole range — for an even split, the median key of the range. There's a special case for
    **monotonic-append** workloads (sequential inserts at the top, like time-ordered IDs): split
    the **hot tail** rather than the median, because the median split would immediately need to
    split again. A `min-range-size` guard prevents splitting into a tiny/empty half (avoids
@@ -713,11 +714,13 @@ Implementation details:
 
 Splits and merges don't have to be manual. Two background actors watch the ranges:
 
-- **`RangeSplitCheckerActor` / `RangeSplitTrigger` / `RangeSplitPolicy`** — counts each range's
-  keys up to the threshold (from the local replica, or from the range's partition leader when this
-  node does not host the range), keeps an evenly spaced
-  sample of at most 4,096 of them (`RangeKeySample`), and when a range crosses the size
-  threshold, picks a split key (median, or hot-tail for monotonic-append) and drives the split.
+- **`RangeSplitCheckerActor` / `RangeSplitTrigger` / `RangeSplitPolicy`** — reads each range to
+  its end (from the local replica, or from the range's partition leader when this node does not
+  host the range), keeps an evenly spaced sample of at most 4,096 of its keys (`RangeKeySample`),
+  and when a range crosses the size threshold, picks a split key from that sample (the median of
+  the range, or its 75th percentile for monotonic-append) and drives the split. Each sample entry
+  also carries the write counts of the keys between it and the next entry, so a write-centroid
+  split counts every key of the range.
   A clamp guard prevents cascades and below-min splits.
 
 - **`RangeMergeCheckerActor` / `RangeMergeTrigger` / `RangeMerger`** — finds adjacent under-min
@@ -857,7 +860,7 @@ The count-based knobs (the load-based ones live in the
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--range-split-threshold` | 1000 | Key count that triggers a split. **`0` disables auto-split entirely** — the checker is not started. On each pass the meta-partition leader reads every range, keys and values, until it has counted this many keys plus `--range-split-min-range-size`, so the cost of a pass grows with this value. It reads a range it hosts from its own replica, and a range it does not host (under replica placement) from that range's partition leader. A walk that a refused page ends below the threshold makes no decision and counts on `kahuna.range.split.incomplete_samples`. |
+| `--range-split-threshold` | 1000 | Key count that triggers a split. **`0` disables auto-split entirely** — the checker is not started. On each pass the meta-partition leader reads every range to its end, keys and values, and splits a range above this value at the median of the whole range. A range at or below this value costs its own size, so once the ranges have split the cost of a pass grows with this value; a range above it is read in full once for each split. It reads a range it hosts from its own replica, and a range it does not host (under replica placement) from that range's partition leader. A walk that a refused page ends makes no decision and counts on `kahuna.range.split.incomplete_samples`. |
 | `--range-split-min-range-size` | 10 | Minimum keys each half must keep. |
 | `--range-merge-min-size` | 10 | Below this, adjacent ranges become merge candidates. **`0` disables auto-merge entirely.** |
 | `--range-split-settle-window` | 10s | Post-split cooldown. Must be ≥ `--raft-min-leader-stability-ms`; startup fails otherwise. |

@@ -100,8 +100,8 @@ internal static class RangeSplitPolicy
         ComputeSplitKey(sample, sample.Count, stride: 1, threshold, minRangeSize, writeFrequency, out achievableImbalance);
 
     /// <summary>
-    /// Computes the split key from an evenly spaced sample of the first <paramref name="keyCount"/> keys of a range.
-    /// With a stride of 1 the sample holds every key, and the result is the same as the overload without a stride.
+    /// Computes the split key from an evenly spaced sample of <paramref name="keyCount"/> keys of a range. With a
+    /// stride of 1 the sample holds every key, and the result is the same as the overload without a stride.
     /// </summary>
     /// <param name="sample">
     /// Keys in ordinal order, each paired with their <c>LastModified</c> timestamp. Entry <c>i</c> is the key at
@@ -114,7 +114,8 @@ internal static class RangeSplitPolicy
     /// <paramref name="keyCount"/>.
     /// </param>
     /// <param name="minRangeSize">Minimum keys each child must have after the split, in keys, not in sample entries.</param>
-    /// <param name="writeFrequency">See the overload without a stride. Only the writes of sampled keys count.</param>
+    /// <param name="writeFrequency">See the overload without a stride. Only the writes of sampled keys count; the
+    /// overload that takes a <see cref="RangeKeySample"/> counts the writes of every key.</param>
     /// <param name="achievableImbalance">See the overload without a stride.</param>
     /// <returns>The split key, or <c>null</c> if the range should not be split.</returns>
     public static string? ComputeSplitKey(
@@ -124,6 +125,43 @@ internal static class RangeSplitPolicy
         int threshold,
         int minRangeSize,
         IReadOnlyDictionary<string, long>? writeFrequency,
+        out double achievableImbalance) =>
+        ComputeSplitKeyCore(sample, keyCount, stride, threshold, minRangeSize, writeFrequency, entryWrites: null, out achievableImbalance);
+
+    /// <summary>
+    /// Computes the split key from a <see cref="RangeKeySample"/> of a whole range. The write centroid uses the
+    /// sample's <see cref="RangeKeySample.EntryWrites"/>, so the writes of a key between two sample entries count on
+    /// the entry before it. A split at entry <c>i</c> leaves the keys of entries <c>0</c> to <c>i - 1</c> in the left
+    /// child, so the centroid is exact to one stride. At a stride of 1, with the write count of each key added, the
+    /// result is the same as the overload that takes a write-frequency map.
+    /// </summary>
+    /// <param name="sample">The sample of the range, in key order.</param>
+    /// <param name="threshold">The minimum number of keys a range must contain before a split is triggered, compared
+    /// with <see cref="RangeKeySample.KeyCount"/>.</param>
+    /// <param name="minRangeSize">Minimum keys each child must have after the split.</param>
+    /// <param name="achievableImbalance">See the overload without a stride. <c>0</c> when the sample carries fewer
+    /// writes than entries (the count path).</param>
+    /// <returns>The split key, or <c>null</c> if the range should not be split.</returns>
+    public static string? ComputeSplitKey(
+        RangeKeySample sample,
+        int threshold,
+        int minRangeSize,
+        out double achievableImbalance) =>
+        ComputeSplitKeyCore(
+            sample.Entries, sample.KeyCount, sample.Stride, threshold, minRangeSize, writeFrequency: null, sample.EntryWrites, out achievableImbalance);
+
+    /// <summary>
+    /// The split-key rule. The write centroid reads <paramref name="entryWrites"/> when it is given, and otherwise
+    /// the write count of each sampled key in <paramref name="writeFrequency"/>.
+    /// </summary>
+    private static string? ComputeSplitKeyCore(
+        IReadOnlyList<(string Key, HLCTimestamp LastModified)> sample,
+        long keyCount,
+        int stride,
+        int threshold,
+        int minRangeSize,
+        IReadOnlyDictionary<string, long>? writeFrequency,
+        IReadOnlyList<long>? entryWrites,
         out double achievableImbalance)
     {
         achievableImbalance = 0;
@@ -139,24 +177,26 @@ internal static class RangeSplitPolicy
             return null;
 
         // ── Write-centroid path ────────────────────────────────────────────────
-        // Use when the write-frequency histogram is warm (non-empty) and at least some of the
-        // sample keys are present in it, so the centroid is meaningful. Falls back to the
-        // count-based path when the histogram is cold (post-failover blind window).
-        if (writeFrequency is { Count: > 0 })
+        // Use when the write-frequency histogram is warm and at least some of the sample keys carry
+        // writes, so the centroid is meaningful. Falls back to the count-based path when the
+        // histogram is cold (post-failover blind window).
+        IReadOnlyList<long>? weights = entryWrites ?? WeightsOfSampledKeys(sample, writeFrequency);
+
+        if (weights is not null)
         {
             string? centroidKey = TryComputeWriteCentroid(
-                sample, lowest, highest, writeFrequency, out achievableImbalance);
+                sample, lowest, highest, weights, out achievableImbalance);
 
             if (centroidKey is not null)
                 return centroidKey;
 
             // Histogram present but the write signal is too weak to trust (no sample keys
-            // matched, or fewer total writes than sampled keys — decay residue / warm-up on a
+            // matched, or fewer total writes than sample entries — decay residue / warm-up on a
             // different key set). Fall through to the count-based path.
             achievableImbalance = 0;
         }
 
-        // ── Count-based path (unchanged) ──────────────────────────────────────
+        // ── Count-based path ───────────────────────────────────────────────────
         int splitIndex = IsMonotonicAppend(sample)
             ? ComputePercentileIndex(sample.Count, 75)
             : ComputePercentileIndex(sample.Count, 50);
@@ -169,6 +209,24 @@ internal static class RangeSplitPolicy
             return null;
 
         return sample[splitIndex].Key;
+    }
+
+    /// <summary>
+    /// The write count of each sampled key, or <c>null</c> when <paramref name="writeFrequency"/> is null or empty.
+    /// </summary>
+    private static long[]? WeightsOfSampledKeys(
+        IReadOnlyList<(string Key, HLCTimestamp LastModified)> sample,
+        IReadOnlyDictionary<string, long>? writeFrequency)
+    {
+        if (writeFrequency is not { Count: > 0 })
+            return null;
+
+        long[] weights = new long[sample.Count];
+
+        for (int i = 0; i < sample.Count; i++)
+            weights[i] = writeFrequency.TryGetValue(sample[i].Key, out long freq) ? freq : 0;
+
+        return weights;
     }
 
     /// <summary>
@@ -258,37 +316,32 @@ internal static class RangeSplitPolicy
 
     /// <summary>
     /// Finds the split index that best bisects cumulative writes across the ordered sample.
-    /// Returns null when the histogram carries less than one recorded write per sampled key
+    /// <paramref name="weights"/> holds one write total per sample entry.
+    /// Returns null when the histogram carries less than one recorded write per sample entry
     /// (<c>totalWrites &lt; sample.Count</c>): such a histogram is decay residue or a partial
     /// warm-up — a handful of keys that survived <see cref="KeyWriteFrequencyTracker.Decay"/>
     /// while the rest were forgotten — not a load signal. Bisecting that residue produces
     /// wildly unbalanced splits (e.g. 7 leftover entries at the bottom of a uniformly-written
     /// range pull the split key into the first few keys). A genuinely hot range accumulates
-    /// far more writes than sampled keys, so real load always clears this bar.
+    /// far more writes than sample entries, so real load always clears this bar.
     /// </summary>
     private static string? TryComputeWriteCentroid(
         IReadOnlyList<(string Key, HLCTimestamp LastModified)> sample,
         int lowest,
         int highest,
-        IReadOnlyDictionary<string, long> writeFrequency,
+        IReadOnlyList<long> weights,
         out double achievableImbalance)
     {
         achievableImbalance = 0;
 
-        // Build per-sample-index write counts.
-        long[] weights = new long[sample.Count];
         long totalWrites = 0;
 
-        for (int i = 0; i < sample.Count; i++)
-        {
-            long w = writeFrequency.TryGetValue(sample[i].Key, out long freq) ? freq : 0;
-            weights[i] = w;
-            totalWrites += w;
-        }
+        for (int i = 0; i < weights.Count; i++)
+            totalWrites += weights[i];
 
         // Weak write signal — histogram is cold, or holds only decay residue / a partial
-        // warm-up covering a sliver of the range. Averaging less than one write per sampled
-        // key means the counts are noise, and bisecting noise concentrates the split at
+        // warm-up covering a sliver of the range. Averaging less than one write per sample
+        // entry means the counts are noise, and bisecting noise concentrates the split at
         // whichever end of the key space the residue happens to sit. Fall back to the
         // count-based path.
         if (totalWrites < sample.Count)

@@ -74,6 +74,52 @@ public sealed class TestRangeKeySample
     }
 
     [Theory]
+    [InlineData(2)]
+    [InlineData(8)]
+    [InlineData(64)]
+    public void EachEntry_CarriesTheWritesOfTheKeysItStandsFor(int capacity)
+    {
+        RangeKeySample sample = new(capacity, initialCapacity: 0);
+
+        // A different count for each key, so a total that takes the wrong keys does not match.
+        static long WritesOf(int position) => position % 7 + position / 3;
+
+        long total = 0;
+
+        for (int count = 1; count <= 1_000; count++)
+        {
+            int position = count - 1;
+            sample.Add(KeyAt(position), HLCTimestamp.Zero, WritesOf(position));
+            total += WritesOf(position);
+
+            Assert.Equal(sample.Entries.Count, sample.EntryWrites.Count);
+            Assert.Equal(total, sample.EntryWrites.Sum());
+
+            // Entry i stands for the keys at positions i * stride to (i + 1) * stride - 1 that were added.
+            for (int i = 0; i < sample.Entries.Count; i++)
+            {
+                long expected = 0;
+                for (int p = i * sample.Stride; p < Math.Min((i + 1) * sample.Stride, count); p++)
+                    expected += WritesOf(p);
+
+                Assert.Equal(expected, sample.EntryWrites[i]);
+            }
+        }
+    }
+
+    [Fact]
+    public void KeysAddedWithNoWriteCount_CarryNoWrites()
+    {
+        RangeKeySample sample = new(capacity: 8, initialCapacity: 8);
+
+        for (int i = 0; i < 20; i++)
+            sample.Add(KeyAt(i), HLCTimestamp.Zero);
+
+        Assert.Equal(4, sample.Stride);
+        Assert.All(sample.EntryWrites, writes => Assert.Equal(0, writes));
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(7)]

@@ -1644,9 +1644,19 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         return UnansweredResults.GetByBucket;
     }
 
+    /// <summary>
+    /// Test seam: when set, invoked with the start key of each forwarded range read before it is sent. Returns true to
+    /// answer the read as an unreachable peer does (<c>MustRetry</c>), so a test can refuse a page in the middle of a
+    /// paged walk.
+    /// </summary>
+    public Func<string?, bool>? GetByRangeFault { get; set; }
+
     public async Task<KeyValueGetByRangeResult> GetByRange(string node, HLCTimestamp transactionId, string prefix, string? startKey, bool startInclusive, string? endKey, bool endInclusive, int limit, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken, bool snapshotAtLeader = false, KeyValueReadMode readMode = KeyValueReadMode.Default)
     {
         Interlocked.Increment(ref getByRangeCallCount);
+
+        if (GetByRangeFault?.Invoke(startKey) == true)
+            return UnansweredResults.GetByRange;
 
         if (TryGetNode(node, out IKahuna? kahunaNode))
         {

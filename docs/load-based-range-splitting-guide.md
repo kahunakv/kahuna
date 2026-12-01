@@ -98,8 +98,8 @@ for `RangeSplitLoadWindow`**, before a split fires:
    `CommitWaitMs ≥` it. Off by default; it's a finer fsync-pressure signal but "sticky when idle," so it
    is only ever combined behind the rate gate.
 
-If the gate holds for the full window, Kahuna samples the range, places the split at the **write
-centroid**, and — unless the range is **indivisible** (essentially all writes on one key; see
+If the gate holds for the full window, Kahuna reads the whole range, places the split at the **write
+centroid** of the range, and — unless the range is **indivisible** (essentially all writes on one key; see
 `indivisible_refusals`) — performs the split. Both children then enter a **settle window** during which
 neither is re-evaluated, giving the balancer time to relocate one of them first.
 
@@ -165,7 +165,7 @@ with `keyspace`:
 | `kahuna.range.move.unconfirmed_quiesce_refusals` | Splits and merges refused: the source leader did not confirm within 5 s that it enforces the quiesce | Occasional = an election or a slow node during a move, retried on the next pass. A value that keeps rising names a source leader whose apply of the meta partition lags. |
 | `kahuna.range.merge.warm_skips` | Merges skipped because a side is still warm | The oscillation guard working — merge declined to coalesce an active range. |
 | `kahuna.range.split.unhosted_load_skips` | Load splits skipped because the meta-partition leader does not host the hot range, and so has no write histogram for it | Any sustained value under replica placement = a hot range the load branch cannot split from the current meta leader. The count branch still splits it above `RangeSplitThreshold`. |
-| `kahuna.range.split.incomplete_samples` | Range evaluations (either branch) that made no decision because a page of the key walk was refused below the threshold; tagged also by `reason` (`must_retry`, `waiting_for_replication`, `errored`, `other`) | Occasional = an election on the range's partition. A value that keeps rising for one key space = a range that the meta leader cannot read. |
+| `kahuna.range.split.incomplete_samples` | Range evaluations (either branch) that made no decision because a page of the key walk was refused (a split key needs the whole range); tagged also by `reason` (`must_retry`, `waiting_for_replication`, `errored`, `other`) | Occasional = an election on the range's partition. A value that keeps rising for one key space = a range that the meta leader cannot read. |
 
 ---
 

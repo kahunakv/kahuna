@@ -518,7 +518,75 @@ public sealed class TestRangeSplitPolicy
 
             Assert.Equal(expected, actual);
             Assert.Equal(expectedImbalance, actualImbalance);
+
+            // A key sample that holds every key, with each key's write count added, gives the same key.
+            RangeKeySample keySample = new(capacity: 4096, initialCapacity: count);
+            foreach ((string key, HLCTimestamp lastModified) in sample)
+                keySample.Add(key, lastModified, frequency is not null && frequency.TryGetValue(key, out long writes) ? writes : 0);
+
+            string? fromKeySample = RangeSplitPolicy.ComputeSplitKey(keySample, threshold, minRangeSize, out double keySampleImbalance);
+
+            Assert.Equal(expected, fromKeySample);
+            Assert.Equal(expectedImbalance, keySampleImbalance);
         }
+    }
+
+    /// <summary>
+    /// 10,000 keys, each written once, sampled every fourth key. <paramref name="hotWrites"/> more writes go to each of
+    /// the keys at positions 7,001 to 7,003, which the sample does not hold: they are in the keys of entry 1,750.
+    /// </summary>
+    private static (RangeKeySample Sample, Dictionary<string, long> Frequency) StridedSampleWithHotKeysBetweenEntries(long baseWrites, long hotWrites)
+    {
+        Dictionary<string, long> frequency = new(StringComparer.Ordinal);
+        RangeKeySample sample = new(capacity: 4096, initialCapacity: 0);
+
+        for (int i = 0; i < 10_000; i++)
+        {
+            string key = $"k{i:D5}";
+            long writes = baseWrites + (i is >= 7_001 and <= 7_003 ? hotWrites : 0);
+
+            if (writes > 0)
+                frequency[key] = writes;
+
+            // A shuffled write order, so the count path takes the median.
+            sample.Add(key, new HLCTimestamp(0, i * 7919 % 10_007, 0), writes);
+        }
+
+        Assert.Equal(4, sample.Stride);
+        Assert.Equal(2_500, sample.Entries.Count);
+        Assert.Equal("k07000", sample.Entries[1_750].Key);
+
+        return (sample, frequency);
+    }
+
+    [Fact]
+    public void StridedKeySample_CountsTheWritesOfKeysBetweenTheEntries()
+    {
+        // 10,000 writes over the range and 30,000 on three keys between two entries: the split goes just before
+        // them, at the key at position 7,000, which leaves 7,000 writes on the left and 33,000 on the right.
+        (RangeKeySample sample, Dictionary<string, long> frequency) = StridedSampleWithHotKeysBetweenEntries(baseWrites: 1, hotWrites: 10_000);
+
+        Assert.Equal("k07000", RangeSplitPolicy.ComputeSplitKey(sample, threshold: 1_000, minRangeSize: 10, out double imbalance));
+        Assert.Equal(33_000.0 / 40_000, imbalance);
+
+        // A map lookup of the sampled keys sees one write on each of them and none of the hot writes: the median.
+        Assert.Equal("k05000", RangeSplitPolicy.ComputeSplitKey(sample.Entries, sample.KeyCount, sample.Stride, threshold: 1_000, minRangeSize: 10, frequency, out double sampledOnly));
+        Assert.Equal(0.5, sampledOnly);
+    }
+
+    [Fact]
+    public void StridedKeySample_AllWritesOnAKeyBetweenTwoEntries_ReportsTheImbalance()
+    {
+        // Every write is on keys the sample does not hold. The key sample still reports that one side of any split
+        // takes all of them, so the indivisibility guard can refuse the split.
+        (RangeKeySample sample, Dictionary<string, long> frequency) = StridedSampleWithHotKeysBetweenEntries(baseWrites: 0, hotWrites: 5_000);
+
+        Assert.NotNull(RangeSplitPolicy.ComputeSplitKey(sample, threshold: 1_000, minRangeSize: 10, out double imbalance));
+        Assert.Equal(1.0, imbalance);
+
+        // A map lookup of the sampled keys finds no writes, takes the count path and reports no imbalance.
+        Assert.Equal("k05000", RangeSplitPolicy.ComputeSplitKey(sample.Entries, sample.KeyCount, sample.Stride, threshold: 1_000, minRangeSize: 10, frequency, out double sampledOnly));
+        Assert.Equal(0, sampledOnly);
     }
 
     [Fact]

@@ -961,10 +961,11 @@ public sealed class KahunaConfiguration
     /// <summary>
     /// Number of keys a KeyRange descriptor must contain before the auto-split trigger
     /// considers splitting it. 0 disables auto-split.
-    /// <para>On each <see cref="CollectionInterval"/> the meta-partition leader walks every range, keys and
-    /// values, until it has counted this many keys plus <see cref="RangeSplitMinRangeSize"/>, or reached the end
-    /// of the range. It reads a range it hosts from its own replica, and a range it does not host from that
-    /// range's partition leader, over the network. The cost of a pass grows with this value.</para>
+    /// <para>On each <see cref="CollectionInterval"/> the meta-partition leader walks every range to its end, keys
+    /// and values, and splits a range above this value at the median (or another percentile) of the whole range.
+    /// It reads a range it hosts from its own replica, and a range it does not host from that range's partition
+    /// leader, over the network. A range at or below this value costs its own size, so once the ranges have split
+    /// the cost of a pass grows with this value; a range above it is read in full once for each split.</para>
     /// </summary>
     public int RangeSplitThreshold { get; set; } = 1_000;
 

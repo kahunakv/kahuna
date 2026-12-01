@@ -315,7 +315,7 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "RangeSplitTrigger: {Space} P{PartitionId} load-hot but no active peer nodes visible — skipping split (no relocation target; split would add Raft overhead with zero relief)")]
     public static partial void LogRangeSplitTriggerLoadNoReliefTarget(this ILogger<IKahuna> logger, string space, int partitionId);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "RangeSplitTrigger: {Space} P{PartitionId} not evaluated: a page of its key walk was refused ({Refusal}) after {Keys} keys, below the threshold {Threshold}; the next pass walks it again")]
+    [LoggerMessage(Level = LogLevel.Information, Message = "RangeSplitTrigger: {Space} P{PartitionId} not evaluated: a page of its key walk was refused ({Refusal}) after {Keys} keys (threshold {Threshold}); a split key needs the whole range, so the next pass walks it again")]
     public static partial void LogRangeSplitTriggerSampleIncomplete(this ILogger<IKahuna> logger, string space, int partitionId, long keys, int threshold, KeyValueResponseType refusal);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "RangeSplitTrigger: {Space} P{PartitionId} not split: walked {Keys} keys (threshold {Threshold}, minimum child size {MinRangeSize})")]

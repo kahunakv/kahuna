@@ -863,7 +863,7 @@ public sealed class KahunaCommandLineOptions
     // checker is not spawned at all, so the feature never runs. That is why each help text says
     // "disables" rather than "no limit".
 
-    [Option("range-split-threshold", Required = false, HelpText = "Sampled key count above which a key range is split automatically. 0 disables count-based auto-split entirely (the checker is not started). Default 1000.", Default = 1000)]
+    [Option("range-split-threshold", Required = false, HelpText = "Key count above which a key range is split automatically, at the median of the range. 0 disables count-based auto-split entirely (the checker is not started). Default 1000.", Default = 1000)]
     public int RangeSplitThreshold { get; set; } = 1000;
 
     [Option("range-split-min-range-size", Required = false, HelpText = "Minimum number of keys each half must hold for an automatic split to proceed; guards against splitting into a range nothing routes to. Default 10.", Default = 10)]

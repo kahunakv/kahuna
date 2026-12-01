@@ -27,11 +27,12 @@ namespace Kahuna.Server.KeyValues.Ranges;
 /// </para>
 ///
 /// <para>
-/// <b>Sampling.</b> The trigger walks each range in pages of <see cref="SamplePageSize"/> keys until it has
-/// counted the effective threshold plus <see cref="KahunaConfiguration.RangeSplitMinRangeSize"/> keys, or reached
-/// the end of the range. It keeps an evenly spaced sample of at most <see cref="MaxSampleKeys"/> of them
-/// (<see cref="RangeKeySample"/>), so a threshold above that bound can still fire. The count is exact up to the
-/// walk's target; it is not a count of the whole range.
+/// <b>Sampling.</b> The trigger walks each range to its end in pages of <see cref="SamplePageSize"/> keys and keeps
+/// an evenly spaced sample of at most <see cref="MaxSampleKeys"/> of them (<see cref="RangeKeySample"/>). The key
+/// count is exact, so a threshold above that bound can still fire, and the split key is a percentile (or the write
+/// centroid) of the whole range. The walk does not stop when the count passes the threshold: a range below the
+/// threshold reaches its end first, and a range above it needs every key to place its split key. A range stays above
+/// the threshold only until it splits, so in the steady state a pass reads each range once.
 /// </para>
 ///
 /// <para>
@@ -1010,13 +1011,13 @@ internal sealed class RangeSplitTrigger : IDisposable
     }
 
     /// <summary>
-    /// Samples <paramref name="descriptor"/>'s key range and returns a split key when the
-    /// sample size meets <paramref name="effectiveThreshold"/>, or <c>null</c> if no split
+    /// Walks <paramref name="descriptor"/>'s key range and returns a split key when the range's
+    /// key count meets <paramref name="effectiveThreshold"/>, or <c>null</c> if no split
     /// is warranted. Applies the indivisibility guard when a write-frequency histogram
     /// is available and <see cref="loadImbalanceMax"/> is configured.
     /// </summary>
     /// <param name="effectiveThreshold">
-    /// Minimum sample size required before a split is attempted.
+    /// Minimum key count required before a split is attempted.
     /// Count branch passes <see cref="threshold"/>; load branch passes <c>2 * minRangeSize</c>.
     /// </param>
     /// <param name="rangeIsHot">
@@ -1030,13 +1031,27 @@ internal sealed class RangeSplitTrigger : IDisposable
     /// </param>
     private async Task<string?> TryComputeSplitKeyAsync(RangeDescriptor descriptor, int effectiveThreshold, bool rangeIsHot, CancellationToken ct)
     {
-        // The walk stops once it has counted enough keys to exceed the threshold by the minimum child size.
-        (RangeKeySample sample, KeyValueResponseType refusal, bool hosted) =
-            await SampleRangeAsync(descriptor, (long)effectiveThreshold + minRangeSize, ct);
+        // Hosting can change during the walk (a replica move). A page read locally after this node stopped hosting
+        // the range finds fewer keys, so the pass under-counts and the next pass reads through the locator.
+        bool hosted = raft.HostsPartition(descriptor.PartitionId);
 
-        // A walk that a refused page ended below the threshold says nothing about the range's size: the range can
-        // hold any number of keys past the refused page. No decision is made, and the next pass walks it again.
-        if (refusal != KeyValueResponseType.Get && sample.KeyCount < effectiveThreshold)
+        // Look up the write-frequency snapshot for this partition. The replicator records it on each node that
+        // applies the partition's log, so a node that does not host the partition has none, and a tracker left
+        // from an earlier time as a replica is out of date: such a range is split by key count only.
+        // The snapshot may be empty (cold histogram — post-failover blind window or first run);
+        // ComputeSplitKey falls back to the count-based median/percentile path transparently.
+        IReadOnlyDictionary<string, long>? writeFreq = hosted
+            ? writeFrequencyRegistry.TryGet(descriptor.PartitionId)?.GetSnapshot()
+            : null;
+
+        (RangeKeySample sample, KeyValueResponseType refusal) =
+            await SampleRangeAsync(descriptor, hosted, writeFreq, (long)effectiveThreshold + minRangeSize, ct);
+
+        // A walk that a refused page ended is not a sample of the range. Below the threshold it says nothing about
+        // the range's size, because the range can hold any number of keys past the refused page. Above the threshold
+        // it covers only the start of the range, and a split key taken from it would cut the range near its start.
+        // No decision is made, and the next pass walks it again.
+        if (refusal != KeyValueResponseType.Get)
         {
             logger.LogRangeSplitTriggerSampleIncomplete(
                 descriptor.KeySpace, descriptor.PartitionId, sample.KeyCount, effectiveThreshold, refusal);
@@ -1047,15 +1062,6 @@ internal sealed class RangeSplitTrigger : IDisposable
 
             return null;
         }
-
-        // Look up the write-frequency snapshot for this partition. The replicator records it on each node that
-        // applies the partition's log, so a node that does not host the partition has none, and a tracker left
-        // from an earlier time as a replica is out of date: such a range is split by key count only.
-        // The snapshot may be empty (cold histogram — post-failover blind window or first run);
-        // ComputeSplitKey falls back to the count-based median/percentile path transparently.
-        IReadOnlyDictionary<string, long>? writeFreq = hosted
-            ? writeFrequencyRegistry.TryGet(descriptor.PartitionId)?.GetSnapshot()
-            : null;
 
         // Too small to divide. For a hot range this must still be reported when the writes
         // concentrate on one key: the size guard inside ComputeSplitKey returns before the
@@ -1071,8 +1077,8 @@ internal sealed class RangeSplitTrigger : IDisposable
             return null;
         }
 
-        string? splitKey = RangeSplitPolicy.ComputeSplitKey(
-            sample.Entries, sample.KeyCount, sample.Stride, effectiveThreshold, minRangeSize, writeFreq, out double achievableImbalance);
+        // The write centroid reads the sample's entry write totals, which the walk took from writeFreq for every key.
+        string? splitKey = RangeSplitPolicy.ComputeSplitKey(sample, effectiveThreshold, minRangeSize, out double achievableImbalance);
 
         if (splitKey is null)
         {
@@ -1097,9 +1103,10 @@ internal sealed class RangeSplitTrigger : IDisposable
     }
 
     /// <summary>
-    /// Walks <paramref name="descriptor"/>'s range in key order until it has counted <paramref name="target"/> keys or
-    /// reached the end of the range, and keeps an evenly spaced sample of at most <see cref="MaxSampleKeys"/> of them.
-    /// The walk reads at least one page.
+    /// Walks <paramref name="descriptor"/>'s range in key order to its end, and keeps an evenly spaced sample of at
+    /// most <see cref="MaxSampleKeys"/> of its keys. Each walked key adds its count in
+    /// <paramref name="writeFrequency"/> to the sample entry that stands for it, so the write centroid counts every
+    /// key of the range. The walk reads at least one page.
     ///
     /// <para>A node that hosts the range's partition reads its own replica. Its applied state can lag the leader,
     /// which a size estimate accepts, and its write histogram, which the split key also reads, comes from the same
@@ -1110,24 +1117,28 @@ internal sealed class RangeSplitTrigger : IDisposable
     /// <para>The next page starts after the key that the page's cursor names, as for every paged reader of the
     /// range scan. The cursor can name a key past the last key the page returned.</para>
     /// </summary>
-    /// <returns>The sample; <see cref="KeyValueResponseType.Get"/> when the walk counted <paramref name="target"/>
-    /// keys or reached the end of the range, otherwise the type of the refused page that ended the walk; and whether
-    /// this node hosted the partition when the walk started.</returns>
-    private async Task<(RangeKeySample Sample, KeyValueResponseType Refusal, bool Hosted)> SampleRangeAsync(
-        RangeDescriptor descriptor, long target, CancellationToken ct)
+    /// <param name="hosted">Whether this node hosted the partition when the evaluation started.</param>
+    /// <param name="writeFrequency">The write-count snapshot of the range's partition, or <c>null</c>.</param>
+    /// <param name="expectedKeys">The number of keys the walk expects, which sizes the sample's first allocation.</param>
+    /// <returns>The sample, and <see cref="KeyValueResponseType.Get"/> when the walk reached the end of the range,
+    /// otherwise the type of the refused page that ended the walk.</returns>
+    private async Task<(RangeKeySample Sample, KeyValueResponseType Refusal)> SampleRangeAsync(
+        RangeDescriptor descriptor,
+        bool hosted,
+        IReadOnlyDictionary<string, long>? writeFrequency,
+        long expectedKeys,
+        CancellationToken ct)
     {
-        target = Math.Max(target, 1);
+        // Sized for a range near the expected size, which a walk overshoots by up to one page. The sample grows for a
+        // larger range, up to MaxSampleKeys entries.
+        RangeKeySample sample = new(MaxSampleKeys, (int)Math.Clamp(expectedKeys + SamplePageSize, SamplePageSize, MaxSampleKeys));
 
-        // A walk overshoots its target by up to one page.
-        RangeKeySample sample = new(MaxSampleKeys, (int)Math.Min(target + SamplePageSize, MaxSampleKeys));
-
-        // Hosting can change during the walk (a replica move). A page read locally after this node stopped hosting
-        // the range finds fewer keys, so the pass under-counts and the next pass reads through the locator.
-        bool hosted = raft.HostsPartition(descriptor.PartitionId);
+        // With no write counts there is nothing to look up for each key.
+        IReadOnlyDictionary<string, long>? writes = writeFrequency is { Count: > 0 } ? writeFrequency : null;
 
         string? resumeAfter = null;
 
-        while (sample.KeyCount < target)
+        while (true)
         {
             ct.ThrowIfCancellationRequested();
 
@@ -1155,10 +1166,13 @@ internal sealed class RangeSplitTrigger : IDisposable
                     ct);
 
             if (page.Type != KeyValueResponseType.Get)
-                return (sample, page.Type, hosted);
+                return (sample, page.Type);
 
             foreach ((string key, ReadOnlyKeyValueEntry entry) in page.Items)
-                sample.Add(key, entry.LastModified);
+            {
+                long keyWrites = writes is not null && writes.TryGetValue(key, out long count) ? count : 0;
+                sample.Add(key, entry.LastModified, keyWrites);
+            }
 
             if (!page.HasMore)
                 break;
@@ -1174,7 +1188,7 @@ internal sealed class RangeSplitTrigger : IDisposable
             resumeAfter = next;
         }
 
-        return (sample, KeyValueResponseType.Get, hosted);
+        return (sample, KeyValueResponseType.Get);
     }
 
     /// <summary>
@@ -1183,9 +1197,9 @@ internal sealed class RangeSplitTrigger : IDisposable
     ///
     /// <para>A load split puts its boundary at the write centroid and refuses a range whose writes concentrate on
     /// one key. Both read the write histogram, which only a node that applies the partition's log records. On a
-    /// node that does not host the partition the split would fall back to the key-count median of the first page,
-    /// and a range with one hot key would be split again at every load window until it is too small to divide. Such
-    /// a range is skipped and counted instead.</para>
+    /// node that does not host the partition the split would fall back to the key-count median of the range, and a
+    /// range with one hot key would be split again at every load window until it is too small to divide. Such a
+    /// range is skipped and counted instead.</para>
     /// </summary>
     /// <remarks>Internal so tests can drive the decision for one descriptor without the gossiped load signals.</remarks>
     internal async Task<string?> TryComputeLoadSplitKeyAsync(RangeDescriptor descriptor, CancellationToken ct)

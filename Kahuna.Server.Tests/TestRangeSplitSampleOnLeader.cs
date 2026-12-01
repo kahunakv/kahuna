@@ -18,6 +18,11 @@ namespace Kahuna.Server.Tests;
 /// must still fire; a walk must reach live keys behind a long run of deleted keys; a walk that a refused page ends must
 /// be counted and make no decision; and the load branch, which needs a write histogram that only hosting nodes record,
 /// must skip such a range and count the skip.
+///
+/// <para>The walk reads each range to its end, so the split key is a percentile of the whole range: the median, or
+/// the third quartile when the newest keys are the last ones, and each child of a count split keeps at least a quarter
+/// of the keys. The load branch puts its split at the write centroid of the whole range, and counts the writes of keys
+/// between two sample entries.</para>
 /// </summary>
 public sealed class TestRangeSplitSampleOnLeader : BaseCluster
 {
@@ -34,7 +39,8 @@ public sealed class TestRangeSplitSampleOnLeader : BaseCluster
         kahunaLogger = Microsoft.Extensions.Logging.LoggerFactoryExtensions.CreateLogger<IKahuna>(loggerFactory);
     }
 
-    private sealed record Cluster(IRaft[] Rafts, KahunaManager[] Kahunas, string[] Endpoints, MemoryInterNodeCommmunication InterNode, CancellationTokenSource Cts);
+    /// <param name="Views">Each node's view of the in-memory transport, in node order. Its fault seams belong to the view.</param>
+    private sealed record Cluster(IRaft[] Rafts, KahunaManager[] Kahunas, string[] Endpoints, MemoryInterNodeCommmunication InterNode, MemoryInterNodeCommmunication[] Views, CancellationTokenSource Cts);
 
     /// <summary>
     /// Three nodes, RF=1, with the automatic split and merge checkers off so that only the test drives a pass. Each node
@@ -54,9 +60,11 @@ public sealed class TestRangeSplitSampleOnLeader : BaseCluster
             c.RangeMergeMinSize = 0;
         }
 
-        (IRaft raft1, IKahuna kahuna1) = BuildNode(interComm.ForNode(endpoints[0]), raftComm, "memory", 1, 8001, [endpoints[1], endpoints[2]], raftLogger, kahunaLogger, Partitions, replicationFactor: 1, configureKahuna: NoAutomaticRangeMoves);
-        (IRaft raft2, IKahuna kahuna2) = BuildNode(interComm.ForNode(endpoints[1]), raftComm, "memory", 2, 8002, [endpoints[0], endpoints[2]], raftLogger, kahunaLogger, Partitions, replicationFactor: 1, configureKahuna: NoAutomaticRangeMoves);
-        (IRaft raft3, IKahuna kahuna3) = BuildNode(interComm.ForNode(endpoints[2]), raftComm, "memory", 3, 8003, [endpoints[0], endpoints[1]], raftLogger, kahunaLogger, Partitions, replicationFactor: 1, configureKahuna: NoAutomaticRangeMoves);
+        MemoryInterNodeCommmunication[] views = [interComm.ForNode(endpoints[0]), interComm.ForNode(endpoints[1]), interComm.ForNode(endpoints[2])];
+
+        (IRaft raft1, IKahuna kahuna1) = BuildNode(views[0], raftComm, "memory", 1, 8001, [endpoints[1], endpoints[2]], raftLogger, kahunaLogger, Partitions, replicationFactor: 1, configureKahuna: NoAutomaticRangeMoves);
+        (IRaft raft2, IKahuna kahuna2) = BuildNode(views[1], raftComm, "memory", 2, 8002, [endpoints[0], endpoints[2]], raftLogger, kahunaLogger, Partitions, replicationFactor: 1, configureKahuna: NoAutomaticRangeMoves);
+        (IRaft raft3, IKahuna kahuna3) = BuildNode(views[2], raftComm, "memory", 3, 8003, [endpoints[0], endpoints[1]], raftLogger, kahunaLogger, Partitions, replicationFactor: 1, configureKahuna: NoAutomaticRangeMoves);
 
         interComm.SetNodes(new()
         {
@@ -102,7 +110,7 @@ public sealed class TestRangeSplitSampleOnLeader : BaseCluster
             }
         }
 
-        return new(rafts, kahunas, endpoints, interComm, cts);
+        return new(rafts, kahunas, endpoints, interComm, views, cts);
     }
 
     private static async Task<int> MetaLeaderIndex(Cluster cluster, CancellationToken ct)
@@ -148,10 +156,11 @@ public sealed class TestRangeSplitSampleOnLeader : BaseCluster
 
     /// <summary>
     /// Writes <paramref name="count"/> keys through the locator, in parallel batches, and returns them in key order.
-    /// The keys are written in a fixed shuffled order: written in key order, the most recent keys are the last ones,
-    /// and the policy then splits at the 75th percentile for a monotonic append instead of at the median.
+    /// The keys are written in a fixed shuffled order unless <paramref name="inKeyOrder"/> is set: written in key order,
+    /// the most recent keys are the last ones, and the policy then splits at the 75th percentile for a monotonic append
+    /// instead of at the median.
     /// </summary>
-    private static async Task<List<string>> WriteKeys(KahunaManager node, string space, int count, CancellationToken ct)
+    private static async Task<List<string>> WriteKeys(KahunaManager node, string space, int count, CancellationToken ct, bool inKeyOrder = false)
     {
         const int batch = 64;
 
@@ -159,7 +168,8 @@ public sealed class TestRangeSplitSampleOnLeader : BaseCluster
         for (int i = 0; i < count; i++)
             order[i] = i;
 
-        new Random(count).Shuffle(order);
+        if (!inKeyOrder)
+            new Random(count).Shuffle(order);
 
         for (int start = 0; start < count; start += batch)
         {
@@ -235,6 +245,27 @@ public sealed class TestRangeSplitSampleOnLeader : BaseCluster
             if (splits > 0 || attempt >= 20 || await cluster.Rafts[node].AmILeaderIfHosted(RangeMapStore.MetaPartitionId, ct))
                 return (splits, node);
         }
+    }
+
+    /// <summary>
+    /// Runs count passes until one splits, up to <paramref name="attempts"/> passes. A split fails when the meta
+    /// leadership moves during it (the quiesce or the cutover is refused), and the next pass walks the range again.
+    /// The tests that use this check where a split puts its key, not that one pass survives a leader change.
+    /// </summary>
+    private static async Task<(int Splits, int Node)> CountPassUntilSplit(Cluster cluster, int threshold, int minRangeSize, CancellationToken ct, int attempts = 10)
+    {
+        (int Splits, int Node) pass = default;
+
+        for (int attempt = 0; attempt < attempts; attempt++)
+        {
+            pass = await CountPass(cluster, threshold, minRangeSize, ct);
+            if (pass.Splits > 0)
+                return pass;
+
+            await Task.Delay(200, ct);
+        }
+
+        return pass;
     }
 
     [Fact]
@@ -316,6 +347,169 @@ public sealed class TestRangeSplitSampleOnLeader : BaseCluster
         await WaitUntilAsync(async () => await CountRouted(metaLeader, space, ct) == total, timeoutMs: 30_000);
     }
 
+    /// <summary>The number of keys below <paramref name="splitKey"/>: the size of the left child.</summary>
+    private static int LeftOf(List<string> keys, string splitKey) =>
+        keys.Count(k => string.CompareOrdinal(k, splitKey) < 0);
+
+    private static void AssertEachChildHoldsAQuarter(int left, int total)
+    {
+        Assert.True(left * 4L >= total, $"the left child holds {left} of {total} keys");
+        Assert.True((total - left) * 4L >= total, $"the right child holds {total - left} of {total} keys");
+    }
+
+    /// <summary>
+    /// Seeds <paramref name="space"/> on a data partition that the meta leader hosts or does not host, writes
+    /// <paramref name="total"/> keys, and waits until a routed walk reads all of them.
+    /// </summary>
+    private static async Task<(KahunaManager MetaLeader, int Source, List<string> Keys)> SeedAndWrite(
+        Cluster cluster, string space, bool hostedOnMetaLeader, int total, bool inKeyOrder, CancellationToken ct)
+    {
+        int metaIndex = await MetaLeaderIndex(cluster, ct);
+        KahunaManager metaLeader = cluster.Kahunas[metaIndex];
+        int source = DataPartition(cluster.Rafts[metaIndex], hostedOnMetaLeader);
+        Assert.NotEqual(0, source);
+
+        await SeedRange(cluster, metaLeader, space, source, ct);
+        List<string> keys = await WriteKeys(metaLeader, space, total, ct, inKeyOrder);
+        await WaitUntilAsync(async () => await CountRouted(metaLeader, space, ct) == total, timeoutMs: 120_000);
+
+        return (metaLeader, source, keys);
+    }
+
+    [Theory]
+    [InlineData(6_000, false)]
+    [InlineData(6_000, true)]
+    [InlineData(10_000, false)]
+    public async Task CountBranch_ARangeAboveTheThreshold_SplitsAtTheMedianOfTheWholeRange(int total, bool hostedOnMetaLeader)
+    {
+        Cluster cluster = await AssembleRf1Cluster();
+        using CancellationTokenSource guard = cluster.Cts;
+        CancellationToken ct = cluster.Cts.Token;
+
+        string space = $"sl:m{total}{(hostedOnMetaLeader ? "h" : "u")}";
+
+        (KahunaManager metaLeader, int source, List<string> keys) =
+            await SeedAndWrite(cluster, space, hostedOnMetaLeader, total, inKeyOrder: false, ct);
+
+        // The threshold and the minimum child size of a CamusDB cluster that split a 6,000-row range at row 512.
+        (int splits, int node) = await CountPassUntilSplit(cluster, threshold: 1_000, minRangeSize: 10, ct);
+
+        Assert.Equal(1, splits);
+        Assert.Equal(hostedOnMetaLeader, cluster.Rafts[node].HostsPartition(source));
+
+        await WaitUntilAsync(() => metaLeader.RangeMapStore.Current.FindAll(space).Count == 2, timeoutMs: 30_000);
+
+        // The keys were written in a shuffled order, so the split is at the median entry of the sample of the whole
+        // range: the key at position total / 2. A walk that stopped at the threshold plus the minimum child size read
+        // two pages, 1,024 keys, and split at key 512.
+        string splitKey = metaLeader.RangeMapStore.Current.FindAll(space)[0].EndKey!;
+        int left = LeftOf(keys, splitKey);
+
+        Assert.Equal(total / 2, left);
+        AssertEachChildHoldsAQuarter(left, total);
+
+        await WaitUntilAsync(async () => await CountRouted(metaLeader, space, ct) == total, timeoutMs: 30_000);
+    }
+
+    [Fact]
+    public async Task CountBranch_ARangeWrittenInKeyOrder_SplitsAtTheThirdQuartileOfTheWholeRange()
+    {
+        Cluster cluster = await AssembleRf1Cluster();
+        using CancellationTokenSource guard = cluster.Cts;
+        CancellationToken ct = cluster.Cts.Token;
+
+        const string space = "sl:q";
+        const int total = 10_000;
+
+        (KahunaManager metaLeader, _, List<string> keys) =
+            await SeedAndWrite(cluster, space, hostedOnMetaLeader: false, total, inKeyOrder: true, ct);
+
+        (int splits, _) = await CountPassUntilSplit(cluster, threshold: 1_000, minRangeSize: 10, ct);
+        Assert.Equal(1, splits);
+
+        await WaitUntilAsync(() => metaLeader.RangeMapStore.Current.FindAll(space).Count == 2, timeoutMs: 30_000);
+
+        // The newest quarter of the keys is the last quarter, so the policy splits at the 75th percentile of the
+        // whole range, the key at position 7,500, and the right child holds the newest keys. A walk that stopped at
+        // the threshold plus the minimum child size split at key 768.
+        string splitKey = metaLeader.RangeMapStore.Current.FindAll(space)[0].EndKey!;
+        int left = LeftOf(keys, splitKey);
+
+        Assert.Equal(3 * total / 4, left);
+        AssertEachChildHoldsAQuarter(left, total);
+    }
+
+    [Fact]
+    public async Task LoadBranch_PutsTheSplitAtTheWriteCentroidOfTheWholeRange()
+    {
+        Cluster cluster = await AssembleRf1Cluster();
+        using CancellationTokenSource guard = cluster.Cts;
+        CancellationToken ct = cluster.Cts.Token;
+
+        const string space = "sl:k";
+        const int total = 2_000;
+
+        (KahunaManager metaLeader, _, List<string> keys) =
+            await SeedAndWrite(cluster, space, hostedOnMetaLeader: true, total, inKeyOrder: false, ct);
+
+        // Each key was written once, so the write centroid of the whole range is its median, and so is the count
+        // path while the histogram is still filling. A walk of one page put the split at key 256.
+        RangeDescriptor range = metaLeader.RangeMapStore.Current.Find(space, space + "/x")!;
+        string? splitKey = await metaLeader.RangeSplitTrigger.TryComputeLoadSplitKeyAsync(range, ct);
+
+        Assert.NotNull(splitKey);
+        Assert.Equal(total / 2, LeftOf(keys, splitKey));
+    }
+
+    [Fact]
+    public async Task LoadBranch_CountsTheWritesOfKeysThatTheSampleDoesNotHold()
+    {
+        Cluster cluster = await AssembleRf1Cluster();
+        using CancellationTokenSource guard = cluster.Cts;
+        CancellationToken ct = cluster.Cts.Token;
+
+        const string space = "sl:w";
+
+        // Above the 4,096-entry sample bound: the sample holds the keys at even positions only.
+        const int total = 4_200;
+        const int hotKeys = 20;
+        const int writesPerHotKey = 200;
+
+        (KahunaManager metaLeader, _, List<string> keys) =
+            await SeedAndWrite(cluster, space, hostedOnMetaLeader: true, total, inKeyOrder: false, ct);
+
+        // The hot keys are at the odd positions 3,001 to 3,039. Each round writes each hot key once.
+        for (int round = 0; round < writesPerHotKey; round++)
+        {
+            Task[] writes = new Task[hotKeys];
+
+            for (int i = 0; i < hotKeys; i++)
+                writes[i] = Set(metaLeader, keys[3_001 + 2 * i], "hot" + round, ct);
+
+            await Task.WhenAll(writes);
+        }
+
+        // The hot writes are about half of all the writes, so the centroid is inside the run of hot keys. A sample
+        // that counts only the writes of the keys it holds sees no hot writes and splits near the median, 2,100.
+        // The meta leader applies the last writes after they return, so the key is read until it settles.
+        RangeDescriptor range = metaLeader.RangeMapStore.Current.Find(space, space + "/x")!;
+        int left = -1;
+        long deadline = Environment.TickCount64 + (long)(15_000 * TimingScale);
+
+        while (true)
+        {
+            string? splitKey = await metaLeader.RangeSplitTrigger.TryComputeLoadSplitKeyAsync(range, ct);
+            left = splitKey is null ? -1 : LeftOf(keys, splitKey);
+
+            if (left is >= 3_000 and <= 3_040 || Environment.TickCount64 >= deadline)
+                break;
+
+            await Task.Delay(100, ct);
+        }
+
+        Assert.InRange(left, 3_000, 3_040);
+    }
+
     [Fact]
     public async Task CountBranch_AWalkARefusedPageEnds_IsCountedAndMakesNoDecision()
     {
@@ -352,6 +546,45 @@ public sealed class TestRangeSplitSampleOnLeader : BaseCluster
 
         (int splits, _) = await CountPass(cluster, threshold: 20, minRangeSize: 2, ct);
         Assert.Equal(1, splits);
+    }
+
+    [Fact]
+    public async Task CountBranch_AWalkRefusedAfterTheThreshold_MakesNoDecision()
+    {
+        Cluster cluster = await AssembleRf1Cluster();
+        using CancellationTokenSource guard = cluster.Cts;
+        CancellationToken ct = cluster.Cts.Token;
+
+        const string space = "sl:r";
+        const int total = 3_000;
+
+        (KahunaManager metaLeader, _, List<string> keys) =
+            await SeedAndWrite(cluster, space, hostedOnMetaLeader: false, total, inKeyOrder: false, ct);
+
+        using MetricCapture capture = new("keyspace", "kahuna.range.split.incomplete_samples");
+
+        // Every page that starts at or after the key at position 2,000 is refused. The walk has then counted more than
+        // the threshold, but only the start of the range: a split key taken from it would be near key 1,000. The
+        // seam is set on every node's view, because the pass runs on whichever node leads the meta partition.
+        string refusedFrom = keys[2_000];
+        foreach (MemoryInterNodeCommmunication view in cluster.Views)
+            view.GetByRangeFault = startKey => startKey is not null && string.CompareOrdinal(startKey, refusedFrom) >= 0;
+
+        (int refusedSplits, _) = await CountPass(cluster, threshold: 1_000, minRangeSize: 10, ct);
+
+        Assert.Equal(0, refusedSplits);
+        Assert.True(capture.Total("kahuna.range.split.incomplete_samples", space) >= 1, "a walk that a refused page ended was not counted");
+        Assert.Single(metaLeader.RangeMapStore.Current.FindAll(space));
+
+        // Once every page is answered, the next pass splits the range at its median.
+        foreach (MemoryInterNodeCommmunication view in cluster.Views)
+            view.GetByRangeFault = null;
+
+        (int splits, _) = await CountPassUntilSplit(cluster, threshold: 1_000, minRangeSize: 10, ct);
+        Assert.Equal(1, splits);
+
+        await WaitUntilAsync(() => metaLeader.RangeMapStore.Current.FindAll(space).Count == 2, timeoutMs: 30_000);
+        Assert.Equal(total / 2, LeftOf(keys, metaLeader.RangeMapStore.Current.FindAll(space)[0].EndKey!));
     }
 
     [Fact]
