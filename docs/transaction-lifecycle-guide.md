@@ -172,6 +172,16 @@ list of work to finalize. (Details in the coordinator guide.)
 - per-partition groups of **`PreparedIntent`** — the exact committed value, revision, absolute expiry and
   `NoRevision` flag for each modified key.
 
+A partition whose intents have an estimated size above 1 MiB (`DurableFinalizeInputBuilder.MaxPrepareGroupBytes`)
+gets several groups, in the order of the modified keys. The estimate counts each intent's key, value, bucket and
+fixed fields, and the dispatch fence of a key-range key. Each group is one prepare delta, one Raft entry, and one
+inter-node request when another node leads the partition. Without the split, a partition's whole write set was one
+entry and one request of any size, and a peer with the 4 MB gRPC default receive limit refused a large prepare on
+every retry of the commit. A group always holds at least one intent. The groups of a
+partition have the same partition id, and each group carries the fences of its own keys. Every later step runs once
+for each group: the prepare and its acknowledgement, the prepare retry and the helping pass, the replica fence, and
+settlement.
+
 If any modified key cannot be staged losslessly, the build fails and the transaction aborts rather than
 committing through a lesser path.
 
@@ -258,6 +268,9 @@ still be durably aborted), while `Commit` **cannot** — a commit requires an `U
    the prepare acknowledged* — because a committed batch whose prepare was rejected must drive a truthful
    abort, whereas a batch that never committed is a clean retry with nothing durable.
    If the anchor key routes outside the participant partitions, it falls back to init-then-prepare.
+   When the anchor partition has several prepare groups (§6.1), the first group travels with the record
+   initialization, and the other groups are prepared beside the other partitions' prepares. The first group also
+   carries the anchor's dispatch fence.
 2. **Prepare retry.** A prepare rejected only because the key still holds a *predecessor's*
    committed-but-unsettled intent is retryable in place: the set is re-prepared a bounded number of times
    (idempotent for partitions that already prepared) **before any decision is written**, so a healthy
@@ -330,6 +343,7 @@ for. Every finalize records its verdict on `kahuna.durable_tx.one_phase_gate{out
 | `off_partition_read` | apply-time validation **on**: a read-only key routed to a partition other than the anchor |
 | `non_persistent_read` | apply-time validation **on**: a read-only key of a non-persistent durability |
 | `multi_partition`, `anchor_off_partition` | the write set spans partitions, or the anchor is not a participant |
+| `paged_prepare` | the write set is on one partition, and it has several prepare groups (§6.1); the bundle is one log entry, so it can carry one group only |
 
 `off_partition_read` is a placement fact, not a flag fault: under hash routing it says the read's key
 space hashed to a different partition than the written key's. A consumer that reads an index entry and
@@ -973,6 +987,8 @@ whole script. A script that ends by its own control flow (`ROLLBACK`, `RETURN`, 
 | `KeyValueWriteMaxBatchItems` / `…Bytes` | Entries and payload per aggregator Raft call |
 | `KeyValueWriteMaxQueued*` (partition and global, + terminal reserve) | Admitted-but-not-completed work |
 | `MaxTransactionTimeout` / `DefaultTransactionTimeout` | Session lifetime (and the orphaned-snapshot reclamation horizon) |
+| `DurableFinalizeInputBuilder.MaxPrepareGroupBytes` (1 MiB, not configurable) | Estimated size of one prepare group: a larger write set on a partition is split into several groups (§6.1) |
+| `RaftConfiguration.GrpcMaxMessageBytes` (`--raft-grpc-max-message-bytes`, 16 MiB) | One inter-node gRPC message, both ways. The shared channels send at most this. `MapGrpcKahunaRoutes` raises the receive limit of every Kahuna gRPC service to it when the host's limit is lower (a plain `AddGrpc()` gives 4 MB). A forwarded request above the send limit fails on the sender with `ResourceExhausted` and its size, and the stream to the peer stays open (`kahuna.internode.requests_refused_oversized_total`) |
 
 Observability: `kahuna.durable_tx.resident_prepared_intents`, `…resident_prepared_intent_bytes`,
 `…outstanding`, `…resident_records`, `…admission_rejections`, `…range_quiesce_refusals`, `…late_commit_rejections`,

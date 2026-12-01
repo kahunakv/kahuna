@@ -40,4 +40,13 @@ internal static class InterNodeStreamMetrics
         Meter.CreateCounter<long>(
             "kahuna.internode.requests_refused_by_backoff_total",
             description: "Forwarded requests refused without a stream open because the peer's re-open backoff was in force, tagged by peer.");
+
+    /// <summary>
+    /// Forwarded requests that this node's own gRPC send limit refused before they were written, because their
+    /// envelope was larger than the limit. Each one fails with its size; the stream stays open.
+    /// </summary>
+    internal static readonly Counter<long> RequestsRefusedOversized =
+        Meter.CreateCounter<long>(
+            "kahuna.internode.requests_refused_oversized_total",
+            description: "Forwarded requests refused before they were written because their envelope was above this node's gRPC send limit, tagged by peer.");
 }

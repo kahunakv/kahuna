@@ -324,6 +324,185 @@ public sealed class TestGrpcServerBatcherLiveness
         }
     }
 
+    // ── send limit refusal ───────────────────────────────────────────────────
+
+    private static (GrpcServerBatcherItem Item, TaskCompletionSource<GrpcServerBatcherResponse> Promise) AdmittedSet(int requestId, int valueBytes)
+    {
+        TaskCompletionSource<GrpcServerBatcherResponse> promise = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        GrpcServerBatcherItem item = new(
+            GrpcServerBatcherItemType.KeyValues, requestId,
+            new GrpcServerBatcherRequest(new GrpcTrySetKeyValueRequest { Key = "k", Value = Google.Protobuf.UnsafeByteOperations.UnsafeWrap(new byte[valueBytes]) }),
+            promise);
+
+        Assert.True(GrpcServerBatcher.TryAdmit(item));
+        return (item, promise);
+    }
+
+    private static void Release(params (GrpcServerBatcherItem Item, TaskCompletionSource<GrpcServerBatcherResponse> Promise)[] admitted)
+    {
+        foreach ((GrpcServerBatcherItem item, TaskCompletionSource<GrpcServerBatcherResponse> promise) in admitted)
+        {
+            GrpcServerBatcher.TryTakeRequest(item.RequestId, out _);
+            RequestStreamRefs().TryRemove(item.RequestId, out _);
+            promise.TrySetCanceled(TestContext.Current.CancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// The channel's own send limit refuses an envelope before anything is written, while the call stays open. Only
+    /// the requests of that envelope fail, with its size; the next envelope is written on the same stream, and no
+    /// stream is torn down. Before, the refusal tore down every stream to the peer and failed every pending request.
+    /// </summary>
+    [Fact]
+    public async Task RunBatch_EnvelopeAboveTheSendLimit_FailsOnlyItsRequests_AndKeepsTheStream()
+    {
+        const string url = "test://send-limit-refusal";
+        const long streamId = 9_800_020;
+
+        // The large value passes the coalescing byte bound, so it travels in an envelope of its own.
+        SizeLimitedClientStreamWriter<GrpcBatchServerKeyValueRequest> writer = new(3 * 1024 * 1024 / 2);
+        (GrpcServerSharedStreaming streaming, DisposeCounter disposes) = MakeSharedStreaming(streamId, writer, getStatus: InProgress);
+        Streamings()[url] = CreatedLazy(streaming);
+
+        (GrpcServerBatcherItem Item, TaskCompletionSource<GrpcServerBatcherResponse> Promise) large = AdmittedSet(9_950_401, 2 * 1024 * 1024);
+        (GrpcServerBatcherItem Item, TaskCompletionSource<GrpcServerBatcherResponse> Promise) small = AdmittedSet(9_950_402, 16);
+        int largeEnvelopeBytes = GrpcServerBatcher.BuildKeyValueEnvelope(large.Item).CalculateSize();
+
+        try
+        {
+            await InvokeRunBatch(url, [large.Item, small.Item]);
+
+            RpcException refused = await Assert.ThrowsAsync<RpcException>(() => large.Promise.Task);
+            Assert.Equal(StatusCode.ResourceExhausted, refused.StatusCode);
+            Assert.Contains($"{largeEnvelopeBytes} bytes", refused.Status.Detail, StringComparison.Ordinal);
+            Assert.False(RequestRefs().ContainsKey(large.Item.RequestId));
+            Assert.False(RequestStreamRefs().ContainsKey(large.Item.RequestId));
+
+            // The small request was written after the refusal, on the same stream, and waits for its answer.
+            Assert.Equal(small.Item.RequestId, Assert.Single(writer.Written).RequestId);
+            Assert.False(small.Promise.Task.IsCompleted);
+            Assert.Equal(streamId, RequestStreamRefs()[small.Item.RequestId]);
+
+            Assert.Equal(0, disposes.Count);
+            Assert.True(Streamings().TryGetValue(url, out Lazy<List<GrpcServerSharedStreaming>>? kept));
+            Assert.Same(streaming, Assert.Single(kept.Value));
+        }
+        finally
+        {
+            Streamings().TryRemove(url, out _);
+            Release(large, small);
+        }
+    }
+
+    /// <summary>A coalesced envelope that the send limit refuses fails each request it carries, with its size.</summary>
+    [Fact]
+    public async Task RunBatch_CoalescedEnvelopeAboveTheSendLimit_FailsEveryRequestInIt()
+    {
+        const string url = "test://send-limit-refusal-coalesced";
+        const long streamId = 9_800_021;
+
+        // Two values of 400 KB share one envelope under the 1 MB coalescing bound, and the envelope is above the limit.
+        SizeLimitedClientStreamWriter<GrpcBatchServerKeyValueRequest> writer = new(700 * 1024);
+        (GrpcServerSharedStreaming streaming, DisposeCounter disposes) = MakeSharedStreaming(streamId, writer, getStatus: InProgress);
+        Streamings()[url] = CreatedLazy(streaming);
+
+        (GrpcServerBatcherItem Item, TaskCompletionSource<GrpcServerBatcherResponse> Promise) first = AdmittedSet(9_950_411, 400 * 1024);
+        (GrpcServerBatcherItem Item, TaskCompletionSource<GrpcServerBatcherResponse> Promise) second = AdmittedSet(9_950_412, 400 * 1024);
+
+        try
+        {
+            await InvokeRunBatch(url, [first.Item, second.Item]);
+
+            foreach (TaskCompletionSource<GrpcServerBatcherResponse> promise in (TaskCompletionSource<GrpcServerBatcherResponse>[])[first.Promise, second.Promise])
+            {
+                RpcException refused = await Assert.ThrowsAsync<RpcException>(() => promise.Task);
+                Assert.Equal(StatusCode.ResourceExhausted, refused.StatusCode);
+                Assert.Contains(" bytes is above this node's gRPC send limit", refused.Status.Detail, StringComparison.Ordinal);
+            }
+
+            Assert.Empty(writer.Written);
+            Assert.Equal(0, disposes.Count);
+            Assert.True(Streamings().ContainsKey(url));
+        }
+        finally
+        {
+            Streamings().TryRemove(url, out _);
+            Release(first, second);
+        }
+    }
+
+    /// <summary>A lock envelope that the send limit refuses fails its request and keeps the stream.</summary>
+    [Fact]
+    public async Task RunBatch_LockEnvelopeAboveTheSendLimit_FailsItsRequest_AndKeepsTheStream()
+    {
+        const string url = "test://send-limit-refusal-lock";
+        const long streamId = 9_800_022;
+        const int requestId = 9_950_421;
+
+        SizeLimitedClientStreamWriter<GrpcBatchServerLockRequest> lockWriter = new(1024);
+        (GrpcServerSharedStreaming streaming, DisposeCounter disposes) = MakeSharedStreaming(
+            streamId, new RecordingClientStreamWriter<GrpcBatchServerKeyValueRequest>(), lockWriter, getStatus: InProgress);
+        Streamings()[url] = CreatedLazy(streaming);
+
+        TaskCompletionSource<GrpcServerBatcherResponse> promise = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        GrpcServerBatcherItem item = new(
+            GrpcServerBatcherItemType.Locks, requestId,
+            new GrpcServerBatcherRequest(new GrpcTryLockRequest { Resource = new string('r', 4096) }), promise);
+        Assert.True(GrpcServerBatcher.TryAdmit(item));
+
+        try
+        {
+            await InvokeRunBatch(url, [item]);
+
+            RpcException refused = await Assert.ThrowsAsync<RpcException>(() => promise.Task);
+            Assert.Equal(StatusCode.ResourceExhausted, refused.StatusCode);
+            Assert.Contains($"{GrpcServerBatcher.BuildLockEnvelope(item).CalculateSize()} bytes", refused.Status.Detail, StringComparison.Ordinal);
+            Assert.Empty(lockWriter.Written);
+            Assert.Equal(0, disposes.Count);
+            Assert.True(Streamings().ContainsKey(url));
+        }
+        finally
+        {
+            Streamings().TryRemove(url, out _);
+            Release((item, promise));
+        }
+    }
+
+    /// <summary>
+    /// A <c>ResourceExhausted</c> write failure on a call that has a final status is the peer's refusal, which ended
+    /// the call: it stays a stream failure, and the streams are torn down as before.
+    /// </summary>
+    [Fact]
+    public async Task RunBatch_ResourceExhaustedOnACompletedCall_TearsTheStreamsDown()
+    {
+        const string url = "test://send-limit-refusal-completed-call";
+        const long streamId = 9_800_023;
+
+        SizeLimitedClientStreamWriter<GrpcBatchServerKeyValueRequest> writer = new(1024);
+        (GrpcServerSharedStreaming streaming, DisposeCounter disposes) = MakeSharedStreaming(streamId, writer);
+        Streamings()[url] = CreatedLazy(streaming);
+
+        (GrpcServerBatcherItem Item, TaskCompletionSource<GrpcServerBatcherResponse> Promise) large = AdmittedSet(9_950_431, 4096);
+
+        try
+        {
+            await InvokeRunBatch(url, [large.Item]);
+
+            RpcException failure = await Assert.ThrowsAsync<RpcException>(() => large.Promise.Task);
+            Assert.Equal(StatusCode.ResourceExhausted, failure.StatusCode);
+            Assert.DoesNotContain("send limit", failure.Status.Detail, StringComparison.Ordinal);
+
+            Assert.True(disposes.Count > 0);
+            Assert.False(Streamings().ContainsKey(url));
+        }
+        finally
+        {
+            Streamings().TryRemove(url, out _);
+            Episodes().TryRemove(url, out _);
+            Release(large);
+        }
+    }
+
     // ── dispatch buffer ownership ────────────────────────────────────────────
 
     /// <summary>
@@ -603,16 +782,22 @@ public sealed class TestGrpcServerBatcherLiveness
         public void Increment() => Interlocked.Increment(ref count);
     }
 
+    /// <param name="getStatus">The calls' status function. The default answers a final status, which gRPC gives only
+    /// for a completed call; <see cref="InProgress"/> models a call that is still open.</param>
     private static (GrpcServerSharedStreaming, DisposeCounter) MakeSharedStreaming(
-        long streamId, IClientStreamWriter<GrpcBatchServerKeyValueRequest> keyValueWriter)
+        long streamId,
+        IClientStreamWriter<GrpcBatchServerKeyValueRequest> keyValueWriter,
+        IClientStreamWriter<GrpcBatchServerLockRequest>? lockWriter = null,
+        Func<Status>? getStatus = null)
     {
         DisposeCounter disposes = new();
+        getStatus ??= static () => Status.DefaultSuccess;
 
         AsyncDuplexStreamingCall<GrpcBatchServerLockRequest, GrpcBatchServerLockResponse> lockCall = new(
-            new NoopClientStreamWriter<GrpcBatchServerLockRequest>(),
+            lockWriter ?? new NoopClientStreamWriter<GrpcBatchServerLockRequest>(),
             new PendingAsyncStreamReader<GrpcBatchServerLockResponse>(),
             Task.FromResult(new Metadata()),
-            static () => Status.DefaultSuccess,
+            getStatus,
             static () => [],
             disposes.Increment);
 
@@ -620,7 +805,7 @@ public sealed class TestGrpcServerBatcherLiveness
             keyValueWriter,
             new PendingAsyncStreamReader<GrpcBatchServerKeyValueResponse>(),
             Task.FromResult(new Metadata()),
-            static () => Status.DefaultSuccess,
+            getStatus,
             static () => [],
             disposes.Increment);
 
@@ -656,11 +841,11 @@ public sealed class TestGrpcServerBatcherLiveness
 
         MethodInfo method = BatcherType
             .GetMethod("WriteBoundedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .MakeGenericMethod(typeof(GrpcBatchServerKeyValueRequest));
+            .MakeGenericMethod(typeof(GrpcBatchServerKeyValueRequest), typeof(GrpcBatchServerKeyValueResponse));
 
         try
         {
-            return (Task)method.Invoke(batcher, [streaming, streaming.KeyValueWriteSemaphore, streaming.KeyValueStreaming.RequestStream, request])!;
+            return (Task)method.Invoke(batcher, [streaming, streaming.KeyValueWriteSemaphore, streaming.KeyValueStreaming, request])!;
         }
         catch (TargetInvocationException ex) when (ex.InnerException is not null)
         {
@@ -687,6 +872,30 @@ public sealed class TestGrpcServerBatcherLiveness
         public WriteOptions? WriteOptions { get; set; }
         public Task CompleteAsync() => Task.CompletedTask;
         public Task WriteAsync(T message) => Task.CompletedTask;
+    }
+
+    /// <summary>The status function of a call that is still open: gRPC throws until the call has a final status.</summary>
+    private static Status InProgress() => throw new InvalidOperationException("Unable to get the status because the call is not complete.");
+
+    /// <summary>
+    /// Records every message up to <paramref name="limit"/> bytes, and refuses a larger one the way the gRPC client
+    /// refuses a message above the channel's <c>MaxSendMessageSize</c>: before anything is written.
+    /// </summary>
+    private sealed class SizeLimitedClientStreamWriter<T>(int limit) : IClientStreamWriter<T> where T : Google.Protobuf.IMessage
+    {
+        private readonly ConcurrentQueue<T> written = new();
+        public IReadOnlyList<T> Written => written.ToArray();
+        public WriteOptions? WriteOptions { get; set; }
+        public Task CompleteAsync() => Task.CompletedTask;
+
+        public Task WriteAsync(T message)
+        {
+            if (message.CalculateSize() > limit)
+                throw new RpcException(new Status(StatusCode.ResourceExhausted, "Sending message exceeds the maximum configured message size."));
+
+            written.Enqueue(message);
+            return Task.CompletedTask;
+        }
     }
 
     /// <summary>Accepts every write immediately and records it for assertions.</summary>

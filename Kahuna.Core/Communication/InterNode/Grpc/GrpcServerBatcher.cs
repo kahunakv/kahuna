@@ -143,9 +143,11 @@ internal sealed class GrpcServerBatcher
     internal static int MaxOpsPerCoalescedEnvelope = 64;
 
     /// <summary>
-    /// Upper bound on the summed payload bytes of one coalesced stream message. Both peers run
-    /// the gRPC default 4 MB receive limit, so the bound keeps a bundle far from it; an item
-    /// whose own payload exceeds the bound still travels, alone, exactly as it does today.
+    /// Upper bound on the summed payload bytes of one coalesced stream message. The bound keeps a
+    /// bundle far below the 4 MB gRPC library default receive limit, which a peer on an older build
+    /// still applies. An item whose own payload exceeds the bound travels alone; the channel's send
+    /// limit (Kommander's <c>RaftConfiguration.GrpcMaxMessageBytes</c>) is its ceiling, and an item
+    /// above it is refused on this node (see <see cref="WriteBoundedAsync{TRequest, TResponse}"/>).
     /// Mutable only so tests can shrink it.
     /// </summary>
     internal static long MaxCoalescedEnvelopeBytes = 1024L * 1024;
@@ -1153,7 +1155,7 @@ internal sealed class GrpcServerBatcher
 
     /// <summary>
     /// Writes one stream's planned key-value envelopes in order. A failure stays scoped to this
-    /// stream: <see cref="WriteBoundedAsync{T}"/> already evicted it and failed its pending
+    /// stream: <see cref="WriteBoundedAsync{TRequest, TResponse}"/> already evicted it and failed its pending
     /// requests — this drain's unsent items included, because their stream refs were recorded
     /// before any writer started — so the writers on the peer's other streams continue.
     /// </summary>
@@ -1162,7 +1164,20 @@ internal sealed class GrpcServerBatcher
         try
         {
             foreach (GrpcBatchServerKeyValueRequest envelope in envelopes)
-                await WriteBoundedAsync(sharedStreaming, sharedStreaming.KeyValueWriteSemaphore, sharedStreaming.KeyValueStreaming.RequestStream, envelope).ConfigureAwait(false);
+            {
+                if (await WriteBoundedAsync(sharedStreaming, sharedStreaming.KeyValueWriteSemaphore, sharedStreaming.KeyValueStreaming, envelope).ConfigureAwait(false))
+                    continue;
+
+                RpcException refused = OversizedRefusal("key-value", envelope.CalculateSize());
+
+                if (envelope.Type == GrpcServerBatchType.ServerCoalesced)
+                {
+                    foreach (GrpcBatchServerKeyValueRequest inner in envelope.Coalesced)
+                        FailRefusedRequest(inner.RequestId, refused);
+                }
+                else
+                    FailRefusedRequest(envelope.RequestId, refused);
+            }
         }
         catch (Exception ex)
         {
@@ -1179,7 +1194,10 @@ internal sealed class GrpcServerBatcher
         try
         {
             foreach (GrpcBatchServerLockRequest envelope in envelopes)
-                await WriteBoundedAsync(sharedStreaming, sharedStreaming.LockWriteSemaphore, sharedStreaming.LockStreaming.RequestStream, envelope).ConfigureAwait(false);
+            {
+                if (!await WriteBoundedAsync(sharedStreaming, sharedStreaming.LockWriteSemaphore, sharedStreaming.LockStreaming, envelope).ConfigureAwait(false))
+                    FailRefusedRequest(envelope.RequestId, OversizedRefusal("lock", envelope.CalculateSize()));
+            }
         }
         catch (Exception ex)
         {
@@ -1233,8 +1251,15 @@ internal sealed class GrpcServerBatcher
     /// stream is evicted and disposed, its pending requests fail retryably, and the thrown
     /// <see cref="RpcException"/> makes the caller's write group fail the same way instead of
     /// wedging.
+    /// <para>
+    /// Returns false, and changes nothing else, when this node's own send limit refused the envelope
+    /// (see <see cref="IsOwnSendLimitRefusal{TRequest, TResponse}"/>): nothing was written and the
+    /// stream is intact, so only the caller's envelope fails, and the streams to the peer and the
+    /// requests pending on them are kept.
+    /// </para>
     /// </summary>
-    private async Task WriteBoundedAsync<T>(GrpcServerSharedStreaming sharedStreaming, SemaphoreSlim writeSemaphore, IClientStreamWriter<T> writer, T batchRequest)
+    /// <returns>True when the envelope was written; false when the send limit refused it.</returns>
+    private async Task<bool> WriteBoundedAsync<TRequest, TResponse>(GrpcServerSharedStreaming sharedStreaming, SemaphoreSlim writeSemaphore, AsyncDuplexStreamingCall<TRequest, TResponse> call, TRequest batchRequest)
     {
         if (!await writeSemaphore.WaitAsync(WriteTimeout).ConfigureAwait(false))
         {
@@ -1246,7 +1271,11 @@ internal sealed class GrpcServerBatcher
 
         try
         {
-            await writer.WriteAsync(batchRequest).WaitAsync(WriteTimeout).ConfigureAwait(false);
+            await call.RequestStream.WriteAsync(batchRequest).WaitAsync(WriteTimeout).ConfigureAwait(false);
+        }
+        catch (RpcException ex) when (IsOwnSendLimitRefusal(ex, call))
+        {
+            return false;
         }
         catch (Exception ex)
         {
@@ -1265,6 +1294,57 @@ internal sealed class GrpcServerBatcher
         // The write reached the peer: the connection is up and the request was accepted onto it,
         // which closes any open failure episode and resets the re-open backoff.
         episode.NoteSuccess();
+
+        return true;
+    }
+
+    /// <summary>
+    /// True when <paramref name="ex"/> is this node's own <c>MaxSendMessageSize</c> refusing an envelope
+    /// before it was written: <see cref="StatusCode.ResourceExhausted"/> while the call is still open. A
+    /// refusal by the peer ends the call with its status, so it reads as a completed call and is a stream
+    /// failure. Kommander classifies its own Raft stream writes the same way.
+    /// </summary>
+    private static bool IsOwnSendLimitRefusal<TRequest, TResponse>(RpcException ex, AsyncDuplexStreamingCall<TRequest, TResponse> call)
+    {
+        if (ex.StatusCode != StatusCode.ResourceExhausted)
+            return false;
+
+        try
+        {
+            // GetStatus throws while the call is in progress; that is the only signal gRPC gives for it.
+            call.GetStatus();
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// The error a request fails with when this node's send limit refused its envelope. It is not retryable:
+    /// the same request has the same size on every attempt.
+    /// </summary>
+    private RpcException OversizedRefusal(string stream, int envelopeBytes)
+    {
+        InterNodeStreamMetrics.RequestsRefusedOversized.Add(1, new KeyValuePair<string, object?>("peer", url));
+
+        logger.LogWarning(
+            "GrpcServerBatcher did not send a {Stream} envelope of {Bytes} bytes to {Url}: it is above this node's gRPC send limit (RaftConfiguration.GrpcMaxMessageBytes). Its requests fail; the stream stays open",
+            stream, envelopeBytes, url);
+
+        return new RpcException(new(
+            StatusCode.ResourceExhausted,
+            $"The inter-node {stream} request was not sent: its envelope of {envelopeBytes} bytes is above this node's gRPC send limit (RaftConfiguration.GrpcMaxMessageBytes)."));
+    }
+
+    /// <summary>Settles one request of a refused envelope; a request the reaper took first is left alone.</summary>
+    private static void FailRefusedRequest(int itemRequestId, RpcException refused)
+    {
+        requestStreamRefs.TryRemove(itemRequestId, out _);
+
+        if (TryTakeRequest(itemRequestId, out GrpcServerBatcherItem item))
+            item.Promise.TrySetException(refused);
     }
 
     /// <summary>

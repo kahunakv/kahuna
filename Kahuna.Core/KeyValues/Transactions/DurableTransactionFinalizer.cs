@@ -10,8 +10,11 @@ using Microsoft.Extensions.Logging;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
-/// <summary>The per-partition prepared-intent group of one transaction. The anchor partition additionally carries
-/// the canonical record's initialization (see <see cref="DurableFinalizeInput.AnchorPartitionId"/>). The
+/// <summary>One prepared-intent group of one transaction on one partition. A partition whose intents pass the size
+/// bound of a group has several groups with the same <paramref name="PartitionId"/> (see
+/// <see cref="DurableFinalizeInputBuilder.MaxPrepareGroupBytes"/>); each is prepared, acknowledged and settled on
+/// its own. The first group of the anchor partition additionally carries the canonical record's initialization
+/// (see <see cref="DurableFinalizeInput.AnchorPartitionId"/>). The
 /// <paramref name="Fences"/> are the dispatch fences of this group: one key per range descriptor (or hash space)
 /// the group's keys resolved through at freeze, each at the generation that key resolved to, so the prepare
 /// submission is re-fenced at dispatch against every space it touches and a split between freeze and dispatch
@@ -702,10 +705,13 @@ internal sealed class DurableTransactionFinalizer : IDisposable
         // shape that closed the bundle (a predicate, an off-partition read, ...) is what an operator needs to act
         // on, and a single coarse tag would make a workload the bundle cannot serve look like a flag that did
         // not take effect.
+        //
+        // A write set split into several prepare groups on one partition is also kept on the two-phase path: the
+        // bundle is one log entry, and the groups exist to keep each entry and each forward under the size bound.
         OnePhaseGateOutcome gate =
             replicateOnePhaseBundle is null ? OnePhaseGateOutcome.Disabled
             : readSetExclusion is { } excluded ? excluded
-            : input.Partitions.Count != 1 ? OnePhaseGateOutcome.MultiPartition
+            : input.Partitions.Count != 1 ? (AllGroupsOnOnePartition(input) ? OnePhaseGateOutcome.PagedPrepare : OnePhaseGateOutcome.MultiPartition)
             : input.Partitions[0].PartitionId != input.AnchorPartitionId ? OnePhaseGateOutcome.AnchorOffPartition
             : OnePhaseGateOutcome.Entered;
         DurableTransactionMetrics.OnePhaseGateDecided(gate);
@@ -2284,6 +2290,21 @@ internal sealed class DurableTransactionFinalizer : IDisposable
         for (int i = 0; i < acknowledged.Length; i++)
         {
             if (!acknowledged[i])
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>True when every prepare group of <paramref name="input"/> is on the same partition: one partition
+    /// whose write set was split into several groups.</summary>
+    private static bool AllGroupsOnOnePartition(DurableFinalizeInput input)
+    {
+        int partitionId = input.Partitions[0].PartitionId;
+
+        for (int i = 1; i < input.Partitions.Count; i++)
+        {
+            if (input.Partitions[i].PartitionId != partitionId)
                 return false;
         }
 

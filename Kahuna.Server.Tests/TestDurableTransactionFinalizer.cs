@@ -1512,6 +1512,58 @@ public sealed class TestDurableTransactionFinalizer
     }
 
     /// <summary>
+    /// A write set on one partition that the input split into two prepare groups has no one-phase attempt: the
+    /// bundle is one log entry. The record initialization travels with the first group, the second group is a
+    /// prepare of its own on the same partition, and the transaction commits with every intent settled. The gate
+    /// names the reason.
+    /// </summary>
+    [Fact]
+    public async Task PagedPrepareOnOnePartition_TakesTheTwoPhasePath_AndCommitsEveryGroup()
+    {
+        HLCTimestamp txId = Ts(1000);
+        (TransactionRecordStore records, PreparedIntentStore intents) = StoresWithProbe();
+        Seam seam = new() { Records = records, Intents = intents };
+        int onePhaseAsks = 0;
+        DurableTransactionFinalizer.ReplicateOnePhaseBundleDelegate apply = OnePhase(records, intents);
+
+        DurableTransactionFinalizer finalizer = new(
+            records, intents, seam.Replicate,
+            replicateAnchorBundle: seam.ReplicateBundle,
+            replicateOnePhaseBundle: (partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct) =>
+            {
+                Interlocked.Increment(ref onePhaseAsks);
+                return apply(partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct);
+            });
+
+        // Two groups on partition 5: the shape DurableFinalizeInputBuilder gives a write set above its group bound.
+        DurableFinalizeInput single = Input(txId, 1, (5, "acct/1"), (5, "acct/2"), (5, "acct/3"));
+        IReadOnlyList<PreparedIntent> all = single.Partitions[0].Intents;
+        DurableFinalizeInput paged = single with
+        {
+            Partitions = [new DurablePartitionPrepare(5, [], [all[0], all[1]]), new DurablePartitionPrepare(5, [], [all[2]])]
+        };
+
+        using MetricCapture capture = new("outcome", "kahuna.durable_tx.one_phase_gate");
+
+        DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(paged, Validate(true), opId: Ts(2000), CancellationToken.None);
+
+        Assert.Equal(DurableFinalizeResult.Committed, outcome.Result);
+        Assert.Equal(TransactionDecision.Commit, records.Get(txId, 1)!.Decision);
+        Assert.Equal(0, onePhaseAsks);
+        Assert.NotEmpty(capture.Samples("kahuna.durable_tx.one_phase_gate", "paged_prepare"));
+
+        // One bundle with the first group, and one prepare for the second group before the decision.
+        (int Partition, string Type)[] calls = [.. seam.Calls];
+        int decision = Array.FindIndex(calls, static call => call.Type == ReplicationTypes.TransactionRecord);
+        Assert.Equal(2, decision);
+        Assert.Contains((5, Seam.BundleType), calls[..decision]);
+        Assert.Contains((5, ReplicationTypes.PreparedIntent), calls[..decision]);
+
+        foreach (string key in (string[])["acct/1", "acct/2", "acct/3"])
+            Assert.Null(intents.Get(key));
+    }
+
+    /// <summary>
     /// A one-phase attempt whose validation fails falls back to the standard flow and aborts. Nothing was
     /// applied, so the outcome reports no key and every key keeps its release.
     /// </summary>

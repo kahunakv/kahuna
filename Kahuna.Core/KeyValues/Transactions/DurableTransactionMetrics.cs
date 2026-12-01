@@ -113,7 +113,12 @@ internal enum OnePhaseGateOutcome
     HeldLock,
 
     MultiPartition,
-    AnchorOffPartition
+    AnchorOffPartition,
+
+    /// <summary>The transaction writes to one partition, and its write set is split into several prepare groups
+    /// (see <see cref="DurableFinalizeInputBuilder.MaxPrepareGroupBytes"/>). The bundle is one log entry, so it
+    /// cannot carry more than one group.</summary>
+    PagedPrepare
 }
 
 /// <summary>How the coordinator learned that a lock a transaction was granted may no longer be held; the tag
@@ -1430,8 +1435,9 @@ internal static class DurableTransactionMetrics
     /// Every finalize's one-phase eligibility verdict, tagged by <c>outcome</c>: <c>entered</c>, or the reason
     /// the gate kept it on the two-phase path — <c>disabled</c>; with apply-time validation off,
     /// <c>read_set_beyond_writes</c> or <c>validated_base</c>; with it on, <c>predicate_read</c>,
-    /// <c>off_partition_read</c> or <c>non_persistent_read</c>; and for any mode <c>multi_partition</c> or
-    /// <c>anchor_off_partition</c> (see <see cref="OnePhaseGateOutcome"/> for what each names). Together with
+    /// <c>off_partition_read</c> or <c>non_persistent_read</c>; and for any mode <c>multi_partition</c>,
+    /// <c>anchor_off_partition</c> or <c>paged_prepare</c> (see <see cref="OnePhaseGateOutcome"/> for what each
+    /// names). Together with
     /// <see cref="OnePhaseCommits"/> and <see cref="OnePhaseFallbacks"/> this closes the accounting: every
     /// finalize is exactly one of excluded, fell back, or committed one-phase.
     /// </summary>
@@ -1450,6 +1456,7 @@ internal static class DurableTransactionMetrics
     private static readonly KeyValuePair<string, object?> GateHeldLock = new("outcome", "held_lock");
     private static readonly KeyValuePair<string, object?> GateMultiPartition = new("outcome", "multi_partition");
     private static readonly KeyValuePair<string, object?> GateAnchorOff = new("outcome", "anchor_off_partition");
+    private static readonly KeyValuePair<string, object?> GatePagedPrepare = new("outcome", "paged_prepare");
     private static readonly KeyValuePair<string, object?> FallbackForeignIntent = new("reason", "foreign_intent");
     private static readonly KeyValuePair<string, object?> FallbackValidationFailed = new("reason", "validation_failed");
     private static readonly KeyValuePair<string, object?> FallbackRemoteLeader = new("reason", "remote_leader");
@@ -1468,6 +1475,7 @@ internal static class DurableTransactionMetrics
             OnePhaseGateOutcome.NonPersistentRead => GateNonPersistentRead,
             OnePhaseGateOutcome.HeldLock => GateHeldLock,
             OnePhaseGateOutcome.MultiPartition => GateMultiPartition,
+            OnePhaseGateOutcome.PagedPrepare => GatePagedPrepare,
             _ => GateAnchorOff
         });
 

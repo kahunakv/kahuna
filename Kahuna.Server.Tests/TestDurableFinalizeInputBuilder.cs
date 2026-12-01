@@ -424,4 +424,142 @@ public sealed class TestDurableFinalizeInputBuilder
         Assert.Equal(new RangeFence("rows/1", 1L), Assert.Single(group.Fences));
         Assert.Equal(new RangeFence("coord/tx-1", 4L), Assert.Single(input.AnchorFence));
     }
+
+    // ── prepare groups ───────────────────────────────────────────────────────
+
+    // Three of these values fit under the 1 MiB bound of a group, and a fourth does not.
+    private const int LargeValueBytes = 300_000;
+
+    private static string[] Keys(string prefix, int count) =>
+        Enumerable.Range(0, count).Select(i => prefix + i.ToString("D2")).ToArray();
+
+    private static Dictionary<string, StagedValue> LargeSets(params string[] keys) =>
+        keys.ToDictionary(k => k, _ => Set(1, new byte[LargeValueBytes]), StringComparer.Ordinal);
+
+    /// <summary>The prepare delta the finalizer encodes for <paramref name="group"/>.</summary>
+    private static byte[] PrepareDelta(DurablePartitionPrepare group) =>
+        PreparedIntentStore.SerializeDelta(group.Intents.Select(static intent => (PreparedIntentCommand)new PrepareIntentCommand(intent, 0)));
+
+    [Fact]
+    public void LargeWriteSetOnOnePartition_IsSplitIntoGroupsUnderTheBound()
+    {
+        string[] keys = Keys("rows/", 10);
+
+        Assert.True(Build(Persistent(keys), LargeSets(keys), keys[0], out DurableFinalizeInput? input));
+
+        // Before the split, the ten intents were one prepare delta of about 3 MB: one Raft entry, and one request
+        // to a remote leader.
+        Assert.Equal([3, 3, 3, 1], input!.Partitions.Select(static group => group.Intents.Count));
+        Assert.All(input.Partitions, static group => Assert.Equal(5, group.PartitionId));
+
+        // The groups keep the order of the modified keys, and together they hold every intent once.
+        Assert.Equal(keys, input.Partitions.SelectMany(static group => group.Intents).Select(static intent => intent.Key));
+        Assert.Equal(keys.Length, input.Manifest.Count);
+
+        foreach (DurablePartitionPrepare group in input.Partitions)
+        {
+            long estimated = group.Intents.Sum(static intent => DurableFinalizeInputBuilder.EstimatePrepareBytes(intent, fencedByKey: true));
+            Assert.InRange(estimated, 1, DurableFinalizeInputBuilder.MaxPrepareGroupBytes);
+
+            // The estimate is not below the encoded delta, so the encoded group is under the bound too.
+            Assert.InRange(PrepareDelta(group).Length, 1, estimated);
+
+            // Each group is fenced by its own keys, at the generation each resolved to.
+            Assert.Equal(group.Intents.Select(static intent => new RangeFence(intent.Key, 7L)), group.Fences);
+        }
+    }
+
+    [Fact]
+    public void WriteSetUnderTheBound_StaysOneGroup()
+    {
+        string[] keys = Keys("rows/", 3);
+
+        Assert.True(Build(Persistent(keys), LargeSets(keys), keys[0], out DurableFinalizeInput? input));
+
+        DurablePartitionPrepare group = Assert.Single(input!.Partitions);
+        Assert.Equal(keys, group.Intents.Select(static intent => intent.Key));
+    }
+
+    [Fact]
+    public void IntentAboveTheBound_IsAGroupOfItsOwn()
+    {
+        string[] keys = ["rows/a", "rows/b", "rows/c"];
+        Dictionary<string, StagedValue> staged = new(StringComparer.Ordinal)
+        {
+            ["rows/a"] = Set(1, [1]),
+            ["rows/b"] = Set(1, new byte[2 * 1024 * 1024]),
+            ["rows/c"] = Set(1, [3])
+        };
+
+        Assert.True(Build(Persistent(keys), staged, "rows/a", out DurableFinalizeInput? input));
+
+        Assert.Equal(
+            [["rows/a"], ["rows/b"], ["rows/c"]],
+            input!.Partitions.Select(static group => group.Intents.Select(static intent => intent.Key).ToArray()));
+    }
+
+    [Fact]
+    public void AnchorFence_RidesOnTheFirstGroupOfTheAnchorPartitionOnly()
+    {
+        // The record initialization travels with the first group of the anchor partition, in one bundle, so that
+        // group alone is fenced against the anchor descriptor.
+        string[] keys = Keys("rows/", 10);
+        Dictionary<string, DurableKeyRoute> routes = keys.ToDictionary(static key => key, static _ => new DurableKeyRoute(5, 1L, RangeStartKey: null, IsKeyRange: true), StringComparer.Ordinal);
+        routes["coord/tx-1"] = new DurableKeyRoute(5, 4L, RangeStartKey: null, IsKeyRange: true);
+
+        Assert.True(Build(Persistent(keys), LargeSets(keys), "coord/tx-1", Routes(routes), out DurableFinalizeInput? input));
+
+        Assert.Equal(4, input!.Partitions.Count);
+        Assert.Contains(new RangeFence("coord/tx-1", 4L), input.Partitions[0].Fences);
+
+        for (int i = 1; i < input.Partitions.Count; i++)
+            Assert.DoesNotContain(new RangeFence("coord/tx-1", 4L), input.Partitions[i].Fences);
+    }
+
+    [Fact]
+    public void AnchorKeyWrittenInALaterGroup_FencesTheFirstGroupAsWell()
+    {
+        string[] keys = Keys("rows/", 10);
+
+        Assert.True(Build(Persistent(keys), LargeSets(keys), "rows/09", out DurableFinalizeInput? input));
+
+        Assert.Equal("rows/09", Assert.Single(input!.Partitions[^1].Intents).Key);
+        Assert.Equal(new RangeFence("rows/09", 7L), Assert.Single(input.Partitions[^1].Fences));
+
+        Assert.Contains(new RangeFence("rows/09", 7L), input.Partitions[0].Fences);
+        Assert.Equal(4, input.Partitions[0].Fences.Count);
+    }
+
+    [Fact]
+    public void HashSpaceSplitIntoGroups_IsFencedOnceInEachGroup()
+    {
+        string[] keys = Keys("db/meta/t", 10);
+        Dictionary<string, DurableKeyRoute> routes = keys.ToDictionary(static key => key, static _ => new DurableKeyRoute(3, 0L, RangeStartKey: null, IsKeyRange: false), StringComparer.Ordinal);
+
+        Assert.True(Build(Persistent(keys), LargeSets(keys), keys[0], Routes(routes), out DurableFinalizeInput? input));
+
+        Assert.Equal(4, input!.Partitions.Count);
+
+        foreach (DurablePartitionPrepare group in input.Partitions)
+        {
+            RangeFence fence = Assert.Single(group.Fences);
+            Assert.Equal(0L, fence.Generation);
+            Assert.Contains(group.Intents, intent => intent.Key == fence.Key);
+        }
+    }
+
+    [Fact]
+    public void GroupsOfTwoPartitions_KeepThePartitionOrderAndTheKeyOrder()
+    {
+        // The keys alternate between partition 5 (rows/) and partition 8 (idx/). Each partition fills its own groups.
+        string[] keys = Enumerable.Range(0, 8).Select(static i => (i % 2 == 0 ? "rows/" : "idx/") + i.ToString("D2")).ToArray();
+
+        Assert.True(Build(Persistent(keys), LargeSets(keys), keys[0], out DurableFinalizeInput? input));
+
+        Assert.Equal([5, 5, 8, 8], input!.Partitions.Select(static group => group.PartitionId));
+        Assert.Equal(["rows/00", "rows/02", "rows/04"], input.Partitions[0].Intents.Select(static intent => intent.Key));
+        Assert.Equal(["rows/06"], input.Partitions[1].Intents.Select(static intent => intent.Key));
+        Assert.Equal(["idx/01", "idx/03", "idx/05"], input.Partitions[2].Intents.Select(static intent => intent.Key));
+        Assert.Equal(["idx/07"], input.Partitions[3].Intents.Select(static intent => intent.Key));
+    }
 }
