@@ -26,6 +26,8 @@ namespace Kahuna.Server.Persistence.Pitr;
 /// snapshot-hold, applied-index and cut-verification fences a single-node backup has, and refuses a cut at or
 /// above a commit timestamp it sees in flight. The coordinator cannot see the intents of partitions it does not
 /// host, so a share that finds such a transaction reports its timestamp and the next attempt cuts below it.
+/// Before a share reads its view of the cut from its node's log, the node confirms that it applied every write
+/// its partitions committed: a voter that follows a partition can lack a write its leader already acknowledged.
 /// Every share is checked against the topology generation the coordinator captured, and the coordinator
 /// re-checks its own before it publishes.</para>
 /// </summary>
@@ -211,6 +213,14 @@ internal sealed partial class BackupService
         if (_driver.CurrentTopologyGeneration() != request.ExpectedTopologyGeneration)
             return BackupPartResult.Refused(BackupPartOutcome.TopologyChanged,
                 "This node sees another cluster topology generation than the coordinator.");
+
+        // A full share proposes its view of the cut, and an incremental share ends its ranges, at the newest committed
+        // entry of this node's log. A voter that follows a partition can lack a write its leader already acknowledged,
+        // so the share starts only once this node confirms it applied every committed write. The coordinator captures
+        // a partition this node cannot confirm from another voter.
+        List<int> behind = await UnconfirmedWithinApplyBarrierAsync(request.Partitions, ct).ConfigureAwait(false);
+        if (behind.Count > 0)
+            return BackupPartResult.Refused(BackupPartOutcome.NotCaughtUp, NotAppliedBeforeCaptureMessage(behind), behind);
 
         HashSet<int> partitions = [.. request.Partitions];
         string root = CreateShareDirectory();
@@ -763,7 +773,7 @@ internal sealed partial class BackupService
         KahunaBackupInfo dto;
         try
         {
-            BackupManifest manifest = await TakeComposedIncrementalAsync(parentChain, shares, ct).ConfigureAwait(false);
+            BackupManifest manifest = await TakeComposedIncrementalFromCaughtUpReplicasAsync(parentChain, shares, ct).ConfigureAwait(false);
             RecordBackupSuccess(manifest, start);
             dto = ToDto(manifest);
             dto.RequestedKind = BackupType.Incremental.ToString();
@@ -793,6 +803,42 @@ internal sealed partial class BackupService
 
         await TryRunGcLockedAsync(ct).ConfigureAwait(false);
         return dto;
+    }
+
+    /// <summary>
+    /// The composed incremental, taken again when a share's node could not confirm that it applied every committed
+    /// write of its partitions: the next attempt assigns each such partition to another voter. It stops after
+    /// <see cref="MaxCoordinatedCutAttempts"/> attempts, or when no other voter of those partitions is known.
+    /// </summary>
+    private async Task<BackupManifest> TakeComposedIncrementalFromCaughtUpReplicasAsync(
+        IReadOnlyList<BackupManifest> parentChain, List<PartAssignment> shares, CancellationToken ct)
+    {
+        List<int> covered = [.. shares.SelectMany(s => s.Partitions)];
+        HashSet<(string Node, int PartitionId)> avoid = [];
+
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await TakeComposedIncrementalAsync(parentChain, shares, ct).ConfigureAwait(false);
+            }
+            catch (BackupDriverException ex) when (ex.NotCaughtUp && attempt < MaxCoordinatedCutAttempts
+                                                   && CanRetryComposed(ex, avoid))
+            {
+                avoid.UnionWith(ex.ReplicasToAvoid);
+
+                // Null when this node is again the only known capturer of every partition: the same assignment
+                // would wait on the same replicas.
+                List<PartAssignment>? reassigned = AssignShares(covered, avoid);
+                if (reassigned is null)
+                    throw;
+                shares = reassigned;
+
+                _logger?.LogWarning(
+                    "Incremental backup attempt {Attempt} discarded its shares: {Reason} Retrying from other replicas.",
+                    attempt, ex.Message);
+            }
+        }
     }
 
     private async Task<BackupManifest> TakeComposedIncrementalAsync(

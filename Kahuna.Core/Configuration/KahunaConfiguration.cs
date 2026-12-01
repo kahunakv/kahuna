@@ -1505,7 +1505,10 @@ public sealed class KahunaConfiguration
     /// How long a full backup waits for the committed writes of the partitions it captures to be applied and queued
     /// for persistence before it refuses the capture (outcome <c>PartitionCaptureFailed</c>, naming the partitions).
     /// The wait covers a replica that is a few entries behind; a replica that cannot catch up within it is one the
-    /// coordinator captures the partition from another replica instead. Zero or negative = the default of 30 s.
+    /// coordinator captures the partition from another replica instead. The same budget bounds the confirmation that
+    /// a coordinated backup, and each share of a cluster-wide full or incremental backup, makes before it reads its
+    /// cut or its range ends from the log: that this node applied every write its partitions committed. Zero or
+    /// negative = the default of 30 s.
     /// </summary>
     public TimeSpan BackupApplyBarrierTimeout { get; set; } = TimeSpan.FromSeconds(30);
 }

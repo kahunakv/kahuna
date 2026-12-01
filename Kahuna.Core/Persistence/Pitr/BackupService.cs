@@ -48,6 +48,13 @@ internal sealed partial class BackupService : IDisposable
     private readonly Func<IReadOnlySet<int>, Func<string, bool>>? _keyOwnership;
     private readonly string? _partScratchRoot;
 
+    // How long a capture asks again for the confirmation that this node applied the committed writes of its
+    // partitions, before it refuses as not caught up. The same budget as the driver's apply barrier.
+    private readonly int _applyBarrierTimeoutMs;
+
+    // The pause between two confirmations of the partitions that did not confirm.
+    private const int ConfirmationRetryDelayMs = 50;
+
     // Restore checkpoint-copy throughput budget in bytes/second; 0 = unlimited. Caps the bulk copy so a
     // restore does not saturate the disk and starve foreground traffic.
     private readonly long _copyThrottleBytesPerSec;
@@ -118,6 +125,7 @@ internal sealed partial class BackupService : IDisposable
         _interNode = interNodeCommunication;
         _keyOwnership = keyOwnership;
         _partScratchRoot = string.IsNullOrWhiteSpace(partScratchRoot) ? null : partScratchRoot;
+        _applyBarrierTimeoutMs = applyBarrierTimeoutMs > 0 ? applyBarrierTimeoutMs : BackupDriver.DefaultApplyBarrierTimeoutMs;
     }
 
     public void Dispose()
@@ -306,21 +314,35 @@ internal sealed partial class BackupService : IDisposable
         {
             // Under a replication factor smaller than the node count this node does not host every partition;
             // the backup is then composed from one share per hosting node. Otherwise it is captured here alone.
-            List<PartAssignment>? shares = AssignShares(ActivePartitionIds(), avoid);
+            List<int> active = ActivePartitionIds();
+            List<PartAssignment>? shares = AssignShares(active, avoid);
 
             if (shares is null)
             {
                 using PreparedIntentCommitObservation? observation = _beginCommitObservation?.Invoke();
 
-                HLCTimestamp snapshotT = await SnapshotCoordinator.ComputeSafeSnapshotTimeAsync(
-                    _queryMinInFlight, _raft.WalAdapter, _raft.GetPartitionMap(), ct);
-
                 BackupDriver.VerifyCutDelegate? verifyCut = observation is null
                     ? null
                     : (cut, covered, verifyCt) => VerifyCoordinatedCutAsync(observation, cut, covered, verifyCt);
 
+                HLCTimestamp snapshotT = HLCTimestamp.Zero;
                 try
                 {
+                    // With nothing in flight, the cut is the newest committed entry in this node's log. On a partition
+                    // this node follows, that log can lack a write its leader already acknowledged, so the cut is
+                    // read only after this node confirms it applied every committed write. A partition it cannot
+                    // confirm is captured from another voter on the next attempt.
+                    List<int> behind = await UnconfirmedWithinApplyBarrierAsync(active, ct).ConfigureAwait(false);
+                    if (behind.Count > 0)
+                        throw new BackupDriverException(NotAppliedBeforeCaptureMessage(behind))
+                        {
+                            NotCaughtUp = true,
+                            LaggingPartitions = behind
+                        };
+
+                    snapshotT = await SnapshotCoordinator.ComputeSafeSnapshotTimeAsync(
+                        _queryMinInFlight, _raft.WalAdapter, _raft.GetPartitionMap(), ct);
+
                     return await _driver.TakeFullBackupAsync(
                         _artifacts, _catalog, snapshotT, BuildOwnerIdentity(), StillCoordinator,
                         signManifest: ManifestSigner, verifyCut: verifyCut, ct: ct);
@@ -416,25 +438,75 @@ internal sealed partial class BackupService : IDisposable
     private async Task<bool> VerifyCoordinatedCutAsync(
         PreparedIntentCommitObservation observation, HLCTimestamp cut, IReadOnlyList<int> coveredPartitions, CancellationToken ct)
     {
-        Task<bool>[] confirmations = new Task<bool>[coveredPartitions.Count];
-        for (int i = 0; i < coveredPartitions.Count; i++)
-            confirmations[i] = _raft.ConfirmLocalApplicationAsync(coveredPartitions[i], ct).AsTask();
-
-        bool[] confirmed = await Task.WhenAll(confirmations).ConfigureAwait(false);
-        for (int i = 0; i < confirmed.Length; i++)
-        {
-            if (!confirmed[i])
-                throw new BackupDriverException(
-                    $"Partition {coveredPartitions[i]} could not confirm that this node applied everything the cluster " +
-                    $"committed, so the backup cut {cut} cannot be verified; the backup was not published.")
-                {
-                    CutUnverified = true
-                };
-        }
+        List<int> unconfirmed = await UnconfirmedPartitionsAsync(coveredPartitions, ct).ConfigureAwait(false);
+        if (unconfirmed.Count > 0)
+            throw new BackupDriverException(
+                $"Partition(s) {string.Join(", ", unconfirmed)} could not confirm that this node applied everything the " +
+                $"cluster committed, so the backup cut {cut} cannot be verified; the backup was not published.")
+            {
+                CutUnverified = true
+            };
 
         HLCTimestamp min = observation.MinCommitTimestamp;
         return min == HLCTimestamp.Zero || min.CompareTo(cut) > 0;
     }
+
+    /// <summary>
+    /// The partitions of <paramref name="partitionIds"/> for which this node cannot confirm that it applied every
+    /// entry the cluster committed before this call (<see cref="IRaft.ConfirmLocalApplicationAsync"/>). Empty when
+    /// it confirms them all.
+    ///
+    /// <para>A replica learns of a commit after the partition's leader: the leader answers the client at the
+    /// quorum, and a follower that was not in that quorum, or whose commit notice waits for its next log write, can
+    /// lack the entry or still hold it as proposed. A backup reads its cut and its range ends from this node's
+    /// log, so it must confirm first, or it can leave out a write that was acknowledged before it began.</para>
+    /// </summary>
+    private async Task<List<int>> UnconfirmedPartitionsAsync(IReadOnlyList<int> partitionIds, CancellationToken ct)
+    {
+        Task<bool>[] confirmations = new Task<bool>[partitionIds.Count];
+        for (int i = 0; i < partitionIds.Count; i++)
+            confirmations[i] = _raft.ConfirmLocalApplicationAsync(partitionIds[i], ct).AsTask();
+
+        bool[] confirmed = await Task.WhenAll(confirmations).ConfigureAwait(false);
+
+        List<int> unconfirmed = [];
+        for (int i = 0; i < confirmed.Length; i++)
+        {
+            if (!confirmed[i])
+                unconfirmed.Add(partitionIds[i]);
+        }
+
+        return unconfirmed;
+    }
+
+    /// <summary>
+    /// <see cref="UnconfirmedPartitionsAsync"/> before a capture reads its cut or its range ends. A partition that
+    /// does not confirm is asked again until the apply-barrier timeout passes, so a replica a moment behind, or a
+    /// partition between two leaders, does not refuse the capture. Returns the partitions still unconfirmed then.
+    /// </summary>
+    private async Task<List<int>> UnconfirmedWithinApplyBarrierAsync(IReadOnlyList<int> partitionIds, CancellationToken ct)
+    {
+        long deadline = Environment.TickCount64 + _applyBarrierTimeoutMs;
+
+        List<int> unconfirmed = await UnconfirmedPartitionsAsync(partitionIds, ct).ConfigureAwait(false);
+        while (unconfirmed.Count > 0 && Environment.TickCount64 < deadline)
+        {
+            await Task.Delay(ConfirmationRetryDelayMs, ct).ConfigureAwait(false);
+            unconfirmed = await UnconfirmedPartitionsAsync(unconfirmed, ct).ConfigureAwait(false);
+        }
+
+        return unconfirmed;
+    }
+
+    /// <summary>
+    /// Why a capture that could not confirm <paramref name="partitionIds"/> (<see cref="UnconfirmedPartitionsAsync"/>)
+    /// stopped before it read its cut or its range ends. It names only partition ids, so a coordinator can return it
+    /// to its caller.
+    /// </summary>
+    private static string NotAppliedBeforeCaptureMessage(IReadOnlyList<int> partitionIds) =>
+        $"This node could not confirm that it applied every committed write of partition(s) " +
+        $"{string.Join(", ", partitionIds)}; a backup read from its log could miss an acknowledged write, so nothing " +
+        "was captured. Retry once the node has caught up, or capture the partition(s) from a replica that has.";
 
     private static void RecordBackupSuccess(BackupManifest manifest, long startTimestamp)
     {

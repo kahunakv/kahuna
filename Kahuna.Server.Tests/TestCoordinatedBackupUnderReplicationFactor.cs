@@ -8,11 +8,14 @@ using Kahuna.Server.Persistence.Pitr;
 using Kahuna.Shared.Communication.Rest;
 using Kahuna.Shared.KeyValue;
 using Kommander;
+using Kommander.Communication;
 using Kommander.Communication.Memory;
 using Kommander.Data;
+using Kommander.Discovery;
 using Kommander.System;
 using Kommander.Time;
 using Kommander.WAL;
+using Kommander.WAL.IO;
 using Microsoft.Extensions.Logging;
 
 namespace Kahuna.Server.Tests;
@@ -64,12 +67,22 @@ public sealed class TestCoordinatedBackupUnderReplicationFactor : BaseCluster, I
     private async Task<(IRaft[] Rafts, IKahuna[] Kahunas, MemoryInterNodeCommmunication InterComm)> AssembleAsync(
         string storage, string backupDir, Action<KahunaConfiguration>? configure = null)
     {
+        (IRaft[] rafts, IKahuna[] kahunas, _, MemoryInterNodeCommmunication interComm) =
+            await AssembleWithTransportsAsync(storage, backupDir, Nodes, ReplicationFactor, configure);
+
+        return (rafts, kahunas, interComm);
+    }
+
+    private async Task<(IRaft[] Rafts, IKahuna[] Kahunas, InMemoryCommunication RaftComm, MemoryInterNodeCommmunication InterComm)> AssembleWithTransportsAsync(
+        string storage, string backupDir, int nodes, int replicationFactor, Action<KahunaConfiguration>? configure = null,
+        Func<IRaft, IRaft>? wrapRaft = null)
+    {
         int ordinal = 0;
         string storageRoot = NewDir("storage");
 
-        (IRaft[] rafts, IKahuna[] kahunas, InMemoryCommunication _, MemoryInterNodeCommmunication interComm) =
+        (IRaft[] rafts, IKahuna[] kahunas, InMemoryCommunication raftComm, MemoryInterNodeCommmunication interComm) =
             await AssembleClusterWithTransports(
-                Nodes, "memory", Partitions, raftLogger, kahunaLogger, ReplicationFactor,
+                nodes, "memory", Partitions, raftLogger, kahunaLogger, replicationFactor,
                 configureKahuna: c =>
                 {
                     int node = Interlocked.Increment(ref ordinal);
@@ -85,9 +98,10 @@ public sealed class TestCoordinatedBackupUnderReplicationFactor : BaseCluster, I
                     c.BackupDir = backupDir;
                     c.BackupGcInterval = TimeSpan.Zero;
                     configure?.Invoke(c);
-                });
+                },
+                wrapRaft: wrapRaft);
 
-        return (rafts, kahunas, interComm);
+        return (rafts, kahunas, raftComm, interComm);
     }
 
     private static async Task<int> MetaLeaderIndex(IRaft[] rafts)
@@ -551,6 +565,298 @@ public sealed class TestCoordinatedBackupUnderReplicationFactor : BaseCluster, I
     }
 
     /// <summary>
+    /// Five nodes, replication factor three. The coordinator follows a partition whose leader cannot send to it, so
+    /// the coordinator's log lacks the rows that the leader and the third voter commit, and the writer gets each one
+    /// acknowledged. The coordinator's share of that partition cannot confirm that it applied every committed write,
+    /// so it refuses before it proposes a cut. The next attempt captures the partition from a voter that holds the
+    /// rows. An incremental taken by the coordinator while the link is still cut does the same for the rows written
+    /// after the full.
+    /// </summary>
+    [Fact]
+    public async Task CoordinatedBackup_AcknowledgedWritesMissingFromTheCoordinatorsReplica_AreCapturedFromAnotherReplica()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string backupDir = Path.Combine(tempRoot, "backups");
+
+        // A short barrier, so the replica that cannot confirm is found behind within the test's patience.
+        (IRaft[] rafts, IKahuna[] kahunas, InMemoryCommunication raftComm, _) =
+            await AssembleWithTransportsAsync("memory", backupDir, Nodes, ReplicationFactor,
+                configure: c => c.BackupApplyBarrierTimeout = TimeSpan.FromSeconds(1));
+
+        try
+        {
+            int coordinator = await MetaLeaderIndex(rafts);
+            Assert.NotEmpty(NotHosted(rafts[coordinator]));
+
+            (Dictionary<string, string> expected, int follows) = await WriteWhileTheCoordinatorMissesAPartitionAsync(
+                rafts, kahunas, raftComm, coordinator);
+
+            KahunaBackupInfo full = await RetryRetryable(() => kahunas[coordinator].TakeCoordinatedBackupAsync(ct));
+
+            BackupManifest fullManifest = (await new BackupCatalog(new LocalDirectoryStorageTarget(backupDir)).GetAsync(full.BackupId, ct))!;
+            Assert.Equal(Enumerable.Range(1, Partitions), fullManifest.CoveredPartitions!.Order());
+            AssertRows(MemoryPersistenceBackend.OpenCheckpoint(
+                Path.Combine(backupDir, full.BackupId.ToString("N"), "checkpoint")), expected);
+
+            // More rows on the same partition, with the link still cut. The coordinator does not host every partition,
+            // so its incremental is composed from shares too.
+            await WriteToPartitionAsync(rafts, kahunas, coordinator, follows, "after", expected);
+            Assert.True(rafts[coordinator].GetCommitIndex(follows) < CommitIndexOnLeader(rafts, follows),
+                "the coordinator's replica received the rows written after the full");
+
+            KahunaBackupInfo incremental = await kahunas[coordinator].TakeIncrementalBackupAsync(full.BackupId, ct);
+            Assert.Equal("Incremental", incremental.Type);
+            Assert.True(string.IsNullOrEmpty(incremental.SubstitutionReason), incremental.SubstitutionReason);
+
+            int other = (coordinator + 1) % Nodes;
+            string restoreChain = Path.Combine(NewDir("restore"), "chain");
+            await kahunas[other].RestoreToAsync(incremental.BackupId, restoreChain, 0, ct);
+            AssertRows(OpenRestored("memory", restoreChain), expected);
+        }
+        finally
+        {
+            raftComm.HealAll();
+            foreach (IRaft raft in rafts)
+                await LeaveCluster(raft);
+        }
+    }
+
+    /// <summary>
+    /// Three nodes, full replication: the coordinator hosts every partition and captures alone. It follows a partition
+    /// whose leader cannot send to it, so its log lacks rows that were acknowledged before the backup began. It
+    /// cannot confirm that it applied every committed write of that partition, so it does not read its cut from its
+    /// log. Full replication keeps no replica set, so no other voter is known to capture the partition from: the
+    /// backup is refused, names the partition and publishes nothing. Once the link is restored and the replica has
+    /// caught up, the backup holds the rows.
+    /// </summary>
+    [Fact]
+    public async Task CoordinatedBackup_UnderFullReplication_CoordinatorReplicaWithoutAcknowledgedWrites_RefusesUntilItCatchesUp()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string backupDir = Path.Combine(tempRoot, "backups");
+
+        // A short barrier, so the replica that cannot confirm is found behind within the test's patience.
+        (IRaft[] rafts, IKahuna[] kahunas, InMemoryCommunication raftComm, _) =
+            await AssembleWithTransportsAsync("memory", backupDir, nodes: 3, replicationFactor: 0,
+                configure: c => c.BackupApplyBarrierTimeout = TimeSpan.FromSeconds(1));
+
+        try
+        {
+            int coordinator = await MetaLeaderIndex(rafts);
+            Assert.Empty(NotHosted(rafts[coordinator]));
+
+            (Dictionary<string, string> expected, int follows) = await WriteWhileTheCoordinatorMissesAPartitionAsync(
+                rafts, kahunas, raftComm, coordinator);
+
+            KahunaBackupException refused = await Assert.ThrowsAsync<KahunaBackupException>(
+                () => kahunas[coordinator].TakeCoordinatedBackupAsync(ct));
+            Assert.Equal(KahunaBackupOutcome.PartitionCaptureFailed, refused.Outcome);
+
+            const string namedPrefix = "committed write of partition(s) ";
+            int namedAt = refused.Message.IndexOf(namedPrefix, StringComparison.Ordinal);
+            Assert.True(namedAt >= 0, refused.Message);
+            string named = refused.Message[(namedAt + namedPrefix.Length)..];
+            Assert.Contains(follows, named[..named.IndexOf(';')].Split(", ").Select(int.Parse));
+
+            Assert.Empty(await new BackupCatalog(new LocalDirectoryStorageTarget(backupDir)).ListAsync(ct));
+
+            raftComm.HealAll();
+            await WaitUntilAsync(() => rafts[coordinator].GetCommitIndex(follows) >= CommitIndexOnLeader(rafts, follows));
+
+            KahunaBackupInfo backup = await RetryRetryable(() => kahunas[coordinator].TakeCoordinatedBackupAsync(ct));
+
+            BackupManifest manifest = (await new BackupCatalog(new LocalDirectoryStorageTarget(backupDir)).GetAsync(backup.BackupId, ct))!;
+            Assert.Equal(Enumerable.Range(1, Partitions), manifest.CoveredPartitions!.Order());
+            AssertRows(MemoryPersistenceBackend.OpenCheckpoint(
+                Path.Combine(backupDir, backup.BackupId.ToString("N"), "checkpoint")), expected);
+        }
+        finally
+        {
+            raftComm.HealAll();
+            foreach (IRaft raft in rafts)
+                await LeaveCluster(raft);
+        }
+    }
+
+    /// <summary>
+    /// The coordinator follows a partition whose leader cannot send to it, so its log lacks rows that were
+    /// acknowledged before the backup began. The link comes back at the coordinator's first confirmation that it
+    /// applied the partition's committed writes, and its replica catches up there. A cut read from the log before
+    /// that confirmation sits below the rows, and the image taken at it does not hold them, although the check after
+    /// the capture then passes. The cut is read after the confirmation, so the image holds the rows. Five nodes with
+    /// replication factor three compose the backup from shares; three nodes with full replication capture it on the
+    /// coordinator alone.
+    /// </summary>
+    [Theory]
+    [InlineData(Nodes, ReplicationFactor)]
+    [InlineData(3, 0)]
+    public async Task CoordinatedBackup_ReplicaThatCatchesUpAfterTheCut_HoldsWritesAcknowledgedBeforeTheBackup(
+        int nodes, int replicationFactor)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string backupDir = Path.Combine(tempRoot, "backups");
+
+        // Nodes are built in index order, so the wrapper of node i is gated[i].
+        List<ConfirmationGatedRaft> gated = [];
+        (IRaft[] rafts, IKahuna[] kahunas, InMemoryCommunication raftComm, _) = await AssembleWithTransportsAsync(
+            "memory", backupDir, nodes, replicationFactor, wrapRaft: raft =>
+            {
+                ConfirmationGatedRaft wrapped = new(raft);
+                gated.Add(wrapped);
+                return wrapped;
+            });
+
+        try
+        {
+            int coordinator = await MetaLeaderIndex(rafts);
+            Assert.Equal(rafts[coordinator].GetLocalEndpoint(), gated[coordinator].GetLocalEndpoint());
+
+            (Dictionary<string, string> expected, int follows) = await WriteWhileTheCoordinatorMissesAPartitionAsync(
+                rafts, kahunas, raftComm, coordinator);
+
+            gated[coordinator].GateNextConfirmation(follows, async () =>
+            {
+                raftComm.HealAll();
+                await WaitUntilAsync(() => rafts[coordinator].GetCommitIndex(follows) >= CommitIndexOnLeader(rafts, follows));
+            });
+
+            KahunaBackupInfo backup = await RetryRetryable(() => kahunas[coordinator].TakeCoordinatedBackupAsync(ct));
+
+            BackupManifest manifest = (await new BackupCatalog(new LocalDirectoryStorageTarget(backupDir)).GetAsync(backup.BackupId, ct))!;
+            Assert.Equal(Enumerable.Range(1, Partitions), manifest.CoveredPartitions!.Order());
+            AssertRows(MemoryPersistenceBackend.OpenCheckpoint(
+                Path.Combine(backupDir, backup.BackupId.ToString("N"), "checkpoint")), expected);
+        }
+        finally
+        {
+            raftComm.HealAll();
+            foreach (IRaft raft in rafts)
+                await LeaveCluster(raft);
+        }
+    }
+
+    /// <summary>
+    /// Three nodes, full replication. For one second the coordinator cannot confirm that it applied the committed
+    /// writes of a partition it follows, as while that partition elects a new leader. Full replication keeps no
+    /// replica set, so there is no other voter to capture the partition from. The coordinator asks again within the
+    /// apply barrier, and the backup succeeds once the confirmation comes.
+    /// </summary>
+    [Fact]
+    public async Task CoordinatedBackup_ConfirmationRefusedForAMoment_IsAskedAgainWithinTheApplyBarrier()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string backupDir = Path.Combine(tempRoot, "backups");
+
+        // Nodes are built in index order, so the wrapper of node i is gated[i].
+        List<ConfirmationGatedRaft> gated = [];
+        (IRaft[] rafts, IKahuna[] kahunas, _, _) = await AssembleWithTransportsAsync(
+            "memory", backupDir, nodes: 3, replicationFactor: 0, wrapRaft: raft =>
+            {
+                ConfirmationGatedRaft wrapped = new(raft);
+                gated.Add(wrapped);
+                return wrapped;
+            });
+
+        try
+        {
+            int coordinator = await MetaLeaderIndex(rafts);
+            Assert.Equal(rafts[coordinator].GetLocalEndpoint(), gated[coordinator].GetLocalEndpoint());
+            int follows = await FollowerPartitionOf(rafts, coordinator);
+
+            Dictionary<string, string> expected = [];
+            for (int i = 0; i < 30; i++)
+            {
+                expected[Key(i)] = "v" + i;
+                await WriteAsync(kahunas, Key(i), expected[Key(i)]);
+            }
+
+            gated[coordinator].RefuseConfirmationsFor(follows, TimeSpan.FromSeconds(1));
+
+            KahunaBackupInfo backup = await RetryRetryable(() => kahunas[coordinator].TakeCoordinatedBackupAsync(ct));
+            Assert.True(gated[coordinator].Refusals > 0, "the backup never asked for a confirmation inside the window");
+
+            BackupManifest manifest = (await new BackupCatalog(new LocalDirectoryStorageTarget(backupDir)).GetAsync(backup.BackupId, ct))!;
+            Assert.Equal(Enumerable.Range(1, Partitions), manifest.CoveredPartitions!.Order());
+            AssertRows(MemoryPersistenceBackend.OpenCheckpoint(
+                Path.Combine(backupDir, backup.BackupId.ToString("N"), "checkpoint")), expected);
+        }
+        finally
+        {
+            foreach (IRaft raft in rafts)
+                await LeaveCluster(raft);
+        }
+    }
+
+    /// <summary>
+    /// Writes rows on every partition, then cuts the link from the leader of a partition the coordinator follows to
+    /// the coordinator, and writes more rows on that partition. Each row is acknowledged, and the coordinator's replica
+    /// of the partition lacks the later ones. The link stays cut. Returns every row written and the partition.
+    /// </summary>
+    private static async Task<(Dictionary<string, string> Expected, int Partition)> WriteWhileTheCoordinatorMissesAPartitionAsync(
+        IRaft[] rafts, IKahuna[] kahunas, InMemoryCommunication raftComm, int coordinator)
+    {
+        Dictionary<string, string> expected = [];
+        for (int i = 0; i < 30; i++)
+        {
+            expected[Key(i)] = "v" + i;
+            await WriteAsync(kahunas, Key(i), expected[Key(i)]);
+        }
+
+        int follows = await FollowerPartitionOf(rafts, coordinator);
+        int partitionLeader = await PartitionLeaderIndex(rafts, follows);
+        Assert.NotEqual(coordinator, partitionLeader);
+
+        // The coordinator still sends to the leader; only what the leader sends to it is lost: entries, commit
+        // notices and the answers to its read-index requests.
+        raftComm.BlockLink(rafts[partitionLeader].GetLocalEndpoint(), rafts[coordinator].GetLocalEndpoint());
+
+        await WriteToPartitionAsync(rafts, kahunas, coordinator, follows, "missed", expected);
+        Assert.True(rafts[coordinator].GetCommitIndex(follows) < CommitIndexOnLeader(rafts, follows),
+            "the coordinator's replica received the rows its leader could not send to it");
+
+        return (expected, follows);
+    }
+
+    /// <summary>Writes five acknowledged rows whose keys route to <paramref name="partitionId"/>.</summary>
+    private static async Task WriteToPartitionAsync(
+        IRaft[] rafts, IKahuna[] kahunas, int router, int partitionId, string prefix, Dictionary<string, string> expected)
+    {
+        DataPartitionRouterProbe probe = new(rafts[router]);
+        int written = 0;
+        for (int i = 0; written < 5; i++)
+        {
+            Assert.True(i < 4000, $"no key routes to partition {partitionId}");
+            string key = $"{prefix}{i}/key";
+            if (probe.Locate(key) != partitionId)
+                continue;
+            expected[key] = prefix + "-" + i;
+            await WriteAsync(kahunas, key, expected[key]);
+            written++;
+        }
+    }
+
+    private static long CommitIndexOnLeader(IRaft[] rafts, int partitionId)
+    {
+        long highest = -1;
+        foreach (IRaft raft in rafts)
+            highest = Math.Max(highest, raft.GetCommitIndex(partitionId));
+        return highest;
+    }
+
+    private static async Task<int> PartitionLeaderIndex(IRaft[] rafts, int partitionId)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        for (int attempt = 0; attempt < 100; attempt++)
+        {
+            for (int i = 0; i < rafts.Length; i++)
+                if (rafts[i].HostsPartition(partitionId) && await rafts[i].AmILeaderQuick(partitionId))
+                    return i;
+            await Task.Delay(50, ct);
+        }
+        throw new InvalidOperationException($"No node leads partition {partitionId}.");
+    }
+
+    /// <summary>
     /// A data partition <paramref name="node"/> hosts without leading. When it leads every partition it hosts, the
     /// leadership of one is handed to another voter first.
     /// </summary>
@@ -581,5 +887,156 @@ public sealed class TestCoordinatedBackupUnderReplicationFactor : BaseCluster, I
         }
 
         return moved;
+    }
+
+    /// <summary>
+    /// Delegates every member to the node's <see cref="IRaft"/>. Before the first
+    /// <see cref="ConfirmLocalApplicationAsync"/> call for the gated partition, it runs the gate once. While a
+    /// refusal window is open, it answers false to every confirmation of the refused partition.
+    /// </summary>
+    private sealed class ConfirmationGatedRaft(IRaft inner) : IRaft
+    {
+        private int gatedPartition = -1;
+
+        private Func<Task>? gate;
+
+        private int refusedPartition = -1;
+
+        private long refuseUntilTicks;
+
+        private int refusals;
+
+        /// <summary>The confirmations answered false inside a refusal window.</summary>
+        public int Refusals => Volatile.Read(ref refusals);
+
+        /// <summary>Runs <paramref name="onFirstConfirmation"/> once, before the next confirmation of <paramref name="partitionId"/>.</summary>
+        public void GateNextConfirmation(int partitionId, Func<Task> onFirstConfirmation)
+        {
+            Volatile.Write(ref gate, onFirstConfirmation);
+            Volatile.Write(ref gatedPartition, partitionId);
+        }
+
+        /// <summary>
+        /// Answers false to every confirmation of <paramref name="partitionId"/> for <paramref name="window"/>, as a
+        /// replica does while its partition has no leader.
+        /// </summary>
+        public void RefuseConfirmationsFor(int partitionId, TimeSpan window)
+        {
+            Volatile.Write(ref refuseUntilTicks, Environment.TickCount64 + (long)window.TotalMilliseconds);
+            Volatile.Write(ref refusedPartition, partitionId);
+        }
+
+        public async ValueTask<bool> ConfirmLocalApplicationAsync(int partitionId, CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref refusedPartition) == partitionId && Environment.TickCount64 < Volatile.Read(ref refuseUntilTicks))
+            {
+                Interlocked.Increment(ref refusals);
+                return false;
+            }
+
+            if (Volatile.Read(ref gatedPartition) == partitionId && Interlocked.Exchange(ref gate, null) is { } onFirstConfirmation)
+                await onFirstConfirmation();
+
+            return await inner.ConfirmLocalApplicationAsync(partitionId, cancellationToken);
+        }
+
+        public IRaftReadScheduler ReadScheduler => inner.ReadScheduler;
+
+        public bool Joined => inner.Joined;
+        public IWAL WalAdapter => inner.WalAdapter;
+        public ICommunication Communication => inner.Communication;
+        public IDiscovery Discovery => inner.Discovery;
+        public RaftConfiguration Configuration => inner.Configuration;
+        public HybridLogicalClock HybridLogicalClock => inner.HybridLogicalClock;
+        public IRaftWalScheduler WalScheduler => inner.WalScheduler;
+        public bool IsInitialized => inner.IsInitialized;
+        public ClusterMemberRole LocalRole => inner.LocalRole;
+
+        public event Action<int>? OnRestoreStarted { add => inner.OnRestoreStarted += value; remove => inner.OnRestoreStarted -= value; }
+        public event Action<int>? OnRestoreFinished { add => inner.OnRestoreFinished += value; remove => inner.OnRestoreFinished -= value; }
+        public event Action<int, RaftLog>? OnReplicationError { add => inner.OnReplicationError += value; remove => inner.OnReplicationError -= value; }
+        public event Func<int, RaftLog, Task<bool>>? OnLogRestored { add => inner.OnLogRestored += value; remove => inner.OnLogRestored -= value; }
+        public event Func<int, RaftLog, Task<bool>>? OnReplicationReceived { add => inner.OnReplicationReceived += value; remove => inner.OnReplicationReceived -= value; }
+        public event Func<int, string, Task<bool>>? OnLeaderChanged { add => inner.OnLeaderChanged += value; remove => inner.OnLeaderChanged -= value; }
+        public event Func<int, long, Task>? OnLeadershipLost { add => inner.OnLeadershipLost += value; remove => inner.OnLeadershipLost -= value; }
+        public event Action<IReadOnlyList<RaftPartitionRange>>? OnPartitionMapChanged { add => inner.OnPartitionMapChanged += value; remove => inner.OnPartitionMapChanged -= value; }
+        public event Action<ClusterMembership>? OnMembershipChanged { add => inner.OnMembershipChanged += value; remove => inner.OnMembershipChanged -= value; }
+
+        public ClusterMembership GetMembership() => inner.GetMembership();
+        public Task JoinCluster(CancellationToken cancellationToken = default) => inner.JoinCluster(cancellationToken);
+        public Task JoinCluster(IEnumerable<string> seeds, CancellationToken cancellationToken = default) => inner.JoinCluster(seeds, cancellationToken);
+        public Task LeaveCluster(bool dispose = false, CancellationToken cancellationToken = default) => inner.LeaveCluster(dispose, cancellationToken);
+        public Task<LeaveClusterResult> RequestLeaveAsync(CancellationToken cancellationToken = default) => inner.RequestLeaveAsync(cancellationToken);
+        public Task UpdateNodes() => inner.UpdateNodes();
+        public IList<RaftNode> GetNodes() => inner.GetNodes();
+        public HLCTimestamp GetLastNodeActivity(string endpoint) => inner.GetLastNodeActivity(endpoint);
+        public IReadOnlyList<string> GetActiveNodes(TimeSpan within) => inner.GetActiveNodes(within);
+        public Task Handshake(HandshakeRequest request) => inner.Handshake(request);
+        public void RequestVote(RequestVotesRequest request) => inner.RequestVote(request);
+        public void Vote(VoteRequest request) => inner.Vote(request);
+        public void AppendLogs(AppendLogsRequest request) => inner.AppendLogs(request);
+        public void CompleteAppendLogs(CompleteAppendLogsRequest request) => inner.CompleteAppendLogs(request);
+        public Task<RaftReplicationResult> ReplicateLogs(int partitionId, string type, byte[] data, bool autoCommit = true, long expectedGeneration = 0, long expectedTerm = 0, CancellationToken cancellationToken = default) => inner.ReplicateLogs(partitionId, type, data, autoCommit, expectedGeneration, expectedTerm, cancellationToken);
+        public Task<RaftReplicationResult> ReplicateLogs(int partitionId, string type, IEnumerable<byte[]> logs, bool autoCommit = true, long expectedGeneration = 0, long expectedTerm = 0, CancellationToken cancellationToken = default) => inner.ReplicateLogs(partitionId, type, logs, autoCommit, expectedGeneration, expectedTerm, cancellationToken);
+        public Task<RaftBatchReplicationResult> ReplicateEntries(int partitionId, IReadOnlyList<RaftProposalEntry> entries, CancellationToken cancellationToken = default) => inner.ReplicateEntries(partitionId, entries, cancellationToken);
+        public Task<RaftReplicationResult> ReplicateCheckpoint(int partitionId, CancellationToken cancellationToken = default) => inner.ReplicateCheckpoint(partitionId, cancellationToken);
+        public Task<(bool success, RaftOperationStatus status, long commitLogId)> CommitLogs(int partitionId, HLCTimestamp ticketId, CancellationToken cancellationToken = default) => inner.CommitLogs(partitionId, ticketId, cancellationToken);
+        public Task<(bool success, RaftOperationStatus status, long commitLogId)> RollbackLogs(int partitionId, HLCTimestamp ticketId, CancellationToken cancellationToken = default) => inner.RollbackLogs(partitionId, ticketId, cancellationToken);
+        public void SetMinRetainIndex(int partitionId, long index) => inner.SetMinRetainIndex(partitionId, index);
+        public IDisposable AcquireRetentionHold(int partitionId, long index) => inner.AcquireRetentionHold(partitionId, index);
+        public string GetLocalEndpoint() => inner.GetLocalEndpoint();
+        public int GetLocalNodeId() => inner.GetLocalNodeId();
+        public string GetLocalNodeName() => inner.GetLocalNodeName();
+        public ValueTask<long?> GetFollowerLagAsync(int partitionId, string followerEndpoint) => inner.GetFollowerLagAsync(partitionId, followerEndpoint);
+        public ValueTask<bool> AmILeaderQuick(int partitionId) => inner.AmILeaderQuick(partitionId);
+        public ValueTask<bool> AmILeader(int partitionId, CancellationToken cancellationToken) => inner.AmILeader(partitionId, cancellationToken);
+        public ValueTask<bool> ConfirmLeadershipAsync(int partitionId, CancellationToken cancellationToken = default) => inner.ConfirmLeadershipAsync(partitionId, cancellationToken);
+        public IReadOnlyList<Kommander.System.RaftReplica> GetPartitionReplicas(int partitionId) => inner.GetPartitionReplicas(partitionId);
+        public int GetEffectiveReplicationFactor(int partitionId) => inner.GetEffectiveReplicationFactor(partitionId);
+        public Task<Kommander.Data.RaftPartitionLifecycleResult> SetReplicationFactorAsync(int partitionId, int replicationFactor, CancellationToken ct = default) => inner.SetReplicationFactorAsync(partitionId, replicationFactor, ct);
+        public ValueTask<string> WaitForLeader(int partitionId, CancellationToken cancellationToken) => inner.WaitForLeader(partitionId, cancellationToken);
+        public ValueTask<string> WaitForLeaderStableAsync(int partitionId, TimeSpan minStableFor, CancellationToken cancellationToken = default) => inner.WaitForLeaderStableAsync(partitionId, minStableFor, cancellationToken);
+        public ValueTask<string> WaitForLeaderStableAsync(int partitionId, TimeSpan minStableFor, TimeSpan timeout, CancellationToken cancellationToken = default) => inner.WaitForLeaderStableAsync(partitionId, minStableFor, timeout, cancellationToken);
+        public Task<RaftOperationStatus> ForceLeaderForTestingAsync(int partitionId, CancellationToken cancellationToken = default) => inner.ForceLeaderForTestingAsync(partitionId, cancellationToken);
+        public Task<RaftOperationStatus> StepDownAsync(int partitionId, CancellationToken cancellationToken = default) => inner.StepDownAsync(partitionId, cancellationToken);
+        public Task<RaftOperationStatus> TransferLeadershipAsync(int partitionId, string targetEndpoint, CancellationToken cancellationToken = default) => inner.TransferLeadershipAsync(partitionId, targetEndpoint, cancellationToken);
+
+        public Task<RaftOperationStatus> RequestReseedAsync(int partitionId, CancellationToken cancellationToken = default) => inner.RequestReseedAsync(partitionId, cancellationToken);
+
+        public RaftOperationStatus SetCandidacyWithheld(int partitionId, bool withheld) => inner.SetCandidacyWithheld(partitionId, withheld);
+
+        public bool IsCandidacyWithheld(int partitionId) => inner.IsCandidacyWithheld(partitionId);
+        public Task<RaftOperationStatus> SuspendHeartbeatsAsync(int partitionId, CancellationToken cancellationToken = default) => inner.SuspendHeartbeatsAsync(partitionId, cancellationToken);
+        public Task<RaftOperationStatus> ResumeHeartbeatsAsync(int partitionId, CancellationToken cancellationToken = default) => inner.ResumeHeartbeatsAsync(partitionId, cancellationToken);
+        public Task<RaftPartitionLifecycleResult> CreatePartitionAsync(int partitionId, RaftRoutingMode mode = RaftRoutingMode.Unrouted, (int start, int end)? hashRange = null, CancellationToken ct = default) => inner.CreatePartitionAsync(partitionId, mode, hashRange, ct);
+        public Task<RaftPartitionLifecycleResult> RemovePartitionAsync(int partitionId, CancellationToken ct = default) => inner.RemovePartitionAsync(partitionId, ct);
+        public Task<RaftPartitionLifecycleResult> SplitPartitionAsync(int sourcePartitionId, int targetPartitionId = 0, RaftSplitPlan? plan = null, CancellationToken ct = default) => inner.SplitPartitionAsync(sourcePartitionId, targetPartitionId, plan, ct);
+        public Task<RaftPartitionLifecycleResult> MergePartitionsAsync(int survivorPartitionId, int sourcePartitionId, RaftMergePlan? plan = null, CancellationToken ct = default) => inner.MergePartitionsAsync(survivorPartitionId, sourcePartitionId, plan, ct);
+        public long GetPartitionGeneration(int partitionId) => inner.GetPartitionGeneration(partitionId);
+        public long GetPartitionTerm(int partitionId) => inner.GetPartitionTerm(partitionId);
+        public double GetPartitionLogOpsPerSecond(int partitionId) => inner.GetPartitionLogOpsPerSecond(partitionId);
+        public int GetPartitionWalQueueDepth(int partitionId) => inner.GetPartitionWalQueueDepth(partitionId);
+        public double GetPartitionCommitWaitMs(int partitionId) => inner.GetPartitionCommitWaitMs(partitionId);
+        public long GetCommitIndex(int partitionId) => inner.GetCommitIndex(partitionId);
+        public IReadOnlyList<RaftPartitionRange> GetPartitionMap() => inner.GetPartitionMap();
+        public int GetPartitionKey(string partitionKey) => inner.GetPartitionKey(partitionKey);
+        public int GetPrefixPartitionKey(string prefixPartitionKey) => inner.GetPrefixPartitionKey(prefixPartitionKey);
+        public void RegisterStateMachineTransfer(IRaftStateMachineTransfer? transfer) => inner.RegisterStateMachineTransfer(transfer);
+
+        public void RegisterSystemStateTransfer(IRaftSystemStateTransfer? transfer) => inner.RegisterSystemStateTransfer(transfer);
+
+        public void RegisterPartitionStateTransfer(IRaftPartitionStateTransfer? transfer) => inner.RegisterPartitionStateTransfer(transfer);
+        public long GetStaleProposedSkippedCount(int partitionId) => inner.GetStaleProposedSkippedCount(partitionId);
+        public IReadOnlyList<RaftSnapshotStatus> GetSnapshotStatuses(int partitionId) => inner.GetSnapshotStatuses(partitionId);
+
+        public IReadOnlyList<RaftBackfillStatus> GetBackfillStatuses(int partitionId) => inner.GetBackfillStatuses(partitionId);
+
+        public bool HostsPartition(int partitionId) => inner.HostsPartition(partitionId);
+        public string? GetPartitionLeaderHint(int partitionId) => inner.GetPartitionLeaderHint(partitionId);
+
+        public IDisposable HoldCommittedProposalRepliesForTesting(int partitionId, Action<HeldProposalReply> onHeld) => inner.HoldCommittedProposalRepliesForTesting(partitionId, onHeld);
+        public IDisposable SetSnapshotInstallGateForTesting(int partitionId, SnapshotInstallPhase phase, Func<SnapshotInstallSignal, ValueTask> gate) => inner.SetSnapshotInstallGateForTesting(partitionId, phase, gate);
+        public Task<RaftOperationStatus> HoldConsumerAppliesForTesting(int partitionId, CancellationToken cancellationToken = default) => inner.HoldConsumerAppliesForTesting(partitionId, cancellationToken);
+        public Task<RaftOperationStatus> ResumeConsumerAppliesForTesting(int partitionId, CancellationToken cancellationToken = default) => inner.ResumeConsumerAppliesForTesting(partitionId, cancellationToken);
     }
 }

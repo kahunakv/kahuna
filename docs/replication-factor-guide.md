@@ -308,8 +308,12 @@ partitions it hosts. Each manifest records both the cluster's partition set and 
   (HTTP 503 / gRPC `Unavailable`), and the message names the partitions and the node. A node that cannot
   be reached is replaced by another voter of its partitions on the next attempt, and so is a node that
   had not applied a partition's committed writes within the apply barrier (the message names the
-  partitions). A partition that has just lost its leader cannot confirm its applied state and fails the
-  cut check (`CutUnverified`) until a new leader is elected; retry.
+  partitions). Before a node reads its share's cut or range ends from its log, it confirms that it
+  applied every write its partitions committed. It tries again until the apply barrier passes, so a
+  partition that elects a new leader in that time does not fail the share. A node that cannot confirm
+  is replaced by another voter in the same way, for a full and for an incremental. A partition that
+  loses its leader after the capture cannot confirm its applied state and fails the cut check
+  (`CutUnverified`) until a new leader is elected; retry.
 - **A share goes to a voter.** The coordinator captures a partition itself only when it is one of the
   partition's voters. A partition it hosts as a learner (the rebalancer added it and it is still catching
   up) or as a replica marked for removal is captured from the partition's leader or another voter, so a

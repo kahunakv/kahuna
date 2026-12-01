@@ -446,7 +446,15 @@ therefore does two things:
 
 1. **It picks `T` below everything it can see in flight.** `T` sits strictly below the lowest commit
    timestamp among the live prepared intents (and the prepared actor write intents) on the
-   coordinator. When nothing is in flight, `T` is the latest committed point.
+   coordinator. When nothing is in flight, `T` is the latest committed point in the coordinator's log.
+   The coordinator reads that point only after it confirms, for every partition, that it applied
+   everything the cluster committed. A follower learns of a commit after its leader acknowledged the
+   write, so its log can lack that write. The coordinator asks again until the apply barrier
+   (`BackupApplyBarrierTimeout`) passes, so a partition that elects a new leader in that time does not
+   fail the backup. A partition that the coordinator cannot confirm is captured from another voter on
+   the next attempt. Under full replication there is no replica set to choose
+   from, so the backup then fails with the retryable outcome `PartitionCaptureFailed` and names the
+   partitions.
 2. **It verifies `T` after the capture.** Before it picks `T`, the coordinator starts to watch every
    prepared intent that is live or that arrives. After the checkpoint, it confirms for every captured
    partition that it applied everything the cluster had committed. If it saw a transaction at or
@@ -504,9 +512,14 @@ so it cannot capture the cut alone. It composes the backup from **shares**:
   partitions it does not host. So each share proposes the lowest commit timestamp in flight on its
   partitions and the newest committed entry of its partitions, and the coordinator applies the
   single-node rule to all of them: `T` sits just below the lowest commit in flight anywhere, or, when
-  nothing is in flight, at the newest committed entry anywhere. A write acknowledged on any partition
-  before the request is then in the backup when the cluster is quiet. A share that still finds a
-  transaction at or below `T` in flight after the agreement refuses it, and the next attempt agrees again.
+  nothing is in flight, at the newest committed entry anywhere. Before it proposes, each share confirms
+  that its node applied every write the cluster committed on its partitions, because a voter that
+  follows a partition can lack a write its leader already acknowledged. A share asks again until the
+  apply barrier passes. A share that cannot confirm by then refuses as not caught up, and the next
+  attempt captures its partitions from another voter. A write
+  acknowledged on any partition before the request is then in the backup when the cluster is quiet. A
+  share that still finds a transaction at or below `T` in flight after the agreement refuses it, and the
+  next attempt agrees again.
 - **Every share is checked against the topology generation the coordinator captured**, and the
   coordinator re-checks its own and its meta-partition leadership before it publishes.
 
@@ -612,7 +625,7 @@ fails the start.
 | `BackupGcInterval` (`--backup-gc-interval`, seconds) | 1 hour | Cadence of the background GC pass (orphan sweep + retention), and a startup sweep on its first tick. 0 disables the periodic pass (GC then runs only inline after each backup). |
 | `BackupRestoreThrottleBytesPerSec` (`--backup-restore-throttle-mbps`, MB/s) | 0 (unlimited) | Throughput budget for a restore's bulk checkpoint copy, so a restore does not saturate the disk and starve foreground traffic. 0 = unlimited. |
 | `BackupCaptureThrottleBytesPerSec` (`--backup-capture-throttle-mbps`, MB/s) | 0 (unlimited) | Throughput budget for a backup capture's disk work: the RocksDB trim and compaction of the as-of image, the hash and verify reads, and the copy of an image staged on the store's filesystem (§5, "What a RocksDB capture costs"). Trades a longer backup for a smaller commit-latency spike. 0 = unlimited. |
-| `BackupApplyBarrierTimeout` (`--backup-apply-barrier-timeout-seconds`, seconds) | 30 s | How long a full backup waits for the committed writes of the partitions it captures to be applied before it refuses the capture as not caught up (`PartitionCaptureFailed`, naming the partitions; §5, the apply barrier). A coordinated backup then captures those partitions from another replica. Raise it on a node whose writer is often seconds behind. 0 = the default. |
+| `BackupApplyBarrierTimeout` (`--backup-apply-barrier-timeout-seconds`, seconds) | 30 s | How long a full backup waits for the committed writes of the partitions it captures to be applied before it refuses the capture as not caught up (`PartitionCaptureFailed`, naming the partitions; §5, the apply barrier). A coordinated backup then captures those partitions from another replica. The same budget bounds the confirmation that this node applied every committed write, which a coordinated backup and each share of a cluster-wide backup make before they read their cut from the log (§8). Raise it on a node whose writer is often seconds behind. 0 = the default. |
 
 Rules of thumb:
 
