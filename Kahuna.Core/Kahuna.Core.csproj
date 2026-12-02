@@ -74,15 +74,15 @@
   <ItemGroup>
     <PackageReference Include="Google.Protobuf" Version="3.36.2" />
     <PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
-    <PackageReference Include="Grpc.Tools" Version="2.85.0">
+    <PackageReference Include="Grpc.Tools" Version="2.86.0">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="Nixie" Version="1.3.2" />
+    <PackageReference Include="Nixie" Version="2.0.0" />
     <!-- The net11.0 targets of Kommander depend on System.IO.Hashing 11.0.0. NuGet takes the
          nearest reference, so a lower version here makes restore of a net11.0 consumer fail with a
          package downgrade (NU1605). -->
-    <PackageReference Include="System.IO.Hashing" Version="10.0.14" Condition="'$(KahunaNet11OrLater)' != 'true'" />
+    <PackageReference Include="System.IO.Hashing" Version="10.0.15" Condition="'$(KahunaNet11OrLater)' != 'true'" />
     <PackageReference Include="System.IO.Hashing" Version="11.0.0" Condition="'$(KahunaNet11OrLater)' == 'true'" />
     <PackageReference Include="Polly.Contrib.WaitAndRetry" Version="1.1.1" />
     <!-- Build-time tools: Gppg.Modern generates the script parser and adds its runtime
@@ -184,7 +184,7 @@
   </ItemGroup>
 
   <ItemGroup Condition="$(TargetFramework.EndsWith('-browser'))">
-    <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="10.0.14" />
+    <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="10.0.15" />
   </ItemGroup>
 
 </Project>

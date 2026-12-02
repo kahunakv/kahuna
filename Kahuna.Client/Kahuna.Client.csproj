@@ -39,8 +39,8 @@
 
     <ItemGroup>
       <PackageReference Include="Blake3" Version="3.0.2" />
-      <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.14" />
-      <PackageReference Include="Polly" Version="8.7.0" />
+      <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.15" />
+      <PackageReference Include="Polly" Version="8.9.1" />
       <PackageReference Include="Polly.Contrib.WaitAndRetry" Version="1.1.1" />
     </ItemGroup>
 

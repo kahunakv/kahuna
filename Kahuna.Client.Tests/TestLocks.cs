@@ -144,29 +144,30 @@ public class TestLocks
         List<Task> tasks = new(10);
 
         for (int i = 0; i < 10; i++)
-            tasks.Add(AcquireLockConcurrently(client, durability));
+            tasks.Add(AcquireLockConcurrently(client, durability, TestContext.Current.CancellationToken));
 
         await Task.WhenAll(tasks);
     }
-    
-    private static async Task AcquireLockConcurrently(KahunaClient client, LockDurability durability) 
+
+    private static async Task AcquireLockConcurrently(KahunaClient client, LockDurability durability, CancellationToken cancellationToken)
     {
         string lockName = GetRandomLockName();
 
         KahunaLock kLock = await client.GetOrCreateLock(
-            lockName, 
-            expiry: TimeSpan.FromSeconds(5), 
-            wait: TimeSpan.FromSeconds(5), 
+            lockName,
+            expiry: TimeSpan.FromSeconds(5),
+            wait: TimeSpan.FromSeconds(5),
             retry: TimeSpan.FromMilliseconds(500),
-            durability: durability
+            durability: durability,
+            cancellationToken: cancellationToken
         );
-        
+
         Assert.True(kLock.IsAcquired);
         Assert.Equal(0, kLock.FencingToken);
 
         await kLock.DisposeAsync();
 
-        await using KahunaLock kLock2 = await client.GetOrCreateLock(lockName, TimeSpan.FromSeconds(5), durability: durability);
+        await using KahunaLock kLock2 = await client.GetOrCreateLock(lockName, TimeSpan.FromSeconds(5), durability: durability, cancellationToken: cancellationToken);
         Assert.True(kLock2.IsAcquired);
         Assert.Equal(1, kLock2.FencingToken);
     }
@@ -186,16 +187,16 @@ public class TestLocks
         List<Task> tasks = new(10);
 
         for (int i = 0; i < 10; i++)
-            tasks.Add(AcquireSameLockConcurrently(lockName, client, durability));
+            tasks.Add(AcquireSameLockConcurrently(lockName, client, durability, TestContext.Current.CancellationToken));
 
         await Task.WhenAll(tasks);
-        
+
         Assert.Equal(10, total);
     }
-    
-    private async Task AcquireSameLockConcurrently(string lockName, KahunaClient client, LockDurability durability)
+
+    private async Task AcquireSameLockConcurrently(string lockName, KahunaClient client, LockDurability durability, CancellationToken cancellationToken)
     {
-        using CancellationTokenSource cts = new();
+        using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         
         cts.CancelAfter(TimeSpan.FromSeconds(10));
         

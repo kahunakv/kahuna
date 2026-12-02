@@ -10,7 +10,6 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using CsvHelper;
-using CsvHelper.Configuration;
 using HdrHistogram;
 using Spectre.Console;
 
@@ -160,7 +159,7 @@ internal static class BenchmarkReporter
         // before we hand the complete string to the outer TextWriter.
         StringBuilder sb = new();
         using (StringWriter sw = new(sb))
-        using (CsvWriter csv = new(sw, new CsvConfiguration(CultureInfo.InvariantCulture)))
+        using (CsvWriter csv = CsvWriter.Create(sw))
         {
             csv.WriteField("Operation");
             csv.WriteField("Count");
@@ -175,7 +174,7 @@ internal static class BenchmarkReporter
             csv.WriteField("Errors");
             csv.WriteField("Timeouts");
             csv.WriteField("Misses");
-            csv.NextRecord();
+            csv.EndRecord();
 
             foreach (OpStats r in output.Operations)
                 WriteCsvRow(csv, r);
@@ -202,7 +201,7 @@ internal static class BenchmarkReporter
         csv.WriteField(r.Errors);
         csv.WriteField(r.Timeouts);
         csv.WriteField(r.Misses);
-        csv.NextRecord();
+        csv.EndRecord();
     }
 
     // ── data builder (shared by JSON and CSV) ─────────────────────────────────
