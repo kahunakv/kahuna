@@ -144,7 +144,7 @@ internal static class OnePhaseBundleEntry
         Parts parts = ReadParts(data);
         TryTakeCommands(data, out Commands? commands);
 
-        records.ApplyDelta(partitionId, log.Term, commands?.Init, data.AsSpan(parts.Init));
+        records.ApplyDelta(partitionId, log.Term, log.Time, commands?.Init, data.AsSpan(parts.Init));
 
         PreparedIntentCommand[] prepare = commands?.Prepare ?? PreparedIntentStore.DecodeDelta(data.AsSpan(parts.Prepare));
 
@@ -154,7 +154,7 @@ internal static class OnePhaseBundleEntry
         else
             acknowledged = intents.ApplyCommandsAckPrepares(partitionId, log.Id, log.Time, prepare, out _);
 
-        records.ApplyDelta(partitionId, log.Term, commands?.Decision, data.AsSpan(parts.Decision));
+        records.ApplyDelta(partitionId, log.Term, log.Time, commands?.Decision, data.AsSpan(parts.Decision));
 
         tracker?.MarkApplied(partitionId, log.Id, Persistence.DurabilityChannel.TransactionRecords);
         tracker?.MarkApplied(partitionId, log.Id, Persistence.DurabilityChannel.PreparedIntents);

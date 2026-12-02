@@ -58,9 +58,9 @@ public sealed class TestRegisteredReadTransientFolding : RaftTrackingTest
 
             // Seed both keys so a confirmed GetMany response returns Get+entry (not absent).
             Assert.Equal(KeyValueResponseType.Set,
-                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, k1, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, k1, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
             Assert.Equal(KeyValueResponseType.Set,
-                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, k2, "v2"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, k2, "v2"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             (_, TransactionHandle handle) =
                 await nodes[0].Kahuna.LocateAndStartTransaction(new() { Locking = KeyValueTransactionLocking.Optimistic }, ct);
@@ -201,7 +201,7 @@ public sealed class TestRegisteredReadTransientFolding : RaftTrackingTest
 
             // Another (non-transactional) write creates the ghost key, advancing its state.
             Assert.Equal(KeyValueResponseType.Set,
-                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, ghost, "appeared"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, ghost, "appeared"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             // Anchor a write so the optimistic transaction enters 2PC and validates the read set.
             Assert.Equal(KeyValueResponseType.Set,
@@ -236,9 +236,9 @@ public sealed class TestRegisteredReadTransientFolding : RaftTrackingTest
 
             // Seed both keys so a confirmed read returns Get+entry.
             Assert.Equal(KeyValueResponseType.Set,
-                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, k1, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, k1, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
             Assert.Equal(KeyValueResponseType.Set,
-                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, k2, "v2"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, k2, "v2"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             (_, TransactionHandle handle) =
                 await nodes[0].Kahuna.LocateAndStartTransaction(new() { Locking = KeyValueTransactionLocking.Optimistic }, ct);
@@ -363,7 +363,7 @@ public sealed class TestRegisteredReadTransientFolding : RaftTrackingTest
 
             // Seed the key at revision 1.
             Assert.Equal(KeyValueResponseType.Set,
-                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, target, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, target, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             Node entryNode = await FindBatchReadRouterNode(nodes, ct);
 
@@ -387,7 +387,7 @@ public sealed class TestRegisteredReadTransientFolding : RaftTrackingTest
 
             // A concurrent non-transactional write advances the key to revision 2.
             Assert.Equal(KeyValueResponseType.Set,
-                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, target, "v2"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+                (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, target, "v2"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             // Replay under the same op id: re-executes without re-folding. The MVCC path may detect the
             // revision conflict at read time (Aborted) or return the newer value (Get), depending on the

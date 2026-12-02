@@ -276,11 +276,11 @@ END
 
             Assert.Equal(KeyValueResponseType.Set, (await kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, keyA, Encoding.UTF8.GetBytes("a"), null, -1, KeyValueFlags.Set, 0,
-                KeyValueDurability.Persistent, TestContext.Current.CancellationToken)).Item1);
+                KeyValueDurability.Persistent, TestContext.Current.CancellationToken)).Type);
 
             Assert.Equal(KeyValueResponseType.Set, (await kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, keyB, Encoding.UTF8.GetBytes("b"), null, -1, KeyValueFlags.Set, 0,
-                KeyValueDurability.Persistent, TestContext.Current.CancellationToken)).Item1);
+                KeyValueDurability.Persistent, TestContext.Current.CancellationToken)).Type);
 
             string script = $@"
 BEGIN (locking=""optimistic"")

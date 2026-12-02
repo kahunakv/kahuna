@@ -231,7 +231,7 @@ public sealed class TestInterNodeMessageSize : BaseCluster
     private static async Task<KeyValueResponseType> AutoCommitSet(IKahuna kahuna, string key, byte[] value, CancellationToken ct) =>
         (await RetryOnMustRetryAsync(
             () => kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, value, null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-            static answer => answer.Item1)).Item1;
+            static answer => answer.Type)).Type;
 
     private static async Task<byte[]?> CommittedValue(IKahuna kahuna, string key, CancellationToken ct)
     {

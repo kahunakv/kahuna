@@ -572,7 +572,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// - The third item represents the time taken for the operation in milliseconds.
     /// </returns>
     /// <exception cref="KahunaException">Thrown if the operation fails after retries.</exception>
-    public async Task<(bool, long, int)> TrySetKeyValue(
+    public async Task<KahunaWriteResult> TrySetKeyValue(
         string url,
         HLCTimestamp transactionId,
         string key,
@@ -627,10 +627,10 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             LearnRoute(KahunaRoutingDomain.KeyValue, key, response.Route, url);
 
             if (response.Type == GrpcKeyValueResponseType.TypeSet)
-                return (true, response.Revision, response.TimeElapsedMs);
+                return new(true, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
             
             if (response.Type == GrpcKeyValueResponseType.TypeNotset)
-                return (false, response.Revision, response.TimeElapsedMs);
+                return new(false, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
 
             if (++retries >= 5)
                 throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
@@ -706,7 +706,18 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
 
         LearnBatchRoutes(response.Items, response.Routes, url, static i => i.Key, static i => i.RouteIndex);
 
-        return (GetDeleteManyKeyValueResponseItems(response.Items), response.TimeElapsedMs);
+        List<KahunaDeleteKeyValueResponseItem> items = GetDeleteManyKeyValueResponseItems(response.Items);
+
+        // The answer carries one anchor for the batch; every item gets it, as an in-process answer does.
+        if (response.HasRecordAnchorKey)
+        {
+            string recordAnchorKey = response.RecordAnchorKey;
+
+            foreach (KahunaDeleteKeyValueResponseItem item in items)
+                item.RecordAnchorKey = recordAnchorKey;
+        }
+
+        return (items, response.TimeElapsedMs);
     }
 
     public async Task<(List<KahunaGetManyKeyValuesResponseItem>, int)> TryGetManyKeyValues(
@@ -946,7 +957,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// - The third item represents the time taken for the operation in milliseconds.
     /// </returns>
     /// <exception cref="KahunaException">Thrown if the operation fails due to retries being exhausted, cancellation, or other errors.</exception>
-    public async Task<(bool, long, int)> TryCompareValueAndSetKeyValue(
+    public async Task<KahunaWriteResult> TryCompareValueAndSetKeyValue(
         string url, 
         HLCTimestamp transactionId, 
         string key, 
@@ -1002,10 +1013,10 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             LearnRoute(KahunaRoutingDomain.KeyValue, key, response.Route, url);
 
             if (response.Type == GrpcKeyValueResponseType.TypeSet)
-                return (true, response.Revision, response.TimeElapsedMs);
+                return new(true, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
             
             if (response.Type == GrpcKeyValueResponseType.TypeNotset)
-                return (false, response.Revision, response.TimeElapsedMs);
+                return new(false, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
             
             if (++retries >= 5)
                 throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
@@ -1031,7 +1042,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// - The second item provides the new revision number of the key.
     /// - The third item represents the time taken for the operation in milliseconds.</returns>
     /// <exception cref="KahunaException">Thrown if the operation fails or retries are exhausted.</exception>
-    public async Task<(bool, long, int)> TryCompareRevisionAndSetKeyValue(
+    public async Task<KahunaWriteResult> TryCompareRevisionAndSetKeyValue(
         string url,
         HLCTimestamp transactionId,
         string key,
@@ -1085,10 +1096,10 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             LearnRoute(KahunaRoutingDomain.KeyValue, key, response.Route, url);
 
             if (response.Type == GrpcKeyValueResponseType.TypeSet)
-                return (true, response.Revision, response.TimeElapsedMs);
+                return new(true, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
             
             if (response.Type == GrpcKeyValueResponseType.TypeNotset)
-                return (false, response.Revision, response.TimeElapsedMs);
+                return new(false, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
             
             if (response.Type == GrpcKeyValueResponseType.TypeMustRetry)
                 logger?.LogDebug("Server asked to retry set key/value");
@@ -1306,7 +1317,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// A tuple containing a boolean indicating if the deletion was successful, a long representing the logical timestamp of the operation, and an integer indicating the number of retries performed.
     /// </returns>
     /// <exception cref="KahunaException">Thrown if the deletion operation fails or encounters an unrecoverable error.</exception>
-    public async Task<(bool, long, int)> TryDeleteKeyValue(string url, HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+    public async Task<KahunaWriteResult> TryDeleteKeyValue(string url, HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
     {
         GrpcTryDeleteKeyValueRequest request = new()
         {
@@ -1344,10 +1355,10 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             switch (response.Type)
             {
                 case GrpcKeyValueResponseType.TypeDeleted:
-                    return (true, response.Revision, response.TimeElapsedMs);
+                    return new(true, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
                 
                 case GrpcKeyValueResponseType.TypeDoesNotExist:
-                    return (false, response.Revision, response.TimeElapsedMs);
+                    return new(false, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
             }
             
             if (response.Type == GrpcKeyValueResponseType.TypeMustRetry)
@@ -1375,7 +1386,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// the updated expiry timestamp in ticks, and the time taken for the operation in milliseconds.
     /// </returns>
     /// <exception cref="KahunaException">Thrown when the operation fails or encounters an unrecoverable error.</exception>
-    public async Task<(bool, long, int)> TryExtendKeyValue(string url, HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+    public async Task<KahunaWriteResult> TryExtendKeyValue(string url, HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
     {
         GrpcTryExtendKeyValueRequest request = new()
         {
@@ -1414,10 +1425,10 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             switch (response.Type)
             {
                 case GrpcKeyValueResponseType.TypeExtended:
-                    return (true, response.Revision, response.TimeElapsedMs);
+                    return new(true, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
                 
                 case GrpcKeyValueResponseType.TypeDoesNotExist:
-                    return (false, 0, response.TimeElapsedMs);
+                    return new(false, 0, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
             }
             
             if (response.Type == GrpcKeyValueResponseType.TypeMustRetry)

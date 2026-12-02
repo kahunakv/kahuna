@@ -96,7 +96,7 @@ public sealed class TestProbeMany : BaseCluster
         await Set(kahuna, keys[0], "a1", ct);
         await Set(kahuna, keys[1], "b1", ct);
         await Set(kahuna, keys[2], "c1", ct);
-        Assert.Equal(KeyValueResponseType.Deleted, (await kahuna.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, keys[2], KeyValueDurability.Persistent, ct)).Item1);
+        Assert.Equal(KeyValueResponseType.Deleted, (await kahuna.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, keys[2], KeyValueDurability.Persistent, ct)).Type);
 
         (_, ReadOnlyKeyValueEntry? before) = await kahuna.LocateAndTryGetValue(HLCTimestamp.Zero, keys[1], -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct);
         HLCTimestamp snapshot = before!.LastModified;

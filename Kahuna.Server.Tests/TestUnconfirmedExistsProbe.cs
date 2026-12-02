@@ -49,17 +49,17 @@ public sealed class TestUnconfirmedExistsProbe
         // An existing key (with a real revision), an overwritten key (revision > 0), a deleted key,
         // and a never-written key — the four shapes the staged-base CAS distinguishes.
         Assert.Equal(KeyValueResponseType.Set, (await manager.LocateAndTrySetKeyValue(
-            HLCTimestamp.Zero, "probe/existing", Encoding.UTF8.GetBytes("v"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+            HLCTimestamp.Zero, "probe/existing", Encoding.UTF8.GetBytes("v"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
         Assert.Equal(KeyValueResponseType.Set, (await manager.LocateAndTrySetKeyValue(
-            HLCTimestamp.Zero, "probe/rewritten", Encoding.UTF8.GetBytes("v0"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+            HLCTimestamp.Zero, "probe/rewritten", Encoding.UTF8.GetBytes("v0"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
         Assert.Equal(KeyValueResponseType.Set, (await manager.LocateAndTrySetKeyValue(
-            HLCTimestamp.Zero, "probe/rewritten", Encoding.UTF8.GetBytes("v1"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+            HLCTimestamp.Zero, "probe/rewritten", Encoding.UTF8.GetBytes("v1"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
         Assert.Equal(KeyValueResponseType.Set, (await manager.LocateAndTrySetKeyValue(
-            HLCTimestamp.Zero, "probe/deleted", Encoding.UTF8.GetBytes("v"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+            HLCTimestamp.Zero, "probe/deleted", Encoding.UTF8.GetBytes("v"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
         Assert.Equal(KeyValueResponseType.Deleted, (await manager.LocateAndTryDeleteKeyValue(
-            HLCTimestamp.Zero, "probe/deleted", KeyValueDurability.Persistent, ct)).Item1);
+            HLCTimestamp.Zero, "probe/deleted", KeyValueDurability.Persistent, ct)).Type);
 
         List<(string key, long revision, KeyValueDurability durability)> probes =
         [

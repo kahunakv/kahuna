@@ -499,7 +499,7 @@ public sealed class TestKeyValueWatchRemote : BaseCluster
     {
         (KeyValueResponseType type, _, _) = await RetryOnMustRetryAsync(
             () => node.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, [1], null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-            r => r.Item1);
+            r => r.Type);
 
         Assert.Equal(KeyValueResponseType.Set, type);
     }

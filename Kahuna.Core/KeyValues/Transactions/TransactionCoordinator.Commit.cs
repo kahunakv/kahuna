@@ -21,58 +21,6 @@ internal sealed partial class TransactionCoordinator
 {
 
     /// <summary>
-    /// Reads the canonical durable transaction record for a handle whose in-memory session is gone, so a lost
-    /// interactive durable transaction reports its true outcome instead of <c>Errored</c>: commit answers
-    /// <c>Committed</c>; abort answers <c>Aborted</c> (terminal whatever its class); undecided answers
-    /// <c>MustRetry</c> (recovery finishes it). The lookup is routed by the handle's anchor key to the anchor
-    /// partition leader, so a record on another node is found.
-    ///
-    /// <para>No resident record does <b>not</b> answer Found=false: absence is not proof the transaction never
-    /// committed. An in-flight durable finalize, or a commit record not yet propagated to the resolved leader,
-    /// both look absent. <c>Errored</c> would tell the client a committed transaction applied nothing (an
-    /// uncounted durable write). So absence answers <c>MustRetry</c>: a retry re-observes the settled record, and
-    /// a permanently unknown transaction surfaces as indeterminate when the caller's bounded retries run out,
-    /// never as a fabricated terminal failure. Found=false is returned only when there is no anchor.</para>
-    ///
-    /// <para>A commit decision also returns the commit timestamp frozen in the record, which is the timestamp every
-    /// write of the transaction carries. Every other answer returns <see cref="HLCTimestamp.Zero"/>.</para>
-    /// </summary>
-    private async Task<(bool Found, KeyValueResponseType Response, CommitRefusalClass Refusal, HLCTimestamp CommitTimestamp)> TryConsultDurableTransactionRecord(TransactionHandle handle)
-    {
-        // No anchor: no route to a canonical record. The caller decides how to report the lost session.
-        if (string.IsNullOrEmpty(handle.RecordAnchorKey))
-            return (false, KeyValueResponseType.Errored, CommitRefusalClass.None, HLCTimestamp.Zero);
-
-        TransactionRecord? record;
-        try
-        {
-            record = await manager
-                .LookupDurableRecordRouted(handle.TransactionId, DurableFinalizeEpoch, handle.RecordAnchorKey, CancellationToken.None)
-                .ConfigureAwait(false);
-        }
-        catch (PartitionNotHostedException)
-        {
-            // The anchor leader cannot be resolved right now, so the outcome is unproven: answer the
-            // retryable unknown, not a terminal Errored.
-            return (true, KeyValueResponseType.MustRetry, CommitRefusalClass.Unresolved, HLCTimestamp.Zero);
-        }
-
-        // No resident record on the anchor leader: indeterminate, not terminal (see the summary). A retry
-        // re-observes the truth.
-        if (record is null)
-            return (true, KeyValueResponseType.MustRetry, CommitRefusalClass.Unresolved, HLCTimestamp.Zero);
-
-        return record.Decision switch
-        {
-            TransactionDecision.Commit => (true, KeyValueResponseType.Committed, CommitRefusalClass.None, record.CommitTimestamp),
-            // Terminal whatever the class: it can never commit.
-            TransactionDecision.Abort => (true, KeyValueResponseType.Aborted, CommitRefusals.FromAbortClass(record.AbortClass), HLCTimestamp.Zero),
-            // Still undecided → recovery completes it.
-            _ => (true, KeyValueResponseType.MustRetry, CommitRefusalClass.Unresolved, HLCTimestamp.Zero)
-        };
-    }
-
-    /// <summary>
     /// Commits the transaction identified by the supplied handle.
     /// The handle carries both the transaction ID (used to locate the session) and the
     /// coordinator key (used by the caller to route this request to the right node).
@@ -83,7 +31,15 @@ internal sealed partial class TransactionCoordinator
     /// As <see cref="CommitTransaction(TransactionHandle)"/>, for a call whose stage clock the routed entry point
     /// opened. The coordinator completes the clock when it answers.
     /// </summary>
-    internal async Task<TransactionCommitAnswer> CommitTransaction(TransactionHandle handle, CommitCallTimeline? timeline)
+    internal Task<TransactionCommitAnswer> CommitTransaction(TransactionHandle handle, CommitCallTimeline? timeline) =>
+        CommitTransaction(handle, timeline, lostSession: null);
+
+    /// <summary>
+    /// As <see cref="CommitTransaction(TransactionHandle, CommitCallTimeline?)"/>, for a routed call that searched
+    /// for the session on the other nodes. With <paramref name="lostSession"/>, a commit that finds no session
+    /// and no record may end the transaction through its record (see <see cref="ResolveLostSession"/>).
+    /// </summary>
+    internal async Task<TransactionCommitAnswer> CommitTransaction(TransactionHandle handle, CommitCallTimeline? timeline, LostSessionPeerCheck? lostSession)
     {
         timeline?.Enter(CommitCallStage.Session);
 
@@ -105,16 +61,13 @@ internal sealed partial class TransactionCoordinator
             if (terminalOutcomes.TryGet(transactionId, out TerminalOutcomeWindow.RetainedOutcome retained))
                 return Answered(timeline, retained.Outcome.ToAnswer());
 
-            // The session was evicted, restarted, or lived on a failed node, but an all-persistent transaction's
-            // outcome survives as its canonical durable record on the data partition. Consult it via the anchor
-            // leader: committed → Committed; undecided or absent → MustRetry (absence proves nothing). Only a
-            // handle with no routable anchor is the unknown Errored, never a conflict Aborted.
-            (bool found, KeyValueResponseType durableRecord, CommitRefusalClass durableRefusal, HLCTimestamp durableCommitTimestamp) =
-                await TryConsultDurableTransactionRecord(handle);
-            if (found)
-                return Answered(timeline, new TransactionCommitAnswer(durableRecord, handle.RecordAnchorKey, durableRefusal,
-                    durableRefusal == CommitRefusalClass.None ? null : "Outcome consulted from the canonical record after the session was lost",
-                    durableCommitTimestamp));
+            // The session was evicted, restarted, or lived on a failed node. A transaction with a persistent
+            // write commits only through its record at the anchor, so the answer comes from that record, or from
+            // an abort this node writes there when no node holds the session and no record exists. Only a handle
+            // with no anchor is the unknown Errored, never a conflict Aborted.
+            LostSessionAnswer lost = await ResolveLostSession(handle, lostSession);
+            if (lost.Found)
+                return Answered(timeline, new TransactionCommitAnswer(lost.Type, handle.RecordAnchorKey, lost.Refusal, lost.Reason, lost.CommitTimestamp));
 
             logger.LogWarning("Trying to commit unknown transaction {TransactionId}", transactionId);
 
@@ -202,6 +155,8 @@ internal sealed partial class TransactionCoordinator
         try
         {
             context.Result = new() { Type = KeyValueResponseType.Set, Reason = null };
+
+            context.CommitTimestampCeiling = transactionId + SessionMaxLifespanMs(configuration);
 
             // 2PC and cleanup read only the server-owned working set, folded from operation completions, so the
             // coordinator decides, not the client. An empty read-only transaction has no modified keys: 2PC is a
@@ -447,7 +402,13 @@ internal sealed partial class TransactionCoordinator
     /// <summary>
     /// Rolls back the transaction identified by the supplied handle.
     /// </summary>
-    public async Task<KeyValueResponseType> RollbackTransaction(TransactionHandle handle)
+    public Task<KeyValueResponseType> RollbackTransaction(TransactionHandle handle) => RollbackTransaction(handle, lostSession: null);
+
+    /// <summary>
+    /// As <see cref="RollbackTransaction(TransactionHandle)"/>, for a routed call that searched for the session
+    /// on the other nodes (see <see cref="CommitTransaction(TransactionHandle, CommitCallTimeline?, LostSessionPeerCheck?)"/>).
+    /// </summary>
+    internal async Task<KeyValueResponseType> RollbackTransaction(TransactionHandle handle, LostSessionPeerCheck? lostSession)
     {
         // As in CommitTransaction: a forwarded rollback's compensating work (mutation rollbacks, lock releases
         // on participant leaders) is new fan-out from this node, not a re-forward. Lift the loop guard.
@@ -462,11 +423,15 @@ internal sealed partial class TransactionCoordinator
                 return retained.Outcome.Type;
 
             // A rollback cannot override a durable commit: for a lost session with a record anchor, return the
-            // canonical record's outcome (routed to the anchor leader) instead of rolling back a commit that may
-            // already be durable.
-            (bool found, KeyValueResponseType durableRecord, CommitRefusalClass _, HLCTimestamp _) = await TryConsultDurableTransactionRecord(handle);
-            if (found)
-                return durableRecord;
+            // outcome of the record (routed to the anchor leader) instead of rolling back a commit that may
+            // already be durable. A commit request can precede this rollback, and its finalize can be first in
+            // the log: the answer is then Committed. The abort that ends a lost session is what this rollback
+            // asked for, so it answers RolledBack.
+            LostSessionAnswer lost = await ResolveLostSession(handle, lostSession);
+            if (lost.Found)
+                return lost is { Type: KeyValueResponseType.Aborted, Refusal: CommitRefusalClass.SessionLost }
+                    ? KeyValueResponseType.RolledBack
+                    : lost.Type;
 
             logger.LogWarning("Trying to rollback unknown transaction {TransactionId}", transactionId);
 

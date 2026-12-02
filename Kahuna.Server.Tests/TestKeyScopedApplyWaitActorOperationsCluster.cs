@@ -58,7 +58,7 @@ public sealed class TestKeyScopedApplyWaitActorOperationsCluster : BaseCluster
         (KeyValueResponseType type, _, _) = await RetryOnMustRetryAsync(
             () => kahuna.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes(value), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct),
-            static answer => answer.Item1);
+            static answer => answer.Type);
 
         Assert.Equal(KeyValueResponseType.Set, type);
     }
@@ -76,7 +76,7 @@ public sealed class TestKeyScopedApplyWaitActorOperationsCluster : BaseCluster
         throw new InvalidOperationException("the watch ended without an event");
     }
 
-    private static Task<(KeyValueResponseType, long, HLCTimestamp)> StageIfEqual(
+    private static Task<KeyValueWriteAnswer> StageIfEqual(
         IKahuna kahuna, HLCTimestamp tx, string key, string expected, CancellationToken ct) =>
         kahuna.LocateAndTrySetKeyValue(
             tx, key, "staged"u8.ToArray(), Encoding.UTF8.GetBytes(expected), -1, KeyValueFlags.SetIfEqualToValue, 0, KeyValueDurability.Persistent, ct);
@@ -127,7 +127,7 @@ public sealed class TestKeyScopedApplyWaitActorOperationsCluster : BaseCluster
             IKahuna writer = kahunas[viaFollower ? follower : leader];
             HLCTimestamp tx = rafts[leader].HybridLogicalClock.TrySendOrLocalEvent(rafts[leader].GetLocalNodeId());
 
-            Task<(KeyValueResponseType Type, long, HLCTimestamp)> staging = StageIfEqual(writer, tx, "wait/watched", "new", ct);
+            Task<KeyValueWriteAnswer> staging = StageIfEqual(writer, tx, "wait/watched", "new", ct);
 
             // The write of another key is admitted while the entry is held. One transaction stages it, so an attempt
             // that met a lapsed lease and lands late changes nothing.
@@ -136,7 +136,7 @@ public sealed class TestKeyScopedApplyWaitActorOperationsCluster : BaseCluster
 
             for (int attempt = 0; attempt < 40 && other != KeyValueResponseType.Set; attempt++)
             {
-                Task<(KeyValueResponseType Type, long, HLCTimestamp)> task = writer.LocateAndTrySetKeyValue(
+                Task<KeyValueWriteAnswer> task = writer.LocateAndTrySetKeyValue(
                     otherTx, "wait/other", "staged"u8.ToArray(), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct);
 
                 if (await Task.WhenAny(task, Task.Delay(250, ct)) == task)
@@ -153,7 +153,7 @@ public sealed class TestKeyScopedApplyWaitActorOperationsCluster : BaseCluster
 
             KeyValueResponseType type = (await staging).Type;
             if (type == KeyValueResponseType.MustRetry)
-                type = (await RetryOnMustRetryAsync(() => StageIfEqual(writer, tx, "wait/watched", "new", ct), static answer => answer.Item1)).Item1;
+                type = (await RetryOnMustRetryAsync(() => StageIfEqual(writer, tx, "wait/watched", "new", ct), static answer => answer.Type)).Type;
 
             Assert.Equal(KeyValueResponseType.Set, type);
             await write;
@@ -204,11 +204,11 @@ public sealed class TestKeyScopedApplyWaitActorOperationsCluster : BaseCluster
             {
                 KeyValueResponseType[] refused =
                 [
-                    (await stale.LocateAndTrySetKeyValue(tx, "wait/key", "stale"u8.ToArray(), null, -1, KeyValueFlags.None, 0, durability, ct)).Item1,
+                    (await stale.LocateAndTrySetKeyValue(tx, "wait/key", "stale"u8.ToArray(), null, -1, KeyValueFlags.None, 0, durability, ct)).Type,
                     (await stale.LocateAndTrySetManyKeyValue([new() { TransactionId = tx, Key = "wait/key", Value = "stale"u8.ToArray(), CompareRevision = -1, Durability = durability }], ct))[0].Type,
-                    (await stale.LocateAndTryDeleteKeyValue(tx, "wait/key", durability, ct)).Item1,
+                    (await stale.LocateAndTryDeleteKeyValue(tx, "wait/key", durability, ct)).Type,
                     (await stale.LocateAndTryDeleteManyKeyValue([new() { TransactionId = tx, Key = "wait/key", Durability = durability }], ct))[0].Type,
-                    (await stale.LocateAndTryExtendKeyValue(tx, "wait/key", 60_000, durability, ct)).Item1,
+                    (await stale.LocateAndTryExtendKeyValue(tx, "wait/key", 60_000, durability, ct)).Type,
                     (await stale.LocateAndTryAcquireExclusiveLock(tx, "wait/key", 30_000, durability, ct)).Item1,
                     (await stale.LocateAndTryAcquireManyExclusiveLocks(tx, [("wait/key", 30_000, durability)], ct))[0].Item1,
                     (await stale.LocateAndTryAcquireRangeLock(tx, "wait", "wait/key", true, "wait/key", true, 30_000, durability, RangeLockMode.Shared, ct)).Item1,

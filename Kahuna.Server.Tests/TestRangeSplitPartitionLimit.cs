@@ -53,7 +53,7 @@ public sealed class TestRangeSplitPartitionLimit : BaseCluster
                 () => node.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, key, V("v"), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, type);
         }
     }

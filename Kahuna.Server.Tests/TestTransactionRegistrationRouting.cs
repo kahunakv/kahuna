@@ -1448,8 +1448,8 @@ public sealed class TestTransactionRegistrationRouting : RaftTrackingTest
         {
             const string gk1 = "bget/one";
             const string gk2 = "bget/two";
-            Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, gk1, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
-            Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, gk2, "v2"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+            Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, gk1, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
+            Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, gk2, "v2"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             (_, TransactionHandle handle) =
                 await nodes[0].Kahuna.LocateAndStartTransaction(new() { Locking = KeyValueTransactionLocking.Optimistic }, ct);
@@ -1496,8 +1496,8 @@ public sealed class TestTransactionRegistrationRouting : RaftTrackingTest
         {
             const string ek1 = "bexists/one";
             const string ek2 = "bexists/two";
-            Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, ek1, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
-            Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, ek2, "v2"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+            Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, ek1, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
+            Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, ek2, "v2"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             (_, TransactionHandle handle) =
                 await nodes[0].Kahuna.LocateAndStartTransaction(new() { Locking = KeyValueTransactionLocking.Optimistic }, ct);
@@ -1533,7 +1533,7 @@ public sealed class TestTransactionRegistrationRouting : RaftTrackingTest
         try
         {
             const string lk1 = "blegacy/one";
-            Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, lk1, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+            Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, lk1, "v1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             (_, TransactionHandle handle) =
                 await nodes[0].Kahuna.LocateAndStartTransaction(new() { Locking = KeyValueTransactionLocking.Optimistic }, ct);
@@ -1569,7 +1569,7 @@ public sealed class TestTransactionRegistrationRouting : RaftTrackingTest
             const string prefix = "rscan";
             string[] seeded = [$"{prefix}/0", $"{prefix}/1", $"{prefix}/2"];
             foreach (string key in seeded)
-                Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, "v"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+                Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, "v"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             (_, TransactionHandle handle) =
                 await nodes[0].Kahuna.LocateAndStartTransaction(new() { Locking = KeyValueTransactionLocking.Optimistic }, ct);
@@ -1608,7 +1608,7 @@ public sealed class TestTransactionRegistrationRouting : RaftTrackingTest
         {
             const string prefix = "sscan";
             foreach (string key in new[] { $"{prefix}/0", $"{prefix}/1" })
-                Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, "v"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+                Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, "v"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             (_, TransactionHandle handle) =
                 await nodes[0].Kahuna.LocateAndStartTransaction(new() { Locking = KeyValueTransactionLocking.Optimistic }, ct);
@@ -1648,7 +1648,7 @@ public sealed class TestTransactionRegistrationRouting : RaftTrackingTest
             const string prefix = "rconf";
             string[] seeded = [$"{prefix}/0", $"{prefix}/1", $"{prefix}/2"];
             foreach (string key in seeded)
-                Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, "v"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Item1);
+                Assert.Equal(KeyValueResponseType.Set, (await nodes[0].Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, "v"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct)).Type);
 
             // Transaction A streams the scan (folding observations) and writes an unrelated key so it enters
             // two-phase commit and validates its scanned read set.

@@ -103,7 +103,7 @@ public sealed class TestCoordinatorPartitionPinning : BaseCluster
                 handle.TransactionId, key, V(value), null, -1, KeyValueFlags.None, 0,
                 KeyValueDurability.Persistent, ct,
                 coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
-            r => r.Item1, timeoutMs: 30_000);
+            r => r.Type, timeoutMs: 30_000);
 
         Assert.Equal(KeyValueResponseType.Set, writeType);
     }
@@ -322,7 +322,7 @@ public sealed class TestCoordinatorPartitionPinning : BaseCluster
                     () => managers[metaLeader].LocateAndTrySetKeyValue(
                         HLCTimestamp.Zero, key, V(key), null, -1, KeyValueFlags.Set, 0,
                         KeyValueDurability.Persistent, ct),
-                    r => r.Item1);
+                    r => r.Type);
 
                 Assert.Equal(KeyValueResponseType.Set, type);
             }

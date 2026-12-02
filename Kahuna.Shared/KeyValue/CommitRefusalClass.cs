@@ -76,5 +76,15 @@ public enum CommitRefusalClass
     /// being moved to another partition (a split or merge in its copy window). Nothing was prepared. The window
     /// is short and bounded by a deadline; the same commit can be retried after a short backoff, and is then
     /// routed to the partition that owns the range.</summary>
-    RangeQuiesced = 17
+    RangeQuiesced = 17,
+
+    /// <summary>The node that held the session no longer answers for it, and the transaction had no record at
+    /// its anchor. The coordinator wrote an abort record there, so the transaction can never commit. Nothing
+    /// was committed; the caller starts a new transaction.</summary>
+    SessionLost = 18,
+
+    /// <summary>The session was older than its maximum lifespan (the maximum transaction timeout plus the
+    /// reclaim grace) when the commit minted its timestamp. Nothing was proposed or committed; the caller
+    /// starts a new transaction.</summary>
+    SessionExpired = 19
 }

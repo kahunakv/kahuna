@@ -84,6 +84,19 @@ internal readonly record struct BundledReadDependency(string Key, long ObservedR
 /// <see cref="TransactionDecision.Undecided"/>, and — uniquely — able to create a terminal tombstone from
 /// absence (the anchor fields are used only in that case), so an orphan prepare that outlived a failed anchor
 /// initialization still has an authoritative outcome. Never overwrites a terminal record.
+///
+/// <para><see cref="OnlyIfAbsent"/> is set by a sender that does not know the manifest hash: a commit or a
+/// rollback that found no session and no record. The transition then creates the tombstone from absence and
+/// changes nothing on a record that exists, whatever its decision, so it never aborts an undecided record that
+/// a live finalize initialized. The manifest hash of the command is not compared.</para>
+///
+/// <para><see cref="AbsenceWindowMs"/> bounds how long the absence of a record proves that the transaction
+/// did not commit. Retention removes a commit record at least this long after its decision, and a decision is
+/// later than the transaction id. When the value is above zero, the tombstone is created only if the time of
+/// the log entry that carries the command is less than this many milliseconds after the transaction id. The
+/// removal of a record is an entry of the same log, and entry times do not go down in log order, so an abort
+/// behind the removal of a commit record is refused on every replica. Zero means no bound: records are not
+/// removed by age.</para>
 /// </summary>
 internal sealed record AbortTransactionCommand(
     HLCTimestamp TransactionId,
@@ -95,7 +108,9 @@ internal sealed record AbortTransactionCommand(
     string RecordAnchorKey,
     HLCTimestamp CommitTimestamp,
     HLCTimestamp DecisionDeadline,
-    HLCTimestamp CreatedAt) : TransactionRecordCommand;
+    HLCTimestamp CreatedAt,
+    bool OnlyIfAbsent = false,
+    long AbsenceWindowMs = 0) : TransactionRecordCommand;
 
 /// <summary>
 /// Moves an <see cref="TransactionDecision.Undecided"/> record's decision deadline forward — a lease renewal by

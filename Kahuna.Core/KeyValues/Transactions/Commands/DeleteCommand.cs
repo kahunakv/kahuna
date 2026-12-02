@@ -41,7 +41,7 @@ internal sealed class DeleteCommand : BaseCommand
         // Inside an actor turn the request is served by the actor that is already running the script.
         (KeyValueResponseType type, long revision, HLCTimestamp lastModified) = context.ActorTurn is { } turn
             ? await turn.TryDelete(keyName, durability)
-            : await manager.LocateAndTryDeleteKeyValue(
+            : ((KeyValueResponseType, long, HLCTimestamp))await manager.LocateAndTryDeleteKeyValue(
                 context.TransactionId,
                 key: keyName,
                 durability,

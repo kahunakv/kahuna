@@ -162,6 +162,10 @@ internal sealed partial class TransactionCoordinator
             return;
         }
 
+        // The freeze refused the session and named the refusal.
+        if (context.Result is { Type: KeyValueResponseType.Aborted, Refusal: CommitRefusalClass.SessionExpired })
+            return;
+
         // Persistent writes that cannot finalize durably (no staged value to replay losslessly) abort. Only
         // all-ephemeral transactions reach the in-memory path below.
         if (persistentKeys.Count > 0)

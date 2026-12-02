@@ -160,7 +160,7 @@ public sealed class TestStaleLeaderActorMutationFence : BaseCluster
                     handle.TransactionId, key, "alpha"u8.ToArray(), null, -1,
                     KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct,
                     coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, liveSet);
 
             (KeyValueResponseType commitType, string? _) = await RetryOnMustRetryAsync(
@@ -252,7 +252,7 @@ public sealed class TestStaleLeaderActorMutationFence : BaseCluster
                     handle.TransactionId, key, "staged"u8.ToArray(), null, -1,
                     KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct,
                     coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, stagedType);
 
             (KeyValueResponseType stagedRead, ReadOnlyKeyValueEntry? stagedEntry) = await leader.TryGetValue(

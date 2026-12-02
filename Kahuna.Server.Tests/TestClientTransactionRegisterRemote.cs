@@ -102,11 +102,12 @@ public sealed class TestClientTransactionRegisterRemote
     }
 
     /// <summary>
-    /// On commit, the coordinator's canonical record anchor (the first confirmed persistent modified key)
-    /// is folded back into the session handle, so <c>session.Handle.RecordAnchorKey</c> names that key.
+    /// The session takes the coordinator's canonical record anchor (the first confirmed persistent modified
+    /// key) from the answer of its first persistent write. A later write and the commit answer the same key,
+    /// so <c>session.Handle.RecordAnchorKey</c> names that key before and after the commit.
     /// </summary>
     [Fact]
-    public async Task SessionCommit_FoldsCanonicalRecordAnchorIntoHandle()
+    public async Task SessionHandle_CarriesTheCanonicalRecordAnchor_FromTheFirstPersistentWriteAndAfterCommit()
     {
         await using EmbeddedKahunaNode node = CreateNode(loggerFactory);
         await node.StartAsync(TestContext.Current.CancellationToken);
@@ -120,16 +121,18 @@ public sealed class TestClientTransactionRegisterRemote
             new() { Locking = KeyValueTransactionLocking.Pessimistic },
             TestContext.Current.CancellationToken);
 
-        // Two persistent writes; the first one is the anchor.
-        await tx.SetKeyValue(first, "v1", durability: KeyValueDurability.Persistent, cancellationToken: TestContext.Current.CancellationToken);
-        await tx.SetKeyValue(second, "v2", durability: KeyValueDurability.Persistent, cancellationToken: TestContext.Current.CancellationToken);
-
-        // Before commit the SDK has not yet been told the anchor.
         Assert.Null(tx.RecordAnchorKey);
+
+        // Two persistent writes; the first one is the anchor, and its answer gives the anchor to the session.
+        await tx.SetKeyValue(first, "v1", durability: KeyValueDurability.Persistent, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(first, tx.RecordAnchorKey);
+
+        await tx.SetKeyValue(second, "v2", durability: KeyValueDurability.Persistent, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(first, tx.RecordAnchorKey);
 
         Assert.True(await tx.Commit(TestContext.Current.CancellationToken));
 
-        // Commit folds the coordinator's canonical anchor into the handle.
+        // The commit answers the same canonical anchor.
         Assert.Equal(first, tx.RecordAnchorKey);
         Assert.Equal(first, tx.Handle.RecordAnchorKey);
         Assert.Equal(tx.TransactionId, tx.Handle.TransactionId);

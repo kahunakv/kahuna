@@ -56,6 +56,15 @@ internal sealed class TransactionRecordStore
     // Number of resident records. The sharded map keeps no count. Maintained with every insert and remove.
     private int recordCount;
 
+    // The records that a projection of a forwarded initialization created on this node (see Project), and that
+    // no entry of the partition's log reached here yet. A projection runs outside the log order. On a replica
+    // that lags, it puts the record in front of an abort from absence that the leader applied before the
+    // initialization. Written under the apply gate; the snapshot walk reads it with no lock.
+    private readonly ConcurrentDictionary<RecordKey, byte> projectedOnly = new();
+
+    // Number of entries of projectedOnly, so an apply reads one field when there are none.
+    private int projectedOnlyCount;
+
     // Running estimate of the heap the resident records retain (see TransactionRecord.EstimateBytes), maintained
     // at every insert/replace/remove so the retention memory budget reads a counter instead of scanning.
     private long estimatedBytes;
@@ -248,13 +257,40 @@ internal sealed class TransactionRecordStore
     /// (a direct apply, or a local projection of a forwarded delta), so there is no term to compare and that
     /// part of the gate does not run.
     /// </summary>
-    public TransactionRecordApplyResult Apply(TransactionRecordCommand command, int partitionId, long logTerm)
+    public TransactionRecordApplyResult Apply(TransactionRecordCommand command, int partitionId, long logTerm) =>
+        Apply(command, partitionId, logTerm, HLCTimestamp.Zero);
+
+    /// <summary>
+    /// As <see cref="Apply(TransactionRecordCommand, int, long)"/>, with the time of the log entry that carries
+    /// the command (<paramref name="entryTime"/>), which bounds an abort from absence
+    /// (<see cref="AbortTransactionCommand.AbsenceWindowMs"/>). <see cref="HLCTimestamp.Zero"/> means the apply
+    /// has no log entry behind it, and that bound does not run.
+    /// </summary>
+    public TransactionRecordApplyResult Apply(TransactionRecordCommand command, int partitionId, long logTerm, HLCTimestamp entryTime) =>
+        Apply(command, partitionId, logTerm, entryTime, projection: false);
+
+    private TransactionRecordApplyResult Apply(TransactionRecordCommand command, int partitionId, long logTerm, HLCTimestamp entryTime, bool projection)
     {
         RecordKey key = KeyOf(command);
 
         lock (applyGate)
         {
             records.TryGetValue(key, out TransactionRecord? existing);
+
+            // The first apply from the log over a record that only a projection created. The leader applied this
+            // entry before the initialization that the projection came from, so an abort from absence found no
+            // record there, and it finds none here. The record becomes part of the snapshot from this apply on.
+            TransactionRecord? projected = null;
+            if (!projection && existing is not null && Volatile.Read(ref projectedOnlyCount) > 0 && ClearProjected(key))
+            {
+                StampDirty(existing.RecordAnchorKey);
+
+                if (command is AbortTransactionCommand { OnlyIfAbsent: true })
+                {
+                    projected = existing;
+                    existing = null;
+                }
+            }
 
             // One-phase bundled commit: the decision shared an atomic batch with its own prepared-intent group
             // and could not be withheld when that prepare was rejected, so its legality is decided here instead —
@@ -325,12 +361,16 @@ internal sealed class TransactionRecordStore
                 }
             }
 
-            TransactionRecordApplyResult result = TransactionRecordStateMachine.Apply(existing, command);
+            TransactionRecordApplyResult result = TransactionRecordStateMachine.Apply(existing, command, entryTime);
 
             if (result.Outcome == TransactionApplyOutcome.Applied && result.Record is not null)
             {
+                // The mark goes in before the record, so a walk that reads the record reads the mark.
+                if (projection && existing is null && command is InitializeTransactionCommand && projectedOnly.TryAdd(key, 0))
+                    Interlocked.Increment(ref projectedOnlyCount);
+
                 records[key] = result.Record;
-                AccountReplaced(existing, result.Record);
+                AccountReplaced(existing ?? projected, result.Record);
                 StampDirty(result.Record.RecordAnchorKey);
             }
             else if (result.Outcome == TransactionApplyOutcome.Removed)
@@ -342,6 +382,30 @@ internal sealed class TransactionRecordStore
 
             return result;
         }
+    }
+
+    // Removes the mark of a record that only a projection created. Under the apply gate.
+    private bool ClearProjected(RecordKey key)
+    {
+        if (!projectedOnly.TryRemove(key, out _))
+            return false;
+
+        Interlocked.Decrement(ref projectedOnlyCount);
+        return true;
+    }
+
+    /// <summary>
+    /// Applies a record delta that this node forwarded to the leader of <paramref name="partitionId"/>, after the
+    /// leader answered that the entry is durable. The apply has no log entry behind it and runs outside the log
+    /// order. A record that an initialization creates here is marked until an entry of the partition's log
+    /// reaches it on this node. Until then, an abort from absence (<see cref="AbortTransactionCommand.OnlyIfAbsent"/>)
+    /// that the log delivers takes the record as absent, as the leader did, and a snapshot does not hold the
+    /// record: the log delivers its initialization above the position that the snapshot covers.
+    /// </summary>
+    internal void Project(int partitionId, byte[] delta)
+    {
+        locallyProposedDeltas.TryTake(delta, out TransactionRecordCommand[]? proposed);
+        ApplyDelta(partitionId, logTerm: 0, HLCTimestamp.Zero, proposed, delta, projection: true);
     }
 
     public TransactionRecord? Get(HLCTimestamp transactionId, long epoch) =>
@@ -412,22 +476,25 @@ internal sealed class TransactionRecordStore
             return true;
 
         locallyProposedDeltas.TryTake(log.LogData, out TransactionRecordCommand[]? proposed);
-        ApplyDelta(partitionId, log.Term, proposed, log.LogData);
+        ApplyDelta(partitionId, log.Term, log.Time, proposed, log.LogData);
         return true;
     }
 
     /// <summary>
-    /// Applies one record delta that a log entry of <paramref name="partitionId"/> carries, in the term of that entry:
-    /// the <paramref name="commands"/> that this node decoded when it serialized the delta, or a decode of
-    /// <paramref name="delta"/> when it has none. A part of a one-phase bundle entry applies through here, from a span
-    /// of the entry.
+    /// Applies one record delta that a log entry of <paramref name="partitionId"/> carries, in the term and at the
+    /// time of that entry: the <paramref name="commands"/> that this node decoded when it serialized the delta, or a
+    /// decode of <paramref name="delta"/> when it has none. A part of a one-phase bundle entry applies through here,
+    /// from a span of the entry.
     /// </summary>
-    internal void ApplyDelta(int partitionId, long logTerm, TransactionRecordCommand[]? commands, ReadOnlySpan<byte> delta)
+    internal void ApplyDelta(int partitionId, long logTerm, HLCTimestamp entryTime, TransactionRecordCommand[]? commands, ReadOnlySpan<byte> delta) =>
+        ApplyDelta(partitionId, logTerm, entryTime, commands, delta, projection: false);
+
+    private void ApplyDelta(int partitionId, long logTerm, HLCTimestamp entryTime, TransactionRecordCommand[]? commands, ReadOnlySpan<byte> delta, bool projection)
     {
         if (commands is not null)
         {
             foreach (TransactionRecordCommand command in commands)
-                Apply(command, partitionId, logTerm);
+                Apply(command, partitionId, logTerm, entryTime, projection);
 
             return;
         }
@@ -435,7 +502,7 @@ internal sealed class TransactionRecordStore
         TransactionRecordDeltaMessage message = ReplicationSerializer.UnserializeTransactionRecordDeltaMessage(delta);
 
         foreach (TransactionRecordCommandMessage command in message.Commands)
-            Apply(ToCommand(command, keyStrings), partitionId, logTerm);
+            Apply(ToCommand(command, keyStrings), partitionId, logTerm, entryTime, projection);
     }
 
     /// <summary>The commands that this node registered for <paramref name="delta"/> when it serialized it. The
@@ -574,7 +641,8 @@ internal sealed class TransactionRecordStore
                     RecordAnchorKey = a.RecordAnchorKey,
                     CommitTimestampNode = a.CommitTimestamp.N, CommitTimestampPhysical = a.CommitTimestamp.L, CommitTimestampCounter = a.CommitTimestamp.C,
                     DecisionDeadlineNode = a.DecisionDeadline.N, DecisionDeadlinePhysical = a.DecisionDeadline.L, DecisionDeadlineCounter = a.DecisionDeadline.C,
-                    CreatedAtNode = a.CreatedAt.N, CreatedAtPhysical = a.CreatedAt.L, CreatedAtCounter = a.CreatedAt.C
+                    CreatedAtNode = a.CreatedAt.N, CreatedAtPhysical = a.CreatedAt.L, CreatedAtCounter = a.CreatedAt.C,
+                    OnlyIfAbsent = a.OnlyIfAbsent, AbsenceWindowMs = a.AbsenceWindowMs
                 };
 
             case PurgeTransactionCommand p:
@@ -645,7 +713,8 @@ internal sealed class TransactionRecordStore
                     Shared(keyStrings, m.RecordAnchorKey),
                     new HLCTimestamp(m.CommitTimestampNode, m.CommitTimestampPhysical, m.CommitTimestampCounter),
                     new HLCTimestamp(m.DecisionDeadlineNode, m.DecisionDeadlinePhysical, m.DecisionDeadlineCounter),
-                    new HLCTimestamp(m.CreatedAtNode, m.CreatedAtPhysical, m.CreatedAtCounter));
+                    new HLCTimestamp(m.CreatedAtNode, m.CreatedAtPhysical, m.CreatedAtCounter),
+                    m.OnlyIfAbsent, m.AbsenceWindowMs);
 
             case TransactionRecordCommandKindMessage.TransactionRecordPurge:
                 return new PurgeTransactionCommand(txId, m.Epoch);
@@ -743,6 +812,11 @@ internal sealed class TransactionRecordStore
                         if (resolveAnchorPartition(record.RecordAnchorKey).PartitionId != partitionId)
                             continue;
 
+                        // No entry of the log reached this record yet, so the position that this capture
+                        // certifies is below its initialization, and a restart replays that entry.
+                        if (Volatile.Read(ref projectedOnlyCount) > 0 && projectedOnly.ContainsKey(kv.Key))
+                            continue;
+
                         FillSnapshotEntry(entry, participantPool, record);
                         output.WriteTag(TransactionRecordSnapshotMessage.RecordsFieldNumber, WireFormat.WireType.LengthDelimited);
                         output.WriteMessage(entry);
@@ -805,6 +879,11 @@ internal sealed class TransactionRecordStore
     private void MergeLoad(TransactionRecord incoming)
     {
         RecordKey key = new(incoming.TransactionId, incoming.Epoch);
+
+        // A record that a transfer or a snapshot file carries is part of the partition's log.
+        if (Volatile.Read(ref projectedOnlyCount) > 0)
+            ClearProjected(key);
+
         if (!records.TryGetValue(key, out TransactionRecord? existing))
         {
             records[key] = incoming;
@@ -936,6 +1015,8 @@ internal sealed class TransactionRecordStore
             {
                 if (records.TryRemove(key, out TransactionRecord? removed))
                     AccountReplaced(removed, null);
+
+                ClearProjected(key);
             }
 
             StampAllDirty();

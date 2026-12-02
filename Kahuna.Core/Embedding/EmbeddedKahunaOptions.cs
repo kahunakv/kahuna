@@ -1174,6 +1174,14 @@ public sealed class EmbeddedKahunaOptions
     public bool OnePhaseApplyTimeValidation { get; set; }
 
     /// <summary>
+    /// Lets a commit or a rollback that finds no session, no record at the anchor of the handle and no peer that
+    /// holds the session write an abort record there, so the call gets a definite answer. On by default. Keep
+    /// it off during a rolling upgrade from a build that does not know the setting. See
+    /// <see cref="Server.Configuration.KahunaConfiguration.LostSessionPresumedAbort"/>.
+    /// </summary>
+    public bool LostSessionPresumedAbort { get; set; } = true;
+
+    /// <summary>
     /// Milliseconds a new commit's timestamp may trail the time of the log entry that carries it. Positive turns
     /// on the commit admission window that lets watches send progress watermarks; zero (the default) turns it
     /// off. Turn it on only when every node in the group runs a version that reads the bound, with the same value

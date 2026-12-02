@@ -202,7 +202,7 @@ public sealed class TestOnePhaseOverCommittedPredecessorCluster : BaseCluster
             () => session.LocateAndTrySetKeyValue(
                 tx.TransactionId, key, Encoding.UTF8.GetBytes(value), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct,
                 coordinatorKey: tx.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
-            r => r.Item1);
+            r => r.Type);
 
         Assert.Equal(KeyValueResponseType.Set, type);
     }

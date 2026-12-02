@@ -108,7 +108,7 @@ public sealed class TestSplitUnsettledDurableIntent : BaseCluster
                 () => driver.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, key, V(key), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
 
             Assert.Equal(KeyValueResponseType.Set, type);
         }
@@ -519,7 +519,7 @@ public sealed class TestSplitUnsettledDurableIntent : BaseCluster
                 () => driver.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, probeKey, V(probeKey), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, seedType);
         }
 
@@ -550,7 +550,7 @@ public sealed class TestSplitUnsettledDurableIntent : BaseCluster
             () => driver.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, Space + "/z1", V("still-writable"), null, -1, KeyValueFlags.Set, 0,
                 KeyValueDurability.Persistent, ct),
-            r => r.Item1);
+            r => r.Type);
         Assert.Equal(KeyValueResponseType.Set, writeType);
     }
 
@@ -578,7 +578,7 @@ public sealed class TestSplitUnsettledDurableIntent : BaseCluster
                 () => driver.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, probeKey, V(probeKey), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, seedType);
         }
 

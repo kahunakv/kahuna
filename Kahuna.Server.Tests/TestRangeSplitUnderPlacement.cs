@@ -186,7 +186,7 @@ public sealed class TestRangeSplitUnderPlacement : BaseCluster
         {
             (KeyValueResponseType setType, _, _) = await RetryKv(
                 () => driver.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, V(key), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-                r => r.Item1, ct);
+                r => r.Type, ct);
             Assert.Equal(KeyValueResponseType.Set, setType);
         }
 

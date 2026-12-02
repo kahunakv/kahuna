@@ -296,7 +296,7 @@ public sealed class TestClientBatchFrames
     /// <summary>Reads and existence checks succeed; sets fail inside the handler.</summary>
     private class ServingKahuna : FakeKahunaBase
     {
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
             KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
             long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default)

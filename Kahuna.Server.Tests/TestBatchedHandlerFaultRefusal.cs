@@ -195,7 +195,7 @@ public sealed class TestBatchedHandlerFaultRefusal
     /// <summary>Sets fail with a Raft resolution failure; reads succeed.</summary>
     private sealed class ThrowingSetKahuna : FakeKahunaBase
     {
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
             KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
             long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default)

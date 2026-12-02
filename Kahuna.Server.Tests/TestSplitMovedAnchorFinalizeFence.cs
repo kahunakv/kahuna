@@ -106,7 +106,7 @@ public sealed class TestSplitMovedAnchorFinalizeFence : BaseCluster
                 () => driver.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, key, V("base"), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
 
             Assert.Equal(KeyValueResponseType.Set, type);
         }
@@ -138,7 +138,7 @@ public sealed class TestSplitMovedAnchorFinalizeFence : BaseCluster
                 () => session.LocateAndTrySetKeyValue(
                     handle.TransactionId, key, V("attempt"), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct, 0, handle.CoordinatorKey, TransactionOperationId.NewRandom()),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, set);
         }
 

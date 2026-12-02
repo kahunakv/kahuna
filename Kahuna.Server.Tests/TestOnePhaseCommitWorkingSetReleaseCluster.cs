@@ -98,7 +98,7 @@ public sealed class TestOnePhaseCommitWorkingSetReleaseCluster : BaseCluster
             () => session.LocateAndTrySetKeyValue(
                 tx.TransactionId, key, "v"u8.ToArray(), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct,
                 coordinatorKey: tx.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
-            static r => r.Item1);
+            static r => r.Type);
 
         Assert.Equal(KeyValueResponseType.Set, type);
     }

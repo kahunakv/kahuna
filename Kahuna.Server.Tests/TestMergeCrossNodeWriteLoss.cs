@@ -121,7 +121,7 @@ public sealed class TestMergeCrossNodeWriteLoss : BaseCluster
                 () => driver.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, key, V(key), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct),
-                r => r.Item1, timeoutMs: 30_000);
+                r => r.Type, timeoutMs: 30_000);
 
             Assert.Equal(KeyValueResponseType.Set, type);
         }

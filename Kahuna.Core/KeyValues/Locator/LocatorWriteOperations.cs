@@ -58,7 +58,7 @@ internal sealed class LocatorWriteOperations
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+    public async ValueTask<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
         HLCTimestamp transactionId,
         string key,
         byte[]? value,
@@ -436,7 +436,7 @@ internal sealed class LocatorWriteOperations
     /// <param name="durability"></param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
-    public async Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryDeleteKeyValue(
+    public async Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(
         HLCTimestamp transactionId, 
         string key, 
         KeyValueDurability durability, 
@@ -490,7 +490,7 @@ internal sealed class LocatorWriteOperations
     /// <param name="durability"></param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
-    public async Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryExtendKeyValue(HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken)
+    public async Task<KeyValueWriteAnswer> LocateAndTryExtendKeyValue(HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken)
     {
         if (string.IsNullOrEmpty(key))
             return (KeyValueResponseType.InvalidInput, 0, HLCTimestamp.Zero);

@@ -102,7 +102,7 @@ public sealed class TestPreparedIntentRemoteAnchorRecovery : BaseCluster
                 () => metaLeader.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, key, V("base"), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, type);
         }
 

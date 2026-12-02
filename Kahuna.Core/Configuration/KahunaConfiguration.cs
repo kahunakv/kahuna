@@ -1167,6 +1167,30 @@ public sealed class KahunaConfiguration
     public bool OnePhaseApplyTimeValidation { get; set; }
 
     /// <summary>
+    /// Lets a commit or a rollback end a transaction whose session no node answers for. On (the default), a
+    /// routed commit or rollback that finds no session, no record at the anchor of the handle, and no peer that
+    /// holds the session writes an abort record at the anchor and answers from the record that the log holds
+    /// after it: <c>Aborted</c> with <c>SessionLost</c> for a commit, <c>RolledBack</c> for a rollback. It also
+    /// aborts an undecided record past its decision deadline. Off, such a call answers <c>MustRetry</c> without
+    /// end, and the caller gets an unknown outcome when its retries run out.
+    ///
+    /// <para>The abort applies only when no record exists, and only while the transaction id is younger than
+    /// the record retention window (the retention floor when a memory budget is on, otherwise
+    /// <see cref="TransactionOutcomeRetentionTtl"/>). An older transaction keeps <c>MustRetry</c>: retention can
+    /// have removed its commit record.</para>
+    ///
+    /// <para>A node that is cut off from the node that answers the call looks the same as a dead node, so a
+    /// short network partition can abort a session that was still able to commit. The abort record decides, and
+    /// the finalize of that session ends as aborted.</para>
+    ///
+    /// <para><b>Keep it off during a rolling upgrade from a build that does not know the setting.</b> Every
+    /// replica tests the age of the transaction against the time of the log entry that carries the abort. A
+    /// node of an older build does not run that test and creates the record at any age, so its record store
+    /// can differ from the others. Turn it on after the last node of that build is gone.</para>
+    /// </summary>
+    public bool LostSessionPresumedAbort { get; set; } = true;
+
+    /// <summary>
     /// Milliseconds a new commit's timestamp may trail the time of the log entry that carries it (the lag bound
     /// of the commit admission window). When positive, every prepare and every write made outside a transaction
     /// carries this bound in its log entry, and each replica admits the entry only if its commit timestamp falls

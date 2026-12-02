@@ -981,6 +981,10 @@ public sealed class KahunaCommandLineOptions
     public bool? OnePhaseApplyTimeValidation { get; set; }
 
     // Nullable for the same reason as --durable-materialize-on-resolve.
+    [Option("lost-session-presumed-abort", Required = false, HelpText = "Let a commit or a rollback that finds no session, no record at the anchor of the handle and no peer that holds the session write an abort record at the anchor, so the call answers Aborted (SessionLost) or RolledBack and not MustRetry without end: true or false (default true). The abort is written only for a transaction younger than the record retention window. Set it to false on every node during a rolling upgrade from a build that does not know the option, and remove it after the last node of that build is gone.")]
+    public bool? LostSessionPresumedAbort { get; set; }
+
+    // Nullable for the same reason as --durable-materialize-on-resolve.
     [Option("durable-merge-adjacent-settles", Required = false, HelpText = "Put the settles of decided durable transactions that are adjacent in one batch of the write scheduler into one log entry, with the commands of each settle in queue order: true or false (default false). It needs no upgrade order, and off is always safe.")]
     public bool? DurableMergeAdjacentSettles { get; set; }
 

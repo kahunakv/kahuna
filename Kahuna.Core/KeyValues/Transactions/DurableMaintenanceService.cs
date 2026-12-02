@@ -615,6 +615,18 @@ internal sealed class DurableMaintenanceService
     }
 
     /// <summary>
+    /// The time from which the retention of a terminal record counts: its decision, or for a lost-session
+    /// tombstone the later of its decision and its decision deadline. The node that wrote the tombstone set the
+    /// deadline to the last time at which a finalize of the lost session can still commit
+    /// (<c>TransactionCoordinator.LostSessionCommitHorizon</c>). The tombstone is what refuses that finalize, so
+    /// neither the TTL nor a memory budget removes it sooner.
+    /// </summary>
+    internal static HLCTimestamp RetentionStart(TransactionRecord record) =>
+        TransactionRecordStateMachine.IsLostSessionTombstone(record) && record.DecisionDeadline > record.DecidedAt
+            ? record.DecisionDeadline
+            : record.DecidedAt;
+
+    /// <summary>
     /// Retention GC for durable-2PC metadata: on the anchor partitions this node leads, reclaims terminal
     /// transaction records whose retention window has elapsed, releasing each transaction's participant completion
     /// receipts first and then purging the record. Both stores grow one entry per persistent write / per
@@ -730,7 +742,7 @@ internal sealed class DurableMaintenanceService
             if (!record.IsTerminal || record.DecidedAt == HLCTimestamp.Zero)
                 continue; // undecided records belong to recovery, never GC
 
-            TimeSpan age = now - record.DecidedAt;
+            TimeSpan age = now - RetentionStart(record);
             bool expired = age >= retentionTtl;
 
             // Inside the floor nothing reclaims it; inside the TTL only a budget overage can.

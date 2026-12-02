@@ -1,5 +1,7 @@
 using System.Diagnostics.Metrics;
 
+using Kahuna.Server.KeyValues.Transactions.Data;
+
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Transactions;
@@ -160,6 +162,28 @@ internal enum OnePhaseFallbackReason
     /// fenced to and the transaction took the standard flow instead.
     /// </summary>
     ExclusionTermUnknown
+}
+
+/// <summary>Why a commit or a rollback with no session proposed an abort at the record anchor; the tag of
+/// <see cref="DurableTransactionMetrics.LostSessionAborts"/>.</summary>
+internal enum LostSessionAbortCause
+{
+    /// <summary>The transaction had no record at its anchor.</summary>
+    NoRecord,
+
+    /// <summary>The record was undecided past its decision deadline.</summary>
+    DeadlinePassed
+}
+
+/// <summary>Why a commit or a rollback with no session and no record proposed no abort; the tag of
+/// <see cref="DurableTransactionMetrics.LostSessionAbortSkips"/>.</summary>
+internal enum LostSessionAbortSkip
+{
+    /// <summary>The transaction is older than the record retention window.</summary>
+    OutsideWindow,
+
+    /// <summary>A node that answers holds the session.</summary>
+    PeerHoldsSession
 }
 
 /// <summary>Which resolution path materialized or settled an intent; the tag of
@@ -1900,6 +1924,78 @@ internal static class DurableTransactionMetrics
         Interlocked.Increment(ref lateCommitRejectedTransactions);
         LateCommitRejectedTransactions.Add(1);
     }
+
+    /// <summary>
+    /// Aborts that a commit or a rollback proposed at the record anchor of a transaction whose session no node
+    /// answers for, tagged by <c>cause</c> and <c>outcome</c>. Cause <c>no_record</c>: the transaction had no
+    /// record, and the abort applies only on absence. Cause <c>deadline</c>: the record was undecided past its
+    /// decision deadline. Outcome <c>aborted</c>: the record holds an abort after the proposal. Outcome
+    /// <c>committed</c>: a commit of the lost session was first in the log. Outcome <c>undecided</c>: an
+    /// initialization of the lost session was first. Outcome <c>not_recorded</c>: the anchor partition did not
+    /// accept the proposal, or the log entry was past the absence window. An <c>aborted</c> count with cause
+    /// <c>no_record</c> is a session that a commit or a rollback found lost: the node of the session died, or
+    /// it was cut off from the node that answered.
+    /// </summary>
+    internal static readonly Counter<long> LostSessionAborts =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.lost_session_aborts",
+            description: "Aborts proposed at the record anchor by a commit or a rollback with no session, by cause (no_record, deadline) and outcome (aborted, committed, undecided, not_recorded).");
+
+    private static readonly KeyValuePair<string, object?> LostSessionCauseNoRecord = new("cause", "no_record");
+    private static readonly KeyValuePair<string, object?> LostSessionCauseDeadline = new("cause", "deadline");
+    private static readonly KeyValuePair<string, object?> LostSessionOutcomeUndecided = new("outcome", "undecided");
+    private static readonly KeyValuePair<string, object?> LostSessionOutcomeNotRecorded = new("outcome", "not_recorded");
+
+    private static long lostSessionPresumedAborts;
+
+    /// <summary>Process-wide count of the proposals with cause <c>no_record</c> that left an abort record,
+    /// readable for tests.</summary>
+    internal static long LostSessionPresumedAbortsCount => Interlocked.Read(ref lostSessionPresumedAborts);
+
+    /// <summary>Counts one abort proposal by its cause and by the decision of the record after it. A null
+    /// decision means no record was read back.</summary>
+    internal static void LostSessionAbortProposed(LostSessionAbortCause cause, TransactionDecision? after)
+    {
+        if (cause == LostSessionAbortCause.NoRecord && after == TransactionDecision.Abort)
+            Interlocked.Increment(ref lostSessionPresumedAborts);
+
+        LostSessionAborts.Add(
+            1,
+            cause == LostSessionAbortCause.NoRecord ? LostSessionCauseNoRecord : LostSessionCauseDeadline,
+            after switch
+            {
+                TransactionDecision.Abort => OutcomeAborted,
+                TransactionDecision.Commit => OutcomeCommitted,
+                TransactionDecision.Undecided => LostSessionOutcomeUndecided,
+                _ => LostSessionOutcomeNotRecorded
+            });
+    }
+
+    /// <summary>
+    /// Commits and rollbacks with no session and no record that proposed no abort, tagged by <c>reason</c>.
+    /// Reason <c>outside_window</c>: the transaction is older than the record retention window, so retention can
+    /// have removed a commit record and the outcome stays unknown. Reason <c>peer_holds_session</c>: a node that
+    /// answers holds the session and did not finish the call.
+    /// </summary>
+    internal static readonly Counter<long> LostSessionAbortSkips =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.lost_session_abort_skips",
+            description: "Commits and rollbacks with no session and no record that proposed no abort, by reason (outside_window, peer_holds_session).");
+
+    private static readonly KeyValuePair<string, object?> LostSessionSkipOutsideWindow = new("reason", "outside_window");
+    private static readonly KeyValuePair<string, object?> LostSessionSkipPeerHoldsSession = new("reason", "peer_holds_session");
+
+    internal static void LostSessionAbortSkipped(LostSessionAbortSkip reason) =>
+        LostSessionAbortSkips.Add(1, reason == LostSessionAbortSkip.OutsideWindow ? LostSessionSkipOutsideWindow : LostSessionSkipPeerHoldsSession);
+
+    /// <summary>
+    /// Commits refused because the session was older than its maximum lifespan when the finalize input was
+    /// built. Nothing was proposed for them.
+    /// </summary>
+    internal static readonly Counter<long> SessionLifespanRefusals =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.session_lifespan_refusals",
+            description: "Interactive commits refused because the session was past its maximum lifespan when its commit timestamp was minted.");
 
     /// <summary>
     /// Durable operations this node forwarded to a remote partition leader (a 2PC leg whose partition it does

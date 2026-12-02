@@ -161,7 +161,7 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
                 () => driver.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, key, V("base"), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
 
             Assert.Equal(KeyValueResponseType.Set, type);
         }
@@ -191,7 +191,7 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
             () => session.LocateAndTrySetKeyValue(
                 handle.TransactionId, MovingKey, V("attempt"), null, -1, KeyValueFlags.Set, 0,
                 KeyValueDurability.Persistent, ct, 0, handle.CoordinatorKey, TransactionOperationId.NewRandom()),
-            r => r.Item1);
+            r => r.Type);
         Assert.Equal(KeyValueResponseType.Set, set);
 
         return handle;
@@ -539,7 +539,7 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
             (KeyValueResponseType type, _, _) = await RetryOnMustRetryAsync(
                 () => driver.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, key, V("base"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-                r => r.Item1, timeoutMs: 30_000);
+                r => r.Type, timeoutMs: 30_000);
 
             Assert.Equal(KeyValueResponseType.Set, type);
         }
@@ -571,7 +571,7 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
         (KeyValueResponseType reopened, _, _) = await RetryOnMustRetryAsync(
             () => driver.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, Space + "/z-after", V("open"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-            r => r.Item1, timeoutMs: 30_000);
+            r => r.Type, timeoutMs: 30_000);
 
         Assert.Equal(KeyValueResponseType.Set, reopened);
     }

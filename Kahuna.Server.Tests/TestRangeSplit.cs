@@ -968,7 +968,7 @@ public sealed class TestRangeSplit : BaseCluster
                 () => metaLeader.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, key, V(val),
                     null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
 
             Assert.Equal(KeyValueResponseType.Set, afterRt);
         }

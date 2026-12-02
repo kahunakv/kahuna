@@ -505,7 +505,7 @@ public sealed class TestKeyScopedApplyWaitActorOperations : KeyScopedApplyWaitTe
 
             (KeyValueResponseType set, long revision, _) = await RetryOnMustRetryAsync(() => kahuna.LocateAndTrySetKeyValue(
                 tx.TransactionId, Written, "staged"u8.ToArray(), "new"u8.ToArray(), -1, KeyValueFlags.SetIfEqualToValue, 0, KeyValueDurability.Persistent, ct,
-                coordinatorKey: tx.CoordinatorKey, operationId: TransactionOperationId.NewRandom()), static answer => answer.Item1);
+                coordinatorKey: tx.CoordinatorKey, operationId: TransactionOperationId.NewRandom()), static answer => answer.Type);
             Assert.Equal((KeyValueResponseType.Set, oldHead + 2), (set, revision));
         }, ct);
 
@@ -685,7 +685,7 @@ public sealed class TestKeyScopedApplyWaitActorOperations : KeyScopedApplyWaitTe
         foreach (string key in keys)
         {
             Assert.Equal(KeyValueResponseType.Set, (await Promptly(() => kahuna.LocateAndTrySetKeyValue(
-                tx, key, "ephemeral"u8.ToArray(), null, -1, KeyValueFlags.None, 0, durability, ct))).Item1);
+                tx, key, "ephemeral"u8.ToArray(), null, -1, KeyValueFlags.None, 0, durability, ct))).Type);
         }
 
         HLCTimestamp commitId = Now(node);

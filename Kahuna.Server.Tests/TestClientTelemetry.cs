@@ -131,10 +131,10 @@ public sealed class TestClientTelemetry
 
     private static IKahunaCommunication SetSucceeds() => ScriptedCommunication.Create((method, _) =>
         method.Name == nameof(IKahunaCommunication.TrySetKeyValue)
-            ? Task.FromResult((true, 7L, 0))
+            ? Task.FromResult(new KahunaWriteResult(true, 7, 0))
             : throw new NotSupportedException(method.Name));
 
-    private static Task<(bool, long, int)> Set(IKahunaCommunication communication) =>
+    private static Task<KahunaWriteResult> Set(IKahunaCommunication communication) =>
         communication.TrySetKeyValue(Url, NoTransaction, "k", [1], 0, KeyValueFlags.Set, KeyValueDurability.Persistent, CancellationToken.None);
 
     [Fact]
@@ -147,10 +147,10 @@ public sealed class TestClientTelemetry
             Task.Run(async () =>
             {
                 await Task.Yield();
-                return (true, 7L, 0);
+                return new KahunaWriteResult(true, 7, 0);
             })));
 
-        Task<(bool, long, int)> pending = Set(communication);
+        Task<KahunaWriteResult> pending = Set(communication);
 
         // The transport ran inside the span, but the caller must get its own ambient activity back
         // as soon as the call returns, not when the task completes.
@@ -185,7 +185,7 @@ public sealed class TestClientTelemetry
         InstrumentedKahunaCommunication communication = new(ScriptedCommunication.Create((_, _) =>
         {
             seenByTransport = Activity.Current;
-            return Task.FromResult((true, 1L, 0));
+            return Task.FromResult(new KahunaWriteResult(true, 1, 0));
         }));
 
         await Set(communication);
@@ -201,7 +201,7 @@ public sealed class TestClientTelemetry
         using Activity parent = ParentSource.StartActivity("request")!;
 
         InstrumentedKahunaCommunication communication = new(ScriptedCommunication.Create((_, _) =>
-            Task.FromException<(bool, long, int)>(new KahunaException("refused", KeyValueResponseType.Aborted))));
+            Task.FromException<KahunaWriteResult>(new KahunaException("refused", KeyValueResponseType.Aborted))));
 
         KahunaException thrown = await Assert.ThrowsAsync<KahunaException>(() => Set(communication));
 
@@ -241,7 +241,7 @@ public sealed class TestClientTelemetry
         InstrumentedKahunaCommunication succeeding = new(SetSucceeds());
 
         InstrumentedKahunaCommunication failing = new(ScriptedCommunication.Create((_, _) =>
-            Task.FromException<(bool, long, int)>(new KahunaException("refused", KeyValueResponseType.MustRetry))));
+            Task.FromException<KahunaWriteResult>(new KahunaException("refused", KeyValueResponseType.MustRetry))));
 
         await Set(succeeding);
         await Assert.ThrowsAsync<KahunaException>(() => Set(failing));
@@ -266,7 +266,7 @@ public sealed class TestClientTelemetry
     {
         Assert.False(KahunaClientTelemetry.IsEnabled);
 
-        Task<(bool, long, int)> transportTask = Task.FromResult((true, 3L, 0));
+        Task<KahunaWriteResult> transportTask = Task.FromResult(new KahunaWriteResult(true, 3, 0));
 
         InstrumentedKahunaCommunication communication = new(ScriptedCommunication.Create((_, _) => transportTask));
 

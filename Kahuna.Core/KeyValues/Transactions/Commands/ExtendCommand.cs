@@ -49,7 +49,7 @@ internal sealed class ExtendCommand : BaseCommand
         // Inside an actor turn the request is served by the actor that is already running the script.
         (KeyValueResponseType type, long revision, HLCTimestamp lastModified) = context.ActorTurn is { } turn
             ? await turn.TryExtend(keyName, expiresMs, durability)
-            : await manager.LocateAndTryExtendKeyValue(
+            : ((KeyValueResponseType, long, HLCTimestamp))await manager.LocateAndTryExtendKeyValue(
                 context.TransactionId,
                 key: keyName,
                 expiresMs: expiresMs,

@@ -70,7 +70,7 @@ internal sealed class KeyValueWriteHandler
         using RouteCaptureScope.Scope routeScope = RouteCaptureScope.Begin(out RouteCapture? capture);
 
         using YieldingIntentPolicyScope.Scope setPolicyScope = YieldingIntentPolicyScope.Enter(TransactionConflictPolicyWire.FromGrpc(request.ConflictPolicy));
-        (KeyValueResponseType response, long revision, HLCTimestamp lastModified) = await keyValues.LocateAndTrySetKeyValue(
+        KeyValueWriteAnswer answer = await keyValues.LocateAndTrySetKeyValue(
             new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
             request.Key,
             value,
@@ -87,13 +87,16 @@ internal sealed class KeyValueWriteHandler
 
         GrpcTrySetKeyValueResponse setResponse = new()
         {
-            Type = (GrpcKeyValueResponseType)response,
-            Revision = revision,
-            LastModifiedNode = lastModified.N,
-            LastModifiedPhysical = lastModified.L,
-            LastModifiedCounter = lastModified.C,
+            Type = (GrpcKeyValueResponseType)answer.Type,
+            Revision = answer.Revision,
+            LastModifiedNode = answer.LastModified.N,
+            LastModifiedPhysical = answer.LastModified.L,
+            LastModifiedCounter = answer.LastModified.C,
             TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
         };
+
+        if (answer.RecordAnchorKey is not null)
+            setResponse.RecordAnchorKey = answer.RecordAnchorKey;
 
         // A conditional write that failed its compare is a terminal answer about a key whose owner
         // was resolved, so it carries the hint like a success does.
@@ -215,6 +218,10 @@ internal sealed class KeyValueWriteHandler
             TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
         };
 
+        // Every item of a batch answer carries the same anchor, so the first item gives the one for the batch.
+        if (responses.Count > 0 && responses[0].RecordAnchorKey is { } deleteManyAnchor)
+            response.RecordAnchorKey = deleteManyAnchor;
+
         RouteHintWriter.Table routes = new(capture);
 
         AddResponseDeleteManyItems(response.Items, responses, routes);
@@ -283,7 +290,7 @@ internal sealed class KeyValueWriteHandler
         using RouteCaptureScope.Scope routeScope = RouteCaptureScope.Begin(out RouteCapture? capture);
 
         using YieldingIntentPolicyScope.Scope extendPolicyScope = YieldingIntentPolicyScope.Enter(TransactionConflictPolicyWire.FromGrpc(request.ConflictPolicy));
-        (KeyValueResponseType type, long revision, HLCTimestamp lastModified) = await keyValues.LocateAndTryExtendKeyValue(
+        KeyValueWriteAnswer answer = await keyValues.LocateAndTryExtendKeyValue(
             new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
             request.Key,
             request.ExpiresMs,
@@ -295,13 +302,16 @@ internal sealed class KeyValueWriteHandler
 
         GrpcTryExtendKeyValueResponse extendResponse = new()
         {
-            Type = (GrpcKeyValueResponseType)type,
-            Revision = revision,
-            LastModifiedNode = lastModified.N,
-            LastModifiedPhysical = lastModified.L,
-            LastModifiedCounter = lastModified.C,
+            Type = (GrpcKeyValueResponseType)answer.Type,
+            Revision = answer.Revision,
+            LastModifiedNode = answer.LastModified.N,
+            LastModifiedPhysical = answer.LastModified.L,
+            LastModifiedCounter = answer.LastModified.C,
             TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
         };
+
+        if (answer.RecordAnchorKey is not null)
+            extendResponse.RecordAnchorKey = answer.RecordAnchorKey;
 
         GrpcRouteHint? extendRoute = RouteHintWriter.Grpc(capture, KahunaRoutingDomain.KeyValue, request.Key);
         if (extendRoute is not null)
@@ -329,7 +339,7 @@ internal sealed class KeyValueWriteHandler
         using RouteCaptureScope.Scope routeScope = RouteCaptureScope.Begin(out RouteCapture? capture);
 
         using YieldingIntentPolicyScope.Scope deletePolicyScope = YieldingIntentPolicyScope.Enter(TransactionConflictPolicyWire.FromGrpc(request.ConflictPolicy));
-        (KeyValueResponseType type, long revision, HLCTimestamp lastModified) = await keyValues.LocateAndTryDeleteKeyValue(
+        KeyValueWriteAnswer answer = await keyValues.LocateAndTryDeleteKeyValue(
             new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
             request.Key,
             (KeyValueDurability)request.Durability,
@@ -340,13 +350,16 @@ internal sealed class KeyValueWriteHandler
 
         GrpcTryDeleteKeyValueResponse deleteResponse = new()
         {
-            Type = (GrpcKeyValueResponseType)type,
-            Revision = revision,
-            LastModifiedNode = lastModified.N,
-            LastModifiedPhysical = lastModified.L,
-            LastModifiedCounter = lastModified.C,
+            Type = (GrpcKeyValueResponseType)answer.Type,
+            Revision = answer.Revision,
+            LastModifiedNode = answer.LastModified.N,
+            LastModifiedPhysical = answer.LastModified.L,
+            LastModifiedCounter = answer.LastModified.C,
             TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
         };
+
+        if (answer.RecordAnchorKey is not null)
+            deleteResponse.RecordAnchorKey = answer.RecordAnchorKey;
 
         GrpcRouteHint? deleteRoute = RouteHintWriter.Grpc(capture, KahunaRoutingDomain.KeyValue, request.Key);
         if (deleteRoute is not null)

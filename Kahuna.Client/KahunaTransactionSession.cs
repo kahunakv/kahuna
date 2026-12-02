@@ -1,5 +1,6 @@
 
 using System.Text;
+using Kahuna.Client.Communication;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
@@ -80,10 +81,24 @@ public class KahunaTransactionSession : IAsyncDisposable
 
     /// <summary>
     /// The transaction's record anchor: the first confirmed persistent modified key, assigned by the
-    /// coordinator. Absent until the coordinator reports it back (on commit) and null when the
-    /// transaction confirmed no persistent write. Names the data partition of a Durable transaction record.
+    /// coordinator. The session takes it from the first write answer that carries it (the first confirmed
+    /// persistent write), or from the answer of a commit, and keeps that value: a later answer does not
+    /// replace it. Null while the transaction has no confirmed persistent write. Names the data partition of a
+    /// Durable transaction record, so a commit or a rollback that carries it reaches the record after the node
+    /// of the coordinator session is lost.
     /// </summary>
-    public string? RecordAnchorKey { get; private set; }
+    public string? RecordAnchorKey => Volatile.Read(ref recordAnchorKey);
+
+    /// <summary>The backing field of <see cref="RecordAnchorKey"/>. Written one time, by an atomic exchange,
+    /// because the writes of one session can run at the same time.</summary>
+    private string? recordAnchorKey;
+
+    /// <summary>Keeps the first record anchor that an answer carries. A null anchor and a later anchor change nothing.</summary>
+    private void KeepRecordAnchor(string? anchor)
+    {
+        if (anchor is not null && Volatile.Read(ref recordAnchorKey) is null)
+            Interlocked.CompareExchange(ref recordAnchorKey, anchor, null);
+    }
 
     /// <summary>The canonical handle for this session: transaction id, coordinator key, and record anchor.</summary>
     public TransactionHandle Handle => new(TransactionId, CoordinatorKey, RecordAnchorKey);
@@ -248,7 +263,7 @@ public class KahunaTransactionSession : IAsyncDisposable
 
         await AcquireExclusiveKeyValueLock(key, durability, cancellationToken);
         
-        (bool success, long revision, int timeElapsedMs) = await Client.Communication.TrySetKeyValue(
+        KahunaWriteResult written = await Client.Communication.TrySetKeyValue(
             Url,
             TransactionId,
             key,
@@ -260,6 +275,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        KeepRecordAnchor(written.RecordAnchorKey);
+
+        (bool success, long revision, int timeElapsedMs) = written;
 
 
         return new(Client, key, success, value, revision, durability, timeElapsedMs);        
@@ -289,7 +308,7 @@ public class KahunaTransactionSession : IAsyncDisposable
         
         byte[] valueBytes = Encoding.UTF8.GetBytes(value);
         
-        (bool success, long revision, int timeElapsedMs) = await Client.Communication.TrySetKeyValue(
+        KahunaWriteResult written = await Client.Communication.TrySetKeyValue(
             Url,
             TransactionId,
             key,
@@ -301,6 +320,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        KeepRecordAnchor(written.RecordAnchorKey);
+
+        (bool success, long revision, int timeElapsedMs) = written;
         
         
         return new(Client, key, success, valueBytes, revision, durability, timeElapsedMs);
@@ -331,7 +354,7 @@ public class KahunaTransactionSession : IAsyncDisposable
 
         await AcquireExclusiveKeyValueLock(key, durability, cancellationToken);
                        
-        (bool success, long revision, int timeElapsedMs) = await Client.Communication.TrySetKeyValue(
+        KahunaWriteResult written = await Client.Communication.TrySetKeyValue(
             Url,
             TransactionId,
             key,
@@ -343,6 +366,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        KeepRecordAnchor(written.RecordAnchorKey);
+
+        (bool success, long revision, int timeElapsedMs) = written;
         
         
         return new(Client, key, success, value, revision, durability, timeElapsedMs);
@@ -377,7 +404,7 @@ public class KahunaTransactionSession : IAsyncDisposable
 
         await AcquireExclusiveKeyValueLock(key, durability, cancellationToken);
         
-        (bool success, long revision, int timeElapsedMs) = await Client.Communication.TryCompareValueAndSetKeyValue(
+        KahunaWriteResult written = await Client.Communication.TryCompareValueAndSetKeyValue(
             Url, 
             TransactionId,
             key,
@@ -389,6 +416,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        KeepRecordAnchor(written.RecordAnchorKey);
+
+        (bool success, long revision, int timeElapsedMs) = written;
         
         
         return new(Client, key, success, value, revision, durability, timeElapsedMs);
@@ -426,7 +457,7 @@ public class KahunaTransactionSession : IAsyncDisposable
         
         byte[] valueBytes = Encoding.UTF8.GetBytes(value);
         
-        (bool success, long revision, int timeElapsedMs) = await Client.Communication.TryCompareValueAndSetKeyValue(
+        KahunaWriteResult written = await Client.Communication.TryCompareValueAndSetKeyValue(
             Url, 
             TransactionId,
             key,
@@ -438,6 +469,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        KeepRecordAnchor(written.RecordAnchorKey);
+
+        (bool success, long revision, int timeElapsedMs) = written;
         
         
         return new(Client, key, success, valueBytes, revision, durability, timeElapsedMs);
@@ -468,7 +503,7 @@ public class KahunaTransactionSession : IAsyncDisposable
 
         await AcquireExclusiveKeyValueLock(key, durability, cancellationToken);
         
-        (bool success, long revision, int timeElapsedMs) = await Client.Communication.TryCompareRevisionAndSetKeyValue(
+        KahunaWriteResult written = await Client.Communication.TryCompareRevisionAndSetKeyValue(
             Url, 
             TransactionId,
             key,
@@ -480,6 +515,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        KeepRecordAnchor(written.RecordAnchorKey);
+
+        (bool success, long revision, int timeElapsedMs) = written;
         
         
         return new(Client, key, success, value, revision, durability, timeElapsedMs);
@@ -512,7 +551,7 @@ public class KahunaTransactionSession : IAsyncDisposable
         
         byte[] valueBytes = Encoding.UTF8.GetBytes(value);
         
-        (bool success, long revision, int timeElapsedMs) = await Client.Communication.TryCompareRevisionAndSetKeyValue(
+        KahunaWriteResult written = await Client.Communication.TryCompareRevisionAndSetKeyValue(
             Url,
             TransactionId,
             key,
@@ -524,6 +563,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        KeepRecordAnchor(written.RecordAnchorKey);
+
+        (bool success, long revision, int timeElapsedMs) = written;
         
         
         return new(Client, key, success, valueBytes, revision, durability, timeElapsedMs);
@@ -626,7 +669,7 @@ public class KahunaTransactionSession : IAsyncDisposable
 
         await AcquireExclusiveKeyValueLock(key, durability, cancellationToken);
         
-        (bool success, long revision, int timeElapsedMs) = await Client.Communication.TryExtendKeyValue(
+        KahunaWriteResult written = await Client.Communication.TryExtendKeyValue(
             Url, 
             TransactionId,
             key,
@@ -636,6 +679,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        KeepRecordAnchor(written.RecordAnchorKey);
+
+        (bool success, long revision, int timeElapsedMs) = written;
         
         
         return new(Client, key, success, revision, durability, timeElapsedMs);
@@ -661,7 +708,7 @@ public class KahunaTransactionSession : IAsyncDisposable
 
         await AcquireExclusiveKeyValueLock(key, durability, cancellationToken);
         
-        (bool success, long revision, int timeElapsedMs) = await Client.Communication.TryExtendKeyValue(
+        KahunaWriteResult written = await Client.Communication.TryExtendKeyValue(
             Url, 
             TransactionId,
             key,
@@ -671,6 +718,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        KeepRecordAnchor(written.RecordAnchorKey);
+
+        (bool success, long revision, int timeElapsedMs) = written;
         
         
         return new(Client, key, success, revision, durability, timeElapsedMs);
@@ -694,7 +745,7 @@ public class KahunaTransactionSession : IAsyncDisposable
 
         await AcquireExclusiveKeyValueLock(key, durability, cancellationToken);
         
-        (bool success, long revision, int timeElapsedMs) = await Client.Communication.TryDeleteKeyValue(
+        KahunaWriteResult written = await Client.Communication.TryDeleteKeyValue(
             Url,
             TransactionId,
             key,
@@ -703,6 +754,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        KeepRecordAnchor(written.RecordAnchorKey);
+
+        (bool success, long revision, int timeElapsedMs) = written;
         
         
         return new(Client, key, success, revision, durability, timeElapsedMs);
@@ -749,6 +804,10 @@ public class KahunaTransactionSession : IAsyncDisposable
             CoordinatorKey,
             TransactionOperationId.NewRandom()
         ).ConfigureAwait(false);
+
+        // Every item of a batch answer carries the same anchor.
+        if (responses.Count > 0)
+            KeepRecordAnchor(responses[0].RecordAnchorKey);
 
         List<KahunaKeyValue> result = new(responses.Count);
 
@@ -907,7 +966,7 @@ public class KahunaTransactionSession : IAsyncDisposable
             {
                 // The server owns the working set and drives 2PC from its own confirmed effects; commit carries
                 // only the handle identity.
-                (bool result, string? recordAnchorKey, HLCTimestamp commitTimestamp) = await Client.Communication.CommitTransactionSession(
+                (bool result, string? answeredAnchor, HLCTimestamp commitTimestamp) = await Client.Communication.CommitTransactionSession(
                     Url,
                     CoordinatorKey,
                     TransactionId,
@@ -915,12 +974,10 @@ public class KahunaTransactionSession : IAsyncDisposable
                     cancellationToken
                 ).ConfigureAwait(false);
 
-                // Fold the coordinator's canonical record anchor into the session handle as soon as it is
-                // known — including on a retryable MustRetry — so a subsequent commit retry (after the
-                // coordinating session or its node is lost) still carries the anchor and reaches the durable
-                // decision instead of returning unknown Errored.
-                if (recordAnchorKey is not null)
-                    RecordAnchorKey = recordAnchorKey;
+                // A session whose write answers carried no anchor takes it from the commit answer, also from a
+                // retryable MustRetry, so a commit retry after the session or its node is lost still carries
+                // the anchor and reaches the durable decision.
+                KeepRecordAnchor(answeredAnchor);
 
                 if (result)
                     Status = KahunaTransactionStatus.Committed;

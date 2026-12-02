@@ -605,7 +605,7 @@ public sealed class TestKeyValuePayloadPresence
 
         public byte[]? CompareValue { get; private set; }
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
             KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
             long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default)
@@ -614,7 +614,7 @@ public sealed class TestKeyValuePayloadPresence
             Value = value;
             CompareValue = compareValue;
 
-            return Task.FromResult((KeyValueResponseType.Set, 1L, HLCTimestamp.Zero));
+            return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.Set, 1, HLCTimestamp.Zero));
         }
     }
 

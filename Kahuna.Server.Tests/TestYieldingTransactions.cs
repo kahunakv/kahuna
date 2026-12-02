@@ -74,7 +74,7 @@ public sealed class TestYieldingTransactions
             handle.TransactionId, key, expiresMs, KeyValueDurability.Persistent, ct,
             handle.CoordinatorKey, TransactionOperationId.NewRandom());
 
-    private static Task<(KeyValueResponseType, long, HLCTimestamp)> Set(
+    private static Task<KeyValueWriteAnswer> Set(
         KahunaManager kahuna, TransactionHandle handle, string key, string value, CancellationToken ct)
         => kahuna.LocateAndTrySetKeyValue(
             handle.TransactionId, key, Encoding.UTF8.GetBytes(value), null, -1, KeyValueFlags.Set, 0,
@@ -137,10 +137,10 @@ public sealed class TestYieldingTransactions
         const string key = "yield/set/1";
 
         TransactionHandle yielding = await StartTx(kahuna, "yield/set/1/y", TransactionConflictPolicy.Yield, KeyValueTransactionLocking.Pessimistic, ct);
-        Assert.Equal(KeyValueResponseType.Set, (await Set(kahuna, yielding, key, "from-yielding", ct)).Item1);
+        Assert.Equal(KeyValueResponseType.Set, (await Set(kahuna, yielding, key, "from-yielding", ct)).Type);
 
         TransactionHandle foreground = await StartTx(kahuna, "yield/set/1/n", TransactionConflictPolicy.Normal, KeyValueTransactionLocking.Pessimistic, ct);
-        Assert.Equal(KeyValueResponseType.Set, (await Set(kahuna, foreground, key, "from-foreground", ct)).Item1);
+        Assert.Equal(KeyValueResponseType.Set, (await Set(kahuna, foreground, key, "from-foreground", ct)).Type);
 
         (KeyValueResponseType foregroundCommit, _) = await kahuna.LocateAndCommitTransaction(foreground, ct);
         Assert.Equal(KeyValueResponseType.Committed, foregroundCommit);
@@ -167,11 +167,11 @@ public sealed class TestYieldingTransactions
 
         // The yielding transaction stages a blind write and then never touches the key again.
         TransactionHandle yielding = await StartTx(kahuna, "yield/blind/1/y", TransactionConflictPolicy.Yield, KeyValueTransactionLocking.Pessimistic, ct);
-        Assert.Equal(KeyValueResponseType.Set, (await Set(kahuna, yielding, key, "stale", ct)).Item1);
+        Assert.Equal(KeyValueResponseType.Set, (await Set(kahuna, yielding, key, "stale", ct)).Type);
 
         // The foreground transaction takes the key over and commits.
         TransactionHandle foreground = await StartTx(kahuna, "yield/blind/1/n", TransactionConflictPolicy.Normal, KeyValueTransactionLocking.Pessimistic, ct);
-        Assert.Equal(KeyValueResponseType.Set, (await Set(kahuna, foreground, key, "winner", ct)).Item1);
+        Assert.Equal(KeyValueResponseType.Set, (await Set(kahuna, foreground, key, "winner", ct)).Type);
         Assert.Equal(KeyValueResponseType.Committed, (await kahuna.LocateAndCommitTransaction(foreground, ct)).Type);
 
         // The yielding commit aborts at the pin even though it never re-touched the key.
@@ -256,7 +256,7 @@ public sealed class TestYieldingTransactions
         const string key = "yield/clean/1";
 
         TransactionHandle yielding = await StartTx(kahuna, "yield/clean/1/y", TransactionConflictPolicy.Yield, KeyValueTransactionLocking.Pessimistic, ct);
-        Assert.Equal(KeyValueResponseType.Set, (await Set(kahuna, yielding, key, "kept", ct)).Item1);
+        Assert.Equal(KeyValueResponseType.Set, (await Set(kahuna, yielding, key, "kept", ct)).Type);
         Assert.Equal(KeyValueResponseType.Committed, (await kahuna.LocateAndCommitTransaction(yielding, ct)).Type);
 
         (KeyValueResponseType readType, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(

@@ -311,7 +311,7 @@ internal sealed class DurableReplicationGateway
             // local abort tombstone that diverges from the canonical commit, misleads this node's scan-decision
             // lookups, and hides the committed value.
             if (ok && projectRecordLocally && logType == ReplicationTypes.TransactionRecord)
-                transactionRecordStore.Replicate(partitionId, new RaftLog { LogType = logType, LogData = data });
+                transactionRecordStore.Project(partitionId, data);
 
             return ok;
         }
@@ -343,7 +343,7 @@ internal sealed class DurableReplicationGateway
             // store — the scan-decision overlay, a settle pass, a decision read-back — then acts on the
             // wrong outcome.
             if (ok && projectRecordLocally && logType == ReplicationTypes.TransactionRecord)
-                transactionRecordStore.Replicate(partitionId, new RaftLog { LogType = logType, LogData = data });
+                transactionRecordStore.Project(partitionId, data);
 
             return ok;
         }
@@ -408,7 +408,7 @@ internal sealed class DurableReplicationGateway
                 // Same projection contract as the single-op forward: the init is this transaction's own record,
                 // projected only once it is known durable.
                 if (reply.BatchCommitted)
-                    transactionRecordStore.Replicate(partitionId, new RaftLog { LogType = ReplicationTypes.TransactionRecord, LogData = recordInitDelta });
+                    transactionRecordStore.Project(partitionId, recordInitDelta);
 
                 if (reply.BatchCommitted && !reply.PrepareAcknowledged)
                     preparedIntentStore.RecordPrepareRejectionsForDelta(anchorPrepareDelta, reply.Rejection);
@@ -422,7 +422,7 @@ internal sealed class DurableReplicationGateway
             if (!initOk)
                 return (false, false);
 
-            transactionRecordStore.Replicate(partitionId, new RaftLog { LogType = ReplicationTypes.TransactionRecord, LogData = recordInitDelta });
+            transactionRecordStore.Project(partitionId, recordInitDelta);
 
             bool prepareOk = await ForwardDurableOperationAsync(leader, partitionId, DurableOpReplicate, ReplicationTypes.PreparedIntent, anchorPrepareDelta, cancellationToken).ConfigureAwait(false);
             return (true, prepareOk);

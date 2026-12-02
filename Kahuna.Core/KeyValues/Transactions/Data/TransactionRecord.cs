@@ -43,7 +43,14 @@ internal enum TransactionAbortClass
     /// or computed was no longer protected at commit. No other transaction need have touched its keys: the
     /// refusal is the proof's failing closed, not an observed conflict.
     /// </summary>
-    LostExclusion = 5
+    LostExclusion = 5,
+
+    /// <summary>
+    /// A commit or a rollback found no session and no record, and wrote the abort from absence
+    /// (<see cref="AbortTransactionCommand.OnlyIfAbsent"/>). The record carries no manifest hash: the node
+    /// that wrote it never saw the manifest. Only that command writes this class.
+    /// </summary>
+    SessionLost = 6
 }
 
 /// <summary>One manifest entry: a logical modified key and its durability. The key is the routing authority.</summary>

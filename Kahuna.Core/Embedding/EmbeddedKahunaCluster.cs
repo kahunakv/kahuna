@@ -69,6 +69,10 @@ public sealed class EmbeddedKahunaCluster : IAsyncDisposable
     /// <summary>The shared inter-node transport; each node calls through its own view of it.</summary>
     internal MemoryInterNodeCommmunication InterNode => interNode;
 
+    /// <summary>The shared Raft transport. A link that is blocked here only stops the Raft messages of that
+    /// direction, so a member can lag behind a log while its calls to the other members still pass.</summary>
+    internal InMemoryCommunication RaftTransport => raftTransport;
+
     /// <summary>Number of members, running or stopped.</summary>
     public int NodeCount => nodes.Length;
 

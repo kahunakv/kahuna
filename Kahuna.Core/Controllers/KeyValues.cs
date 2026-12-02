@@ -31,7 +31,7 @@ public sealed partial class KahunaManager
     /// The interior chain runs on pooled ValueTask frames; this seam materializes the
     /// one Task its external callers expect.
     /// </summary>
-    public Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+    public Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
         HLCTimestamp transactionId,
         string key,
         byte[]? value,
@@ -176,7 +176,7 @@ public sealed partial class KahunaManager
     /// <summary>
     /// Locates the leader node for the given key and executes the TryDeleteValue request.
     /// </summary>
-    public Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryDeleteKeyValue(
+    public Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(
         HLCTimestamp transactionId,
         string key,
         KeyValueDurability durability,
@@ -191,7 +191,7 @@ public sealed partial class KahunaManager
     /// <summary>
     /// Locates the leader node for the given key and executes the TryExtendValue request.
     /// </summary>
-    public Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryExtendKeyValue(
+    public Task<KeyValueWriteAnswer> LocateAndTryExtendKeyValue(
         HLCTimestamp transactionId,
         string key,
         int expiresMs,

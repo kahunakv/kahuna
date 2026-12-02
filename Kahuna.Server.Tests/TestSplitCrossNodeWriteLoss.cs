@@ -108,7 +108,7 @@ public sealed class TestSplitCrossNodeWriteLoss : BaseCluster
                 () => driver.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, key, V(key), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
 
             Assert.Equal(KeyValueResponseType.Set, type);
         }
@@ -342,7 +342,7 @@ public sealed class TestSplitCrossNodeWriteLoss : BaseCluster
             () => kahunas[1].LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, Space + "/q-after", V("open"), null, -1, KeyValueFlags.Set, 0,
                 KeyValueDurability.Persistent, ct),
-            r => r.Item1, timeoutMs: 30_000);
+            r => r.Type, timeoutMs: 30_000);
 
         Assert.Equal(KeyValueResponseType.Set, afterRelease);
     }
@@ -383,7 +383,7 @@ public sealed class TestSplitCrossNodeWriteLoss : BaseCluster
             () => kahunas[2].LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, Space + "/q-deadline", V("open"), null, -1, KeyValueFlags.Set, 0,
                 KeyValueDurability.Persistent, ct),
-            r => r.Item1, timeoutMs: 30_000);
+            r => r.Type, timeoutMs: 30_000);
 
         Assert.Equal(KeyValueResponseType.Set, afterDeadline);
 
@@ -414,7 +414,7 @@ public sealed class TestSplitCrossNodeWriteLoss : BaseCluster
                 () => kahuna.LocateAndTrySetKeyValue(
                     handle.TransactionId, key, V(value), null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct, 0, handle.CoordinatorKey, TransactionOperationId.NewRandom()),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, set);
         }
 

@@ -304,7 +304,7 @@ public sealed class TestReadFloorOwnStagedWrite : BaseCluster, IClassFixture<Tes
                 await AutoCommitSet(kahuna, keys.Missing, "gone", ct);
                 (KeyValueResponseType deleted, _, _) = await RetryOnMustRetryAsync(
                     () => kahuna.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, keys.Missing, KeyValueDurability.Persistent, ct),
-                    static answer => answer.Item1);
+                    static answer => answer.Type);
                 Assert.Equal(KeyValueResponseType.Deleted, deleted);
                 break;
 
@@ -710,14 +710,14 @@ public sealed class TestReadFloorOwnStagedWrite : BaseCluster, IClassFixture<Tes
         IKahuna kahuna, TransactionHandle tx, string key, CancellationToken ct, KeyValueDurability durability = KeyValueDurability.Persistent) =>
         (await RetryOnMustRetryAsync(
             () => kahuna.LocateAndTryDeleteKeyValue(tx.TransactionId, key, durability, ct, tx.CoordinatorKey, TransactionOperationId.NewRandom()),
-            static answer => answer.Item1)).Item1;
+            static answer => answer.Type)).Type;
 
     private static async Task<KeyValueResponseType> Set(IKahuna kahuna, TransactionHandle tx, string key, string value, CancellationToken ct, int expiresMs = 0) =>
         (await RetryOnMustRetryAsync(
             () => kahuna.LocateAndTrySetKeyValue(
                 tx.TransactionId, key, Encoding.UTF8.GetBytes(value), null, -1, KeyValueFlags.Set, expiresMs,
                 KeyValueDurability.Persistent, ct, coordinatorKey: tx.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
-            static answer => answer.Item1)).Item1;
+            static answer => answer.Type)).Type;
 
     private static async Task AutoCommitSet(
         IKahuna kahuna, string key, string value, CancellationToken ct, KeyValueDurability durability = KeyValueDurability.Persistent, int expiresMs = 0)
@@ -725,7 +725,7 @@ public sealed class TestReadFloorOwnStagedWrite : BaseCluster, IClassFixture<Tes
         (KeyValueResponseType type, _, _) = await RetryOnMustRetryAsync(
             () => kahuna.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes(value), null, -1, KeyValueFlags.Set, expiresMs, durability, ct),
-            static answer => answer.Item1);
+            static answer => answer.Type);
 
         Assert.Equal(KeyValueResponseType.Set, type);
     }

@@ -69,7 +69,7 @@ internal sealed class InstrumentedKahunaCommunication : IKahunaCommunication
         catch (Exception ex) { op.Fail(ex); throw; }
     }
 
-    public Task<(bool, long, int)> TrySetKeyValue(string url, HLCTimestamp transactionId, string key, byte[]? value, int expiryTime, KeyValueFlags flags, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+    public Task<KahunaWriteResult> TrySetKeyValue(string url, HLCTimestamp transactionId, string key, byte[]? value, int expiryTime, KeyValueFlags flags, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
     {
         KahunaClientOperation op = KahunaClientOperation.Begin("SetKeyValue", url);
         try { return op.Observe(inner.TrySetKeyValue(url, transactionId, key, value, expiryTime, flags, durability, cancellationToken, coordinatorKey, operationId)); }
@@ -104,14 +104,14 @@ internal sealed class InstrumentedKahunaCommunication : IKahunaCommunication
         catch (Exception ex) { op.Fail(ex); throw; }
     }
 
-    public Task<(bool, long, int)> TryCompareValueAndSetKeyValue(string url, HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, int expiryTime, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+    public Task<KahunaWriteResult> TryCompareValueAndSetKeyValue(string url, HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, int expiryTime, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
     {
         KahunaClientOperation op = KahunaClientOperation.Begin("CompareValueAndSetKeyValue", url);
         try { return op.Observe(inner.TryCompareValueAndSetKeyValue(url, transactionId, key, value, compareValue, expiryTime, durability, cancellationToken, coordinatorKey, operationId)); }
         catch (Exception ex) { op.Fail(ex); throw; }
     }
 
-    public Task<(bool, long, int)> TryCompareRevisionAndSetKeyValue(string url, HLCTimestamp transactionId, string key, byte[]? value, long compareRevision, int expiryTime, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+    public Task<KahunaWriteResult> TryCompareRevisionAndSetKeyValue(string url, HLCTimestamp transactionId, string key, byte[]? value, long compareRevision, int expiryTime, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
     {
         KahunaClientOperation op = KahunaClientOperation.Begin("CompareRevisionAndSetKeyValue", url);
         try { return op.Observe(inner.TryCompareRevisionAndSetKeyValue(url, transactionId, key, value, compareRevision, expiryTime, durability, cancellationToken, coordinatorKey, operationId)); }
@@ -132,14 +132,14 @@ internal sealed class InstrumentedKahunaCommunication : IKahunaCommunication
         catch (Exception ex) { op.Fail(ex); throw; }
     }
 
-    public Task<(bool, long, int)> TryDeleteKeyValue(string url, HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+    public Task<KahunaWriteResult> TryDeleteKeyValue(string url, HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
     {
         KahunaClientOperation op = KahunaClientOperation.Begin("DeleteKeyValue", url);
         try { return op.Observe(inner.TryDeleteKeyValue(url, transactionId, key, durability, cancellationToken, coordinatorKey, operationId)); }
         catch (Exception ex) { op.Fail(ex); throw; }
     }
 
-    public Task<(bool, long, int)> TryExtendKeyValue(string url, HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+    public Task<KahunaWriteResult> TryExtendKeyValue(string url, HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
     {
         KahunaClientOperation op = KahunaClientOperation.Begin("ExtendKeyValue", url);
         try { return op.Observe(inner.TryExtendKeyValue(url, transactionId, key, expiresMs, durability, cancellationToken, coordinatorKey, operationId)); }

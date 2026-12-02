@@ -87,7 +87,7 @@ public sealed class TestLostLockAbortReleasesLocks : BaseCluster
         (KeyValueResponseType seedType, _, _) = await RetryOnMustRetryAsync(
             () => session.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, "seed"u8.ToArray(), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct),
-            r => r.Item1);
+            r => r.Type);
 
         Assert.Equal(KeyValueResponseType.Set, seedType);
     }

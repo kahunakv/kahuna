@@ -140,7 +140,7 @@ public sealed class TestDurableDecisionCanonicalRead : BaseCluster
             () => driver.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, "base"u8.ToArray(), null, -1, KeyValueFlags.Set, 0,
                 KeyValueDurability.Persistent, ct),
-            r => r.Item1);
+            r => r.Type);
         Assert.Equal(KeyValueResponseType.Set, seedType);
 
         HLCTimestamp now = rafts[0].HybridLogicalClock.TrySendOrLocalEvent(rafts[0].GetLocalNodeId());

@@ -77,7 +77,7 @@ public sealed class TestKeyScopedApplyWaitCluster : BaseCluster
         (KeyValueResponseType type, _, _) = await RetryOnMustRetryAsync(
             () => kahuna.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes(value), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct),
-            static answer => answer.Item1);
+            static answer => answer.Type);
 
         Assert.Equal(KeyValueResponseType.Set, type);
     }
@@ -433,7 +433,7 @@ public sealed class TestKeyScopedApplyWaitCluster : BaseCluster
         }
 
         async Task<KeyValueResponseType> WriteDirect(IKahuna kahuna, int key, long value) => (await kahuna.LocateAndTrySetKeyValue(
-            HLCTimestamp.Zero, KeyOf(key), Encoding.UTF8.GetBytes(value.ToString()), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct)).Item1;
+            HLCTimestamp.Zero, KeyOf(key), Encoding.UTF8.GetBytes(value.ToString()), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct)).Type;
 
         async Task<KeyValueResponseType> WriteInTransaction(IKahuna kahuna, int key, long value)
         {

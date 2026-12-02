@@ -84,7 +84,7 @@ public sealed class TestPlacementDrain : BaseCluster
                 () => kahunas[0].LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, key, value, null, -1, KeyValueFlags.Set, 0,
                     KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
 
             Assert.Equal(KeyValueResponseType.Set, type);
             seeded[key] = value;

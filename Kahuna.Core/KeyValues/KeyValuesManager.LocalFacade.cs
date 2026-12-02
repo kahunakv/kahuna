@@ -492,8 +492,16 @@ internal sealed partial class KeyValuesManager
     internal Task<TransactionCommitAnswer> CommitTransaction(TransactionHandle handle, CommitCallTimeline? timeline) =>
         transactionSessions.CommitTransaction(handle, timeline);
 
+    /// <summary>The local commit of a routed call that searched for the session on the other nodes.</summary>
+    internal Task<TransactionCommitAnswer> CommitTransaction(TransactionHandle handle, CommitCallTimeline? timeline, Transactions.LostSessionPeerCheck? lostSession) =>
+        transactionSessions.CommitTransaction(handle, timeline, lostSession);
+
     public Task<KeyValueResponseType> RollbackTransaction(TransactionHandle handle) =>
         transactionSessions.RollbackTransaction(handle);
+
+    /// <summary>The local rollback of a routed call that searched for the session on the other nodes.</summary>
+    internal Task<KeyValueResponseType> RollbackTransaction(TransactionHandle handle, Transactions.LostSessionPeerCheck? lostSession) =>
+        transactionSessions.RollbackTransaction(handle, lostSession);
 
     internal Task RenewSessionRangeLocks() =>
         transactionSessions.RenewSessionRangeLocks();

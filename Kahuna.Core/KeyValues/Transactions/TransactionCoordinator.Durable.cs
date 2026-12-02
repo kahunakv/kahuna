@@ -215,6 +215,8 @@ internal sealed partial class TransactionCoordinator
     /// grouping intents by current data partition. In a mixed transaction the ephemeral keys commit or roll back in
     /// memory, keyed on this decision. Returns false (fall back to the ticket path) when there is no persistent
     /// key, no anchor, or a persistent key has no staged value. A pending unresolved finalize is re-driven as is.
+    /// Returns false with an <c>Aborted</c> result on the context when the session is past its maximum lifespan
+    /// (<see cref="TransactionContext.CommitTimestampCeiling"/>).
     /// </summary>
     private bool TryBuildDurableFinalizeInput(TransactionContext context,
         IReadOnlyCollection<(string Key, KeyValueDurability Durability)> persistentKeys,
@@ -256,6 +258,28 @@ internal sealed partial class TransactionCoordinator
         // must exceed the read dependency floor, so the transaction commits after every commit whose value it read.
         HLCTimestamp commitTimestamp = MintDurableCommitTimestamp(
             raft.HybridLogicalClock, raft.GetLocalNodeId(), txId, staged, context.ClaimedCommitFloor, context.ReadDependencyFloor);
+
+        // A session freezes no commit timestamp past its maximum lifespan. The reaper reclaims a session long
+        // before that, so only a node that was stopped for the whole span, and then served a commit that waited
+        // on it, gets here. Its caller can hold an abort answer from another node by now: the tombstone behind
+        // that answer is retained only against a commit timestamp inside this bound.
+        if (!context.CommitTimestampCeiling.IsNull() && commitTimestamp > context.CommitTimestampCeiling)
+        {
+            DurableTransactionMetrics.SessionLifespanRefusals.Add(1);
+
+            logger.LogWarning(
+                "Refusing to commit transaction {TransactionId}: its commit timestamp {CommitTimestamp} is past the maximum session lifespan, which ended at {Ceiling}",
+                txId, commitTimestamp, context.CommitTimestampCeiling);
+
+            context.Result = new()
+            {
+                Type = KeyValueResponseType.Aborted,
+                Reason = "The session is older than its maximum lifespan",
+                Refusal = CommitRefusalClass.SessionExpired
+            };
+            return false;
+        }
+
         HLCTimestamp decisionDeadline = new(commitTimestamp.N, commitTimestamp.L + DeriveDecisionDeadlineMarginMs(persistentKeys.Count), commitTimestamp.C);
 
         // The builder reads the session's staged values and written-base observations in place. Safe: this freeze

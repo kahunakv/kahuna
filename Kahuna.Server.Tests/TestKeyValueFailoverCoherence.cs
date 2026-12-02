@@ -126,8 +126,8 @@ public sealed class TestKeyValueFailoverCoherence : RaftTrackingTest
     }
 
     /// <summary>Retries the operation until the response is no longer MustRetry, up to a deadline.</summary>
-    private static async Task<(KeyValueResponseType, long, HLCTimestamp)> RetrySet(
-        Func<Task<(KeyValueResponseType, long, HLCTimestamp)>> op, int timeoutMs = 10_000)
+    private static async Task<KeyValueWriteAnswer> RetrySet(
+        Func<Task<KeyValueWriteAnswer>> op, int timeoutMs = 10_000)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         long deadline = Environment.TickCount64 + (long)(timeoutMs * TimingScale);

@@ -43,13 +43,55 @@ internal sealed class RoutedWriteOperations
     private static RegistrationRouting ClassifyRegistration(HLCTimestamp transactionId, string coordinatorKey, TransactionOperationId operationId) =>
         OperationRegistrar.ClassifyRegistration(transactionId, coordinatorKey, operationId);
 
-    private Task<bool> CompleteRegisteredOperation<TResponse>(
+    private Task<CompletionAcknowledgement> CompleteRegisteredOperation<TResponse>(
         string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId,
         TResponse response, OperationCompletionPayload payload) where TResponse : notnull =>
         registrar.CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, response, payload);
 
-    private Task<object?> TryRecoverRegisteredOperation(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId) =>
-        registrar.TryRecoverRegisteredOperation(coordinatorKey, transactionId, operationId);
+    /// <summary>
+    /// The answer of a single-key write whose earlier attempt applied on the participant and lost its
+    /// completion: sends the completion again from the cached effect, and answers the cached response with the
+    /// record anchor that the coordinator returns. <see cref="KeyValueResponseType.MustRetry"/> when this node
+    /// holds no cached effect, or the coordinator does not acknowledge the completion.
+    /// </summary>
+    private async Task<KeyValueWriteAnswer> RecoverRegisteredWrite(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId)
+    {
+        (object? recovered, string? recordAnchorKey) = await registrar.TryRecoverRegisteredWrite(coordinatorKey, transactionId, operationId);
+
+        if (recovered is null)
+            return new(KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+
+        (KeyValueResponseType type, long revision, HLCTimestamp lastModified) = ((KeyValueResponseType, long, HLCTimestamp))recovered;
+
+        return new(type, revision, lastModified, recordAnchorKey);
+    }
+
+    /// <summary>
+    /// Puts the record anchor of the transaction on every item of a batch answer. The items share the string
+    /// instance. A null anchor changes nothing.
+    /// </summary>
+    private static List<KahunaSetKeyValueResponseItem> WithAnchor(List<KahunaSetKeyValueResponseItem> responses, string? recordAnchorKey)
+    {
+        if (recordAnchorKey is not null)
+        {
+            foreach (KahunaSetKeyValueResponseItem response in responses)
+                response.RecordAnchorKey = recordAnchorKey;
+        }
+
+        return responses;
+    }
+
+    /// <inheritdoc cref="WithAnchor(List{KahunaSetKeyValueResponseItem}, string?)"/>
+    private static List<KahunaDeleteKeyValueResponseItem> WithAnchor(List<KahunaDeleteKeyValueResponseItem> responses, string? recordAnchorKey)
+    {
+        if (recordAnchorKey is not null)
+        {
+            foreach (KahunaDeleteKeyValueResponseItem response in responses)
+                response.RecordAnchorKey = recordAnchorKey;
+        }
+
+        return responses;
+    }
 
     private Task AbandonRegisteredOperation(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId) =>
         registrar.AbandonRegisteredOperation(coordinatorKey, transactionId, operationId);
@@ -75,7 +117,7 @@ internal sealed class RoutedWriteOperations
     /// <param name="durability"></param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
-    public ValueTask<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+    public ValueTask<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
         HLCTimestamp transactionId,
         string key,
         byte[]? value,
@@ -91,13 +133,13 @@ internal sealed class RoutedWriteOperations
     )
     {
         if (ReservedKeys.IsReserved(key))
-            return ValueTask.FromResult((KeyValueResponseType.InvalidInput, 0L, HLCTimestamp.Zero));
+            return new(new KeyValueWriteAnswer(KeyValueResponseType.InvalidInput, 0, HLCTimestamp.Zero));
 
         RegistrationRouting routing = ClassifyRegistration(transactionId, coordinatorKey, operationId);
         if (routing is RegistrationRouting.Legacy)
             return locator.LocateAndTrySetKeyValue(transactionId, key, value, compareValue, compareRevision, flags, expiresMs, durability, cancellationToken, routedGeneration);
         if (routing is RegistrationRouting.Malformed)
-            return ValueTask.FromResult((KeyValueResponseType.InvalidInput, 0L, HLCTimestamp.Zero));
+            return new(new KeyValueWriteAnswer(KeyValueResponseType.InvalidInput, 0, HLCTimestamp.Zero));
 
         byte[] digest = OperationDigest.ForSet(key, value, compareValue, compareRevision, flags, expiresMs, durability);
 
@@ -111,23 +153,21 @@ internal sealed class RoutedWriteOperations
     /// operation id replays the cached response instead of applying the write twice.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<(KeyValueResponseType, long, HLCTimestamp)> RegisterAndTrySetKeyValue(
+    private async ValueTask<KeyValueWriteAnswer> RegisterAndTrySetKeyValue(
         HLCTimestamp transactionId, string coordinatorKey, TransactionOperationId operationId, string key,
         byte[]? value, byte[]? compareValue, long compareRevision, KeyValueFlags flags, int expiresMs,
         KeyValueDurability durability, byte[] digest, long routedGeneration, CancellationToken cancellationToken)
     {
-        (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, _, TransactionConflictPolicy sessionPolicy) =
+        (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? registeredAnchor, TransactionConflictPolicy sessionPolicy) =
             await LocateAndBeginOperation(coordinatorKey, transactionId, operationId, OperationKind.Set, digest, cancellationToken, 1);
 
         switch (outcome)
         {
             case OperationRegistrationOutcome.AlreadyCompleted:
                 participantOperationCache.Remove(transactionId, operationId);
-                return (cachedType, cachedRevision, cachedTimestamp);
+                return new(cachedType, cachedRevision, cachedTimestamp, registeredAnchor);
             case OperationRegistrationOutcome.AlreadyPending:
-                if (await TryRecoverRegisteredOperation(coordinatorKey, transactionId, operationId) is { } recovered)
-                    return ((KeyValueResponseType, long, HLCTimestamp))recovered;
-                return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+                return await RecoverRegisteredWrite(coordinatorKey, transactionId, operationId);
             case OperationRegistrationOutcome.RejectedCapacity:
                 return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
             case OperationRegistrationOutcome.RejectedSessionBudget:
@@ -177,10 +217,12 @@ internal sealed class RoutedWriteOperations
         payload.CachedRevision = revision;
         payload.CachedTimestamp = lastModified;
 
-        if (!await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, response, payload))
+        CompletionAcknowledgement acknowledgement = await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, response, payload);
+
+        if (!acknowledgement)
             return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
 
-        return response;
+        return new(type, revision, lastModified, acknowledgement.RecordAnchorKey);
     }
 
     /// <summary>
@@ -257,7 +299,7 @@ internal sealed class RoutedWriteOperations
         HLCTimestamp transactionId, string coordinatorKey, TransactionOperationId operationId,
         List<KahunaSetKeyValueRequestItem> setManyItems, CancellationToken cancellationToken)
     {
-        (OperationRegistrationOutcome outcome, _, _, _, _, TransactionConflictPolicy sessionPolicy) =
+        (OperationRegistrationOutcome outcome, _, _, _, string? registeredAnchor, TransactionConflictPolicy sessionPolicy) =
             await LocateAndBeginOperation(coordinatorKey, transactionId, operationId, OperationKind.SetMany, OperationDigest.ForSetMany(setManyItems), cancellationToken, setManyItems.Count);
 
 
@@ -266,9 +308,13 @@ internal sealed class RoutedWriteOperations
             case OperationRegistrationOutcome.AlreadyPending:
                 // A batch stuck pending from a lost completion cannot re-register as New, so re-driving is
                 // impossible here; recover the confirmed effect from the participant cache instead.
-                if (await TryRecoverRegisteredOperation(coordinatorKey, transactionId, operationId) is { } recovered)
-                    return (List<KahunaSetKeyValueResponseItem>)recovered;
-                return AllSetItemsResponse(setManyItems, KeyValueResponseType.MustRetry);
+                {
+                    (object? recovered, string? recoveredAnchor) = await registrar.TryRecoverRegisteredWrite(coordinatorKey, transactionId, operationId);
+
+                    return recovered is not null
+                        ? WithAnchor((List<KahunaSetKeyValueResponseItem>)recovered, recoveredAnchor)
+                        : AllSetItemsResponse(setManyItems, KeyValueResponseType.MustRetry);
+                }
             case OperationRegistrationOutcome.AlreadyCompleted:
                 // A completed batch must NEVER be re-driven. The caller's same-id resend contract sends the
                 // identical batch again only when its previous call answered every item transient; a batch
@@ -281,8 +327,11 @@ internal sealed class RoutedWriteOperations
                 // re-staging values and re-planting write intents for a transaction that is already
                 // finalized. Answer transient instead: the caller's own retry budget bounds the loop, and
                 // its statement fails conflict-retryable while the folded working set stays consistent.
+                //
+                // The answer carries the record anchor. The first answer of this batch had none, so this is
+                // where the caller learns the anchor that its folded batch gave the transaction.
                 DurableTransactionMetrics.CompletedBatchRedriveRefusals.Add(1);
-                return AllSetItemsResponse(setManyItems, KeyValueResponseType.MustRetry);
+                return WithAnchor(AllSetItemsResponse(setManyItems, KeyValueResponseType.MustRetry), registeredAnchor);
             case OperationRegistrationOutcome.RejectedCapacity:
                 return AllSetItemsResponse(setManyItems, KeyValueResponseType.MustRetry);
             case OperationRegistrationOutcome.RejectedSessionBudget:
@@ -364,10 +413,12 @@ internal sealed class RoutedWriteOperations
         // transient so the completion cancels the registration and a same-id retry re-executes.
         payload.CachedType = modifiedKeys.Count > 0 ? KeyValueResponseType.Set : KeyValueResponseType.MustRetry;
 
-        if (!await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, responses, payload))
+        CompletionAcknowledgement acknowledgement = await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, responses, payload);
+
+        if (!acknowledgement)
             return AllSetItemsResponse(setManyItems, KeyValueResponseType.MustRetry);
 
-        return responses;
+        return WithAnchor(responses, acknowledgement.RecordAnchorKey);
     }
 
     private static List<KahunaSetKeyValueResponseItem> AllSetItemsResponse(
@@ -417,7 +468,7 @@ internal sealed class RoutedWriteOperations
         foreach (KahunaDeleteKeyValueRequestItem item in deleteManyItems)
             canonicalItems.Add((item.Key ?? "", item.Durability));
 
-        (OperationRegistrationOutcome outcome, _, _, _, _, TransactionConflictPolicy sessionPolicy) =
+        (OperationRegistrationOutcome outcome, _, _, _, string? registeredAnchor, TransactionConflictPolicy sessionPolicy) =
             await LocateAndBeginOperation(coordinatorKey, transactionId, operationId, OperationKind.DeleteMany, OperationDigest.ForDeleteMany(canonicalItems), cancellationToken, canonicalItems.Count);
 
         switch (outcome)
@@ -425,9 +476,13 @@ internal sealed class RoutedWriteOperations
             case OperationRegistrationOutcome.AlreadyPending:
                 // A batch stuck pending from a lost completion cannot re-register as New, so re-driving
                 // is impossible here; recover the confirmed effect from the participant cache instead.
-                if (await TryRecoverRegisteredOperation(coordinatorKey, transactionId, operationId) is { } recovered)
-                    return (List<KahunaDeleteKeyValueResponseItem>)recovered;
-                return AllItemsResponse(deleteManyItems, KeyValueResponseType.MustRetry);
+                {
+                    (object? recovered, string? recoveredAnchor) = await registrar.TryRecoverRegisteredWrite(coordinatorKey, transactionId, operationId);
+
+                    return recovered is not null
+                        ? WithAnchor((List<KahunaDeleteKeyValueResponseItem>)recovered, recoveredAnchor)
+                        : AllItemsResponse(deleteManyItems, KeyValueResponseType.MustRetry);
+                }
             case OperationRegistrationOutcome.AlreadyCompleted:
                 // Same contract as the set-many path: a completed batch is never re-driven. A legitimate
                 // same-id resend only exists for a batch that confirmed nothing, and that batch cancelled
@@ -437,7 +492,7 @@ internal sealed class RoutedWriteOperations
                 // write intents for a transaction that may already be finalizing. Answer transient; the
                 // caller's bounded retry budget resolves it.
                 DurableTransactionMetrics.CompletedBatchRedriveRefusals.Add(1);
-                return AllItemsResponse(deleteManyItems, KeyValueResponseType.MustRetry);
+                return WithAnchor(AllItemsResponse(deleteManyItems, KeyValueResponseType.MustRetry), registeredAnchor);
             case OperationRegistrationOutcome.RejectedCapacity:
                 return AllItemsResponse(deleteManyItems, KeyValueResponseType.MustRetry);
             case OperationRegistrationOutcome.RejectedSessionBudget:
@@ -509,10 +564,12 @@ internal sealed class RoutedWriteOperations
         // transient so the completion cancels the registration and a same-id retry re-executes.
         payload.CachedType = modifiedKeys.Count > 0 ? KeyValueResponseType.Deleted : KeyValueResponseType.MustRetry;
 
-        if (!await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, responses, payload))
+        CompletionAcknowledgement acknowledgement = await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, responses, payload);
+
+        if (!acknowledgement)
             return AllItemsResponse(deleteManyItems, KeyValueResponseType.MustRetry);
 
-        return responses;
+        return WithAnchor(responses, acknowledgement.RecordAnchorKey);
     }
 
     // ── system-reserved keys ────────────────────────────────────────────────────────────────────
@@ -520,7 +577,7 @@ internal sealed class RoutedWriteOperations
     // above reject those keys so clients cannot touch system state; the subsystems that own the
     // records reach them through these instead. Always persistent, never transaction-scoped.
 
-    internal Task<(KeyValueResponseType, long, HLCTimestamp)> SystemSetKeyValue(
+    internal Task<KeyValueWriteAnswer> SystemSetKeyValue(
         string key,
         byte[]? value,
         long compareRevision,
@@ -538,7 +595,7 @@ internal sealed class RoutedWriteOperations
             HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, cancellationToken).AsTask();
     }
 
-    internal Task<(KeyValueResponseType, long, HLCTimestamp)> SystemDeleteKeyValue(string key, CancellationToken cancellationToken)
+    internal Task<KeyValueWriteAnswer> SystemDeleteKeyValue(string key, CancellationToken cancellationToken)
     {
         return locator.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, key, KeyValueDurability.Persistent, cancellationToken);
     }
@@ -566,36 +623,34 @@ internal sealed class RoutedWriteOperations
     /// <param name="durability"></param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
-    public Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryDeleteKeyValue(HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+    public Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
     {
         if (ReservedKeys.IsReserved(key))
-            return Task.FromResult((KeyValueResponseType.InvalidInput, 0L, HLCTimestamp.Zero));
+            return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.InvalidInput, 0, HLCTimestamp.Zero));
 
         RegistrationRouting routing = ClassifyRegistration(transactionId, coordinatorKey, operationId);
         if (routing is RegistrationRouting.Legacy)
             return locator.LocateAndTryDeleteKeyValue(transactionId, key, durability, cancellationToken);
         if (routing is RegistrationRouting.Malformed)
-            return Task.FromResult((KeyValueResponseType.InvalidInput, 0L, HLCTimestamp.Zero));
+            return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.InvalidInput, 0, HLCTimestamp.Zero));
 
         return RegisterAndTryDeleteKeyValue(transactionId, coordinatorKey, operationId, key, durability, OperationDigest.ForDelete(key, durability), cancellationToken);
     }
 
-    private async Task<(KeyValueResponseType, long, HLCTimestamp)> RegisterAndTryDeleteKeyValue(
+    private async Task<KeyValueWriteAnswer> RegisterAndTryDeleteKeyValue(
         HLCTimestamp transactionId, string coordinatorKey, TransactionOperationId operationId, string key,
         KeyValueDurability durability, byte[] digest, CancellationToken cancellationToken)
     {
-        (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, _, TransactionConflictPolicy sessionPolicy) =
+        (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? registeredAnchor, TransactionConflictPolicy sessionPolicy) =
             await LocateAndBeginOperation(coordinatorKey, transactionId, operationId, OperationKind.Delete, digest, cancellationToken, 1);
 
         switch (outcome)
         {
             case OperationRegistrationOutcome.AlreadyCompleted:
                 participantOperationCache.Remove(transactionId, operationId);
-                return (cachedType, cachedRevision, cachedTimestamp);
+                return new(cachedType, cachedRevision, cachedTimestamp, registeredAnchor);
             case OperationRegistrationOutcome.AlreadyPending:
-                if (await TryRecoverRegisteredOperation(coordinatorKey, transactionId, operationId) is { } recovered)
-                    return ((KeyValueResponseType, long, HLCTimestamp))recovered;
-                return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+                return await RecoverRegisteredWrite(coordinatorKey, transactionId, operationId);
             case OperationRegistrationOutcome.RejectedCapacity:
                 return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
             case OperationRegistrationOutcome.RejectedSessionBudget:
@@ -641,10 +696,12 @@ internal sealed class RoutedWriteOperations
         payload.CachedRevision = revision;
         payload.CachedTimestamp = lastModified;
 
-        if (!await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, response, payload))
+        CompletionAcknowledgement acknowledgement = await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, response, payload);
+
+        if (!acknowledgement)
             return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
 
-        return response;
+        return new(type, revision, lastModified, acknowledgement.RecordAnchorKey);
     }
 
     /// <summary>
@@ -656,36 +713,34 @@ internal sealed class RoutedWriteOperations
     /// <param name="durability"></param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
-    public Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryExtendKeyValue(HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+    public Task<KeyValueWriteAnswer> LocateAndTryExtendKeyValue(HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
     {
         if (ReservedKeys.IsReserved(key))
-            return Task.FromResult((KeyValueResponseType.InvalidInput, 0L, HLCTimestamp.Zero));
+            return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.InvalidInput, 0, HLCTimestamp.Zero));
 
         RegistrationRouting routing = ClassifyRegistration(transactionId, coordinatorKey, operationId);
         if (routing is RegistrationRouting.Legacy)
             return locator.LocateAndTryExtendKeyValue(transactionId, key, expiresMs, durability, cancellationToken);
         if (routing is RegistrationRouting.Malformed)
-            return Task.FromResult((KeyValueResponseType.InvalidInput, 0L, HLCTimestamp.Zero));
+            return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.InvalidInput, 0, HLCTimestamp.Zero));
 
         return RegisterAndTryExtendKeyValue(transactionId, coordinatorKey, operationId, key, expiresMs, durability, OperationDigest.ForExtend(key, expiresMs, durability), cancellationToken);
     }
 
-    private async Task<(KeyValueResponseType, long, HLCTimestamp)> RegisterAndTryExtendKeyValue(
+    private async Task<KeyValueWriteAnswer> RegisterAndTryExtendKeyValue(
         HLCTimestamp transactionId, string coordinatorKey, TransactionOperationId operationId, string key,
         int expiresMs, KeyValueDurability durability, byte[] digest, CancellationToken cancellationToken)
     {
-        (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, _, TransactionConflictPolicy sessionPolicy) =
+        (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? registeredAnchor, TransactionConflictPolicy sessionPolicy) =
             await LocateAndBeginOperation(coordinatorKey, transactionId, operationId, OperationKind.Extend, digest, cancellationToken, 1);
 
         switch (outcome)
         {
             case OperationRegistrationOutcome.AlreadyCompleted:
                 participantOperationCache.Remove(transactionId, operationId);
-                return (cachedType, cachedRevision, cachedTimestamp);
+                return new(cachedType, cachedRevision, cachedTimestamp, registeredAnchor);
             case OperationRegistrationOutcome.AlreadyPending:
-                if (await TryRecoverRegisteredOperation(coordinatorKey, transactionId, operationId) is { } recovered)
-                    return ((KeyValueResponseType, long, HLCTimestamp))recovered;
-                return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+                return await RecoverRegisteredWrite(coordinatorKey, transactionId, operationId);
             case OperationRegistrationOutcome.RejectedCapacity:
                 return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
             case OperationRegistrationOutcome.RejectedSessionBudget:
@@ -752,9 +807,11 @@ internal sealed class RoutedWriteOperations
         payload.CachedRevision = revision;
         payload.CachedTimestamp = lastModified;
 
-        if (!await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, response, payload))
+        CompletionAcknowledgement acknowledgement = await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, response, payload);
+
+        if (!acknowledgement)
             return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
 
-        return response;
+        return new(type, revision, lastModified, acknowledgement.RecordAnchorKey);
     }
 }

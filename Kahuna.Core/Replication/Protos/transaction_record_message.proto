@@ -88,6 +88,18 @@ message TransactionRecordCommandMessage {
   // leader, which never held the locks, is rejected exactly as a rejected prepare is. An applier that predates
   // this field ignores it, so the producer sets it under the same condition as applyTimeValidation.
   int64 lockGrantTerm = 29;
+
+  // abort only: the sender does not know the manifest hash (a commit or a rollback that found no session and no
+  // record). The transition creates the tombstone from absence and changes nothing on a record that exists. An
+  // applier that predates this field compares the manifest hash, which does not match a record that exists, and
+  // reaches the same state.
+  bool onlyIfAbsent = 30;
+
+  // abort only, with onlyIfAbsent: when above zero, the tombstone is created only if the time of the log entry
+  // that carries the command is less than this many milliseconds after the transaction id. An applier that
+  // predates this field creates the tombstone at any age, so a producer must not send it into a mixed-version
+  // group (see LostSessionPresumedAbort).
+  int64 absenceWindowMs = 31;
 }
 
 // One read-only dependency carried by a one-phase bundled commit (see bundledReadDependencies).

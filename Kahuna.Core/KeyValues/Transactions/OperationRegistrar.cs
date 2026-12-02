@@ -31,6 +31,18 @@ internal enum RegistrationRouting
     Registered
 }
 
+/// <summary>
+/// The result of the completion of a registered operation. <see cref="Acknowledged"/> is true when the
+/// coordinator folded the completion. <see cref="RecordAnchorKey"/> is the record anchor of the transaction
+/// after that fold, the string instance that the coordinator holds when the coordinator is on this node; null
+/// when the transaction has no anchor yet or the completion was not acknowledged. Converts to its
+/// <see cref="Acknowledged"/> flag, so a caller that needs only the flag tests the result as a boolean.
+/// </summary>
+internal readonly record struct CompletionAcknowledgement(bool Acknowledged, string? RecordAnchorKey)
+{
+    public static implicit operator bool(CompletionAcknowledgement acknowledgement) => acknowledgement.Acknowledged;
+}
+
 internal sealed class OperationRegistrar
 {
     private readonly KeyValuesRuntime runtime;
@@ -126,20 +138,20 @@ internal sealed class OperationRegistrar
     /// recovery. That keeps a cached scan page to its key list, so the cache's entry cap bounds it in memory
     /// too. See <see cref="TryRecoverRegisteredRead"/>.</para>
     /// </summary>
-    internal async Task<bool> CompleteRegisteredOperation<TResponse>(
+    internal async Task<CompletionAcknowledgement> CompleteRegisteredOperation<TResponse>(
         string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId,
         TResponse response, OperationCompletionPayload payload) where TResponse : notnull
     {
         try
         {
-            (KeyValueResponseType outcome, _) = await LocateAndCompleteOperation(coordinatorKey, transactionId, operationId, payload, CancellationToken.None);
+            (KeyValueResponseType outcome, string? anchor) = await LocateAndCompleteOperation(coordinatorKey, transactionId, operationId, payload, CancellationToken.None);
 
             if (outcome == KeyValueResponseType.Set)
             {
                 // Acknowledged without ever entering the cache: this frame holds the sole reference,
                 // and the coordinator fold copied everything it kept, so the shell can be recycled.
                 OperationCompletionPayloadPool.Return(payload);
-                return true;
+                return new(true, anchor);
             }
 
             // The routing resolved without an exception but the completion did not reach the coordinator
@@ -150,7 +162,7 @@ internal sealed class OperationRegistrar
             ParticipantOperationCache.Entry entry = participantOperationCache.Store(transactionId, operationId, response, payload);
             logger.LogWarning("Completion of transaction operation {OperationId} was not acknowledged by coordinator; retaining participant result for retry", operationId);
             StartRedrive(coordinatorKey, transactionId, operationId, payload, entry);
-            return false;
+            return default;
         }
         catch (Exception ex)
         {
@@ -158,7 +170,7 @@ internal sealed class OperationRegistrar
             ParticipantOperationCache.Entry entry = participantOperationCache.Store(transactionId, operationId, response, payload);
             logger.LogWarning(ex, "Completion of transaction operation {OperationId} was not acknowledged; retaining participant result for retry", operationId);
             StartRedrive(coordinatorKey, transactionId, operationId, payload, entry);
-            return false;
+            return default;
         }
     }
 
@@ -171,31 +183,40 @@ internal sealed class OperationRegistrar
     /// completion is still unreachable).
     /// </summary>
     internal async Task<object?> TryRecoverRegisteredOperation(
+        string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId) =>
+        (await TryRecoverRegisteredWrite(coordinatorKey, transactionId, operationId)).Response;
+
+    /// <summary>
+    /// As <see cref="TryRecoverRegisteredOperation"/>, and also returns the record anchor that the coordinator
+    /// answered with the recovered completion. The cached response was built before the completion was
+    /// acknowledged, so it carries no anchor of its own.
+    /// </summary>
+    internal async Task<(object? Response, string? RecordAnchorKey)> TryRecoverRegisteredWrite(
         string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId)
     {
         if (!participantOperationCache.TryGet(transactionId, operationId, out object? response, out OperationCompletionPayload? payload))
-            return null;
+            return default;
 
         // The payload reference is cache-owned and may be held by concurrent same-id retries — it
         // must never be returned to the payload pool, on any path in this method.
         try
         {
-            (KeyValueResponseType outcome, _) = await LocateAndCompleteOperation(coordinatorKey, transactionId, operationId, payload!, CancellationToken.None);
+            (KeyValueResponseType outcome, string? anchor) = await LocateAndCompleteOperation(coordinatorKey, transactionId, operationId, payload!, CancellationToken.None);
 
             if (outcome == KeyValueResponseType.Set)
             {
                 participantOperationCache.Remove(transactionId, operationId);
-                return response;
+                return (response, anchor);
             }
 
             // Coordinator did not acknowledge — retain cache entry so the next same-id retry re-drives.
             logger.LogWarning("Retry completion of transaction operation {OperationId} was not acknowledged by coordinator; will retry again", operationId);
-            return null;
+            return default;
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Retry completion of transaction operation {OperationId} was not acknowledged; will retry again", operationId);
-            return null;
+            return default;
         }
     }
 

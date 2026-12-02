@@ -170,7 +170,7 @@ public sealed class TestRangeMoveKeepsHeldHistory : BaseCluster
     {
         (KeyValueResponseType type, _, _) = await RetryWhileNotReady(
             () => node.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes(value), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-            static r => r.Item1, ct);
+            static r => r.Type, ct);
 
         Assert.Equal(KeyValueResponseType.Set, type);
 
@@ -182,7 +182,7 @@ public sealed class TestRangeMoveKeepsHeldHistory : BaseCluster
     {
         (KeyValueResponseType type, _, _) = await RetryWhileNotReady(
             () => node.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, key, KeyValueDurability.Persistent, ct),
-            static r => r.Item1, ct);
+            static r => r.Type, ct);
 
         Assert.Equal(KeyValueResponseType.Deleted, type);
     }

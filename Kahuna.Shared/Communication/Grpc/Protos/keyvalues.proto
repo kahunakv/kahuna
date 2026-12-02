@@ -84,6 +84,10 @@ message GrpcTrySetKeyValueResponse {
   // Additive advisory routing hint. Absent from a node that resolved no owner and from an
   // older peer, which leaves the caller on its existing endpoint selection.
   optional GrpcRouteHint Route = 8;
+  // The record anchor of the transaction that the write belongs to: the first confirmed persistent
+  // modified key of the transaction. Absent when the transaction has no anchor yet, when the coordinator
+  // did not acknowledge the write, for a write outside a transaction, and from an older peer.
+  optional string RecordAnchorKey = 9;
 }
 
 message GrpcTrySetManyKeyValueRequest {
@@ -158,6 +162,10 @@ message GrpcTryDeleteManyKeyValueResponse {
   // Deduplicated routing hints for the items below. An item points at one by index; a batch
   // spanning several owners cannot be described by one response-level endpoint.
   repeated GrpcRouteHint Routes = 3;
+  // The record anchor of the transaction that the batch belongs to: the first confirmed persistent
+  // modified key of the transaction. Absent when the transaction has no anchor yet, when the coordinator
+  // did not acknowledge the batch, for a batch outside a transaction, and from an older peer.
+  optional string RecordAnchorKey = 4;
 }
 
 message GrpcTryDeleteManyKeyValueResponseItem {
@@ -197,6 +205,10 @@ message GrpcTryExtendKeyValueResponse {
   // Additive advisory routing hint. Absent from a node that resolved no owner and from an
   // older peer, which leaves the caller on its existing endpoint selection.
   optional GrpcRouteHint Route = 8;
+  // The record anchor of the transaction that the write belongs to: the first confirmed persistent
+  // modified key of the transaction. Absent when the transaction has no anchor yet, when the coordinator
+  // did not acknowledge the write, for a write outside a transaction, and from an older peer.
+  optional string RecordAnchorKey = 9;
 }
 
 message GrpcTryDeleteKeyValueRequest {
@@ -222,6 +234,10 @@ message GrpcTryDeleteKeyValueResponse {
   // Additive advisory routing hint. Absent from a node that resolved no owner and from an
   // older peer, which leaves the caller on its existing endpoint selection.
   optional GrpcRouteHint Route = 8;
+  // The record anchor of the transaction that the write belongs to: the first confirmed persistent
+  // modified key of the transaction. Absent when the transaction has no anchor yet, when the coordinator
+  // did not acknowledge the write, for a write outside a transaction, and from an older peer.
+  optional string RecordAnchorKey = 9;
 }
 
 message GrpcTryGetKeyValueRequest {

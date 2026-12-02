@@ -18,6 +18,7 @@ internal static class CommitRefusals
         TransactionAbortClass.ExplicitRollback => CommitRefusalClass.ExplicitRollback,
         TransactionAbortClass.PresumedAbort => CommitRefusalClass.PresumedAbort,
         TransactionAbortClass.LostExclusion => CommitRefusalClass.LostLock,
+        TransactionAbortClass.SessionLost => CommitRefusalClass.SessionLost,
         _ => CommitRefusalClass.None
     };
 }

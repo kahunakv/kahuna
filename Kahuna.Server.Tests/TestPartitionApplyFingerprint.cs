@@ -129,7 +129,7 @@ public sealed class TestPartitionApplyFingerprint : BaseCluster
                 () => dataLeader.LocateAndTrySetKeyValue(
                     handle.TransactionId, k, V("v"), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct,
                     coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             (KeyValueResponseType commitType, string? _) = await RetryOnMustRetryAsync(

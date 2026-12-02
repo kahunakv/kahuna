@@ -218,6 +218,7 @@ public static class EmbeddedOptionsFactory
         DurableMaintenanceInterval = TimeSpan.FromSeconds(opts.DurableMaintenanceIntervalSeconds),
         DurableMaterializeOnResolve = opts.DurableMaterializeOnResolve ?? KahunaConfiguration.DefaultDurableMaterializeOnResolve,
         OnePhaseApplyTimeValidation = opts.OnePhaseApplyTimeValidation ?? false,
+        LostSessionPresumedAbort = opts.LostSessionPresumedAbort ?? true,
         DurableMergeAdjacentSettles = opts.DurableMergeAdjacentSettles ?? false,
         DurableOnePhaseBundleEntry = opts.DurableOnePhaseBundleEntry ?? false,
         FailFastOnOutOfMemory = opts.FailFastOnOutOfMemory ?? true,

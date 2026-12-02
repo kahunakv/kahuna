@@ -203,10 +203,43 @@ and is never written into the user key/value namespace. For a batch, successful 
 folded in canonical request order so the chosen anchor is deterministic. Failed conditional writes,
 read-only transactions, and ephemeral-only changes do not create an anchor.
 
-The SDK exposes the current handle through `KahunaTransactionSession.Handle`. Its
-`RecordAnchorKey` is populated from the canonical anchor returned by commit. Lower-level protocol
-integrations that retain an anchored handle can use it to resolve a commit after the in-memory
-coordinator session has disappeared.
+### Record anchor on write answers
+
+The answer of each registered write (set, compare-and-set, delete, extend, batch set and batch delete)
+carries the record anchor that the coordinator holds after it folded that write. The answer of the first
+confirmed persistent write carries the key of that write. Each later answer of the transaction carries the
+same key, because the coordinator assigns the anchor one time. The coordinator already returns the anchor
+with the acknowledgement of each completion, so the answer adds no round trip.
+
+| Surface | Where the anchor is |
+|---|---|
+| `IKahuna` single-key writes | `KeyValueWriteAnswer.RecordAnchorKey` |
+| `IKahuna` batch writes | `RecordAnchorKey` of each response item; every item of one answer has the same string |
+| gRPC | The optional field `RecordAnchorKey` of the set, delete, extend and batch delete responses |
+| REST | The JSON property `recordAnchorKey` of the same responses, absent when there is no anchor |
+| .NET SDK | `KahunaTransactionSession.RecordAnchorKey` and `KahunaTransactionSession.Handle` |
+
+`KeyValueWriteAnswer` deconstructs to the `(type, revision, lastModified)` triple that a write answered
+before, and converts to and from that tuple. A caller that reads `Item1` of the answer must read `Type`.
+
+An answer has no anchor in these cases:
+
+- The transaction has no confirmed persistent write: the writes before it were ephemeral, or their
+  conditions failed. A write that is not applied never gives its own key as the anchor.
+- The coordinator did not acknowledge the completion, and the write answers `MustRetry`. The retry with the
+  same operation ID answers the anchor. For a batch that the node completed after that first answer, the
+  retry answers `MustRetry` on every item again, because a completed batch is not applied a second time, and
+  the items carry the anchor.
+- The write is not part of an interactive transaction (no coordinator key and no operation ID).
+- The registration was refused (`Aborted`, `MustRetry`, `TransactionMutationLimitReached`, `Errored`).
+- The batch set of the gRPC and REST APIs carries no operation ID, so it is not a registered write.
+
+A caller that can outlive the session node must put the anchor of the first answer that has one on the
+handle that it sends with `Commit` and `Rollback`. The .NET session does this: it takes the anchor from the
+first write answer that carries one, or from the commit answer, and it does not replace that value. A commit
+with an anchored handle reaches the canonical record after the coordinator session is gone. A commit with a
+handle that has no anchor cannot (see
+[Resolving a commit after the session is gone](#resolving-a-commit-after-the-session-is-gone)).
 
 ---
 
@@ -235,7 +268,7 @@ coordinator: CompleteOperation
       │
       ├─ cache response for duplicate registration
       ├─ fold effects into the working set
-      └─ acknowledge completion
+      └─ acknowledge completion, with the record anchor
 ```
 
 `BeginOperation` is atomic with the finalize fence. Its outcomes mean:
@@ -280,7 +313,8 @@ forgetting it could leave commit waiting forever.
 response and completion payload before sending completion. If that RPC is lost, it returns
 `MustRetry`; a retry with the same operation ID replays completion from the cache without applying the
 operation again. The cache is node-local and bounded, so it is a short-lived retry mechanism, not a
-durable transaction log.
+durable transaction log. The `MustRetry` answer of a write has no record anchor, because the coordinator
+did not fold the write. The retry that completes it answers the anchor.
 
 A caller can stop retrying: its deadline ends, another statement fails, or the client goes away. Then
 no same-ID retry comes, and the record stays pending until the drain deadline of each commit and
@@ -509,7 +543,8 @@ which the abort is recorded with refusal class `PrepareExhausted` and a warning.
 ### Abort classification
 
 `Aborted` includes conflict aborts, lost locks and stagings (class `LostExclusion`), and canonical
-terminal aborts such as `PresumedAbort`. The reason distinguishes `Transaction conflict`, `Lost lock: …`,
+terminal aborts such as `PresumedAbort` and `SessionLost` (the abort record of a session that no node
+answered for). The reason distinguishes `Transaction conflict`, `Lost lock: …`,
 `Lost staging: …`, and `Transaction aborted: …`. A script answers a `LostExclusion` abort as `MustRetry`
 instead, because a re-run of the script is a new transaction.
 Start a new transaction after an abort. `MustRetry` means the finalize has not established a terminal
@@ -566,13 +601,121 @@ that wins increments `deadline_expiry_aborts`.
 
 ### Resolving a commit after the session is gone
 
-If a `Commit`/`Rollback` arrives for a transaction whose live session is gone (evicted, or it lived on a
-failed node), the coordinator first checks the retained terminal-outcome window, then routes a canonical
-record lookup to the handle's `RecordAnchorKey`: `Commit → Committed`, terminal `Abort → Aborted`, and
-`Undecided → MustRetry` (recovery finishes it). An absent record or an unresolvable anchor leader also
-answers `MustRetry`: absence is not proof of abort. A handle with no anchor cannot consult a lost
-session's durable outcome and answers unknown `Errored`. Bound retries and report an unresolved outcome
-as indeterminate; do not convert retry exhaustion into proof that no commit happened.
+A `Commit` or a `Rollback` can arrive for a transaction whose session is gone: the session was reclaimed, or
+it lived on a node that failed. The coordinator first checks the retained terminal-outcome window. Then it
+reads the canonical record through the `RecordAnchorKey` of the handle. A transaction with a persistent write
+commits only through that record, so the record is the outcome.
+
+| State at the anchor | `Commit` answers | `Rollback` answers |
+|---|---|---|
+| Commit record | `Committed`, with the commit timestamp of the record | `Committed` |
+| Abort record of a lost session | `Aborted`, class `SessionLost` | `RolledBack` |
+| Abort record of another class | `Aborted`, with the class of the record | `Aborted` |
+| Undecided record inside its decision deadline | `MustRetry`, class `Unresolved` | `MustRetry` |
+| Undecided record past its decision deadline | The node aborts the record with class `PresumedAbort`, then answers from the record | The same |
+| No record | The presumed abort below | The same |
+| The leader of the anchor partition is not known | `MustRetry`, class `Unresolved` | `MustRetry` |
+| The handle has no anchor | `Errored`, class `UnknownTransaction` | `Errored` |
+
+A rollback that answers `Committed` reports that the transaction committed: a commit request preceded the
+rollback, and its decision was first in the log. The gRPC client throws `KahunaException` with
+`KeyValueErrorCode` set to `Committed` for it.
+
+An undecided record past its decision deadline can have no prepared intent, when the coordinator failed after
+the initialization and before the first prepare. The recovery sweep finds a record through a prepared intent,
+so it does not reach such a record. The commit or the rollback that reads the record aborts it.
+
+A handle with no anchor has no route to a record. The transaction made no persistent write, or the caller
+did not keep the anchor. The answer of each write carries the anchor from the first confirmed persistent
+write on (see [Record anchor on write answers](#record-anchor-on-write-answers)). Put it on the handle of
+each commit and rollback, so the call can be resolved after the session node fails.
+
+#### Presumed abort of a lost session
+
+A handle with an anchor and no record has two causes: the session did not begin its commit, or the proposals
+of its commit are not in the log yet. The node that leads the coordinator partition offers the call to each
+peer first (section 6.6 of the [transaction lifecycle guide](transaction-lifecycle-guide.md)). When no peer
+serves the call and the anchor holds no record, that node does these steps:
+
+1. It reads the range of the anchor and the generation of that range.
+2. It compares the age of the transaction id with the absence window, on its HLC. An older transaction
+   answers `MustRetry` with class `Unresolved`, and the node proposes nothing.
+3. It asks each peer whether the peer holds the session. One peer that holds the session stops the
+   procedure with `MustRetry`, class `Unresolved`: that peer can still finish the call. A peer that does not
+   answer counts as a peer that does not hold the session.
+4. It proposes an abort to the log of the anchor partition, fenced at the generation from step 1. The abort
+   applies only when the log holds no record of the transaction. It leaves an abort record of class
+   `SessionLost` that carries no manifest.
+5. It reads the record that the log holds after the proposal and answers from that record.
+
+The abort and a finalize of the lost session go through the log of the same partition, so the first of them
+in the log decides:
+
+- The abort is first. The record refuses the initialization and the commit of the finalize, whatever
+  manifest they carry. The finalize ends as `Aborted` with class `SessionLost`, and its prepared intents are
+  rolled back.
+- The initialization is first. The abort changes nothing, and the answer is the one of the table for the
+  record that exists.
+
+Each replica tests the age of the transaction again when it applies the abort, against the time of the log
+entry. A proposal that reaches the log after the absence window creates no record on any replica.
+
+**The absence window.** The absence of a record proves that the transaction did not commit only while
+retention cannot have removed a commit record. Retention removes a commit record no sooner than
+`TransactionOutcomeRetentionTtl` after its decision, or `DurableRecordRetentionFloor` when a record budget is
+on and the floor is shorter. The absence window is that value, counted from the transaction id: 90 seconds
+with the default settings. A transaction whose session is lost when the transaction is older than the window
+keeps `MustRetry` with class `Unresolved` on every retry. Report it as indeterminate when the retries end; do
+not report it as not committed. A value of zero or less for `TransactionOutcomeRetentionTtl` turns retention
+by age off, and the window then has no limit.
+
+**Retention of the abort record.** The abort record must outlive every finalize of the lost session. A
+session freezes no commit timestamp later than `MaxTransactionTimeout` plus 30 seconds after its start: a
+commit that mints a later timestamp is refused with `Aborted`, class `SessionExpired`, and proposes nothing.
+A commit is refused after its decision deadline, which is at most `DurableDecisionDeadlineCeilingMs` after
+the commit timestamp. The retention time of the abort record counts from the sum of the two, and neither the
+TTL nor a record budget removes the record sooner. With the default settings, that time is 390 seconds after
+the start of the transaction. The record then stays for the TTL, or for `DurableRecordRetentionFloor` when a
+record budget is exceeded.
+
+**Liveness cost.** A node that the leader of the coordinator partition cannot reach looks the same as a
+failed node. A network partition between the two can abort a session that was able to commit. The abort
+record decides: the commit on the session node answers `Aborted` with class `SessionLost`, and the caller
+starts a new transaction. No data is lost and no two callers get different outcomes.
+
+**Abort records for handles without a session.** The node cannot tell a lost session from a handle that had
+no session. A commit for a fabricated handle with a recent transaction id and an anchor also writes an abort
+record, which stays for the retention time above.
+
+**Setting.** `LostSessionPresumedAbort` (`--lost-session-presumed-abort`, default on) controls both aborts
+that this section describes. When it is off, a commit or a rollback with no session and no record answers
+`MustRetry`, and an undecided record waits for recovery. Keep it off during a rolling upgrade from a build
+that does not have the setting: a node of that build does not test the age of the transaction when it
+applies the abort.
+
+**Reasons.** The `Reason` of the answer names the state:
+
+| Answer | Reason |
+|---|---|
+| `Aborted`, `SessionLost` | `The session was lost before a decision; the transaction was aborted at its record anchor` |
+| `Aborted`, another class | `Outcome consulted from the canonical record after the session was lost` |
+| `MustRetry`, undecided record | `The session was lost and the record is undecided; recovery or a retry ends it at its decision deadline` |
+| `MustRetry`, undecided record past its deadline, abort not recorded | `The session was lost and the record is undecided past its decision deadline; the abort could not be recorded` |
+| `MustRetry`, anchor leader not known | `The session was lost and the leader of the record anchor partition cannot be resolved` |
+| `MustRetry`, no record, older than the window | `The session was lost and no record exists at the anchor; the transaction is older than the record retention window, so the outcome cannot be proven` |
+| `MustRetry`, no record, a peer holds the session | `No record exists at the anchor and another node holds the session; that node did not finish the call` |
+| `MustRetry`, no record, abort not recorded | `The session was lost and no record exists at the anchor; the abort could not be recorded` |
+| `MustRetry`, no record, the node did not search for the session | `The session was lost and no record exists at the anchor; this node cannot prove that no node holds the session` |
+
+**Counters.** `kahuna.durable_tx.lost_session_aborts` counts the aborts that a node proposed, tagged by
+`cause` (`no_record`, `deadline`) and by `outcome`, the decision of the record after the proposal
+(`aborted`, `committed`, `undecided`, `not_recorded`). `kahuna.durable_tx.lost_session_abort_skips` counts
+the calls with no session and no record that proposed nothing, tagged by `reason` (`outside_window`,
+`peer_holds_session`). `kahuna.durable_tx.session_lifespan_refusals` counts the commits refused with
+`SessionExpired`.
+
+Bound the retries of `MustRetry`. Report an outcome that stays unresolved as indeterminate; retry exhaustion
+does not prove that no commit happened.
 
 ### Completion receipts
 
@@ -604,8 +747,10 @@ Durable mode has clear boundaries:
   transaction with modifications must also have an anchor.
 - A read-only transaction creates no record and needs no recovery.
 - An anchor-routed lookup can recover a **durable outcome**, not the session's staged but unprepared
-  operations, lock set, or read pins. If the anchor cannot be resolved or its record is absent, the
-  outcome remains `MustRetry`; a handle without an anchor remains unknown `Errored`.
+  operations, lock set, or read pins. If the leader of the anchor partition is not known, the outcome
+  remains `MustRetry`. If the record is absent and no node holds the session, the transaction is aborted at
+  its anchor while it is younger than the absence window (*Presumed abort of a lost session*). A handle
+  without an anchor remains unknown `Errored`.
 
 Unlike the retired manual ticket path (whose prepare state lived only in the participant leader's memory), a
 prepared intent is *durable* here: a participant leader change after prepare does not lose the staged value,
@@ -679,6 +824,7 @@ takes ownership of the lock set, so the transition into finalization does not it
 | `DurableRecordRetentionHeapPressure` | 0.85 | Managed-heap load above which every terminal record older than the floor is reclaimed at once and the receipt backstop runs at the floor: the last-resort valve for budgets sized wrong for the node's heap. A non-positive value disables it. |
 | `DurableRetainedStateHeapShare` | 0.4 | Share of the managed heap limit above which the node warns that its retained transaction state (resident records, completion receipts, and the committed-head ledger with its settled identities) is too large for its heap. The node checks it a few seconds after start and on each maintenance tick, and reports the ratio on `kahuna.durable_tx.retained_state_heap_share`. It changes no retention. A non-positive value disables the warning. |
 | `DurableRecordRetentionFloor` | 90 seconds | Age below which no terminal record is reclaimed early, whatever the budgets say. It is the retention horizon prepared-intent recovery reasons with whenever a budget is enabled, so it is raised (with a warning) to at least `DurableDecisionDeadlineCeilingMs` + 2 × `DurableMaintenanceInterval`. At a steady commit rate a node retains at least rate × floor records, so size the floor for the heap. |
+| `LostSessionPresumedAbort` | on | Lets a commit or a rollback with no session end the transaction through its record: an abort record when the anchor holds no record and no node holds the session, and an abort of an undecided record past its decision deadline. See *Presumed abort of a lost session*. Keep it off during a rolling upgrade from a build that does not have the setting. |
 | `DurableMaintenanceInterval` | 5 seconds | Tick interval of prepared-intent recovery and the record retention sweep. Clamped to `CollectionInterval`; a non-positive value uses it. |
 | `CollectionInterval` | 60 seconds | Tick interval for the transaction reaper and the completion-receipt age backstop; the ceiling of `DurableMaintenanceInterval`. |
 | Pending operations per session | 4,096 | Fixed safety bound on *in-flight* operations; additional registrations receive `RejectedCapacity` (transient — a completion frees a pending slot, so the caller retries in place). |
@@ -989,6 +1135,8 @@ The focused server tests are organized around the same boundaries:
 | Canonical record state machine and store | `TestTransactionRecordStateMachine.cs`, `TestPreparedIntentStore.cs` |
 | Durable finalize protocol and recovery | `TestDurableTransactionFinalizer.cs`, `TestDurableTransactionRecovery.cs`, `TestDurableFinalizeInputBuilder.cs` |
 | Decision-deadline estimator and consult | `TestFinalizeLatencyEstimator.cs`, `TestDurableOutcomeConsultation.cs` |
+| Commit or rollback of a lost session | `TestDurableOutcomeConsultation.cs`, `TestLostSessionAbortRecord.cs`, `TestLostSessionPresumedAbort.cs` |
+| Record anchor on write answers | `TestWriteAnswerRecordAnchor.cs`, `TestLostSessionPresumedAbort.cs` |
 | Durable-intent read/scan/write visibility | `TestDurableIntentReadVisibility.cs`, `TestDurableIntentScanVisibility.cs`, `TestDurableIntentWriteVisibility.cs`, `TestPreparedIntentVisibility.cs`, `TestPreparedIntentScanMerge.cs` |
 | Durable activation, persistence, replication, end-to-end | `TestDurableIntentActivation.cs`, `TestDurableIntentPersistence.cs`, `TestDurableIntentReplication.cs`, `TestDurableIntentTransactionEndToEnd.cs`, `TestDurableSchedulerCoalescing.cs` |
 | Two-phase commit and failover recovery | `TestTwoPhaseCommitRecovery.cs`, `TestKeyValueFailoverCoherence.cs` |
@@ -1013,7 +1161,9 @@ the server project does not.
 |---|---|
 | `Kahuna.Client/KahunaTransactionSession.cs` | Public session API, per-call operation IDs, local status, handle, and commit/rollback behavior. |
 | `Kahuna.Client/KahunaTransactionOptions.cs` | Public policy options. |
+| `Kahuna.Client/Communication/KahunaWriteResult.cs` | Answer of a single-key write on a client transport: success, revision, elapsed time and record anchor. |
 | `Kahuna.Shared/KeyValue/TransactionHandle.cs` | Canonical transaction identity and durable record anchor. |
+| `Kahuna.Shared/KeyValue/KeyValueWriteAnswer.cs` | Answer of a single-key write: outcome, revision, modification time and record anchor. |
 | `Kahuna.Shared/KeyValue/TransactionOperationId.cs` | Stable 128-bit operation identity. |
 | `Kahuna.Shared/KeyValue/TransactionReadPolicy.cs` | Read-validation and decision-durability enums. |
 | `Kahuna.Core/KeyValues/Transactions/TransactionCoordinator.cs` | Session registry, finalize slot, read validation, 2PC, cleanup, terminal retention, and reaping. |
@@ -1029,6 +1179,7 @@ the server project does not.
 | `Kahuna.Core/KeyValues/Transactions/TransactionRecordStore.cs`, `TransactionRecordStateMachine.cs` | Canonical `(TransactionId, Epoch)` record: compare-and-set decision, replication, snapshots, and retention removal. |
 | `Kahuna.Core/KeyValues/Transactions/PreparedIntentStore.cs`, `PreparedIntentStateMachine.cs` | Per-key prepared intent: idempotent prepare/resolve/remove deltas and recovery due-set queries. |
 | `Kahuna.Core/KeyValues/Transactions/DurableTransactionFinalizer.cs`, `DurableFinalizeInputBuilder.cs` | The durable-intent finalize protocol (initialize → prepare → validate → decide → resolve) and the frozen input it drives. |
+| `Kahuna.Core/KeyValues/Transactions/TransactionCoordinator.LostSession.cs` | The answer of a commit or a rollback with no session: the record lookup, the abort from absence, and the abort of an undecided record past its deadline. |
 | `Kahuna.Core/KeyValues/Transactions/DurableTransactionRecovery.cs`, `PreparedIntentMaterializer.cs` | Participant-side recovery sweep and intent-to-key/value materialization. |
 | `Kahuna.Core/KeyValues/Transactions/FinalizeLatencyEstimator.cs`, `DurableTransactionMetrics.cs` | Rolling finalize-p99 estimate that sizes decision deadlines, and the durable-path counters/histogram. |
 | `Kahuna.Core/KeyValues/Transactions/PreparedIntentVisibility.cs`, `PreparedIntentScanMerge.cs`, `Handlers/DurableReadVisibility.cs`, `Handlers/ForeignIntentWriteResolver.cs` | Reading and scanning committed-but-unmaterialized intents, and resolving a foreign intent on a conflicting write. |

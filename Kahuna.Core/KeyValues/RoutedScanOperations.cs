@@ -74,7 +74,7 @@ internal sealed class RoutedScanOperations
     private static RegistrationRouting ClassifyRegistration(HLCTimestamp transactionId, string coordinatorKey, TransactionOperationId operationId) =>
         OperationRegistrar.ClassifyRegistration(transactionId, coordinatorKey, operationId);
 
-    private Task<bool> CompleteRegisteredOperation<TResponse>(
+    private Task<CompletionAcknowledgement> CompleteRegisteredOperation<TResponse>(
         string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId,
         TResponse response, OperationCompletionPayload payload) where TResponse : notnull =>
         registrar.CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, response, payload);

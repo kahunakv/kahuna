@@ -119,7 +119,7 @@ public sealed class TestSnapshotReadStagedWriteWindowCluster : BaseCluster
             (KeyValueResponseType seedType, _, _) = await RetryOnMustRetryAsync(
                 () => coordinator.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, "V1"u8.ToArray(), null, -1,
                     KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, seedType);
 
             (KeyValueResponseType startType, TransactionHandle tx) = await coordinator.LocateAndStartTransaction(

@@ -113,7 +113,7 @@ public sealed class TestPartitionWriteAggregatorEndToEnd
         // one hash key-space coalesce into ONE aggregator Raft call, not 64.
         await WithRecorder(MemoryNode(batchItems: 64, lingerMs: 10_000), async (node, recorder, ct) =>
         {
-            Task<(KeyValueResponseType, long, HLCTimestamp)>[] writes = new Task<(KeyValueResponseType, long, HLCTimestamp)>[64];
+            Task<KeyValueWriteAnswer>[] writes = new Task<KeyValueWriteAnswer>[64];
             for (int i = 0; i < 64; i++)
             {
                 int idx = i;
@@ -122,8 +122,8 @@ public sealed class TestPartitionWriteAggregatorEndToEnd
                     null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct);
             }
 
-            (KeyValueResponseType, long, HLCTimestamp)[] results = await Task.WhenAll(writes);
-            Assert.All(results, r => Assert.Equal(KeyValueResponseType.Set, r.Item1));
+            KeyValueWriteAnswer[] results = await Task.WhenAll(writes);
+            Assert.All(results, r => Assert.Equal(KeyValueResponseType.Set, r.Type));
 
             Assert.Single(recorder.Calls);
             Assert.Equal(64, recorder.Calls.First().Count);
@@ -247,12 +247,12 @@ public sealed class TestPartitionWriteAggregatorEndToEnd
             int baseline = PartitionCalls();
 
             recorder.Gate(partition);
-            Task<(KeyValueResponseType, long, HLCTimestamp)> first = node.Kahuna.LocateAndTrySetKeyValue(
+            Task<KeyValueWriteAnswer> first = node.Kahuna.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, "hold/k1", Encoding.UTF8.GetBytes("v1"), null, -1, KeyValueFlags.Set, 0,
                 KeyValueDurability.Persistent, ct);
             Assert.True(await WaitUntil(() => PartitionCalls() == baseline + 1)); // dispatched, gated
 
-            Task<(KeyValueResponseType, long, HLCTimestamp)> second = node.Kahuna.LocateAndTrySetKeyValue(
+            Task<KeyValueWriteAnswer> second = node.Kahuna.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, "hold/k2", Encoding.UTF8.GetBytes("v2"), null, -1, KeyValueFlags.Set, 0,
                 KeyValueDurability.Persistent, ct);
             await Task.Delay(100, ct); // let the second submit reach the lane before the gate releases
@@ -318,7 +318,7 @@ public sealed class TestPartitionWriteAggregatorEndToEnd
             int partition = recorder.Calls.First().Partition;
             recorder.Gate(partition);
 
-            Task<(KeyValueResponseType, long, HLCTimestamp)>[] writes = new Task<(KeyValueResponseType, long, HLCTimestamp)>[16];
+            Task<KeyValueWriteAnswer>[] writes = new Task<KeyValueWriteAnswer>[16];
             for (int i = 0; i < 16; i++)
             {
                 int idx = i;
@@ -328,12 +328,12 @@ public sealed class TestPartitionWriteAggregatorEndToEnd
 
             // The over-limit writes are rejected synchronously with MustRetry; wait for that, then release so the
             // gated/queued writes can drain (avoids awaiting a still-gated batch).
-            bool sawRetry = await WaitUntil(() => writes.Any(t => t.IsCompletedSuccessfully && t.Result.Item1 == KeyValueResponseType.MustRetry));
+            bool sawRetry = await WaitUntil(() => writes.Any(t => t.IsCompletedSuccessfully && t.Result.Type == KeyValueResponseType.MustRetry));
             Assert.True(sawRetry);
 
             recorder.Release(partition);
-            (KeyValueResponseType, long, HLCTimestamp)[] results = await Task.WhenAll(writes);
-            Assert.Contains(results, r => r.Item1 == KeyValueResponseType.MustRetry);
+            KeyValueWriteAnswer[] results = await Task.WhenAll(writes);
+            Assert.Contains(results, r => r.Type == KeyValueResponseType.MustRetry);
 
             // After the queue drains, the key space is writable again.
             (KeyValueResponseType after, _, _) = await node.Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, "sat/after",
@@ -387,7 +387,7 @@ public sealed class TestPartitionWriteAggregatorEndToEnd
             int callsBefore = recorder.Calls.Count(c => c.Partition == partition);
             recorder.Gate(partition);
 
-            Task<(KeyValueResponseType, long, HLCTimestamp)>[] writes = new Task<(KeyValueResponseType, long, HLCTimestamp)>[8];
+            Task<KeyValueWriteAnswer>[] writes = new Task<KeyValueWriteAnswer>[8];
             for (int i = 0; i < 8; i++)
             {
                 int idx = i;
@@ -401,8 +401,8 @@ public sealed class TestPartitionWriteAggregatorEndToEnd
             Assert.True(await WaitUntil(() => recorder.Calls.Count(c => c.Partition == partition) >= callsBefore + 2));
             recorder.Release(partition);
 
-            (KeyValueResponseType, long, HLCTimestamp)[] results = await Task.WhenAll(writes);
-            Assert.All(results, r => Assert.Equal(KeyValueResponseType.Set, r.Item1));
+            KeyValueWriteAnswer[] results = await Task.WhenAll(writes);
+            Assert.All(results, r => Assert.Equal(KeyValueResponseType.Set, r.Type));
 
             for (int i = 0; i < 8; i++)
             {
@@ -433,7 +433,7 @@ public sealed class TestPartitionWriteAggregatorEndToEnd
             int partition = recorder.Calls.First().Partition;
             recorder.Gate(partition);
 
-            Task<(KeyValueResponseType, long, HLCTimestamp)> first = node.Kahuna.LocateAndTrySetKeyValue(
+            Task<KeyValueWriteAnswer> first = node.Kahuna.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, "dup/k", Encoding.UTF8.GetBytes("v1"), null, -1, KeyValueFlags.Set, 0,
                 KeyValueDurability.Persistent, ct);
 

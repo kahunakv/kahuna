@@ -615,7 +615,7 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// <exception cref="KahunaException">
     /// Thrown when the key-value set operation fails and cannot be retried.
     /// </exception>
-    public async Task<(bool, long, int)> TrySetKeyValue(
+    public async Task<KahunaWriteResult> TrySetKeyValue(
         string url, 
         HLCTimestamp transactionId, 
         string key, 
@@ -668,10 +668,10 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             LearnRoute(KahunaRoutingDomain.KeyValue, key, response.Route, url);
 
             if (response.Type == KeyValueResponseType.Set)
-                return (true, response.Revision, 0);
+                return new(true, response.Revision, 0, response.RecordAnchorKey);
             
             if (response.Type == KeyValueResponseType.NotSet)
-                return (false, response.Revision, 0);
+                return new(false, response.Revision, 0, response.RecordAnchorKey);
             
             if (++retries >= 5)
                 throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
@@ -773,7 +773,16 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         if (response.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.Errored)
             throw new KahunaException("TryDeleteManyKeyValues failed", response.Type);
 
-        return (response.Items ?? [], response.TimeElapsedMs);
+        List<KahunaDeleteKeyValueResponseItem> items = response.Items ?? [];
+
+        // The answer carries one anchor for the batch; every item gets it, as an in-process answer does.
+        if (response.RecordAnchorKey is { } recordAnchorKey)
+        {
+            foreach (KahunaDeleteKeyValueResponseItem item in items)
+                item.RecordAnchorKey = recordAnchorKey;
+        }
+
+        return (items, response.TimeElapsedMs);
     }
 
     public Task<(List<KahunaGetManyKeyValuesResponseItem>, int)> TryGetManyKeyValues(string url, HLCTimestamp transactionId, IEnumerable<KahunaGetManyKeyValuesRequestItem> requestItems, CancellationToken cancellationToken)
@@ -832,7 +841,7 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// <exception cref="KahunaException">
     /// Thrown when the key-value operation fails due to an unrecoverable error.
     /// </exception>
-    public async Task<(bool, long, int)> TryCompareValueAndSetKeyValue(
+    public async Task<KahunaWriteResult> TryCompareValueAndSetKeyValue(
         string url,
         HLCTimestamp transactionId,
         string key,
@@ -886,10 +895,10 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             LearnRoute(KahunaRoutingDomain.KeyValue, key, response.Route, url);
 
             if (response.Type == KeyValueResponseType.Set)
-                return (true, response.Revision, 0);
+                return new(true, response.Revision, 0, response.RecordAnchorKey);
             
             if (response.Type == KeyValueResponseType.NotSet)
-                return (false, response.Revision, 0);
+                return new(false, response.Revision, 0, response.RecordAnchorKey);
             
             if (++retries >= 5)
                 throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
@@ -920,7 +929,7 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// <exception cref="KahunaException">
     /// Thrown when the key-value operation fails due to a non-retriable error.
     /// </exception>
-    public async Task<(bool, long, int)> TryCompareRevisionAndSetKeyValue(
+    public async Task<KahunaWriteResult> TryCompareRevisionAndSetKeyValue(
         string url,
         HLCTimestamp transactionId,
         string key,
@@ -974,10 +983,10 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             LearnRoute(KahunaRoutingDomain.KeyValue, key, response.Route, url);
 
             if (response.Type == KeyValueResponseType.Set)
-                return (true, response.Revision, 0);
+                return new(true, response.Revision, 0, response.RecordAnchorKey);
             
             if (response.Type == KeyValueResponseType.NotSet)
-                return (false, response.Revision, 0);
+                return new(false, response.Revision, 0, response.RecordAnchorKey);
             
             if (++retries >= 5)
                 throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
@@ -1178,7 +1187,7 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// <exception cref="KahunaException">
     /// Thrown when the deletion operation fails for a non-retryable reason.
     /// </exception>
-    public async Task<(bool, long, int)> TryDeleteKeyValue(
+    public async Task<KahunaWriteResult> TryDeleteKeyValue(
         string url,
         HLCTimestamp transactionId,
         string key,
@@ -1225,10 +1234,10 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             LearnRoute(KahunaRoutingDomain.KeyValue, key, response.Route, url);
 
             if (response.Type == KeyValueResponseType.Deleted)
-                return (true, response.Revision, 0);
+                return new(true, response.Revision, 0, response.RecordAnchorKey);
             
             if (response.Type == KeyValueResponseType.DoesNotExist)
-                return (false, response.Revision, 0);
+                return new(false, response.Revision, 0, response.RecordAnchorKey);
 
             if (++retries >= 5)
                 throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
@@ -1256,7 +1265,7 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// <exception cref="KahunaException">
     /// Thrown when the operation fails permanently and cannot be retried.
     /// </exception>
-    public async Task<(bool, long, int)> TryExtendKeyValue(
+    public async Task<KahunaWriteResult> TryExtendKeyValue(
         string url,
         HLCTimestamp transactionId,
         string key,
@@ -1305,10 +1314,10 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             LearnRoute(KahunaRoutingDomain.KeyValue, key, response.Route, url);
 
             if (response.Type == KeyValueResponseType.Extended)
-                return (true, response.Revision, 0);
+                return new(true, response.Revision, 0, response.RecordAnchorKey);
             
             if (response.Type == KeyValueResponseType.DoesNotExist)
-                return (false, response.Revision, 0);
+                return new(false, response.Revision, 0, response.RecordAnchorKey);
 
             if (++retries >= 5)
                 throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);

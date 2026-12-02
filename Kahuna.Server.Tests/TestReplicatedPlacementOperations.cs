@@ -133,7 +133,7 @@ public sealed class TestReplicatedPlacementOperations : BaseCluster
 
         (KeyValueResponseType setType, long setRevision, _) = await RetryTransient(
             () => writer.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, v1, null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-            r => r.Item1);
+            r => r.Type);
         Assert.Equal(KeyValueResponseType.Set, setType);
         Assert.Equal(0, setRevision);
 
@@ -148,14 +148,14 @@ public sealed class TestReplicatedPlacementOperations : BaseCluster
         // CAS with the matching expected value succeeds and advances the revision.
         (KeyValueResponseType casType, long casRevision, _) = await RetryTransient(
             () => writer.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, v2, v1, -1, KeyValueFlags.SetIfEqualToValue, 0, KeyValueDurability.Persistent, ct),
-            r => r.Item1);
+            r => r.Type);
         Assert.Equal(KeyValueResponseType.Set, casType);
         Assert.Equal(1, casRevision);
 
         // CAS with a stale expected value refuses and leaves the value untouched.
         (KeyValueResponseType staleType, _, _) = await RetryTransient(
             () => writer.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, "v3"u8.ToArray(), v1, -1, KeyValueFlags.SetIfEqualToValue, 0, KeyValueDurability.Persistent, ct),
-            r => r.Item1);
+            r => r.Type);
         Assert.Equal(KeyValueResponseType.NotSet, staleType);
 
         (getType, entry) = await RetryTransient(
@@ -166,7 +166,7 @@ public sealed class TestReplicatedPlacementOperations : BaseCluster
 
         (KeyValueResponseType deleteType, _, _) = await RetryTransient(
             () => writer.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, key, KeyValueDurability.Persistent, ct),
-            r => r.Item1);
+            r => r.Type);
         Assert.Equal(KeyValueResponseType.Deleted, deleteType);
 
         (getType, _) = await RetryTransient(
@@ -196,7 +196,7 @@ public sealed class TestReplicatedPlacementOperations : BaseCluster
             IKahuna writer = DriverFor(rafts, kahunas, key);
             (KeyValueResponseType setType, _, _) = await RetryTransient(
                 () => writer.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes($"v{i}"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
         }
 
@@ -337,12 +337,12 @@ public sealed class TestReplicatedPlacementOperations : BaseCluster
                 () => driver.LocateAndTrySetKeyValue(
                     handle.TransactionId, keyA, valueA, null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct,
                     coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
-                r => r.Item1);
+                r => r.Type);
             (KeyValueResponseType writeB, _, _) = await RetryTransient(
                 () => driver.LocateAndTrySetKeyValue(
                     handle.TransactionId, keyB, valueB, null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct,
                     coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
-                r => r.Item1);
+                r => r.Type);
 
             if (writeA != KeyValueResponseType.Set || writeB != KeyValueResponseType.Set)
             {

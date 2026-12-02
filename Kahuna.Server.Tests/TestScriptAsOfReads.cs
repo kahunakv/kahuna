@@ -42,7 +42,7 @@ public class TestScriptAsOfReads : BaseCluster
             (KeyValueResponseType setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes("v1"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             // Capture T1 from v1's LastModified.
@@ -62,7 +62,7 @@ public class TestScriptAsOfReads : BaseCluster
             (setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes("v2"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             // Script: GET key AS OF T1 → v1.
@@ -116,7 +116,7 @@ public class TestScriptAsOfReads : BaseCluster
             (KeyValueResponseType setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes("value"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             // Bare GET AS OF (no LET/RETURN): context.Result is set directly to DoesNotExist.
@@ -152,13 +152,13 @@ public class TestScriptAsOfReads : BaseCluster
             (KeyValueResponseType setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key1, Encoding.UTF8.GetBytes("k1v1"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             (setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key2, Encoding.UTF8.GetBytes("k2v1"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             // Capture T from key2's LastModified (written last, so >= key1's).
@@ -178,7 +178,7 @@ public class TestScriptAsOfReads : BaseCluster
             (setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key1, Encoding.UTF8.GetBytes("k1v2"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             // A snapshot transaction at T must see k1v1 (not k1v2) for key1.
@@ -236,7 +236,7 @@ public class TestScriptAsOfReads : BaseCluster
             (KeyValueResponseType setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes("x"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             // Bare EXISTS AS OF (no LET/RETURN) → DoesNotExist.
@@ -281,7 +281,7 @@ public class TestScriptAsOfReads : BaseCluster
                 (KeyValueResponseType st, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, k, Encoding.UTF8.GetBytes("v"), null, -1,
                     KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                    TestContext.Current.CancellationToken), r => r.Item1);
+                    TestContext.Current.CancellationToken), r => r.Type);
                 Assert.Equal(KeyValueResponseType.Set, st);
             }
 
@@ -298,7 +298,7 @@ public class TestScriptAsOfReads : BaseCluster
             (KeyValueResponseType setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key3, Encoding.UTF8.GetBytes("v"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             // GET BY BUCKET at T → should return key1 and key2 only (key3 not yet present).
@@ -338,7 +338,7 @@ public class TestScriptAsOfReads : BaseCluster
             (KeyValueResponseType setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes("v1"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             (KeyValueResponseType getType, ReadOnlyKeyValueEntry? entryV1) =
@@ -356,7 +356,7 @@ public class TestScriptAsOfReads : BaseCluster
             (setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes("v2"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             (getType, ReadOnlyKeyValueEntry? entryV2) =
@@ -374,7 +374,7 @@ public class TestScriptAsOfReads : BaseCluster
             (setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes("v3"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             // Inside a snapshot=T1 transaction, an explicit AS OF T2 should return v2 (not v1).
@@ -492,7 +492,7 @@ public class TestScriptAsOfReads : BaseCluster
                 (KeyValueResponseType st, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, k, Encoding.UTF8.GetBytes("v"), null, -1,
                     KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                    TestContext.Current.CancellationToken), r => r.Item1);
+                    TestContext.Current.CancellationToken), r => r.Type);
                 Assert.Equal(KeyValueResponseType.Set, st);
             }
 
@@ -509,7 +509,7 @@ public class TestScriptAsOfReads : BaseCluster
             (KeyValueResponseType setType, _, _) = await RetryOnMustRetryAsync(() => kahuna1.LocateAndTrySetKeyValue(
                 HLCTimestamp.Zero, key3, Encoding.UTF8.GetBytes("v"), null, -1,
                 KeyValueFlags.Set, 0, KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken), r => r.Item1);
+                TestContext.Current.CancellationToken), r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, setType);
 
             // SCAN BY PREFIX at T → key1 and key2 only (key3 not yet present).

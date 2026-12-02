@@ -23,7 +23,7 @@ internal sealed partial class KeyValuesManager
 
 
     
-    public ValueTask<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+    public ValueTask<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
         HLCTimestamp transactionId,
         string key,
         byte[]? value,
@@ -55,7 +55,7 @@ internal sealed partial class KeyValuesManager
     ) =>
         routedWrites.LocateAndTryDeleteManyKeyValue(deleteManyItems, cancellationToken, coordinatorKey, operationId);
 
-    internal Task<(KeyValueResponseType, long, HLCTimestamp)> SystemSetKeyValue(
+    internal Task<KeyValueWriteAnswer> SystemSetKeyValue(
         string key,
         byte[]? value,
         long compareRevision,
@@ -67,13 +67,13 @@ internal sealed partial class KeyValuesManager
     internal Task<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> SystemGetKeyValue(string key, CancellationToken cancellationToken) =>
         routedWrites.SystemGetKeyValue(key, cancellationToken);
 
-    internal Task<(KeyValueResponseType, long, HLCTimestamp)> SystemDeleteKeyValue(string key, CancellationToken cancellationToken) =>
+    internal Task<KeyValueWriteAnswer> SystemDeleteKeyValue(string key, CancellationToken cancellationToken) =>
         routedWrites.SystemDeleteKeyValue(key, cancellationToken);
 
-    public Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryDeleteKeyValue(HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) =>
+    public Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) =>
         routedWrites.LocateAndTryDeleteKeyValue(transactionId, key, durability, cancellationToken, coordinatorKey, operationId);
 
-    public Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryExtendKeyValue(HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) =>
+    public Task<KeyValueWriteAnswer> LocateAndTryExtendKeyValue(HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) =>
         routedWrites.LocateAndTryExtendKeyValue(transactionId, key, expiresMs, durability, cancellationToken, coordinatorKey, operationId);
 
 

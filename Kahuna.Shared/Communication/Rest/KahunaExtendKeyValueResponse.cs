@@ -26,4 +26,14 @@ public sealed class KahunaExtendKeyValueResponse
     /// </summary>
     [JsonPropertyName("route")]
     public KahunaRouteHint? Route { get; set; }
+
+    /// <summary>
+    /// The record anchor of the transaction that the write belongs to: the first confirmed persistent modified
+    /// key of the transaction. Null when the transaction has no anchor yet, when the coordinator did not
+    /// acknowledge the write, and for a write outside a transaction. A caller keeps it on its transaction
+    /// handle, so a commit or a rollback can reach the transaction record after the session node is lost.
+    /// </summary>
+    [JsonPropertyName("recordAnchorKey")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RecordAnchorKey { get; set; }
 }

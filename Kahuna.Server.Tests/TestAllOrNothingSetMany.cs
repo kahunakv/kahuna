@@ -86,7 +86,7 @@ public sealed class TestAllOrNothingSetMany : BaseCluster
     {
         (KeyValueResponseType type, _, _) = await RetryOnMustRetryAsync(
             () => kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, V(value), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-            static r => r.Item1);
+            static r => r.Type);
 
         Assert.Equal(KeyValueResponseType.Set, type);
     }
@@ -317,7 +317,7 @@ public sealed class TestAllOrNothingSetMany : BaseCluster
         // The condition clears outside the transaction; the identical batch under the identical id must run again.
         (KeyValueResponseType deleted, _, _) = await RetryOnMustRetryAsync(
             () => kahuna.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, "aon/reg/unique", KeyValueDurability.Persistent, ct),
-            static r => r.Item1);
+            static r => r.Type);
         Assert.Equal(KeyValueResponseType.Deleted, deleted);
 
         List<KahunaSetKeyValueResponseItem> staged = await SetMany(kahuna, handle, operationId, items, ct);

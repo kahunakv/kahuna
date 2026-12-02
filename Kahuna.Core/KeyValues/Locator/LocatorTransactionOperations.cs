@@ -42,6 +42,13 @@ internal sealed class LocatorTransactionOperations
     // node made for ONE transaction) is only readable here.
     private readonly SessionRegistrationTelemetry sessionRegistration = new();
 
+    // The check that a commit or a rollback served here passes to the coordinator after this node offered the
+    // call to every peer. One delegate for the life of the node.
+    private readonly LostSessionPeerCheck noReachablePeerHoldsSession;
+
+    // The check of a node that is in no cluster: no other node exists to hold the session.
+    private static readonly LostSessionPeerCheck NoPeerExists = static (_, _) => Task.FromResult(true);
+
     internal LocatorTransactionOperations(LocatorRouting routing)
     {
         this.manager = routing.Manager;
@@ -50,6 +57,7 @@ internal sealed class LocatorTransactionOperations
         this.dataPartitionRouter = routing.DataPartitionRouter;
         this.logger = routing.Logger;
         this.routing = routing;
+        this.noReachablePeerHoldsSession = NoReachablePeerHoldsSessionAsync;
     }
 
     /// <summary>
@@ -232,6 +240,41 @@ internal sealed class LocatorTransactionOperations
         return null;
     }
 
+    /// <summary>
+    /// Asks each peer for the working set of the session of <paramref name="handle"/>, and returns false when
+    /// one of them holds the session. A peer answers this call for itself only: its working set when it holds
+    /// the session, nothing otherwise. A peer that does not answer counts as one that does not hold it, which
+    /// is the case of a dead node and also of a live node that is cut off from this one.
+    ///
+    /// <para>The commit and rollback offers of <see cref="ProbePeersForSessionAsync"/> cannot give this answer:
+    /// a peer that holds the session and cannot finish the call now answers <c>MustRetry</c>, as a peer without
+    /// the session does.</para>
+    /// </summary>
+    private async Task<bool> NoReachablePeerHoldsSessionAsync(TransactionHandle handle, CancellationToken cancellationToken)
+    {
+        using ForwardedRequestScope.Scope terminal = ForwardedRequestScope.EnterTerminal();
+
+        string local = raft.GetLocalEndpoint();
+
+        foreach (RaftNode peer in raft.GetNodes())
+        {
+            if (peer.Endpoint == local)
+                continue;
+
+            try
+            {
+                if (await interNodeCommunication.GetTransactionWorkingSet(peer.Endpoint, handle.CoordinatorKey, handle.TransactionId, cancellationToken) is not null)
+                    return false;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Asking {Peer} whether it holds the session of transaction {TransactionId} failed; the peer counts as one that does not hold it", peer.Endpoint, handle.TransactionId);
+            }
+        }
+
+        return true;
+    }
+
     public async Task<TransactionCommitAnswer> LocateAndCommitTransaction(TransactionHandle handle, CancellationToken cancellationToken)
     {
         if (handle.IsEmpty)
@@ -255,6 +298,11 @@ internal sealed class LocatorTransactionOperations
             // This node leads the coordinator partition but did not begin the session: leadership moved after
             // the session began. Offer the commit to the peers, one of which owns it; if none does, the local
             // answer (a retained outcome, the canonical record, or unknown) stands.
+            //
+            // The node that made the offers, or a node in no cluster, is the one that may conclude that the
+            // session is lost. A commit that arrives as such an offer is answered from this node's own state.
+            LostSessionPeerCheck? lostSession = raft.Joined ? null : NoPeerExists;
+
             if (raft.Joined && MayProbePeersForOwner)
             {
                 TransactionCommitAnswer? served = await ProbePeersForSessionAsync<TransactionCommitAnswer>(
@@ -262,9 +310,11 @@ internal sealed class LocatorTransactionOperations
 
                 if (served is { } answer)
                     return Answered(timeline, CommitCallPath.Forwarded, answer);
+
+                lostSession = noReachablePeerHoldsSession;
             }
 
-            return await manager.CommitTransaction(handle, timeline);
+            return await manager.CommitTransaction(handle, timeline, lostSession);
         }
 
         string? leader = await routing.TryWaitForLeader(partitionId, cancellationToken);
@@ -310,6 +360,9 @@ internal sealed class LocatorTransactionOperations
 
         if (!raft.Joined || await routing.AmILeaderIfHosted(partitionId, cancellationToken))
         {
+            // As in LocateAndCommitTransaction: the node that made the offers may conclude that the session is lost.
+            LostSessionPeerCheck? lostSession = raft.Joined ? null : NoPeerExists;
+
             if (raft.Joined && MayProbePeersForOwner)
             {
                 KeyValueResponseType? served = await ProbePeersForSessionAsync<KeyValueResponseType>(
@@ -317,9 +370,11 @@ internal sealed class LocatorTransactionOperations
 
                 if (served is { } answer)
                     return answer;
+
+                lostSession = noReachablePeerHoldsSession;
             }
 
-            return await manager.RollbackTransaction(handle);
+            return await manager.RollbackTransaction(handle, lostSession);
         }
 
         string? leader = await routing.TryWaitForLeader(partitionId, cancellationToken);

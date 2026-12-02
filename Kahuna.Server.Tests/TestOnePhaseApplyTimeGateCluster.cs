@@ -1273,7 +1273,7 @@ public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
                         second.TransactionId, key, "second"u8.ToArray(), null, -1, KeyValueFlags.None, 0,
                         KeyValueDurability.Persistent, ct,
                         coordinatorKey: second.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
-                    r => r.Item1);
+                    r => r.Type);
                 KeyValueResponseType terminalSecond = late == KeyValueResponseType.Set ? await CommitToTerminal(coordinator, second, ct) : late;
                 Assert.NotEqual(KeyValueResponseType.Committed, terminalSecond);
 

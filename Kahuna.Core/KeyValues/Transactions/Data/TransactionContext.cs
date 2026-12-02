@@ -189,6 +189,16 @@ internal class TransactionContext
     internal HLCTimestamp DurableCommitTimestamp { get; set; }
 
     /// <summary>
+    /// The latest commit timestamp that a finalize of this session may freeze: the transaction id plus the
+    /// maximum session lifespan. <see cref="HLCTimestamp.Zero"/> for a transaction that is not an interactive
+    /// session, which has no bound here. A commit or a rollback on another node can write an abort record for a
+    /// session that no node answers for, and retention keeps that record from this bound on (see
+    /// <c>TransactionCoordinator.LostSessionCommitHorizon</c>). A session that could freeze a later timestamp
+    /// could find the record gone and commit after its caller was told that it aborted.
+    /// </summary>
+    internal HLCTimestamp CommitTimestampCeiling { get; set; }
+
+    /// <summary>
     /// The stage clock of the commit call that owns the session's finalize slot. Null when no listener reads the
     /// commit call metrics, and for every finalize that is not a commit call: a rollback, the reaper, a script.
     /// Accessed only while holding the finalize slot.

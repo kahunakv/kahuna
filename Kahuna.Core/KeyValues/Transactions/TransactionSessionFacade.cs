@@ -205,6 +205,15 @@ internal sealed class TransactionSessionFacade
     }
 
     /// <summary>
+    /// As <see cref="CommitTransaction(TransactionHandle, CommitCallTimeline?)"/>, for a routed call that searched
+    /// for the session on the other nodes and may end a lost session through its record.
+    /// </summary>
+    internal Task<TransactionCommitAnswer> CommitTransaction(TransactionHandle handle, CommitCallTimeline? timeline, LostSessionPeerCheck? lostSession)
+    {
+        return txCoordinator.CommitTransaction(handle, timeline, lostSession);
+    }
+
+    /// <summary>
     /// Rolls back the transaction identified by <paramref name="handle"/>.
     /// </summary>
     /// <param name="handle">The handle returned by <see cref="StartTransaction"/>.</param>
@@ -212,6 +221,15 @@ internal sealed class TransactionSessionFacade
     public Task<KeyValueResponseType> RollbackTransaction(TransactionHandle handle)
     {
         return txCoordinator.RollbackTransaction(handle);
+    }
+
+    /// <summary>
+    /// As <see cref="RollbackTransaction(TransactionHandle)"/>, for a routed call that searched for the session
+    /// on the other nodes and may end a lost session through its record.
+    /// </summary>
+    internal Task<KeyValueResponseType> RollbackTransaction(TransactionHandle handle, LostSessionPeerCheck? lostSession)
+    {
+        return txCoordinator.RollbackTransaction(handle, lostSession);
     }
 
     /// <summary>

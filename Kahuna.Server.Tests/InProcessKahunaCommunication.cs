@@ -47,15 +47,15 @@ internal sealed class InProcessKahunaCommunication : IKahunaCommunication
         return (false, null, 0, HLCTimestamp.Zero, 0);
     }
 
-    public async Task<(bool, long, int)> TrySetKeyValue(
+    public async Task<KahunaWriteResult> TrySetKeyValue(
         string url, HLCTimestamp transactionId, string key, byte[]? value, int expiryTime,
         KeyValueFlags flags, KeyValueDurability durability, CancellationToken cancellationToken,
         string coordinatorKey = "", TransactionOperationId operationId = default)
     {
-        (KeyValueResponseType type, long revision, _) =
+        KeyValueWriteAnswer answer =
             await kahuna.LocateAndTrySetKeyValue(transactionId, key, value, null, -1, flags, expiryTime, durability, cancellationToken, 0, coordinatorKey, operationId);
 
-        return (type == KeyValueResponseType.Set, revision, 0);
+        return new(answer.Type == KeyValueResponseType.Set, answer.Revision, 0, answer.RecordAnchorKey);
     }
 
     public async Task<KeyValueGetByRangePageResult> GetByRange(
@@ -189,10 +189,10 @@ internal sealed class InProcessKahunaCommunication : IKahunaCommunication
             ? (true, entry?.Revision ?? 0, 0)
             : (false, 0, 0);
     }
-    public Task<(bool, long, int)> TryCompareValueAndSetKeyValue(string url, HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, int expiryTime, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) => throw new NotImplementedException();
-    public Task<(bool, long, int)> TryCompareRevisionAndSetKeyValue(string url, HLCTimestamp transactionId, string key, byte[]? value, long compareRevision, int expiryTime, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) => throw new NotImplementedException();
-    public Task<(bool, long, int)> TryDeleteKeyValue(string url, HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) => throw new NotImplementedException();
-    public Task<(bool, long, int)> TryExtendKeyValue(string url, HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) => throw new NotImplementedException();
+    public Task<KahunaWriteResult> TryCompareValueAndSetKeyValue(string url, HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, int expiryTime, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) => throw new NotImplementedException();
+    public Task<KahunaWriteResult> TryCompareRevisionAndSetKeyValue(string url, HLCTimestamp transactionId, string key, byte[]? value, long compareRevision, int expiryTime, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) => throw new NotImplementedException();
+    public Task<KahunaWriteResult> TryDeleteKeyValue(string url, HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) => throw new NotImplementedException();
+    public Task<KahunaWriteResult> TryExtendKeyValue(string url, HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) => throw new NotImplementedException();
     /// <summary>
     /// Runs the script on the wrapped node with the outcome rules of the gRPC transport: a finished
     /// script is returned, MustRetry is retried up to five attempts, and every other outcome is thrown

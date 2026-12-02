@@ -55,6 +55,11 @@ internal readonly record struct TransactionRecordApplyResult(
 /// Undecided         --ExtendDeadline(AttemptHlc>cur)-> rejected   (a lapsed lease cannot be renewed)
 /// absent|Commit|Abort--ExtendDeadline------------> rejected
 /// any               --* with mismatched (TxnId,Epoch,ManifestHash)-> rejected (invariant violation)
+/// absent            --Abort(onlyIfAbsent)------> Abort            (class SessionLost, no manifest hash)
+/// absent            --Abort(onlyIfAbsent, entry time past the absence window)-> rejected
+/// any record        --Abort(onlyIfAbsent)------> unchanged        (idempotent: the record decides)
+/// Abort(SessionLost)--Initialize---------------> unchanged        (idempotent: never back to Undecided)
+/// Abort(SessionLost)--Commit|ExtendDeadline----> rejected         (after abort; the hash is not compared)
 /// </code>
 ///
 /// <para>The transition to Commit or Abort also clears <see cref="TransactionRecord.CoordinatorKey"/>. The key
@@ -63,11 +68,20 @@ internal readonly record struct TransactionRecordApplyResult(
 internal static class TransactionRecordStateMachine
 {
     public static TransactionRecordApplyResult Apply(TransactionRecord? existing, TransactionRecordCommand command) =>
+        Apply(existing, command, HLCTimestamp.Zero);
+
+    /// <summary>
+    /// As <see cref="Apply(TransactionRecord?, TransactionRecordCommand)"/>, with the time of the log entry that
+    /// carries the command (<paramref name="entryTime"/>). Kommander stamps each entry with the leader's clock at
+    /// propose, and the value is the same on every replica. <see cref="HLCTimestamp.Zero"/> means the apply has
+    /// no log entry behind it, and a rule that reads the entry time does not run.
+    /// </summary>
+    public static TransactionRecordApplyResult Apply(TransactionRecord? existing, TransactionRecordCommand command, HLCTimestamp entryTime) =>
         command switch
         {
             InitializeTransactionCommand init => ApplyInitialize(existing, init),
             CommitTransactionCommand commit => ApplyCommit(existing, commit),
-            AbortTransactionCommand abort => ApplyAbort(existing, abort),
+            AbortTransactionCommand abort => ApplyAbort(existing, abort, entryTime),
             ExtendDecisionDeadlineCommand extend => ApplyExtendDeadline(existing, extend),
             PurgeTransactionCommand purge => ApplyPurge(existing, purge),
             _ => Rejected(existing, "unknown command")
@@ -113,6 +127,11 @@ internal static class TransactionRecordStateMachine
             return Applied(created);
         }
 
+        // A lost-session tombstone carries no manifest hash, so the initialization of the session's own finalize
+        // is not an identity violation. The record stays aborted, as for any terminal record below.
+        if (IsLostSessionTombstone(existing) && existing.TransactionId == init.TransactionId && existing.Epoch == init.Epoch)
+            return IdempotentNoop(existing);
+
         // Same-record identity is (TransactionId, Epoch, ManifestHash). A different manifest hash for the same
         // (TransactionId, Epoch) is a frozen-identity violation and must never replace the existing record — even
         // if the existing record is a manifestless abort tombstone (it still carries the manifest hash).
@@ -129,6 +148,9 @@ internal static class TransactionRecordStateMachine
     {
         if (existing is null)
             return Rejected(null, "commit cannot create a record from absence");
+
+        if (IsLostSessionTombstone(existing) && existing.TransactionId == commit.TransactionId && existing.Epoch == commit.Epoch)
+            return Rejected(existing, "commit after abort");
 
         if (!IdentityMatches(existing, commit.TransactionId, commit.Epoch, commit.ManifestHash, out string? reason))
             return Rejected(existing, reason);
@@ -163,8 +185,24 @@ internal static class TransactionRecordStateMachine
         }
     }
 
-    private static TransactionRecordApplyResult ApplyAbort(TransactionRecord? existing, AbortTransactionCommand abort)
+    private static TransactionRecordApplyResult ApplyAbort(TransactionRecord? existing, AbortTransactionCommand abort, HLCTimestamp entryTime)
     {
+        // The sender does not know the manifest hash, so the hash is not compared: the record that exists
+        // decides, and the sender reads it after the apply.
+        if (abort.OnlyIfAbsent && existing is not null)
+        {
+            return existing.TransactionId == abort.TransactionId && existing.Epoch == abort.Epoch
+                ? IdempotentNoop(existing)
+                : Rejected(existing, "transition targets a different (TransactionId, Epoch) than the record");
+        }
+
+        // Retention removes a commit record no sooner than the window after its decision, and the removal is an
+        // earlier entry of this log. An entry this late can follow such a removal, so the absence proves nothing.
+        // Compared on the entry time and the transaction id, both the same on every replica.
+        if (abort.OnlyIfAbsent && abort.AbsenceWindowMs > 0 && entryTime != HLCTimestamp.Zero &&
+            entryTime.L - abort.TransactionId.L >= abort.AbsenceWindowMs)
+            return Rejected(null, "abort from absence past the absence window");
+
         if (existing is null)
         {
             // Tombstone from absence: enough identity to reject every late commit and let each orphan intent
@@ -187,6 +225,10 @@ internal static class TransactionRecordStateMachine
 
             return Applied(tombstone);
         }
+
+        // An abort of the session's own finalize over a lost-session tombstone: the record is aborted already.
+        if (IsLostSessionTombstone(existing) && existing.TransactionId == abort.TransactionId && existing.Epoch == abort.Epoch)
+            return IdempotentNoop(existing);
 
         if (!IdentityMatches(existing, abort.TransactionId, abort.Epoch, abort.ManifestHash, out string? reason))
             return Rejected(existing, reason);
@@ -220,6 +262,9 @@ internal static class TransactionRecordStateMachine
         if (existing is null)
             return Rejected(null, "deadline extension cannot create a record from absence");
 
+        if (IsLostSessionTombstone(existing) && existing.TransactionId == extend.TransactionId && existing.Epoch == extend.Epoch)
+            return Rejected(existing, "deadline extension after abort");
+
         if (!IdentityMatches(existing, extend.TransactionId, extend.Epoch, extend.ManifestHash, out string? reason))
             return Rejected(existing, reason);
 
@@ -246,6 +291,14 @@ internal static class TransactionRecordStateMachine
                 return Applied(existing with { DecisionDeadline = extend.NewDeadline });
         }
     }
+
+    /// <summary>
+    /// Whether <paramref name="record"/> is the tombstone of an abort from absence that carried no manifest hash
+    /// (<see cref="AbortTransactionCommand.OnlyIfAbsent"/>). A transition of the session's own finalize over it
+    /// is judged by the decision alone.
+    /// </summary>
+    internal static bool IsLostSessionTombstone(TransactionRecord record) =>
+        record is { Decision: TransactionDecision.Abort, ManifestPresent: false, AbortClass: TransactionAbortClass.SessionLost };
 
     private static bool IdentityMatches(TransactionRecord existing, HLCTimestamp txId, long epoch, long manifestHash, out string? reason)
     {

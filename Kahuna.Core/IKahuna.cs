@@ -36,10 +36,27 @@ public interface IKahuna
     
     public Task<(LockResponseType, ReadOnlyLockEntry?)> GetLock(string resource, LockDurability durability);
 
-    public Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision, KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default);
+    /// <summary>
+    /// Sets one key. A call with a coordinator key and an operation id is a registered write of that
+    /// interactive transaction, and its answer carries the record anchor of the transaction in
+    /// <see cref="KeyValueWriteAnswer.RecordAnchorKey"/> from the first confirmed persistent write on. Keep the
+    /// anchor on the <see cref="TransactionHandle"/> of the commit or the rollback, so the call reaches the
+    /// transaction record after the node of the session is lost.
+    /// </summary>
+    public Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision, KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default);
     
+    /// <summary>
+    /// Sets many keys. A call with a coordinator key and an operation id is one registered operation of that
+    /// interactive transaction, and every item of its answer carries the record anchor of the transaction in
+    /// <see cref="KahunaSetKeyValueResponseItem.RecordAnchorKey"/> (null while the transaction has none).
+    /// </summary>
     public Task<List<KahunaSetKeyValueResponseItem>> LocateAndTrySetManyKeyValue(List<KahunaSetKeyValueRequestItem> setManyItems, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
 
+    /// <summary>
+    /// Deletes many keys. A call with a coordinator key and an operation id is one registered operation of
+    /// that interactive transaction, and every item of its answer carries the record anchor of the transaction
+    /// in <see cref="KahunaDeleteKeyValueResponseItem.RecordAnchorKey"/> (null while the transaction has none).
+    /// </summary>
     public Task<List<KahunaDeleteKeyValueResponseItem>> LocateAndTryDeleteManyKeyValue(List<KahunaDeleteKeyValueRequestItem> deleteManyItems, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
 
     public Task<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> LocateAndTryExistsValue(HLCTimestamp transactionId, string key, long revision, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
@@ -92,9 +109,11 @@ public interface IKahuna
 
     public Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> LocateAndTryExistsManyValues(HLCTimestamp transactionId, HLCTimestamp readTimestamp, List<(string key, long revision, KeyValueDurability durability)> keys, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
 
-    public Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryDeleteKeyValue(HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
+    /// <summary>Deletes one key. A registered delete answers the record anchor as <see cref="LocateAndTrySetKeyValue"/> does.</summary>
+    public Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
     
-    public Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryExtendKeyValue(HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
+    /// <summary>Extends the expiry of one key. A registered extend answers the record anchor as <see cref="LocateAndTrySetKeyValue"/> does.</summary>
+    public Task<KeyValueWriteAnswer> LocateAndTryExtendKeyValue(HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
 
     public Task<KeyValueGetByBucketResult> LocateAndGetByBucket(HLCTimestamp transactionId, string prefixedKey, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
 

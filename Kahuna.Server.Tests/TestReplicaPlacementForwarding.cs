@@ -104,7 +104,7 @@ public sealed class TestReplicaPlacementForwarding : BaseCluster
             // Set through the non-hosting node.
             (KeyValueResponseType setType, long revision, _) = await RetryKv(
                 () => kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, value, null, 0, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct),
-                r => r.Item1, ct);
+                r => r.Type, ct);
             Assert.Equal(KeyValueResponseType.Set, setType);
             Assert.True(revision >= 0);
 
@@ -130,7 +130,7 @@ public sealed class TestReplicaPlacementForwarding : BaseCluster
             // Delete through the non-hosting node, then verify absence from another node.
             (KeyValueResponseType deleteType, _, _) = await RetryKv(
                 () => kahuna.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, key, KeyValueDurability.Persistent, ct),
-                r => r.Item1, ct);
+                r => r.Type, ct);
             Assert.Equal(KeyValueResponseType.Deleted, deleteType);
 
             (KeyValueResponseType afterDeleteType, _) = await RetryKv(
@@ -187,7 +187,7 @@ public sealed class TestReplicaPlacementForwarding : BaseCluster
         byte[] liveValue = "live"u8.ToArray();
         (KeyValueResponseType setType, _, _) = await RetryKv(
             () => kahunas[0].LocateAndTrySetKeyValue(HLCTimestamp.Zero, liveKey, liveValue, null, 0, KeyValueFlags.None, 0, KeyValueDurability.Ephemeral, ct),
-            r => r.Item1, ct);
+            r => r.Type, ct);
         Assert.Equal(KeyValueResponseType.Set, setType);
 
         // A stale leftover planted directly into a non-replica node's local ephemeral store — the

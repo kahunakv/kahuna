@@ -117,7 +117,7 @@ public sealed class TestProbeManyRanges : BaseCluster
         string space = Space("eq");
         await SeedGroups(kahuna, space, 3, 5, ct);
         Assert.Equal(KeyValueResponseType.Deleted,
-            (await kahuna.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, Row(space, 1, 2), KeyValueDurability.Persistent, ct)).Item1);
+            (await kahuna.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, Row(space, 1, 2), KeyValueDurability.Persistent, ct)).Type);
 
         (_, ReadOnlyKeyValueEntry? before) = await kahuna.LocateAndTryGetValue(
             HLCTimestamp.Zero, Row(space, 2, 4), -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct);

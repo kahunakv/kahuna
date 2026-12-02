@@ -599,6 +599,70 @@ A close answers `MustRetry` when the owner answered it (an operation is still pe
 another finalize holds the session) and when a peer could not be reached. It answers `Errored` only when every
 peer answered that it does not hold the session.
 
+#### 6.6.1 Commit or rollback of a lost session
+
+A commit or a rollback for a session that no node holds is answered from the canonical record at the anchor
+of the handle. The answers for each record state, the absence window and the settings are in the
+[reusable transaction coordinator guide](reusable-transaction-coordinator-guide.md#resolving-a-commit-after-the-session-is-gone).
+This section describes the mechanism.
+
+The caller gets the anchor on the answer of the first confirmed persistent write of the transaction, and on
+each later write answer
+([Record anchor on write answers](reusable-transaction-coordinator-guide.md#record-anchor-on-write-answers)).
+The handle of a commit or a rollback must carry it. The registered write runs on the node that received the
+call (`RoutedWriteOperations`): that node registers the operation with the coordinator, sends the write to
+the leader of the key, and sends the completion to the coordinator. The coordinator answers the completion
+with the anchor after the fold (`TransactionContext.CompleteOperation`), and the node puts it on the write
+answer. A handle with no anchor has no route to a record, and its commit answers `Errored` with the class
+`UnknownTransaction` after the session is lost.
+
+A handle with an anchor and no record gets an abort record from the node that leads the coordinator
+partition (`TransactionCoordinator.PresumeAbortFromAbsence`). That node passes a peer check
+(`LostSessionPeerCheck`) to its coordinator only when it searched for the session itself. A node that
+received the call as an offer from the leader passes none, so only one node concludes that the session is
+lost. The check asks each peer for the working set of the session; one peer that returns a working set stops
+the abort.
+
+The abort is an `AbortTransactionCommand` with `OnlyIfAbsent` set, a manifest hash of zero and
+`AbsenceWindowMs` set to the effective minimum retention. `TransactionRecordStateMachine` applies it as
+follows:
+
+- A record of the transaction exists: no change, whatever the decision of the record.
+- No record exists, and the time of the log entry is at or past the transaction id plus `AbsenceWindowMs`:
+  rejected. A purge of a commit record is an earlier entry of the same log with an entry time of at least the
+  decision time plus the retention, so an abort entry behind a purge is rejected on every replica.
+- No record exists inside the window: a tombstone with decision `Abort`, class `SessionLost` and no manifest.
+
+The tombstone takes the initialization of the session's own finalize as a no-op, rejects its commit and its
+deadline extension, and takes its abort as a no-op. The manifest hash is not compared for these, because the
+node that wrote the tombstone did not know the manifest. On the two-phase path the commit is rejected and the
+decision read returns `Abort`. On the one-phase path the bundled commit is rejected in the same batch or
+entry. Each path ends as `Aborted` with class `SessionLost` and rolls back the prepared intents.
+
+The proposal is fenced at the generation of the anchor's range as the node read it before the peer check
+(`RangeFence`). A range that splits, merges or moves during the check refuses the proposal, and the next
+retry routes again.
+
+A node that forwards an initialization to a remote anchor leader copies the record into its own store when
+the leader answers (`TransactionRecordStore.Project`). The copy is outside the log order. The store marks a
+record that only such a copy created. The first command of the log for that record removes the mark, and an
+abort with `OnlyIfAbsent` that is this first command treats the record as absent, as the leader did. Without
+the mark, a replica that copied the initialization before the log delivered the abort keeps an undecided
+record, and the commit entry behind the abort commits the transaction on that replica only. A marked record
+is not written to a snapshot, because the position of the snapshot is below its initialization.
+
+Retention counts the age of a tombstone from its `DecisionDeadline` (`DurableMaintenanceService.RetentionStart`).
+The node that wrote the tombstone set that field to `TransactionCoordinator.LostSessionCommitHorizon`: the
+transaction id, plus the maximum session lifespan, plus `DurableDecisionDeadlineCeilingMs`. The freeze of an
+interactive commit enforces the first term: `TryBuildDurableFinalizeInput` refuses a commit timestamp past
+the transaction id plus the maximum session lifespan with `Aborted`, class `SessionExpired`, before any
+proposal. The decision deadline gate enforces the second. A finalize of the lost session therefore cannot
+record a commit after the tombstone is removed.
+
+An undecided record past its decision deadline gets the abort that recovery proposes for such a record
+(`AbortPastDeadline`, class `PresumedAbort`, with the identity of the record). A commit that is first in the
+log wins, and the answer comes from the record after the proposal.
+
 ### 6.7 Record-less intents past the retention horizon
 
 Past `TransactionOutcomeRetentionTtl` an absent canonical record no longer means "never initialized": a
@@ -952,7 +1016,10 @@ Every path maps onto three outcomes:
 The commit answer (`TransactionCommitAnswer` from `LocateAndCommitTransaction`, and the `Refusal` / `Reason`
 fields of the gRPC and REST commit replies) also names **which arm refused** through `CommitRefusalClass`:
 `Conflict`, `StagedBaseMoved`, `DecisionDeadline`, `PrepareExhausted`, `LostLock`, `LostStagedIntent`,
-`StagedChainBreak`, `PresumedAbort`, `ExplicitRollback`, `InvalidWorkingSet` or `Faulted` on an `Aborted`;
+`StagedChainBreak`, `PresumedAbort`, `ExplicitRollback`, `InvalidWorkingSet`, `Faulted`, `SessionLost` (no
+node answered for the session, and the transaction was aborted at its record anchor, §6.6.1) or
+`SessionExpired` (the session was older than its maximum lifespan when the commit minted its timestamp) on an
+`Aborted`;
 `SettlementLag`, `Unresolved`, `AdmissionCapacity` or `RangeQuiesced` (a written key or the record anchor lies in
 a key range whose data is being moved to another partition; retry after a short backoff) on a `MustRetry`;
 `UnknownTransaction` on an `Errored`.
@@ -986,7 +1053,7 @@ whole script. A script that ends by its own control flow (`ROLLBACK`, `RETURN`, 
 | `DurablePreparedIntentMaxCount` / `…MaxBytes` | Resident prepared-intent count/bytes (**soft**, a non-reserving read — it governs sustained inflow, and a fully simultaneous burst can race past it) |
 | `KeyValueWriteMaxBatchItems` / `…Bytes` | Entries and payload per aggregator Raft call |
 | `KeyValueWriteMaxQueued*` (partition and global, + terminal reserve) | Admitted-but-not-completed work |
-| `MaxTransactionTimeout` / `DefaultTransactionTimeout` | Session lifetime (and the orphaned-snapshot reclamation horizon) |
+| `MaxTransactionTimeout` / `DefaultTransactionTimeout` | Session lifetime (and the orphaned-snapshot reclamation horizon). `MaxTransactionTimeout` plus 30 seconds is the maximum session lifespan: a commit that mints its timestamp later is refused as `SessionExpired` (§6.6.1) |
 | `DurableFinalizeInputBuilder.MaxPrepareGroupBytes` (1 MiB, not configurable) | Estimated size of one prepare group: a larger write set on a partition is split into several groups (§6.1) |
 | `RaftConfiguration.GrpcMaxMessageBytes` (`--raft-grpc-max-message-bytes`, 16 MiB) | One inter-node gRPC message, both ways. The shared channels send at most this. `MapGrpcKahunaRoutes` raises the receive limit of every Kahuna gRPC service to it when the host's limit is lower (a plain `AddGrpc()` gives 4 MB). A forwarded request above the send limit fails on the sender with `ResourceExhausted` and its size, and the stream to the peer stays open (`kahuna.internode.requests_refused_oversized_total`) |
 
@@ -1013,6 +1080,7 @@ The time of a commit call and its stages are in §6.8.
 | Working-set release | `KeyValues/Transactions/TransactionCoordinator.WorkingSetRelease.cs`, `Handlers/TryReleaseExclusiveLockHandler.cs`, `Handlers/InvalidateOrApplyHandler.cs` |
 | Durable stores | `Transactions/TransactionRecordStore.cs`, `PreparedIntentStore.cs` (+ their state machines) |
 | Deferred-window visibility | `Handlers/DurableReadVisibility.cs`, `PreparedIntentVisibility.cs`, `ForeignIntentWriteResolver.cs` |
+| Commit or rollback of a lost session | `Transactions/TransactionCoordinator.LostSession.cs` |
 | Recovery | `Transactions/DurableTransactionRecovery.cs` |
 | Aggregator | `KeyValues/Writes/` (`PartitionWriteAggregator`, `DurableProposalSubmission`, `IPartitionBatchExecutor`) |
 | Replication | `Replication/` (`ReplicationTypes`, `ReplicationSerializer`, restorers) |

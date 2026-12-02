@@ -45,7 +45,7 @@ public static class KeyValuesHandlers
 
             using RouteCaptureScope.Scope routeScope = RouteCaptureScope.Begin(out RouteCapture? capture);
 
-            (KeyValueResponseType response, long revision, HLCTimestamp lastModified) = await keyValues.LocateAndTrySetKeyValue(
+            KeyValueWriteAnswer answer = await keyValues.LocateAndTrySetKeyValue(
                 request.TransactionId,
                 request.Key,
                 request.Value,
@@ -61,10 +61,11 @@ public static class KeyValuesHandlers
 
             return new KahunaSetKeyValueResponse
             {
-                Type = response,
-                Revision = revision,
-                LastModified = lastModified,
-                Route = RouteHintWriter.Rest(capture, KahunaRoutingDomain.KeyValue, request.Key)
+                Type = answer.Type,
+                Revision = answer.Revision,
+                LastModified = answer.LastModified,
+                Route = RouteHintWriter.Rest(capture, KahunaRoutingDomain.KeyValue, request.Key),
+                RecordAnchorKey = answer.RecordAnchorKey
             };
         });
 
@@ -75,7 +76,7 @@ public static class KeyValuesHandlers
 
             using RouteCaptureScope.Scope routeScope = RouteCaptureScope.Begin(out RouteCapture? capture);
 
-            (KeyValueResponseType response, long revision, HLCTimestamp lastModified) = await keyValues.LocateAndTryExtendKeyValue(
+            KeyValueWriteAnswer answer = await keyValues.LocateAndTryExtendKeyValue(
                 request.TransactionId,
                 request.Key,
                 request.ExpiresMs,
@@ -87,10 +88,11 @@ public static class KeyValuesHandlers
 
             return new KahunaExtendKeyValueResponse
             {
-                Type = response,
-                Revision = revision,
-                LastModified = lastModified,
-                Route = RouteHintWriter.Rest(capture, KahunaRoutingDomain.KeyValue, request.Key)
+                Type = answer.Type,
+                Revision = answer.Revision,
+                LastModified = answer.LastModified,
+                Route = RouteHintWriter.Rest(capture, KahunaRoutingDomain.KeyValue, request.Key),
+                RecordAnchorKey = answer.RecordAnchorKey
             };
 
             /*int partitionId = raft.GetPartitionKey(request.Key);
@@ -140,7 +142,7 @@ public static class KeyValuesHandlers
             
             using RouteCaptureScope.Scope routeScope = RouteCaptureScope.Begin(out RouteCapture? capture);
 
-            (KeyValueResponseType response, long revision, HLCTimestamp lastModified) = await keyValues.LocateAndTryDeleteKeyValue(
+            KeyValueWriteAnswer answer = await keyValues.LocateAndTryDeleteKeyValue(
                 request.TransactionId,
                 request.Key,
                 request.Durability,
@@ -151,10 +153,11 @@ public static class KeyValuesHandlers
 
             return new KahunaDeleteKeyValueResponse
             {
-                Type = response,
-                Revision = revision,
-                LastModified = lastModified,
-                Route = RouteHintWriter.Rest(capture, KahunaRoutingDomain.KeyValue, request.Key)
+                Type = answer.Type,
+                Revision = answer.Revision,
+                LastModified = answer.LastModified,
+                Route = RouteHintWriter.Rest(capture, KahunaRoutingDomain.KeyValue, request.Key),
+                RecordAnchorKey = answer.RecordAnchorKey
             };
             
             /*int partitionId = raft.GetPartitionKey(request.Key);
@@ -318,7 +321,9 @@ public static class KeyValuesHandlers
                 Type = KeyValueResponseType.Deleted,
                 Items = responses,
                 TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds(),
-                Routes = deleteRoutes.ToRest()
+                Routes = deleteRoutes.ToRest(),
+                // Every item of a batch answer carries the same anchor, so the first item gives the one for the batch.
+                RecordAnchorKey = responses.Count > 0 ? responses[0].RecordAnchorKey : null
             };
         });
 

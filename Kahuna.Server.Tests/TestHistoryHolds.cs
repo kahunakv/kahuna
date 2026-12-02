@@ -262,7 +262,7 @@ public sealed class TestHistoryHolds : BaseCluster
                 {
                     (KeyValueResponseType set, _, _) = await RetryOnMustRetryAsync(
                         () => node.Kahuna.LocateAndTrySetKeyValue(HLCTimestamp.Zero, "restart/k", Encoding.UTF8.GetBytes($"v{i}"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-                        r => r.Item1);
+                        r => r.Type);
                     Assert.Equal(KeyValueResponseType.Set, set);
                 }
 
@@ -322,7 +322,7 @@ public sealed class TestHistoryHolds : BaseCluster
         {
             (KeyValueResponseType type, _, _) = await RetryOnMustRetryAsync(
                 () => nodes[i % nodes.Length].LocateAndTrySetKeyValue(HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes($"v{i}"), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct),
-                r => r.Item1);
+                r => r.Type);
             Assert.Equal(KeyValueResponseType.Set, type);
         }
 
