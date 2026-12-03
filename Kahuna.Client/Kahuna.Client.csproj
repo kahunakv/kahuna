@@ -22,6 +22,12 @@
         <PackageTags>distributed lock;locks;redlock;raft;consensus;paxos;distributed consensus;leader election;zookeeper</PackageTags>
     </PropertyGroup>
 
+    <!-- Runtime async for net11.0 and any later target. A browser target would stay on state
+         machines, because the Mono runtime has no runtime async. See Kahuna.Core.csproj. -->
+    <PropertyGroup Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net11.0')) And !$(TargetFramework.EndsWith('-browser'))">
+        <Features>$(Features);runtime-async=on</Features>
+    </PropertyGroup>
+
     <ItemGroup>
         <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
             <_Parameter1>Kahuna.Tests</_Parameter1>

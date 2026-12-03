@@ -20,6 +20,12 @@
         <PackageTags>rate limiting;rate limiter;distributed rate limiter;aspnetcore;token bucket;sliding window;kahuna</PackageTags>
     </PropertyGroup>
 
+    <!-- Runtime async for net11.0 and any later target. A browser target would stay on state
+         machines, because the Mono runtime has no runtime async. See Kahuna.Core.csproj. -->
+    <PropertyGroup Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net11.0')) And !$(TargetFramework.EndsWith('-browser'))">
+        <Features>$(Features);runtime-async=on</Features>
+    </PropertyGroup>
+
     <!-- Kept out of Kahuna.Client so that a console or worker consumer of the client does not need the
          ASP.NET Core runtime. -->
     <ItemGroup>

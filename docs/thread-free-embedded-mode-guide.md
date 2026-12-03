@@ -66,6 +66,7 @@ serialize the partition map with reflection, and without the property `StartAsyn
 | HTTPS certificate in `KahunaConfiguration` | Loaded | Refused. The browser has no X509 support. |
 | Transaction coordinator dispose | Waits up to 5 s for deferred resolutions | Cancels them without a wait |
 | ASP.NET Core reference | Yes | No. `Microsoft.Extensions.ObjectPool` is a normal package reference. |
+| Async methods | `net11.0`: runtime async (`<Features>runtime-async=on</Features>`). The runtime suspends and resumes them. `net10.0`: compiler-generated state machines. | Compiler-generated state machines on both browser targets. The Mono runtime of `browser-wasm` has no runtime async. |
 
 ## Configuration rules
 

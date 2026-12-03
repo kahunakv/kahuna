@@ -33,6 +33,17 @@
   </PropertyGroup>
 
   <!--
+    Runtime async: from .NET 11 the compiler can emit async methods for the runtime to suspend and
+    resume, and not as compiler-generated state machines. The .NET 11 SDK does not turn it on by
+    default, so this sets it for net11.0 and any later target.
+    The browser targets stay on state machines. They run on the Mono runtime, which has no runtime
+    async. Kahuna.Shared, Kahuna.Client and Kahuna.Client.AspNetCore use the same condition.
+  -->
+  <PropertyGroup Condition="'$(KahunaNet11OrLater)' == 'true' And !$(TargetFramework.EndsWith('-browser'))">
+    <Features>$(Features);runtime-async=on</Features>
+  </PropertyGroup>
+
+  <!--
     Thread-free build (KAHUNA_THREAD_FREE). The browser targets (net10.0-browser, net11.0-browser) run
     an embedded node on the default single-threaded browser-wasm runtime. They resolve the thread-free
     assembly of Kommander (KOMMANDER_THREAD_FREE), whose host pump replaces the worker threads.
@@ -78,7 +89,7 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="Nixie" Version="2.0.0" />
+    <PackageReference Include="Nixie" Version="2.0.1" />
     <!-- The net11.0 targets of Kommander depend on System.IO.Hashing 11.0.0. NuGet takes the
          nearest reference, so a lower version here makes restore of a net11.0 consumer fail with a
          package downgrade (NU1605). -->
