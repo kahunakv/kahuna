@@ -316,8 +316,17 @@ public sealed class TestPublishedHeadReads : RaftTrackingTest
         Assert.Equal(0, rig.Context.PublishedHeads.PinsInFlightCount);
 
         Assert.True(rig.Reader.TryRead(pinned, key, -1, HLCTimestamp.Zero, KeyValueDurability.Ephemeral, KeyValueReadMode.Default, wait, out _, out _), "a transaction with a pin does not park");
+
+        // The first read of a transaction sends its pin to the actor, and the actor retracts the record while it
+        // adds the pin. A read in that turn goes to the actor, so each read below waits until the record shows the
+        // pin of the read before it.
         Assert.True(rig.Reader.TryRead(writer, key, -1, HLCTimestamp.Zero, KeyValueDurability.Ephemeral, KeyValueReadMode.Default, wait, out _, out _), "the owner of the intent");
-        Assert.True(rig.Reader.TryRead(rig.Now(), key, -1, HLCTimestamp.Zero, KeyValueDurability.Ephemeral, KeyValueReadMode.Default, default, out _, out _), "a read that did not ask to wait");
+        await WaitUntil(() => rig.MvccStateOf(key, writer) == PublishedMvccState.PinAtHead);
+
+        HLCTimestamp notWaiting = rig.Now();
+        Assert.True(rig.Reader.TryRead(notWaiting, key, -1, HLCTimestamp.Zero, KeyValueDurability.Ephemeral, KeyValueReadMode.Default, default, out _, out _), "a read that did not ask to wait");
+        await WaitUntil(() => rig.MvccStateOf(key, notWaiting) == PublishedMvccState.PinAtHead);
+
         Assert.True(rig.Reader.TryRead(HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Ephemeral, KeyValueReadMode.Default, wait, out _, out _), "a plain read");
 
         PublishedHeadReader noWaitServer = rig.NewReader(maxIntentWaitMs: 0);
