@@ -23,6 +23,9 @@ public sealed partial class KahunaManager
     /// <summary>The lock subsystem, for in-process tests that drive internal maintenance paths.</summary>
     internal LockManager Locks => locks;
 
+    /// <summary>The sequence subsystem, for tests that install its interleaving hook.</summary>
+    internal Server.Sequencer.SequencerManager Sequencer => sequencer;
+
     /// <summary>True once this node's write aggregator armed a wake on its dedicated timer thread.</summary>
     internal bool WriteWakeTimerStarted => keyValues.WriteAggregator.DedicatedWakeTimerStarted;
 

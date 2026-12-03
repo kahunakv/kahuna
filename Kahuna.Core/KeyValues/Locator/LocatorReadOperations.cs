@@ -120,6 +120,34 @@ internal sealed class LocatorReadOperations
     }
     
     /// <summary>
+    /// A non-transactional read of the latest value, served on this node only. When this node cannot confirm that it
+    /// leads the key's partition the answer is <see cref="KeyValueResponseType.MustRetry"/> and nothing is sent to
+    /// another node. See <see cref="LocatorWriteOperations.TrySetKeyValueOnLocalLeader"/> for the subsystems that use
+    /// it.
+    /// </summary>
+    public async ValueTask<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> TryGetValueOnLocalLeader(
+        string key,
+        KeyValueDurability durability,
+        CancellationToken cancellationToken
+    )
+    {
+        if (string.IsNullOrEmpty(key))
+            return (KeyValueResponseType.InvalidInput, null);
+
+        int partitionId = routing.RouteKey(key);
+
+        if (!raft.Joined)
+            return (KeyValueResponseType.MustRetry, null);
+
+        if (!await routing.ConfirmLeadershipForKeyRead(partitionId, key, durability, cancellationToken))
+            return (KeyValueResponseType.MustRetry, null);
+
+        LocalPointRead local = await manager.TryGetValueLocal(HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, durability, KeyValueReadMode.Default, default);
+
+        return (local.Type, local.Entry);
+    }
+
+    /// <summary>
     /// Whether a local read may have parked behind a live write intent before it was answered (see
     /// <see cref="KeyValueIntentWait"/>): a transactional latest read that asked to wait and was not answered from
     /// the published head record.

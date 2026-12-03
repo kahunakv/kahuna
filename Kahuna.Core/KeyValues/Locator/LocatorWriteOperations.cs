@@ -480,6 +480,72 @@ internal sealed class LocatorWriteOperations
 
         return await interNodeCommunication.TryDeleteKeyValue(leader, transactionId, key, durability, cancellationToken);
     }
+
+    /// <summary>
+    /// A non-transactional set served on this node only. When this node does not lead the key's partition the
+    /// answer is <see cref="KeyValueResponseType.MustRetry"/> and nothing is sent to another node.
+    ///
+    /// <para>For a subsystem that owns a record because this node leads the record's partition. When the leadership
+    /// moves, this node no longer owns the record and must stop writing it. The caller then finds the new leader,
+    /// whose own subsystem writes the record.</para>
+    /// </summary>
+    public async ValueTask<KeyValueWriteAnswer> TrySetKeyValueOnLocalLeader(
+        string key,
+        byte[]? value,
+        long compareRevision,
+        KeyValueFlags flags,
+        KeyValueDurability durability,
+        CancellationToken cancellationToken
+    )
+    {
+        if (string.IsNullOrEmpty(key))
+            return (KeyValueResponseType.InvalidInput, 0, HLCTimestamp.Zero);
+
+        (int partitionId, long freshGeneration, bool isKeyRange, RangeDescriptor? descriptor) = routing.LocateRangeWithMode(key);
+
+        if (isKeyRange && routing.IsRangeQuiesced(descriptor, key))
+            return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+
+        if (!raft.Joined)
+            return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+
+        // A direct set replicates through Raft, so a node that lost the leadership after this check fails the
+        // proposal and answers MustRetry by itself.
+        if (!await routing.AmILeaderIfHosted(partitionId, cancellationToken))
+            return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+
+        return await manager.TrySetKeyValue(
+            HLCTimestamp.Zero,
+            key,
+            value,
+            null,
+            compareRevision,
+            flags,
+            0,
+            durability,
+            isKeyRange ? freshGeneration : 0
+        );
+    }
+
+    /// <summary>
+    /// A non-transactional delete served on this node only, under the same contract as
+    /// <see cref="TrySetKeyValueOnLocalLeader"/>.
+    /// </summary>
+    public async Task<KeyValueWriteAnswer> TryDeleteKeyValueOnLocalLeader(string key, KeyValueDurability durability, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(key))
+            return (KeyValueResponseType.InvalidInput, 0, HLCTimestamp.Zero);
+
+        int partitionId = routing.RouteKey(key);
+
+        if (!raft.Joined)
+            return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+
+        if (!await routing.AmILeaderIfHosted(partitionId, cancellationToken))
+            return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+
+        return await manager.TryDeleteKeyValue(HLCTimestamp.Zero, key, durability);
+    }
     
     /// <summary>
     /// Locates the leader node for the given key and executes the TryExtend request.

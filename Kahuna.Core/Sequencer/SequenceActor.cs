@@ -32,8 +32,10 @@ namespace Kahuna.Server.Sequencer;
 /// touch no storage, so a stale leader could keep draining a window whose sequence has since been
 /// deleted and recreated elsewhere — values that would collide with the new incarnation's. To bound
 /// that exposure, a block older than <c>SequencerBlockLease</c> is revalidated against the durable
-/// record (a routed read, answered by the real leader) before anything more is served from it; a
-/// record that turns out to be a different incarnation voids the window.</para>
+/// record before anything more is served from it; a record that turns out to be a different
+/// incarnation voids the window. The record is read and written on this node only: a node that can
+/// no longer confirm that it leads the record's partition answers <c>MustRetry</c> and drops the
+/// block, and the caller finds the new leader.</para>
 ///
 /// <para>An update breaks the incarnation deliberately, which closes the window from the other side
 /// too: for one lease period after the break no actor will issue from the sequence at all, answering
@@ -732,13 +734,21 @@ internal sealed class SequenceActor : IActor<SequenceRequest, SequenceResponse>
         };
     }
 
+    /// <summary>
+    /// Maps the answer of a read or write of the sequence's record to the answer of the sequence request.
+    ///
+    /// <para>A key-value <see cref="KeyValueResponseType.InvalidInput"/> maps to
+    /// <see cref="SequenceResponseType.Error"/>. A request that reaches the record has passed the parameter checks
+    /// of <see cref="SequencerManager"/>, so a refusal of the storage call is a fault of the server and not of the
+    /// caller's parameters. A caller treats a sequence <see cref="SequenceResponseType.InvalidInput"/> as a broken
+    /// definition that a retry cannot fix.</para>
+    /// </summary>
     internal static SequenceResponseType Map(KeyValueResponseType response)
     {
         return response switch
         {
             KeyValueResponseType.DoesNotExist => SequenceResponseType.NotFound,
             KeyValueResponseType.NotSet => SequenceResponseType.AlreadyExists,
-            KeyValueResponseType.InvalidInput => SequenceResponseType.InvalidInput,
             KeyValueResponseType.MustRetry => SequenceResponseType.MustRetry,
             KeyValueResponseType.Aborted => SequenceResponseType.Aborted,
             _ => SequenceResponseType.Error

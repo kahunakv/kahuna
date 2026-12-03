@@ -83,6 +83,15 @@ internal sealed class KeyValueLocator
     public Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken) =>
         writes.LocateAndTryDeleteKeyValue(transactionId, key, durability, cancellationToken);
 
+    public ValueTask<KeyValueWriteAnswer> TrySetKeyValueOnLocalLeader(string key, byte[]? value, long compareRevision, KeyValueFlags flags, KeyValueDurability durability, CancellationToken cancellationToken) =>
+        writes.TrySetKeyValueOnLocalLeader(key, value, compareRevision, flags, durability, cancellationToken);
+
+    public Task<KeyValueWriteAnswer> TryDeleteKeyValueOnLocalLeader(string key, KeyValueDurability durability, CancellationToken cancellationToken) =>
+        writes.TryDeleteKeyValueOnLocalLeader(key, durability, cancellationToken);
+
+    public ValueTask<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> TryGetValueOnLocalLeader(string key, KeyValueDurability durability, CancellationToken cancellationToken) =>
+        reads.TryGetValueOnLocalLeader(key, durability, cancellationToken);
+
     public Task<KeyValueWriteAnswer> LocateAndTryExtendKeyValue(HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken) =>
         writes.LocateAndTryExtendKeyValue(transactionId, key, expiresMs, durability, cancellationToken);
 

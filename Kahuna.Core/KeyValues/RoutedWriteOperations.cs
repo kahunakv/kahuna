@@ -576,6 +576,11 @@ internal sealed class RoutedWriteOperations
     // Accessors for records under the reserved namespace (see ReservedKeys). The public entry points
     // above reject those keys so clients cannot touch system state; the subsystems that own the
     // records reach them through these instead. Always persistent, never transaction-scoped.
+    //
+    // Served on this node only. A subsystem owns a record because this node leads the record's
+    // partition, so a node that does not lead it answers MustRetry and the caller finds the new
+    // leader. A call sent to another node would arrive at that node's public entry point, which
+    // refuses reserved keys.
 
     internal Task<KeyValueWriteAnswer> SystemSetKeyValue(
         string key,
@@ -585,19 +590,17 @@ internal sealed class RoutedWriteOperations
         CancellationToken cancellationToken
     )
     {
-        return locator.LocateAndTrySetKeyValue(
-            HLCTimestamp.Zero, key, value, null, compareRevision, flags, 0, KeyValueDurability.Persistent, cancellationToken).AsTask();
+        return locator.TrySetKeyValueOnLocalLeader(key, value, compareRevision, flags, KeyValueDurability.Persistent, cancellationToken).AsTask();
     }
 
     internal Task<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> SystemGetKeyValue(string key, CancellationToken cancellationToken)
     {
-        return locator.LocateAndTryGetValue(
-            HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, cancellationToken).AsTask();
+        return locator.TryGetValueOnLocalLeader(key, KeyValueDurability.Persistent, cancellationToken).AsTask();
     }
 
     internal Task<KeyValueWriteAnswer> SystemDeleteKeyValue(string key, CancellationToken cancellationToken)
     {
-        return locator.LocateAndTryDeleteKeyValue(HLCTimestamp.Zero, key, KeyValueDurability.Persistent, cancellationToken);
+        return locator.TryDeleteKeyValueOnLocalLeader(key, KeyValueDurability.Persistent, cancellationToken);
     }
 
     private static List<KahunaDeleteKeyValueResponseItem> AllItemsResponse(

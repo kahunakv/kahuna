@@ -182,6 +182,13 @@ internal sealed class SequencerManager
     // put two actors in the cluster behind one sequence. A stale resolution gets MustRetry.
 
     /// <summary>
+    /// Test-only interleaving hook, awaited after <see cref="IsLocalOwner"/> confirmed this node and before
+    /// the request reads or writes the sequence's record. Lets a test move the leadership of the record's
+    /// partition inside that window, which no external caller can time. Null in production.
+    /// </summary>
+    internal Func<CancellationToken, Task>? TestAfterOwnerCheckHook;
+
+    /// <summary>
     /// Confirms this node leads the partition owning <paramref name="normalizedName"/>'s record.
     /// </summary>
     private async ValueTask<bool> IsLocalOwner(string normalizedName, CancellationToken cancellationToken)
@@ -191,7 +198,15 @@ internal sealed class SequencerManager
 
         int partitionId = dataPartitionRouter.Locate(SequenceActor.GetStorageKey(normalizedName));
 
-        return await raft.AmILeaderIfHosted(partitionId, cancellationToken).ConfigureAwait(false);
+        bool owner = await raft.AmILeaderIfHosted(partitionId, cancellationToken).ConfigureAwait(false);
+
+        // Read once so a concurrent clear cannot fault the call below.
+        Func<CancellationToken, Task>? afterOwnerCheck = TestAfterOwnerCheckHook;
+
+        if (owner && afterOwnerCheck is not null)
+            await afterOwnerCheck(cancellationToken).ConfigureAwait(false);
+
+        return owner;
     }
 
     /// <summary>
