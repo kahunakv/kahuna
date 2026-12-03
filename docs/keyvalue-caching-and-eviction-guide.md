@@ -293,6 +293,16 @@ A range scan may encounter keys that live only on disk (they were
 evicted). It reads those without forcing them back into the cache, so a big scan doesn't blow the
 budget or disturb the recency ordering of the keys that are hot.
 
+**Key order on RocksDB.** Every backend page is the first keys at or above its start, in key order,
+and the 4,096-entry cap keeps the first keys in that order. The RocksDB backend stores a key as rows
+named `key~CURRENT` and `key~<revision>`, so its walk meets the head of `x` after every row of `x_a`:
+`_` sorts below `~`. When the walk stops at its page limit, the backend reads the heads of the proper
+prefixes of the last key, and of that key followed by `~` up to `~CURREN`, with one batched lookup.
+Then it sorts the page and cuts it back to the limit. A key that does not exist costs a bloom filter
+probe. `kahuna.scan.passed_head_lookups_total` counts the lookups, and
+`kahuna.scan.passed_heads_found_total` counts the heads they found. A non-zero found rate means that
+the scanned ranges hold keys that are proper prefixes of other keys.
+
 **What one scan cost.** Each page of a paginated range scan carries a `KeyValueScanObservation`
 (`KeyValueGetByRangeResult.Observation`) that tells you what the page cost the serving node:
 

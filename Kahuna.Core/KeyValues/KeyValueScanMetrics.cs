@@ -86,6 +86,26 @@ internal static class KeyValueScanMetrics
             description: "Seeks that jumped a scan over the rest of a key's revision rows.");
 
     /// <summary>
+    /// Heads a RocksDB scan read with a direct lookup after its walk stopped at the page limit or at the end
+    /// bound. The walk meets a key's head at the bytes "key~CURRENT", so the head of a key that is a proper
+    /// prefix of another key can sort after the point where the walk stopped. Each such page reads the heads
+    /// of the candidate keys directly; most of the lookups find no row and cost a bloom filter probe.
+    /// </summary>
+    internal static readonly Counter<long> PassedHeadLookups =
+        Meter.CreateCounter<long>(
+            "kahuna.scan.passed_head_lookups_total",
+            description: "Heads a RocksDB scan looked up directly because its walk could pass them in row order.");
+
+    /// <summary>
+    /// Heads that the lookups of <see cref="PassedHeadLookups"/> found. A non-zero rate means that the scanned
+    /// ranges hold keys that are proper prefixes of other keys.
+    /// </summary>
+    internal static readonly Counter<long> PassedHeadsFound =
+        Meter.CreateCounter<long>(
+            "kahuna.scan.passed_heads_found_total",
+            description: "Heads found by the direct lookups of a RocksDB scan after its walk.");
+
+    /// <summary>
     /// Scan pages that reached a merge out of ordinal order and had to be re-sorted before the
     /// merge. Every producer sorts its page, so a non-zero value is a contract violation upstream
     /// of the merge — the result stays correct, but the producer needs fixing.
