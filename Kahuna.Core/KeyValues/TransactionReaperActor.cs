@@ -5,7 +5,9 @@ using Nixie;
 namespace Kahuna.Server.KeyValues;
 
 /// <summary>
-/// Periodic coordinator maintenance sweep. On each tick it renews the range locks of live sessions so
+/// Periodic coordinator maintenance. A second, shorter timer ends the sessions whose transaction another node
+/// aborted at its record anchor (<see cref="TransactionCoordinator.EndSessionsAbortedAtTheirAnchor"/>); both
+/// run on this actor, one at a time. The sweep: on each tick it renews the range locks of live sessions so
 /// they outlive their original acquire TTL without a client heartbeat, then reclaims interactive sessions
 /// that were started but never committed or rolled back (client crash, timeout, dropped connection).
 /// Without this sweep abandoned sessions — and any locks they hold — leak for the process lifetime, and a
@@ -33,10 +35,38 @@ internal sealed class TransactionReaperActor : IActor<TransactionReaperRequest>
             configuration.CollectionInterval,
             configuration.CollectionInterval
         );
+
+        // A session whose transaction another node aborted holds locks that block other transactions, so it is
+        // looked for more often than the sweep runs.
+        TimeSpan abortedInterval = TimeSpan.FromMilliseconds(TransactionCoordinator.AbortedAtAnchorIdleMs);
+        if (abortedInterval > configuration.CollectionInterval)
+            abortedInterval = configuration.CollectionInterval;
+
+        context.ActorSystem.StartPeriodicTimer(
+            context.Self,
+            "end-sessions-aborted-at-anchor",
+            new() { EndSessionsAbortedAtAnchor = true },
+            abortedInterval,
+            abortedInterval
+        );
     }
 
     public async Task Receive(TransactionReaperRequest message)
     {
+        if (message.EndSessionsAbortedAtAnchor)
+        {
+            try
+            {
+                await coordinator.EndSessionsAbortedAtTheirAnchor();
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to end the sessions that were aborted at their anchor");
+            }
+
+            return;
+        }
+
         // Renew live sessions' range locks before reaping, so a healthy long-running session's locks are kept
         // alive while abandoned sessions past their deadline are reclaimed. The two are independent: a renewal
         // failure must not skip the reap sweep, and vice versa.

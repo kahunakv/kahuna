@@ -512,6 +512,70 @@ internal class TransactionContext
         get { lock (registryLock) return pendingOperationCount > 0; }
     }
 
+    /// <summary>The tick of the last registration, completion or cancel of an operation of this session, or of its start.</summary>
+    private long lastOperationTicks = Environment.TickCount64;
+
+    /// <summary>The tick before which <see cref="TryClaimAnchorRecordCheck"/> answers false, and the wait that set it.</summary>
+    private long nextAnchorRecordCheckTicks;
+
+    private int anchorRecordCheckDelayMs;
+
+    /// <summary>Caller must hold <see cref="registryLock"/>. Notes that the caller of the session is at work, so
+    /// the next read of the record at the anchor waits for the session to be idle again.</summary>
+    private void NoteOperationActivityLocked()
+    {
+        lastOperationTicks = Environment.TickCount64;
+        anchorRecordCheckDelayMs = 0;
+    }
+
+    /// <summary>
+    /// Claims one read of the record at the anchor of this session, for the pass that ends sessions whose
+    /// transaction another node aborted (<c>TransactionCoordinator.EndSessionsAbortedAtTheirAnchor</c>). True
+    /// when the session has an anchor, no commit, rollback or reap owns it, no operation was registered,
+    /// completed or cancelled for <paramref name="idleMs"/>, and the wait since the last claim is over. Each
+    /// claim doubles that wait, from <paramref name="idleMs"/> up to <paramref name="maxDelayMs"/>, so a session
+    /// that its caller keeps open and idle costs one read a minute. An operation starts the wait over, and so
+    /// does a read that got no answer (<see cref="NoteAnchorRecordReadFailed"/>).
+    /// </summary>
+    internal bool TryClaimAnchorRecordCheck(long nowTicks, int idleMs, int maxDelayMs, out string anchorKey)
+    {
+        lock (registryLock)
+        {
+            anchorKey = RecordAnchorKey ?? "";
+
+            if (RecordAnchorKey is null || activeFinalize is not null)
+                return false;
+
+            if (lifecycle is not (SessionLifecycle.AcceptingOperations or SessionLifecycle.Finalizing))
+                return false;
+
+            if (nowTicks - lastOperationTicks < idleMs || nowTicks < nextAnchorRecordCheckTicks)
+                return false;
+
+            anchorRecordCheckDelayMs = anchorRecordCheckDelayMs == 0
+                ? Math.Max(1, idleMs)
+                : (int)Math.Min((long)anchorRecordCheckDelayMs * 2, Math.Max(1, maxDelayMs));
+
+            nextAnchorRecordCheckTicks = nowTicks + anchorRecordCheckDelayMs;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Takes back the wait that the last <see cref="TryClaimAnchorRecordCheck"/> set, after a read that got no
+    /// answer: the leader of the anchor partition could not be reached, which is the state of a node that is cut
+    /// off. The next pass claims the read again, so a session that was aborted meanwhile ends soon after the
+    /// node can read the record, however long it was cut off.
+    /// </summary>
+    internal void NoteAnchorRecordReadFailed()
+    {
+        lock (registryLock)
+        {
+            anchorRecordCheckDelayMs = 0;
+            nextAnchorRecordCheckTicks = 0;
+        }
+    }
+
     /// <summary>
     /// True once two operations recorded conflicting base observations (differing existence or revision) for
     /// the same key. The transaction read an unstable snapshot of that key, so it must fail read validation
@@ -696,6 +760,7 @@ internal class TransactionContext
             operations[operationId] = new() { Kind = kind, PayloadDigest = payloadDigest, Reserved = reserved, RegisteredTicks = Environment.TickCount64 };
             pendingOperationCount++;
             retainedOperationCount++;
+            NoteOperationActivityLocked();
             return new(OperationRegistrationOutcome.New, recordAnchorKey: RecordAnchorKey, conflictPolicy: ConflictPolicy);
         }
     }
@@ -739,6 +804,7 @@ internal class TransactionContext
             ReleaseReservationLocked(record);
             ApplyPayloadLocked(payload, record.Kind);
             DecrementPending();
+            NoteOperationActivityLocked();
             return RecordAnchorKey;
         }
     }
@@ -984,6 +1050,7 @@ internal class TransactionContext
             operations.Remove(operationId);
             ReleaseReservationLocked(record);
             DecrementPending();
+            NoteOperationActivityLocked();
             return OperationCancelOutcome.Cancelled;
         }
     }

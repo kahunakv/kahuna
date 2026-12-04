@@ -1197,6 +1197,27 @@ internal static class DurableTransactionMetrics
     }
 
     /// <summary>
+    /// Sessions that this node ended because the record at their anchor was an abort that this node did not write
+    /// (<c>TransactionCoordinator.EndSessionsAbortedAtTheirAnchor</c>): the transaction was aborted through its
+    /// record while this node could not be reached, and the session kept its locks.
+    /// </summary>
+    internal static readonly Counter<long> SessionsEndedByAnchorAbort =
+        Meter.CreateCounter<long>(
+            "kahuna.transactions.sessions_ended_by_anchor_abort",
+            description: "Sessions ended on their node because the record at their anchor was an abort that another node wrote.");
+
+    private static long sessionsEndedByAnchorAbort;
+
+    /// <summary>Process-wide count behind <see cref="SessionsEndedByAnchorAbort"/>, readable for tests.</summary>
+    internal static long SessionsEndedByAnchorAbortCount => Interlocked.Read(ref sessionsEndedByAnchorAbort);
+
+    internal static void SessionEndedByAnchorAbort()
+    {
+        Interlocked.Increment(ref sessionsEndedByAnchorAbort);
+        SessionsEndedByAnchorAbort.Add(1);
+    }
+
+    /// <summary>
     /// Registrations of operations that this node sent to a coordinator and that got no answer. Each can have left
     /// a pending record with no completer, and each starts a detached release of that record, which counts in
     /// <see cref="UnacknowledgedCompletions"/> from then on.

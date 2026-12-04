@@ -203,6 +203,120 @@ internal sealed partial class TransactionCoordinator
         }
     }
 
+    // ---- sessions whose transaction another node aborted ----
+
+    /// <summary>A session is asked about only after this long with no operation, and this is the pause between
+    /// two passes: a session at work ends through its own commit or rollback.</summary>
+    internal const int AbortedAtAnchorIdleMs = 5_000;
+
+    /// <summary>The longest wait between two reads of the record of one idle session.</summary>
+    internal const int AbortedAtAnchorMaxCheckDelayMs = 60_000;
+
+    /// <summary>The time one pass gives its reads. A read that the leader of the anchor partition does not answer
+    /// in it is dropped, and the session is asked about again after its next wait.</summary>
+    private const int AbortedAtAnchorPassBudgetMs = 3_000;
+
+    /// <summary>The most sessions one pass reads the record of.</summary>
+    private const int AbortedAtAnchorMaxChecksPerPass = 64;
+
+    /// <summary>
+    /// Ends the sessions of this node whose transaction has an abort record at its anchor that this node did not
+    /// write, and releases their locks and staged writes.
+    ///
+    /// <para>A commit or a rollback that reaches a node without the session is answered from the record at the
+    /// anchor, and when no node that answers holds the session, that node writes an abort record there
+    /// (<see cref="PresumeAbortFromAbsence"/>). A node that is cut off does not answer, so it can hold the session
+    /// of a transaction that was aborted meanwhile. Its caller got the answer from the record and sends nothing
+    /// more, so nothing told the session: it kept its locks until its timeout, and a lock with no lease blocked
+    /// every other transaction on its key for that long. The record decides, so this node reads it for each
+    /// session that has an anchor and has been idle for <paramref name="idleMs"/>, and reaps the session when the
+    /// record is an abort. The reap is the one of an abandoned session
+    /// (<see cref="ReapSession"/>).</para>
+    ///
+    /// <para>The reads of one pass run together within <see cref="AbortedAtAnchorPassBudgetMs"/>, at most
+    /// <see cref="AbortedAtAnchorMaxChecksPerPass"/> of them, and each session is read at growing intervals
+    /// (<see cref="TransactionContext.TryClaimAnchorRecordCheck"/>). A read that finds no abort changes nothing,
+    /// and one that gets no answer is made again at the next pass. Returns the number of sessions it reaped. Runs on the reaper's actor, so it never overlaps
+    /// <see cref="ReapAbandonedSessions"/>.</para>
+    /// </summary>
+    public async Task<int> EndSessionsAbortedAtTheirAnchor(int idleMs = AbortedAtAnchorIdleMs)
+    {
+        if (sessions.IsEmpty)
+            return 0;
+
+        long nowTicks = Environment.TickCount64;
+        List<(HLCTimestamp TransactionId, TransactionContext Context, string AnchorKey)>? candidates = null;
+
+        foreach (KeyValuePair<HLCTimestamp, TransactionContext> pair in sessions)
+        {
+            if (!pair.Value.TryClaimAnchorRecordCheck(nowTicks, idleMs, AbortedAtAnchorMaxCheckDelayMs, out string anchorKey))
+                continue;
+
+            candidates ??= [];
+            candidates.Add((pair.Key, pair.Value, anchorKey));
+
+            if (candidates.Count == AbortedAtAnchorMaxChecksPerPass)
+                break;
+        }
+
+        if (candidates is null)
+            return 0;
+
+        using CancellationTokenSource budget = new(AbortedAtAnchorPassBudgetMs);
+
+        Task<bool>[] checks = new Task<bool>[candidates.Count];
+        for (int i = 0; i < checks.Length; i++)
+            checks[i] = EndSessionIfAbortedAtAnchor(candidates[i].TransactionId, candidates[i].Context, candidates[i].AnchorKey, budget.Token);
+
+        bool[] ended = await Task.WhenAll(checks).ConfigureAwait(false);
+
+        int count = 0;
+        foreach (bool one in ended)
+        {
+            if (one)
+                count++;
+        }
+
+        return count;
+    }
+
+    /// <summary>One read of <see cref="EndSessionsAbortedAtTheirAnchor"/>; true when it reaped the session. Never throws.</summary>
+    private async Task<bool> EndSessionIfAbortedAtAnchor(HLCTimestamp transactionId, TransactionContext context, string anchorKey, CancellationToken budget)
+    {
+        try
+        {
+            TransactionRecord? record = await manager
+                .LookupDurableRecordRouted(transactionId, DurableFinalizeEpoch, anchorKey, budget)
+                .WaitAsync(budget)
+                .ConfigureAwait(false);
+
+            if (record is not { Decision: TransactionDecision.Abort })
+                return false;
+
+            // Null when a commit, a rollback or the reaper took the session meanwhile; that one reads the record.
+            FinalizeAttempt? attempt = context.TryEnterReap();
+            if (attempt is null)
+                return false;
+
+            DurableTransactionMetrics.SessionEndedByAnchorAbort();
+            logger.LogSessionEndedByAnchorAbort(transactionId, anchorKey, record.AbortClass.ToString());
+
+            await ReapSession(transactionId, context, attempt, raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId())).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // The leader of the anchor partition did not answer in time or cannot be resolved now. The next pass
+            // asks again.
+            context.NoteAnchorRecordReadFailed();
+
+            if (ex is not (OperationCanceledException or PartitionNotHostedException) && logger.IsEnabled(LogLevel.Debug))
+                logger.LogDebug(ex, "Reading the record of transaction {TransactionId} at its anchor {Anchor} failed; the session is asked about again later", transactionId, anchorKey);
+
+            return false;
+        }
+    }
+
     /// <summary>The releases a reap could not get acknowledged, as "shape key" pairs for its warning; the list is
     /// taken because the next sweep's release pass starts it over.</summary>
     private static string DescribeUnacknowledgedReleases(TransactionContext context)

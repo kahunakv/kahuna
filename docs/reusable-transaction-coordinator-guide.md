@@ -715,6 +715,27 @@ failed node. A network partition between the two can abort a session that was ab
 record decides: the commit on the session node answers `Aborted` with class `SessionLost`, and the caller
 starts a new transaction. No data is lost and no two callers get different outcomes.
 
+**A session that survives its abort.** A node that is cut off holds the session through the partition, and
+no caller tells it of the abort: the caller got its answer from the record. The session would keep its locks
+until its timeout, and a lock with no lease refuses every other transaction on its key for that long. So each
+node reads the record at the anchor of its own idle sessions and ends a session whose record is an abort:
+
+- A session is read when it has an anchor, no commit, rollback or reap owns it, and no operation was
+  registered, completed or cancelled for 5 seconds.
+- A pass runs every 5 seconds, or every `CollectionInterval` when that is shorter. It reads at most 64
+  sessions, together, within 3 seconds.
+- The wait before the next read of one session doubles from 5 seconds up to 60, so a session that its caller
+  keeps open and idle costs one read a minute. An operation starts the wait over.
+- A read that gets no answer, as on a node that is cut off, is made again at the next pass.
+- An abort record ends the session as the reaper ends an abandoned one: the working set is released, and the
+  outcome is kept for a later commit or rollback of the caller. A read that finds no record, an undecided
+  one or a commit changes nothing.
+
+Such a session ends within about 10 seconds of the node being able to read the record, however long the
+node was cut off: up to 5 seconds until the next pass, and a read of up to 3 seconds that began before.
+`kahuna.transactions.sessions_ended_by_anchor_abort` counts them, and each one logs a warning. A session
+with no anchor has no record and is left to the reaper.
+
 **Abort records for handles without a session.** The node cannot tell a lost session from a handle that had
 no session. A commit for a fabricated handle with a recent transaction id and an anchor also writes an abort
 record, which stays for the retention time above.
@@ -798,6 +819,9 @@ committed or rolled back. Deadlines use the cluster HLC rather than wall-clock o
 The reaper waits for the transaction timeout plus a 15-second grace period. If an operation is still
 pending, it adds another 15 seconds so a dispatched participant effect has time to expire before the
 session is removed.
+
+The same actor also ends, on a shorter timer, the sessions whose transaction another node aborted at its
+record anchor (section 8, "A session that survives its abort"). It does not wait for the session timeout.
 
 When the deadline passes, the reaper claims the same finalize slot as explicit finalization:
 

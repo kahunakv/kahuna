@@ -584,4 +584,109 @@ public sealed class TestTransactionOperationRegistry
         Assert.Equal(OperationRegistrationOutcome.AlreadyPending,
             ctx.BeginOperation(Op(2), OperationKind.Set, null).Outcome);
     }
+
+    // ---- the claim of a read of the record at the anchor ----
+
+    private static TransactionContext NewContextWithAnchor()
+    {
+        TransactionContext ctx = NewContext();
+        ctx.BeginOperation(Op(900), OperationKind.Set, [1]);
+        ctx.CompleteOperation(Op(900), new OperationCompletionPayload { ModifiedKey = "anchor/k", Durability = KeyValueDurability.Persistent }, "set");
+        Assert.Equal("anchor/k", ctx.RecordAnchorKey);
+        return ctx;
+    }
+
+    [Fact]
+    public void AnchorRecordCheck_SessionWithNoAnchor_IsNeverClaimed()
+    {
+        TransactionContext ctx = NewContext();
+
+        Assert.False(ctx.TryClaimAnchorRecordCheck(Environment.TickCount64 + 100_000, 5_000, 60_000, out _));
+    }
+
+    [Fact]
+    public void AnchorRecordCheck_IsClaimedOnlyAfterTheIdleTime()
+    {
+        TransactionContext ctx = NewContextWithAnchor();
+        long now = Environment.TickCount64;
+
+        Assert.False(ctx.TryClaimAnchorRecordCheck(now + 4_000, 5_000, 60_000, out _));
+        Assert.True(ctx.TryClaimAnchorRecordCheck(now + 5_100, 5_000, 60_000, out string anchor));
+        Assert.Equal("anchor/k", anchor);
+    }
+
+    [Fact]
+    public void AnchorRecordCheck_WaitDoublesUpToTheMaximum()
+    {
+        TransactionContext ctx = NewContextWithAnchor();
+        long at = Environment.TickCount64 + 5_100;
+
+        // Claims at +0, +5 s, +15 s, +35 s, then every 30 s: the wait is 5, 10, 20 and then 30 s at most.
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at, 5_000, 30_000, out _));
+        Assert.False(ctx.TryClaimAnchorRecordCheck(at + 4_900, 5_000, 30_000, out _));
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at + 5_000, 5_000, 30_000, out _));
+        Assert.False(ctx.TryClaimAnchorRecordCheck(at + 14_900, 5_000, 30_000, out _));
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at + 15_000, 5_000, 30_000, out _));
+        Assert.False(ctx.TryClaimAnchorRecordCheck(at + 34_900, 5_000, 30_000, out _));
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at + 35_000, 5_000, 30_000, out _));
+        Assert.False(ctx.TryClaimAnchorRecordCheck(at + 64_900, 5_000, 30_000, out _));
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at + 65_000, 5_000, 30_000, out _));
+    }
+
+    [Fact]
+    public void AnchorRecordCheck_AnOperationStartsTheIdleTimeAndTheWaitOver()
+    {
+        TransactionContext ctx = NewContextWithAnchor();
+        long at = Environment.TickCount64 + 5_100;
+
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at, 5_000, 60_000, out _));
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at + 5_000, 5_000, 60_000, out _));
+
+        // The caller is at work again: the session is not idle now, and its next claim waits 5 s, not 20.
+        ctx.BeginOperation(Op(1), OperationKind.Get, [1]);
+        long worked = Environment.TickCount64;
+
+        Assert.False(ctx.TryClaimAnchorRecordCheck(worked + 4_000, 5_000, 60_000, out _));
+        Assert.True(ctx.TryClaimAnchorRecordCheck(worked + 100_000, 5_000, 60_000, out _));
+        Assert.False(ctx.TryClaimAnchorRecordCheck(worked + 104_900, 5_000, 60_000, out _));
+        Assert.True(ctx.TryClaimAnchorRecordCheck(worked + 105_000, 5_000, 60_000, out _));
+    }
+
+    [Fact]
+    public void AnchorRecordCheck_AReadWithNoAnswer_IsClaimedAgainAtOnce_AndTheWaitStartsOver()
+    {
+        TransactionContext ctx = NewContextWithAnchor();
+        long at = Environment.TickCount64 + 5_100;
+
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at, 5_000, 60_000, out _));
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at + 5_000, 5_000, 60_000, out _));
+        Assert.False(ctx.TryClaimAnchorRecordCheck(at + 6_000, 5_000, 60_000, out _));
+
+        ctx.NoteAnchorRecordReadFailed();
+
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at + 6_000, 5_000, 60_000, out _));
+        Assert.False(ctx.TryClaimAnchorRecordCheck(at + 10_900, 5_000, 60_000, out _));
+        Assert.True(ctx.TryClaimAnchorRecordCheck(at + 11_000, 5_000, 60_000, out _));
+    }
+
+    [Fact]
+    public void AnchorRecordCheck_IsNotClaimedWhileAFinalizeOrAReapOwnsTheSession()
+    {
+        TransactionContext finalizing = NewContextWithAnchor();
+        Assert.Equal(FinalizeAdmission.Owner, finalizing.EnterFinalize(out FinalizeAttempt? attempt));
+        Assert.False(finalizing.TryClaimAnchorRecordCheck(Environment.TickCount64 + 100_000, 5_000, 60_000, out _));
+
+        // A finalize that ended with no decision leaves the session closed and without an owner: it is claimed.
+        finalizing.CompleteFinalize(attempt!, new FinalizeOutcome(KeyValueResponseType.MustRetry, null));
+        Assert.True(finalizing.TryClaimAnchorRecordCheck(Environment.TickCount64 + 100_000, 5_000, 60_000, out _));
+
+        TransactionContext reaping = NewContextWithAnchor();
+        FinalizeAttempt? reap = reaping.TryEnterReap();
+        Assert.NotNull(reap);
+        Assert.False(reaping.TryClaimAnchorRecordCheck(Environment.TickCount64 + 100_000, 5_000, 60_000, out _));
+
+        // A reap that could not release everything frees the slot and keeps the session for the reaper.
+        reaping.CompleteFinalize(reap, new FinalizeOutcome(KeyValueResponseType.MustRetry, null));
+        Assert.False(reaping.TryClaimAnchorRecordCheck(Environment.TickCount64 + 100_000, 5_000, 60_000, out _));
+    }
 }

@@ -948,4 +948,182 @@ public sealed class TestLostSessionPresumedAbort
         Assert.Null(((KahunaManager)node.Kahuna).DurableTransactionRecordStore.Get(txId, Epoch));
         Assert.Null(await ReadAsync(node, key, ct));
     }
+
+    /// <summary>
+    /// Takes an exclusive lock with no lease on <paramref name="key"/> for the session of <paramref name="handle"/>,
+    /// or for no session when the handle is null, through <paramref name="kahuna"/>.
+    /// </summary>
+    private static async Task<KeyValueResponseType> LockAsync(IKahuna kahuna, TransactionHandle handle, string key, CancellationToken ct)
+    {
+        KeyValueResponseType locked = KeyValueResponseType.MustRetry;
+        TransactionOperationId operation = TransactionOperationId.NewRandom();
+
+        for (int attempt = 0; attempt < 100 && locked == KeyValueResponseType.MustRetry; attempt++)
+        {
+            (locked, _, _, _) = await kahuna.LocateAndTryAcquireExclusiveLock(
+                handle.TransactionId, key, 0, KeyValueDurability.Persistent, ct, coordinatorKey: handle.CoordinatorKey, operationId: operation);
+
+            if (locked == KeyValueResponseType.MustRetry)
+                await Task.Delay(RetryPause, ct);
+        }
+
+        return locked;
+    }
+
+    /// <summary>
+    /// The owner of a session is cut off, and a commit through another member aborts the transaction at its
+    /// record anchor: the owner does not answer, so no node that answers holds the session. The caller has its
+    /// answer and sends nothing more. The session on the owner holds a lock with no lease, which refuses every
+    /// other transaction on that key. Once the owner can be reached again it reads the abort record at the anchor
+    /// of its idle session, ends the session and releases the lock, with no request from any caller. Before this,
+    /// the session and its lock stayed until the session timeout.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OwnerCutOffWhileItsTransactionIsAborted_EndsItsSessionAfterTheHeal_AndReleasesItsLock(bool byTheTimer)
+    {
+        using CancellationTokenSource cts = new(RunDeadline);
+        CancellationToken ct = cts.Token;
+
+        await using EmbeddedKahunaCluster cluster = await StartClusterAsync(ct);
+        Layout layout = await ArrangeAsync(cluster, ct);
+
+        string anchor = KeyOn(cluster, AnchorPartition, "survivor");
+        string locked = KeyOn(cluster, SecondPartition, "survivor-lock");
+
+        TransactionHandle handle = await OpenAsync(cluster, layout, [anchor], ct);
+        Assert.Equal(KeyValueResponseType.Locked, await LockAsync(cluster.GetNode(layout.Owner).Kahuna, handle, locked, ct));
+
+        // The coordinator partition gets another leader, as it does when its leader is cut off, and the Kahuna
+        // calls between the owner and the other members fail.
+        await EnsureLeaderAsync(cluster, CoordinatorPartition, layout.Retry, ct);
+        cluster.InterNode.BlockLink(cluster.GetEndpoint(layout.Retry), cluster.GetEndpoint(layout.Owner));
+        cluster.InterNode.BlockLink(cluster.GetEndpoint(layout.AnchorLeader), cluster.GetEndpoint(layout.Owner));
+
+        IKahuna retry = cluster.GetNode(layout.Retry).Kahuna;
+
+        TransactionCommitAnswer aborted = await CommitUntilAnsweredAsync(retry, handle, ct);
+        Assert.Equal(KeyValueResponseType.Aborted, aborted.Type);
+        Assert.Equal(CommitRefusalClass.SessionLost, aborted.Refusal);
+
+        // The owner knows nothing of the abort: the session is there, and its lock refuses another transaction.
+        KahunaManager owner = Manager(cluster, layout.Owner);
+        Assert.True(owner.TransactionCoordinator.HasSession(handle.TransactionId));
+
+        (KeyValueResponseType started, TransactionHandle other) = await retry.LocateAndStartTransaction(
+            new KeyValueTransactionOptions { CoordinatorPartitionId = CoordinatorPartition, Locking = KeyValueTransactionLocking.Pessimistic, Timeout = 60_000 }, ct);
+        Assert.Equal(KeyValueResponseType.Set, started);
+        Assert.Equal(KeyValueResponseType.AlreadyLocked, await LockAsync(retry, other, locked, ct));
+
+        // While the owner is cut off its read of the record gets no answer, and the session stays. A session
+        // that was not idle for the time asked is not read at all.
+        await Task.Delay(1_100, ct);
+        Assert.Equal(0, await owner.TransactionCoordinator.EndSessionsAbortedAtTheirAnchor(idleMs: 600_000));
+        Assert.Equal(0, await owner.TransactionCoordinator.EndSessionsAbortedAtTheirAnchor(idleMs: 1_000));
+        Assert.True(owner.TransactionCoordinator.HasSession(handle.TransactionId));
+
+        long endedBefore = DurableTransactionMetrics.SessionsEndedByAnchorAbortCount;
+
+        cluster.UnblockAllLinks();
+
+        if (byTheTimer)
+        {
+            // The session is idle for 5 s, and the next pass reads its record.
+            await WaitUntilAsync(() => !owner.TransactionCoordinator.HasSession(handle.TransactionId), "the owner ended the aborted session", ct, timeoutMs: 20_000);
+        }
+        else
+        {
+            // The read that got no answer set no wait, so a pass right after the heal reads the record again.
+            // With the wait kept, this pass would come inside it and read nothing. The timer can take the
+            // session first, which shows as a session that is gone.
+            int ended = await owner.TransactionCoordinator.EndSessionsAbortedAtTheirAnchor(idleMs: 1_000);
+            Assert.True(ended == 1 || !owner.TransactionCoordinator.HasSession(handle.TransactionId), "the pass after the heal did not read the record again");
+
+            await WaitUntilAsync(() => !owner.TransactionCoordinator.HasSession(handle.TransactionId), "the reap of the aborted session ended", ct, timeoutMs: 10_000);
+        }
+
+        Assert.False(owner.TransactionCoordinator.HasSession(handle.TransactionId));
+        Assert.True(DurableTransactionMetrics.SessionsEndedByAnchorAbortCount > endedBefore);
+
+        KeyValueResponseType relocked = KeyValueResponseType.AlreadyLocked;
+        for (int attempt = 0; attempt < 100 && relocked == KeyValueResponseType.AlreadyLocked; attempt++)
+        {
+            relocked = await LockAsync(retry, other, locked, ct);
+
+            if (relocked == KeyValueResponseType.AlreadyLocked)
+                await Task.Delay(RetryPause, ct);
+        }
+
+        Assert.Equal(KeyValueResponseType.Locked, relocked);
+        Assert.Equal(KeyValueResponseType.RolledBack, await retry.LocateAndRollbackTransaction(other, ct));
+
+        await AssertAbortedEverywhereAsync(cluster, handle, [anchor], ct);
+    }
+
+    /// <summary>
+    /// A session that is idle and whose transaction nobody aborted is left alone: the record at its anchor is
+    /// absent, the pass ends nothing, and the session commits afterwards.
+    /// </summary>
+    [Fact]
+    public async Task IdleSessionWithNoAbortRecord_IsNotEnded_AndCommits()
+    {
+        using CancellationTokenSource cts = new(RunDeadline);
+        CancellationToken ct = cts.Token;
+
+        await using EmbeddedKahunaCluster cluster = await StartClusterAsync(ct);
+        Layout layout = await ArrangeAsync(cluster, ct);
+
+        string anchor = KeyOn(cluster, AnchorPartition, "idle");
+        TransactionHandle handle = await OpenAsync(cluster, layout, [anchor], ct);
+
+        KahunaManager owner = Manager(cluster, layout.Owner);
+
+        Assert.Equal(0, await owner.TransactionCoordinator.EndSessionsAbortedAtTheirAnchor(idleMs: 0));
+        Assert.True(owner.TransactionCoordinator.HasSession(handle.TransactionId));
+
+        // The second pass comes inside the wait that the first one set, and reads nothing.
+        Assert.Equal(0, await owner.TransactionCoordinator.EndSessionsAbortedAtTheirAnchor(idleMs: 0));
+
+        TransactionCommitAnswer committed = await CommitUntilAnsweredAsync(cluster.GetNode(layout.Owner).Kahuna, handle, ct);
+        Assert.Equal(KeyValueResponseType.Committed, committed.Type);
+        Assert.Equal("from-the-session", await ReadAsync(cluster.GetNode(layout.AnchorLeader), anchor, ct));
+    }
+
+    /// <summary>
+    /// The pass ends a session only for an abort record. With an undecided record or a commit record at the
+    /// anchor the session stays; with an abort of any class it ends. The record is put into the store of the
+    /// leader of the anchor partition, which is where the pass reads it.
+    /// </summary>
+    [Theory]
+    [InlineData("Undecided", false)]
+    [InlineData("Commit", false)]
+    [InlineData("Abort", true)]
+    public async Task IdleSession_EndsOnlyForAnAbortRecordAtItsAnchor(string recorded, bool ends)
+    {
+        TransactionDecision decision = Enum.Parse<TransactionDecision>(recorded);
+
+        using CancellationTokenSource cts = new(RunDeadline);
+        CancellationToken ct = cts.Token;
+
+        await using EmbeddedKahunaCluster cluster = await StartClusterAsync(ct);
+        Layout layout = await ArrangeAsync(cluster, ct);
+
+        string anchor = KeyOn(cluster, AnchorPartition, "record");
+        TransactionHandle handle = await OpenAsync(cluster, layout, [anchor], ct);
+
+        Manager(cluster, layout.AnchorLeader).DurableTransactionRecordStore.ImportRecords([new TransactionRecord(
+            handle.TransactionId, Epoch, CoordinatorKey: handle.CoordinatorKey, RecordAnchorKey: anchor,
+            CommitTimestamp: handle.TransactionId, DecisionDeadline: handle.TransactionId + 600_000, ManifestHash: 0,
+            Participants: [], ManifestPresent: false,
+            Decision: decision,
+            AbortClass: decision == TransactionDecision.Abort ? TransactionAbortClass.PresumedAbort : TransactionAbortClass.None,
+            WinningOpId: decision == TransactionDecision.Undecided ? HLCTimestamp.Zero : handle.TransactionId,
+            CreatedAt: handle.TransactionId, DecidedAt: handle.TransactionId)]);
+
+        KahunaManager owner = Manager(cluster, layout.Owner);
+
+        Assert.Equal(ends ? 1 : 0, await owner.TransactionCoordinator.EndSessionsAbortedAtTheirAnchor(idleMs: 0));
+        Assert.Equal(!ends, owner.TransactionCoordinator.HasSession(handle.TransactionId));
+    }
 }

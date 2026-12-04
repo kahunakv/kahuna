@@ -476,6 +476,9 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "Completion of transaction operation {OperationId} of transaction {TransactionId} was not acknowledged, and no detached retry started because this node already runs {Limit} of them ({Count} completion(s) not retried so far); only a retry with the same operation id can complete it")]
     public static partial void LogCompletionRetryNotStarted(this ILogger<IKahuna> logger, TransactionOperationId operationId, HLCTimestamp transactionId, int limit, long count);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Transaction {TransactionId} has an abort record ({AbortClass}) at its anchor {Anchor} that this node did not write, and this node holds its session; the session ends and its locks and staged writes are released")]
+    public static partial void LogSessionEndedByAnchorAbort(this ILogger<IKahuna> logger, HLCTimestamp transactionId, string anchor, string abortClass);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "Completion of transaction operation {OperationId} of transaction {TransactionId} was dropped by the detached retry after {Attempts} attempt(s) and {ElapsedMs} ms: no node holds the session of the transaction")]
     public static partial void LogCompletionRetryEndedBySessionGone(this ILogger<IKahuna> logger, TransactionOperationId operationId, HLCTimestamp transactionId, int attempts, long elapsedMs);
 
