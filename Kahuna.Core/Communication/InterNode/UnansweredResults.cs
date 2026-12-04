@@ -245,8 +245,33 @@ internal static class UnansweredResults
     /// <summary>The rollback is idempotent, and a retry finds the session or the durable decision, so a decided commit is never undone.</summary>
     public static KeyValueResponseType RollbackTransaction => KeyValueResponseType.MustRetry;
 
+    /// <summary>
+    /// The cached revision of <see cref="BeginOperation"/>. A registration that a node could not route has the
+    /// same outcome and cached type with revision 0, and that one was never sent. The node that sent the
+    /// registration reads this value, starts the release of the record the registration can have left, and
+    /// passes revision 0 on, so the value never reaches another node.
+    /// </summary>
+    internal const long UnansweredRegistrationRevision = long.MinValue;
+
+    /// <summary>
+    /// The registration can have landed: the coordinator then holds a pending record that no caller completes.
+    /// The sender releases it (see <see cref="IsRegistration"/>).
+    /// </summary>
     public static (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy) BeginOperation =>
+        (OperationRegistrationOutcome.AlreadyPending, KeyValueResponseType.MustRetry, UnansweredRegistrationRevision, HLCTimestamp.Zero, null, TransactionConflictPolicy.Normal);
+
+    /// <summary>
+    /// The answer of a registration that was sent and got no reply, with the marker removed. It reads as a
+    /// registration that could not be routed, which is what every caller above the sender needs to see.
+    /// </summary>
+    public static (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy) UnroutedRegistration =>
         (OperationRegistrationOutcome.AlreadyPending, KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero, null, TransactionConflictPolicy.Normal);
+
+    /// <summary>True when the three values are those of <see cref="BeginOperation"/>: the registration was sent and not answered.</summary>
+    public static bool IsRegistration(OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision) =>
+        outcome == OperationRegistrationOutcome.AlreadyPending
+        && cachedType == KeyValueResponseType.MustRetry
+        && cachedRevision == UnansweredRegistrationRevision;
 
     public static (KeyValueResponseType outcome, string? anchor) CompleteOperation => (KeyValueResponseType.MustRetry, null);
 

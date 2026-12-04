@@ -1736,17 +1736,40 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             Interlocked.Increment(ref beginOperationCallCount);
 
+            if (BeginOperationFault is not null && BeginOperationFault(transactionId, operationId))
+                return UnansweredResults.BeginOperation;
+
             // Route through the locator: the sender may have guessed a coordinator-partition
             // replica that does not hold the session; a hosting non-leader receiver redirects
             // once to its accurately-resolved local leader instead of answering
             // RejectedSessionClosed from the wrong node's session table.
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndBeginOperation(coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken);
+            (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy) answer =
+                await kahunaNode.LocateAndBeginOperation(coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken);
+
+            if (BeginOperationResponseFault is not null && BeginOperationResponseFault(transactionId, operationId))
+                return UnansweredResults.BeginOperation;
+
+            return answer;
         }
 
         return UnansweredResults.BeginOperation;
     }
+
+    /// <summary>
+    /// Test seam: when set and it returns true for a registration, that <see cref="BeginOperation"/> call runs on
+    /// the target node and then answers as a call that got no reply. It models a registration that landed while
+    /// its answer was lost, which a link cut at the wrong moment produces on the gRPC transport.
+    /// </summary>
+    public Func<HLCTimestamp, TransactionOperationId, bool>? BeginOperationResponseFault { get; set; }
+
+    /// <summary>
+    /// Test seam: when set and it returns true for a registration, that <see cref="BeginOperation"/> call does not
+    /// reach the target node and answers as a call that got no reply. It models a registration that was lost on
+    /// the way, which the sender cannot tell from one whose answer was lost.
+    /// </summary>
+    public Func<HLCTimestamp, TransactionOperationId, bool>? BeginOperationFault { get; set; }
 
     public async Task<(KeyValueResponseType outcome, string? anchor)> CompleteOperation(string node, string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload, CancellationToken cancellationToken)
     {

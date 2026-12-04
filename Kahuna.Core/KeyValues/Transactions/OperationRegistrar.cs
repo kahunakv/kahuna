@@ -45,6 +45,15 @@ internal readonly record struct CompletionAcknowledgement(bool Acknowledged, str
 
 internal sealed class OperationRegistrar
 {
+    /// <summary>
+    /// The outcome of a completion that no node can fold. A node that answers a peer's probe gives it when it holds
+    /// no session for the transaction, and the leader of the coordinator partition gives it when it holds none and
+    /// every other node answered the same. A session lives on the node that began it and is never created again,
+    /// so the completion can never fold: its sender stops sending it and keeps no result for it. An effect it
+    /// carried stays on its participant until its lock lease or intent lease ends.
+    /// </summary>
+    internal const KeyValueResponseType SessionAbsent = KeyValueResponseType.DoesNotExist;
+
     private readonly KeyValuesRuntime runtime;
 
     private readonly TransactionCoordinator txCoordinator;
@@ -154,6 +163,14 @@ internal sealed class OperationRegistrar
                 return new(true, anchor);
             }
 
+            // No node holds the session: nothing can fold this result, so it is not kept and not sent again. The
+            // caller answers MustRetry, and its retry registers against a session that is gone and is refused.
+            if (outcome == SessionAbsent)
+            {
+                NoteCompletionForAbsentSession(transactionId, operationId, payload);
+                return default;
+            }
+
             // The routing resolved without an exception but the completion did not reach the coordinator
             // (e.g. a leadership flip between routing and landing). Cache the result so a same-id retry
             // re-drives the idempotent completion through TryRecoverRegisteredOperation. In the window
@@ -207,6 +224,15 @@ internal sealed class OperationRegistrar
             {
                 participantOperationCache.Remove(transactionId, operationId);
                 return (response, anchor);
+            }
+
+            // No node holds the session: the kept result can never fold, so it is dropped, which also ends its
+            // detached retry.
+            if (outcome == SessionAbsent)
+            {
+                participantOperationCache.Remove(transactionId, operationId);
+                NoteCompletionForAbsentSession(transactionId, operationId, payload!);
+                return default;
             }
 
             // Coordinator did not acknowledge — retain cache entry so the next same-id retry re-drives.
@@ -275,6 +301,10 @@ internal sealed class OperationRegistrar
                 return;
             }
 
+            // No node holds the session, so no record is left to release.
+            if (outcome == SessionAbsent)
+                return;
+
             logger.LogWarning("Release of failed transaction operation {OperationId} was not acknowledged by coordinator; a detached retry sends it again", operationId);
         }
         catch (Exception ex)
@@ -283,6 +313,42 @@ internal sealed class OperationRegistrar
         }
 
         StartRedrive(coordinatorKey, transactionId, operationId, payload, entry: null);
+    }
+
+    /// <summary>
+    /// Counts a completion that was answered <see cref="SessionAbsent"/> and, when it carried an effect, logs it: a
+    /// lock or a staged write of a transaction that is gone stays on this participant until its lease ends.
+    /// </summary>
+    private void NoteCompletionForAbsentSession(HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload)
+    {
+        DurableTransactionMetrics.CompletionEndedBySessionGone();
+
+        if (HasEffect(payload))
+            logger.LogCompletionForAbsentSession(operationId, transactionId);
+    }
+
+    /// <summary>The release that <see cref="StartRedrive"/> reads as one; it sends a copy of its own, never this one.</summary>
+    private static readonly OperationCompletionPayload ReleaseOfUnansweredRegistration = new() { CachedType = KeyValueResponseType.MustRetry };
+
+    /// <summary>
+    /// Starts the detached release of a registration that this node sent to the coordinator and that got no answer.
+    /// The registration can have landed, and then the session holds a pending record with no completer: the caller
+    /// did no work for it, kept no result, and every retry with the same operation id answers <c>MustRetry</c>.
+    /// Every commit and rollback of the transaction waits for that record until its drain deadline.
+    ///
+    /// <para>The release is the one <see cref="AbandonRegisteredOperation"/> sends again: it ends the record only
+    /// after the session stops taking operations, because this node cannot tell its own record from one that a
+    /// later attempt with the same operation id registered. It is acknowledged at once when the session has no
+    /// pending record for the operation: the registration did not land, or a later attempt completed it. It runs
+    /// until that acknowledgement or the end of the session lifespan, and counts in <see cref="ActiveRedrives"/>.</para>
+    /// </summary>
+    internal void ReleaseUnansweredRegistration(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId)
+    {
+        long count = DurableTransactionMetrics.RegistrationLeftUnanswered();
+        if (count == 1 || count % 1000 == 0)
+            logger.LogRegistrationLeftUnanswered(operationId, transactionId, count);
+
+        StartRedrive(coordinatorKey, transactionId, operationId, ReleaseOfUnansweredRegistration, entry: null);
     }
 
     /// <summary>
@@ -342,9 +408,10 @@ internal sealed class OperationRegistrar
     /// <see cref="RedriveInitialDelayMs"/>, doubled each attempt up to <see cref="RedriveMaxDelayMs"/>, and up to
     /// <see cref="RedriveSlowMaxDelayMs"/> after <see cref="RedriveSlowAfterMs"/>. Each attempt routes the completion
     /// again, so a new leader of the coordinator partition is found, and that leader probes its peers for the owner of
-    /// the session. An answer that this node holds no session does not end the retry: the owner probe can miss the
-    /// owner. The retry ends when the completion is acknowledged; when its cache entry is settled (a same-id retry of
-    /// the caller completed it, or a newer result replaced it); at the end of the longest span a session can matter
+    /// the session. A leader that holds no session and could not ask every peer does not end the retry: the owner
+    /// can be a peer it did not reach. The retry ends when the completion is acknowledged; when the leader answers
+    /// that no node holds the session (<see cref="SessionAbsent"/>); when its cache entry is settled (a same-id retry
+    /// of the caller completed it, or a newer result replaced it); at the end of the longest span a session can matter
     /// (<see cref="TransactionCoordinator.SessionMaxLifespanMs"/> from the transaction start, by this node's clock and
     /// configuration); or at the node shutdown. An effect that never folds stays on its participant until its lock
     /// lease or intent lease ends. The fold is idempotent, so this can run beside a same-id retry of the caller.
@@ -413,11 +480,20 @@ internal sealed class OperationRegistrar
 
                 attempts++;
 
-                if (!await TrySendRedrive(coordinatorKey, transactionId, operationId, payload).ConfigureAwait(false))
+                KeyValueResponseType outcome = await TrySendRedrive(coordinatorKey, transactionId, operationId, payload).ConfigureAwait(false);
+
+                if (outcome is not (KeyValueResponseType.Set or SessionAbsent))
                     continue;
 
                 if (entry is not null)
                     participantOperationCache.Remove(transactionId, operationId, entry);
+
+                if (outcome == SessionAbsent)
+                {
+                    NoteCompletionForAbsentSession(transactionId, operationId, payload);
+                    logger.LogCompletionRetryEndedBySessionGone(operationId, transactionId, attempts, Environment.TickCount64 - startedTicks);
+                    return;
+                }
 
                 DurableTransactionMetrics.CompletionDrivenByRetry();
                 logger.LogCompletionDrivenOnRetry(operationId, transactionId, attempts, Environment.TickCount64 - startedTicks);
@@ -434,25 +510,26 @@ internal sealed class OperationRegistrar
         logger.LogCompletionRetryGivenUp(operationId, transactionId, attempts, Environment.TickCount64 - startedTicks, ended);
     }
 
-    /// <summary>One attempt of a detached retry; true when the coordinator acknowledged the completion. An attempt
-    /// past <see cref="MaxConcurrentRedriveSends"/> sends nothing and answers false.</summary>
-    private async Task<bool> TrySendRedrive(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload)
+    /// <summary>One attempt of a detached retry: <c>Set</c> when the coordinator acknowledged the completion,
+    /// <see cref="SessionAbsent"/> when no node holds the session, and <c>MustRetry</c> otherwise. An attempt past
+    /// <see cref="MaxConcurrentRedriveSends"/> sends nothing and answers <c>MustRetry</c>.</summary>
+    private async Task<KeyValueResponseType> TrySendRedrive(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload)
     {
         if (Interlocked.Increment(ref redriveSendsInFlight) > MaxConcurrentRedriveSends)
         {
             Interlocked.Decrement(ref redriveSendsInFlight);
-            return false;
+            return KeyValueResponseType.MustRetry;
         }
 
         try
         {
             (KeyValueResponseType outcome, _) = await LocateAndCompleteOperation(coordinatorKey, transactionId, operationId, payload, CancellationToken.None).ConfigureAwait(false);
-            return outcome == KeyValueResponseType.Set;
+            return outcome;
         }
         catch (Exception ex)
         {
             logger.LogCompletionRetryAttemptFailed(operationId, ex);
-            return false;
+            return KeyValueResponseType.MustRetry;
         }
         finally
         {
@@ -574,10 +651,11 @@ internal sealed class OperationRegistrar
     /// leadership. Any other node re-checks local leadership before folding, so a node that lost the
     /// coordinator partition between the caller's route decision and the RPC landing does not silently
     /// swallow the completion as a false acknowledgement. Returns <c>Set</c>+anchor when the fold succeeded
-    /// here or on the owner a leader without the session found among its peers; <c>MustRetry</c> when
-    /// leadership was lost and no leader could be resolved. A non-leader that resolves the leader redirects
-    /// the completion once; otherwise the caller's retry re-routes through a fresh
-    /// <see cref="LocateAndCompleteOperation"/>.
+    /// here or on the owner a leader without the session found among its peers; <see cref="SessionAbsent"/>
+    /// when this node answers a probe and holds no session, or leads the partition and found that no node holds
+    /// one; <c>MustRetry</c> when leadership was lost and no leader could be resolved, or a peer that can own
+    /// the session did not answer. A non-leader that resolves the leader redirects the completion once;
+    /// otherwise the caller's retry re-routes through a fresh <see cref="LocateAndCompleteOperation"/>.
     /// </summary>
     public async Task<(KeyValueResponseType outcome, string? anchor)> CompleteOperationInbound(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload)
     {
@@ -592,6 +670,15 @@ internal sealed class OperationRegistrar
 
             locator.CountInboundCompletionServedLocally(folded);
             return folded ? (KeyValueResponseType.Set, ownedAnchor) : (KeyValueResponseType.MustRetry, null);
+        }
+
+        // A leader that looks for the owner asks this node for what it holds, and asks the other nodes itself.
+        // This node holds no session, and says so. Only that probe arrives past the forward budget: the leader
+        // resolution of every routed send refuses to send a request on once the budget is used.
+        if (raft.Joined && ForwardedRequestScope.IsTerminal)
+        {
+            locator.CountInboundCompletionServedLocally(false);
+            return (SessionAbsent, null);
         }
 
         int partitionId = locator.LocatePartition(coordinatorKey);
@@ -636,22 +723,43 @@ internal sealed class OperationRegistrar
             return (KeyValueResponseType.MustRetry, null);
         }
 
-        // This node leads the coordinator partition but did not begin the session: leadership moved after the
-        // session began. Offer the completion to the peers, one of which owns it; the fold below would find no
-        // session and refuse a completion the participant already applied, which leaves the granted lock in the
-        // participant's memory with no working set to release it from.
-        (KeyValueResponseType outcome, string? anchor)? served =
-            await locator.ProbePeersForCompletionAsync(coordinatorKey, transactionId, operationId, payload, CancellationToken.None).ConfigureAwait(false);
+        // This node leads the coordinator partition, or is the only node, and did not begin the session.
+        return await CompleteWithoutLocalSession(coordinatorKey, transactionId, operationId, payload, CancellationToken.None).ConfigureAwait(false);
+    }
 
-        if (served is { } answer)
-            return answer;
+    /// <summary>
+    /// The answer for a completion on a node that leads the coordinator partition and holds no session for the
+    /// transaction. Leadership can have moved after the session began, so the completion is offered to the peers,
+    /// one of which can own the session; a fold on this node would refuse a completion the participant already
+    /// applied, and leave the granted lock in the participant's memory with no working set to release it from.
+    ///
+    /// <para>When every peer answers that it holds no session either, no node does, and the answer is
+    /// <see cref="SessionAbsent"/>. When a peer could not be asked, the owner can be that peer, and the answer is
+    /// <c>MustRetry</c>: the participant keeps its result and sends it again. A node outside a cluster is the only
+    /// node, and answers from its own table, as it did before: a release with no record is acknowledged, and an
+    /// effect with no session throws.</para>
+    /// </summary>
+    internal async Task<(KeyValueResponseType outcome, string? anchor)> CompleteWithoutLocalSession(
+        string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload, CancellationToken cancellationToken)
+    {
+        if (raft.Joined)
+        {
+            (KeyValueResponseType outcome, string? anchor) probed =
+                await locator.ProbePeersForCompletionAsync(coordinatorKey, transactionId, operationId, payload, cancellationToken).ConfigureAwait(false);
 
-        // No peer owns it either: the fold throws for the missing session, or answers a release as not
-        // acknowledged, and the participant keeps its result for its retries.
-        (bool acknowledged, string? anchor) = FoldCompletion(transactionId, operationId, payload);
+            if (probed.outcome == KeyValueResponseType.Set)
+                return probed;
+
+            // This node held no session before it asked the peers and holds none now: a session is created once,
+            // when its transaction begins, before any operation of the transaction.
+            locator.CountInboundCompletionServedLocally(false);
+            return (probed.outcome == SessionAbsent ? SessionAbsent : KeyValueResponseType.MustRetry, null);
+        }
+
+        (bool acknowledged, string? localAnchor) = FoldCompletion(transactionId, operationId, payload);
 
         locator.CountInboundCompletionServedLocally(acknowledged);
-        return acknowledged ? (KeyValueResponseType.Set, anchor) : (KeyValueResponseType.MustRetry, null);
+        return acknowledged ? (KeyValueResponseType.Set, localAnchor) : (KeyValueResponseType.MustRetry, null);
     }
 
     /// <summary>True when the payload records at least one working-set effect: a modified key, an acquired

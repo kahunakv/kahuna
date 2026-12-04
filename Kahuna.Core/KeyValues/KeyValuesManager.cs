@@ -180,6 +180,16 @@ internal sealed partial class KeyValuesManager : IDisposable
     internal (bool Acknowledged, string? Anchor) FoldCompletion(HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload) =>
         operationRegistrar.FoldCompletion(transactionId, operationId, payload);
 
+    /// <summary>The answer for a completion on the leader of the coordinator partition when it holds no session
+    /// (see <see cref="OperationRegistrar.CompleteWithoutLocalSession"/>).</summary>
+    internal Task<(KeyValueResponseType outcome, string? anchor)> CompleteWithoutLocalSession(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload, CancellationToken cancellationToken) =>
+        operationRegistrar.CompleteWithoutLocalSession(coordinatorKey, transactionId, operationId, payload, cancellationToken);
+
+    /// <summary>Starts the detached release of a registration that was sent and not answered
+    /// (see <see cref="OperationRegistrar.ReleaseUnansweredRegistration"/>).</summary>
+    internal void ReleaseUnansweredRegistration(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId) =>
+        operationRegistrar.ReleaseUnansweredRegistration(coordinatorKey, transactionId, operationId);
+
     /// <summary>The inbound leg of a routed completion, gated on this node still leading the coordinator.</summary>
     public Task<(KeyValueResponseType outcome, string? anchor)> CompleteOperationInbound(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload) =>
         operationRegistrar.CompleteOperationInbound(coordinatorKey, transactionId, operationId, payload);

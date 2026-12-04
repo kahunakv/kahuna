@@ -1124,14 +1124,15 @@ internal static class DurableTransactionMetrics
     /// <c>result</c>: <c>kept</c> (not acknowledged; a detached retry started), <c>driven</c> (the detached retry
     /// got it acknowledged), <c>recovered</c> (the caller's retry with the same operation id, or an answer that
     /// the operation completed, took it first), <c>given_up</c> (the retry stopped at the session lifespan or at
-    /// the node shutdown with no acknowledgement) and <c>not_started</c> (no retry started, because the node
-    /// already ran its limit of detached retries). A <c>given_up</c> or <c>not_started</c> count can leave a
+    /// the node shutdown with no acknowledgement), <c>not_started</c> (no retry started, because the node
+    /// already ran its limit of detached retries) and <c>session_gone</c> (no node holds the session, so the
+    /// completion was dropped, with or without a retry). A <c>given_up</c> or <c>not_started</c> count can leave a
     /// record pending on the coordinator, and each finalize of that transaction then waits out its drain.
     /// </summary>
     internal static readonly Counter<long> UnacknowledgedCompletions =
         Meter.CreateCounter<long>(
             "kahuna.transactions.unacknowledged_completions",
-            description: "Completions and releases of registered operations not acknowledged by the coordinator, tagged by result: kept, driven, recovered, given_up, not_started.");
+            description: "Completions and releases of registered operations not acknowledged by the coordinator, tagged by result: kept, driven, recovered, given_up, not_started, session_gone.");
 
     private static readonly KeyValuePair<string, object?> CompletionKept = new("result", "kept");
     private static readonly KeyValuePair<string, object?> CompletionDriven = new("result", "driven");
@@ -1174,11 +1175,47 @@ internal static class DurableTransactionMetrics
         UnacknowledgedCompletions.Add(1, CompletionGivenUp);
     }
 
+    private static readonly KeyValuePair<string, object?> CompletionSessionGone = new("result", "session_gone");
+
+    private static long completionsSessionGone;
+
+    /// <summary>Process-wide count of the <c>session_gone</c> result of <see cref="UnacknowledgedCompletions"/>, readable for tests.</summary>
+    internal static long CompletionsEndedBySessionGone => Interlocked.Read(ref completionsSessionGone);
+
+    /// <summary>Counts a completion or release that was dropped because no node holds its session.</summary>
+    internal static void CompletionEndedBySessionGone()
+    {
+        Interlocked.Increment(ref completionsSessionGone);
+        UnacknowledgedCompletions.Add(1, CompletionSessionGone);
+    }
+
     /// <summary>Counts a completion whose retry did not start, and returns the process-wide count of them.</summary>
     internal static long CompletionRetryNotStarted()
     {
         UnacknowledgedCompletions.Add(1, CompletionNotStarted);
         return Interlocked.Increment(ref completionsNotStarted);
+    }
+
+    /// <summary>
+    /// Registrations of operations that this node sent to a coordinator and that got no answer. Each can have left
+    /// a pending record with no completer, and each starts a detached release of that record, which counts in
+    /// <see cref="UnacknowledgedCompletions"/> from then on.
+    /// </summary>
+    internal static readonly Counter<long> UnansweredRegistrations =
+        Meter.CreateCounter<long>(
+            "kahuna.transactions.unanswered_registrations",
+            description: "Registrations of transaction operations sent to a coordinator and not answered; each starts a detached release of the record it can have left.");
+
+    private static long registrationsUnanswered;
+
+    /// <summary>Process-wide count behind <see cref="UnansweredRegistrations"/>, readable for tests.</summary>
+    internal static long UnansweredRegistrationCount => Interlocked.Read(ref registrationsUnanswered);
+
+    /// <summary>Counts a registration that was sent and not answered, and returns the process-wide count of them.</summary>
+    internal static long RegistrationLeftUnanswered()
+    {
+        UnansweredRegistrations.Add(1);
+        return Interlocked.Increment(ref registrationsUnanswered);
     }
 
     /// <summary>

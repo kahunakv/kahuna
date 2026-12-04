@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
 using Kommander;
@@ -313,6 +314,375 @@ public sealed class TestUnacknowledgedCompletionRetryCluster : BaseCluster
             Assert.True(clock.ElapsedMilliseconds < FinalizeBoundMs, $"the rollback waited on the finalize drain: {clock.ElapsedMilliseconds} ms");
 
             await WaitUntilAsync(() => managers[entry].KeyValues.Registrar.ActiveRedrives == 0, timeoutMs: 5_000);
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// A registration lands on the owner of the session and its answer is lost, as a link cut at that moment does.
+    /// The entry node reads a record of an earlier attempt, finds nothing kept to complete it with, and answers
+    /// MustRetry; a retry with the same operation id gets the same answer. No caller completes the record. The entry
+    /// node sends its release, the owner defers it while the session takes operations, and the rollback, sent from
+    /// each of the three nodes in turn, ends in seconds once it closes the session.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task RegistrationLandsAndItsAnswerIsLost_TheRecordIsReleased_AndTheRollbackEndsInSeconds(int rollbackOffset)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            string key = "unanswered-reg/" + Guid.NewGuid().ToString("N")[..8];
+            (TransactionHandle handle, int partition, int owner) = await BeginOnItsCoordinator(rafts, managers, key, ct);
+
+            int entry = (owner + 1) % Nodes;
+            string dataKey = DataKeyOffPartition(managers[0], "unanswered-reg-data", partition);
+
+            TransactionOperationId op = TransactionOperationId.NewRandom();
+            MemoryInterNodeCommmunication transport = Assert.IsType<MemoryInterNodeCommmunication>(managers[entry].KeyValues.InterNodeCommunication);
+            transport.BeginOperationResponseFault = (_, operationId) => operationId == op;
+
+            long unansweredBefore = DurableTransactionMetrics.UnansweredRegistrationCount;
+
+            try
+            {
+                Assert.Equal(KeyValueResponseType.MustRetry, await Write(managers[entry], handle, dataKey, op, ct));
+                Assert.Equal(1, PendingOn(managers[owner], handle));
+                Assert.True(DurableTransactionMetrics.UnansweredRegistrationCount > unansweredBefore);
+            }
+            finally
+            {
+                transport.BeginOperationResponseFault = null;
+            }
+
+            // A retry with the same operation id reaches the record and has nothing to complete it with.
+            Assert.Equal(KeyValueResponseType.MustRetry, await Write(managers[entry], handle, dataKey, op, ct));
+
+            // The session still takes operations: the owner defers each copy of the release.
+            await Task.Delay(1_500, ct);
+            Assert.Equal(1, PendingOn(managers[owner], handle));
+            Assert.Equal(1, managers[entry].KeyValues.Registrar.ActiveRedrives);
+
+            Stopwatch clock = Stopwatch.StartNew();
+            KeyValueResponseType rolledBack = await managers[(owner + rollbackOffset) % Nodes].LocateAndRollbackTransaction(handle, ct);
+
+            Assert.Equal(KeyValueResponseType.RolledBack, rolledBack);
+            Assert.True(clock.ElapsedMilliseconds < FinalizeBoundMs, $"the rollback waited on the finalize drain: {clock.ElapsedMilliseconds} ms");
+            Assert.False(managers[owner].TransactionCoordinator.HasSession(handle.TransactionId));
+
+            await AssertNotVisible(managers[owner], dataKey, ct);
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// The answer of a registration is lost, and the registration did not leave a pending record: a later attempt
+    /// with the same operation id registers, writes and completes. The release that the first attempt started finds
+    /// no pending record, is acknowledged, and changes nothing: the write stays in the working set and commits.
+    /// </summary>
+    [Fact]
+    public async Task RegistrationAnswerIsLost_ALaterAttemptCompletes_TheReleaseEndsAndTheWriteCommits()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            string key = "unanswered-reg-retry/" + Guid.NewGuid().ToString("N")[..8];
+            (TransactionHandle handle, int partition, int owner) = await BeginOnItsCoordinator(rafts, managers, key, ct);
+
+            int entry = (owner + 1) % Nodes;
+            string dataKey = DataKeyOffPartition(managers[0], "unanswered-reg-retry-data", partition);
+
+            // The registration of the first attempt never reaches the owner.
+            TransactionOperationId op = TransactionOperationId.NewRandom();
+            MemoryInterNodeCommmunication transport = Assert.IsType<MemoryInterNodeCommmunication>(managers[entry].KeyValues.InterNodeCommunication);
+            transport.BeginOperationFault = (_, operationId) => operationId == op;
+
+            try
+            {
+                Assert.Equal(KeyValueResponseType.MustRetry, await Write(managers[entry], handle, dataKey, op, ct));
+                Assert.Equal(0, PendingOn(managers[owner], handle));
+            }
+            finally
+            {
+                transport.BeginOperationFault = null;
+            }
+
+            Assert.Equal(KeyValueResponseType.Set, await RetryOnMustRetryAsync(async () => await Write(managers[entry], handle, dataKey, op, ct), r => r));
+
+            await WaitUntilAsync(() => managers[entry].KeyValues.Registrar.ActiveRedrives == 0, timeoutMs: 5_000);
+            Assert.Contains(managers[owner].TransactionCoordinator.GetTransactionWorkingSet(handle.TransactionId)!.ModifiedKeys!, m => m.Item1 == dataKey);
+
+            TransactionCommitAnswer committed = await managers[entry].LocateAndCommitTransaction(handle, ct);
+            Assert.Equal(KeyValueResponseType.Committed, committed.Type);
+
+            (KeyValueResponseType type, ReadOnlyKeyValueEntry? read) = await RetryOnMustRetryAsync(
+                async () => await managers[owner].LocateAndTryGetValue(HLCTimestamp.Zero, dataKey, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct),
+                r => r.Item1);
+            Assert.Equal(KeyValueResponseType.Get, type);
+            Assert.NotNull(read?.Value);
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// The session ends while a completion for it is still being sent again. The leader of the coordinator
+    /// partition holds no session and every peer answers the same, so the leader answers that no node holds it.
+    /// The detached retry stops and its kept result is dropped. Before this answer existed the retry went on to the
+    /// end of the session lifespan, and each attempt faulted the handler of the leader.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SessionEndsWhileACompletionIsSentAgain_TheRetryStops(bool leadershipMoved)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            string key = "session-gone/" + Guid.NewGuid().ToString("N")[..8];
+            (TransactionHandle handle, int partition, int owner) = await BeginOnItsCoordinator(rafts, managers, key, ct);
+
+            int entry = (owner + 2) % Nodes;
+            string dataKey = DataKeyOffPartition(managers[0], "session-gone-data", partition);
+
+            // Every completion of the write is refused, so the entry node keeps its result and sends it again.
+            TransactionOperationId op = TransactionOperationId.NewRandom();
+            bool refused = true;
+            managers[entry].KeyValues.Registrar.TestCompletionRefusal = (_, operationId) => operationId == op && Volatile.Read(ref refused);
+
+            Assert.Equal(KeyValueResponseType.MustRetry, await Write(managers[entry], handle, dataKey, op, ct));
+            Assert.Equal(1, PendingOn(managers[owner], handle));
+            Assert.Equal(1, managers[entry].KeyValues.Registrar.ActiveRedrives);
+            Assert.Equal(1, managers[entry].KeyValues.Registrar.ParticipantOperationCache.Count);
+
+            // The session ends with the record cancelled on its owner, as its reaper ends it.
+            Assert.True(managers[owner].TransactionCoordinator.CancelOperation(handle.TransactionId, op));
+            Assert.Equal(KeyValueResponseType.RolledBack, await managers[owner].LocateAndRollbackTransaction(handle, ct));
+            Assert.False(managers[owner].TransactionCoordinator.HasSession(handle.TransactionId));
+
+            if (leadershipMoved)
+                await MoveLeadership(rafts, partition, owner, (owner + 1) % Nodes, ct);
+
+            long goneBefore = DurableTransactionMetrics.CompletionsEndedBySessionGone;
+            Volatile.Write(ref refused, false);
+
+            await WaitUntilAsync(() => managers[entry].KeyValues.Registrar.ActiveRedrives == 0, timeoutMs: 5_000);
+
+            Assert.Equal(0, managers[entry].KeyValues.Registrar.ParticipantOperationCache.Count);
+            Assert.True(DurableTransactionMetrics.CompletionsEndedBySessionGone > goneBefore);
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// A completion and a release for a transaction that no node holds a session for get the same answer from
+    /// every node: the leader of the coordinator partition, and the two nodes that forward to it.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompletionForASessionNoNodeHolds_IsAnsweredSessionAbsent_FromEveryNode(bool release)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            string key = "session-absent/" + Guid.NewGuid().ToString("N")[..8];
+            (TransactionHandle handle, int partition, int owner) = await BeginOnItsCoordinator(rafts, managers, key, ct);
+
+            Assert.Equal(KeyValueResponseType.RolledBack, await managers[owner].LocateAndRollbackTransaction(handle, ct));
+
+            for (int node = 0; node < Nodes; node++)
+            {
+                OperationCompletionPayload payload = release
+                    ? new() { CachedType = KeyValueResponseType.MustRetry, ReleaseOnceClosed = true }
+                    : new() { CachedType = KeyValueResponseType.Set, ModifiedKey = "session-absent-data/k", Durability = KeyValueDurability.Persistent };
+
+                (KeyValueResponseType outcome, string? anchor) = await managers[node].KeyValues.Registrar.LocateAndCompleteOperation(
+                    handle.CoordinatorKey, handle.TransactionId, TransactionOperationId.NewRandom(), payload, ct);
+
+                Assert.Equal(OperationRegistrar.SessionAbsent, outcome);
+                Assert.Null(anchor);
+            }
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// A leader that holds no session and cannot ask one of its peers does not answer that the session is absent:
+    /// the owner can be the peer it did not reach. The completion is answered MustRetry while the probe of the owner
+    /// fails, and folds once it does not.
+    /// </summary>
+    [Fact]
+    public async Task LeaderThatCannotAskAPeer_DoesNotAnswerSessionAbsent()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            string key = "session-unknown/" + Guid.NewGuid().ToString("N")[..8];
+            (TransactionHandle handle, int partition, int owner) = await BeginOnItsCoordinator(rafts, managers, key, ct);
+
+            int successor = (owner + 1) % Nodes;
+            await MoveLeadership(rafts, partition, owner, successor, ct);
+
+            TransactionOperationId op = TransactionOperationId.NewRandom();
+            Assert.Equal(OperationRegistrationOutcome.New, managers[owner].TransactionCoordinator.BeginOperation(handle.TransactionId, op, OperationKind.Set, null).Outcome);
+
+            // Only the probe of the new leader fails: a probe sends with the forward budget spent.
+            MemoryInterNodeCommmunication transport = Assert.IsType<MemoryInterNodeCommmunication>(managers[successor].KeyValues.InterNodeCommunication);
+            transport.CompleteOperationFault = (_, operationId) => operationId == op && !ForwardedRequestScope.CanForward;
+
+            OperationCompletionPayload payload = new() { CachedType = KeyValueResponseType.Set, ModifiedKey = "session-unknown-data/k", Durability = KeyValueDurability.Persistent };
+
+            try
+            {
+                (KeyValueResponseType outcome, _) = await managers[successor].KeyValues.Registrar.LocateAndCompleteOperation(handle.CoordinatorKey, handle.TransactionId, op, payload, ct);
+                Assert.Equal(KeyValueResponseType.MustRetry, outcome);
+                Assert.Equal(1, PendingOn(managers[owner], handle));
+            }
+            finally
+            {
+                transport.CompleteOperationFault = null;
+            }
+
+            (KeyValueResponseType folded, _) = await managers[successor].KeyValues.Registrar.LocateAndCompleteOperation(handle.CoordinatorKey, handle.TransactionId, op, payload, ct);
+            Assert.Equal(KeyValueResponseType.Set, folded);
+            Assert.Equal(0, PendingOn(managers[owner], handle));
+
+            Assert.Equal(KeyValueResponseType.RolledBack, await managers[successor].LocateAndRollbackTransaction(handle, ct));
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// The session ends between the registration of an operation and its completion. The completion is answered
+    /// that no node holds the session, so the entry node keeps no result and starts no retry; its caller gets
+    /// MustRetry.
+    /// </summary>
+    [Fact]
+    public async Task SessionEndsBeforeTheCompletion_NothingIsKeptAndNoRetryStarts()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            string key = "gone-before-completion/" + Guid.NewGuid().ToString("N")[..8];
+            (TransactionHandle handle, int partition, int owner) = await BeginOnItsCoordinator(rafts, managers, key, ct);
+
+            int entry = (owner + 1) % Nodes;
+            string dataKey = DataKeyOffPartition(managers[0], "gone-before-completion-data", partition);
+            string bucket = dataKey[..dataKey.LastIndexOf('/')];
+
+            TransactionOperationId op = TransactionOperationId.NewRandom();
+
+            (KeyValueResponseType type, _) = await managers[entry].RegisterAndAcquireRangeLockWithHook(
+                handle.TransactionId, handle.CoordinatorKey, op, bucket, null, true, null, false,
+                30_000, KeyValueDurability.Persistent, RangeLockMode.Exclusive,
+                afterSnapshot: async () =>
+                {
+                    Assert.True(managers[owner].TransactionCoordinator.CancelOperation(handle.TransactionId, op));
+                    Assert.Equal(KeyValueResponseType.RolledBack, await managers[owner].LocateAndRollbackTransaction(handle, ct));
+                },
+                cancellationToken: ct);
+
+            Assert.Equal(KeyValueResponseType.MustRetry, type);
+            Assert.Equal(0, managers[entry].KeyValues.Registrar.ActiveRedrives);
+            Assert.Equal(0, managers[entry].KeyValues.Registrar.ParticipantOperationCache.Count);
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// A node takes a completion that arrives past the forward budget for the probe of a leader, and answers it for
+    /// itself. That is safe because no other sender reaches a node that way: a node that does not lead the
+    /// coordinator partition does not send a completion on once the budget is used. It answers MustRetry, by its
+    /// own route and by the redirect of a completion it received.
+    /// </summary>
+    [Fact]
+    public async Task CompletionPastTheForwardBudget_IsNotSentOn()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            string key = "past-budget/" + Guid.NewGuid().ToString("N")[..8];
+            (TransactionHandle handle, int partition, int owner) = await BeginOnItsCoordinator(rafts, managers, key, ct);
+
+            int successor = (owner + 1) % Nodes;
+            int third = (owner + 2) % Nodes;
+            await MoveLeadership(rafts, partition, owner, successor, ct);
+
+            TransactionOperationId op = TransactionOperationId.NewRandom();
+            Assert.Equal(OperationRegistrationOutcome.New, managers[owner].TransactionCoordinator.BeginOperation(handle.TransactionId, op, OperationKind.Set, null).Outcome);
+
+            OperationCompletionPayload payload = new() { CachedType = KeyValueResponseType.Set, ModifiedKey = "past-budget-data/k", Durability = KeyValueDurability.Persistent };
+
+            MemoryInterNodeCommmunication transport = Assert.IsType<MemoryInterNodeCommmunication>(managers[third].KeyValues.InterNodeCommunication);
+            int sentBefore = transport.CompleteOperationCallCount;
+
+            using (ForwardedRequestScope.EnterAt(ForwardedRequestScope.MaxForwardHops))
+            {
+                (KeyValueResponseType redirected, _) = await managers[third].CompleteOperationInbound(handle.CoordinatorKey, handle.TransactionId, op, payload);
+                Assert.Equal(KeyValueResponseType.MustRetry, redirected);
+
+                (KeyValueResponseType routed, _) = await managers[third].KeyValues.Registrar.LocateAndCompleteOperation(handle.CoordinatorKey, handle.TransactionId, op, payload, ct);
+                Assert.Equal(KeyValueResponseType.MustRetry, routed);
+            }
+
+            Assert.Equal(sentBefore, transport.CompleteOperationCallCount);
+            Assert.Equal(1, PendingOn(managers[owner], handle));
+
+            (KeyValueResponseType folded, _) = await managers[third].KeyValues.Registrar.LocateAndCompleteOperation(handle.CoordinatorKey, handle.TransactionId, op, payload, ct);
+            Assert.Equal(KeyValueResponseType.Set, folded);
+
+            Assert.Equal(KeyValueResponseType.RolledBack, await managers[successor].LocateAndRollbackTransaction(handle, ct));
         }
         finally
         {

@@ -412,7 +412,7 @@ internal sealed class LocatorTransactionOperations
                 (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy)? served =
                     await ProbePeersForRegistrationAsync(
                         SessionRegistrationOp.Begin,
-                        peer => interNodeCommunication.BeginOperation(peer, coordinatorKey, transactionId, operationId, kind, payloadDigest, cancellationToken, itemCount),
+                        peer => SendRegistration(peer, coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken),
                         r => RegistrationProbeStatus(r.outcome, r.cachedType),
                         cancellationToken);
 
@@ -431,7 +431,7 @@ internal sealed class LocatorTransactionOperations
         if (leader is null || leader == raft.GetLocalEndpoint())
         {
             sessionRegistration.Unrouted(SessionRegistrationOp.Begin);
-            return (OperationRegistrationOutcome.AlreadyPending, KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero, null, TransactionConflictPolicy.Normal);
+            return UnansweredResults.UnroutedRegistration;
         }
 
         SessionRegistrationForward forward = sessionRegistration.BeginForward(SessionRegistrationOp.Begin);
@@ -439,7 +439,7 @@ internal sealed class LocatorTransactionOperations
         try
         {
             (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy) forwarded =
-                await interNodeCommunication.BeginOperation(leader, coordinatorKey, transactionId, operationId, kind, payloadDigest, cancellationToken, itemCount);
+                await SendRegistration(leader, coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken);
 
             forward.Answered(IsRegistrationAccepted(forwarded.outcome));
             return forwarded;
@@ -449,6 +449,38 @@ internal sealed class LocatorTransactionOperations
             forward.Threw();
             throw;
         }
+    }
+
+    /// <summary>
+    /// Sends a registration to <paramref name="node"/>. A registration that gets no answer, or whose send throws,
+    /// can have landed: the session then holds a pending record, and this call was its only completer. The caller
+    /// reads the answer as a record of an earlier attempt, finds no kept result to complete it with, and returns
+    /// <c>MustRetry</c>, as every retry with the same operation id does. Every commit and rollback of the
+    /// transaction then waits for that record until its drain deadline. So this node starts the detached release of
+    /// the record (<see cref="OperationRegistrar.ReleaseUnansweredRegistration"/>) and answers as for a
+    /// registration that could not be routed. Only the node that sent the registration does this: the node above
+    /// it gets an answer, and a registration that found no leader was never sent.
+    /// </summary>
+    private async Task<(OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy)> SendRegistration(
+        string node, string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationKind kind, byte[]? payloadDigest, int itemCount, CancellationToken cancellationToken)
+    {
+        (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy) answer;
+
+        try
+        {
+            answer = await interNodeCommunication.BeginOperation(node, coordinatorKey, transactionId, operationId, kind, payloadDigest, cancellationToken, itemCount);
+        }
+        catch
+        {
+            manager.ReleaseUnansweredRegistration(coordinatorKey, transactionId, operationId);
+            throw;
+        }
+
+        if (!UnansweredResults.IsRegistration(answer.outcome, answer.cachedType, answer.cachedRevision))
+            return answer;
+
+        manager.ReleaseUnansweredRegistration(coordinatorKey, transactionId, operationId);
+        return UnansweredResults.UnroutedRegistration;
     }
 
     /// <summary>Returns the partition id that owns the coordinator session for <paramref name="coordinatorKey"/>.</summary>
@@ -501,17 +533,10 @@ internal sealed class LocatorTransactionOperations
 
         if (owner || !raft.Joined || await routing.AmILeaderIfHosted(partitionId, cancellationToken))
         {
-            // A leader that did not begin the session offers the completion to the peers first (see
-            // LocateAndBeginOperation): the local fold below has no session to fold into and throws, which the
-            // participant reports as a completion the coordinator did not acknowledge.
+            // A leader that did not begin the session offers the completion to the peers (see
+            // LocateAndBeginOperation), and answers that no node holds the session when none of them does.
             if (!owner)
-            {
-                (KeyValueResponseType outcome, string? anchor)? served =
-                    await ProbePeersForCompletionAsync(coordinatorKey, transactionId, operationId, payload, cancellationToken);
-
-                if (served is { } answer)
-                    return answer;
-            }
+                return await manager.CompleteWithoutLocalSession(coordinatorKey, transactionId, operationId, payload, cancellationToken);
 
             (bool acknowledged, string? localAnchor) = manager.FoldCompletion(transactionId, operationId, payload);
 
@@ -678,23 +703,69 @@ internal sealed class LocatorTransactionOperations
 
     /// <summary>
     /// The owner probe for a completion that reached this node as the leader of the coordinator partition
-    /// without the session: the peers are offered the completion, and the first acknowledged fold is the
-    /// answer. Null when the probe is not admitted at this hop (see <see cref="MayProbePeersForOwner"/>) or no
-    /// peer owns the session; the caller then answers from its own table, which refuses the completion. Serves
-    /// both the locally routed completion and the inter-node landing point, so a participant's completion finds
-    /// the owner whether the participant resolved this node itself or another node forwarded it here.
+    /// without the session: each peer is offered the completion and answers for itself. Serves both the locally
+    /// routed completion and the inter-node landing point, so a participant's completion finds the owner whether
+    /// the participant resolved this node itself or another node forwarded it here. The answer is one of:
+    /// <list type="bullet">
+    /// <item><c>Set</c> and the record anchor: a peer owns the session and folded the completion.</item>
+    /// <item><see cref="OperationRegistrar.SessionAbsent"/>: every peer answered that it holds no session.</item>
+    /// <item><c>MustRetry</c>: the probe is not admitted at this hop (see <see cref="MayProbePeersForOwner"/>), a
+    /// peer did not answer, or the owner did not acknowledge. The owner can be a peer that did not answer.</item>
+    /// </list>
+    /// Counted as one forward of the completion in this node's registration telemetry, like the other owner probes.
     /// </summary>
-    internal async Task<(KeyValueResponseType outcome, string? anchor)?> ProbePeersForCompletionAsync(
+    internal async Task<(KeyValueResponseType outcome, string? anchor)> ProbePeersForCompletionAsync(
         string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload, CancellationToken cancellationToken)
     {
         if (!raft.Joined || !MayProbePeersForOwner)
-            return null;
+            return (KeyValueResponseType.MustRetry, null);
 
-        return await ProbePeersForRegistrationAsync(
-            SessionRegistrationOp.Complete,
-            peer => interNodeCommunication.CompleteOperation(peer, coordinatorKey, transactionId, operationId, payload, cancellationToken),
-            r => r.outcome,
-            cancellationToken);
+        SessionRegistrationForward forward = sessionRegistration.BeginForward(SessionRegistrationOp.Complete);
+
+        try
+        {
+            // Each peer answers for itself (see ProbePeersForSessionAsync).
+            using ForwardedRequestScope.Scope terminal = ForwardedRequestScope.EnterTerminal();
+
+            string local = raft.GetLocalEndpoint();
+            bool everyPeerAbsent = true;
+
+            foreach (RaftNode peer in raft.GetNodes())
+            {
+                if (peer.Endpoint == local)
+                    continue;
+
+                try
+                {
+                    (KeyValueResponseType outcome, string? anchor) answer =
+                        await interNodeCommunication.CompleteOperation(peer.Endpoint, coordinatorKey, transactionId, operationId, payload, cancellationToken);
+
+                    if (answer.outcome == KeyValueResponseType.Set)
+                    {
+                        forward.Answered(true);
+                        return answer;
+                    }
+
+                    // An owner that does not acknowledge (a release it defers) answers MustRetry, as a peer that
+                    // could not be reached does. Either way a session can exist.
+                    if (answer.outcome != OperationRegistrar.SessionAbsent)
+                        everyPeerAbsent = false;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    everyPeerAbsent = false;
+                    logger.LogWarning(ex, "Probing {Peer} for the owner of a transaction session failed; trying the next peer", peer.Endpoint);
+                }
+            }
+
+            forward.Answered(false);
+            return (everyPeerAbsent ? OperationRegistrar.SessionAbsent : KeyValueResponseType.MustRetry, null);
+        }
+        catch
+        {
+            forward.Threw();
+            throw;
+        }
     }
 
     /// <summary>

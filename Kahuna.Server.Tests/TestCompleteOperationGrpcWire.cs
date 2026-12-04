@@ -160,4 +160,37 @@ public sealed class TestCompleteOperationGrpcWire
         Assert.Null(restored.StagedMutations);
         Assert.Equal(HLCTimestamp.Zero, restored.ReadDependency);
     }
+
+    /// <summary>
+    /// The answer of a completion crosses the wire as one of three: acknowledged with the record anchor, no
+    /// session, and neither, which reads as MustRetry.
+    /// </summary>
+    [Theory]
+    [InlineData(KeyValueResponseType.Set, "anchor/k", KeyValueResponseType.Set)]
+    [InlineData(KeyValueResponseType.Set, null, KeyValueResponseType.Set)]
+    [InlineData(KeyValueResponseType.DoesNotExist, null, KeyValueResponseType.DoesNotExist)]
+    [InlineData(KeyValueResponseType.MustRetry, null, KeyValueResponseType.MustRetry)]
+    [InlineData(KeyValueResponseType.Errored, null, KeyValueResponseType.MustRetry)]
+    public void CompletionAnswer_RoundTrips(KeyValueResponseType sent, string? anchor, KeyValueResponseType expected)
+    {
+        GrpcCompleteOperationResponse response = KeyValueTransactionHandler.ToGrpcCompleteOperationResponse(sent, anchor);
+        GrpcCompleteOperationResponse onWire = GrpcCompleteOperationResponse.Parser.ParseFrom(response.ToByteArray());
+
+        (KeyValueResponseType outcome, string? restoredAnchor) = GrpcInterNodeCommunication.FromGrpcCompleteOperationResponse(onWire);
+
+        Assert.Equal(expected, outcome);
+        Assert.Equal(anchor, restoredAnchor);
+    }
+
+    /// <summary>
+    /// A node built before the no-session answer refuses a completion with an empty response. It reads as
+    /// MustRetry, so the sender keeps its result and sends it again, as it did before.
+    /// </summary>
+    [Fact]
+    public void RefusalOfANodeWithoutTheNoSessionAnswer_ReadsAsMustRetry()
+    {
+        GrpcCompleteOperationResponse onWire = GrpcCompleteOperationResponse.Parser.ParseFrom(new GrpcCompleteOperationResponse().ToByteArray());
+
+        Assert.Equal((KeyValueResponseType.MustRetry, (string?)null), GrpcInterNodeCommunication.FromGrpcCompleteOperationResponse(onWire));
+    }
 }

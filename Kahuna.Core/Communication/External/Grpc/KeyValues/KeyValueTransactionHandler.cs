@@ -280,9 +280,20 @@ internal sealed class KeyValueTransactionHandler
         // fold copies what it keeps, and a redirect re-serializes before sending. Recycle it here.
         OperationCompletionPayloadPool.Return(payload);
 
+        return ToGrpcCompleteOperationResponse(outcome, recordAnchorKey);
+    }
+
+    /// <summary>
+    /// Maps the answer of a completion onto the inter-node response. The response carries three answers:
+    /// acknowledged, no session (<see cref="OperationRegistrar.SessionAbsent"/>), and neither, which the sender
+    /// reads as <c>MustRetry</c>. A sender built before the no-session flag reads that answer as <c>MustRetry</c>.
+    /// </summary>
+    internal static GrpcCompleteOperationResponse ToGrpcCompleteOperationResponse(KeyValueResponseType outcome, string? recordAnchorKey)
+    {
         GrpcCompleteOperationResponse response = new()
         {
-            Acknowledged = outcome == KeyValueResponseType.Set
+            Acknowledged = outcome == KeyValueResponseType.Set,
+            SessionAbsent = outcome == OperationRegistrar.SessionAbsent
         };
         if (recordAnchorKey is not null)
             response.RecordAnchorKey = recordAnchorKey;

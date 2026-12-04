@@ -210,8 +210,19 @@ public partial class GrpcInterNodeCommunication
         if (!response.IsAnswered)
             return UnansweredResults.CompleteOperation;
 
-        GrpcCompleteOperationResponse remoteResponse = response.CompleteOperation!;
-        KeyValueResponseType outcome = remoteResponse.Acknowledged ? KeyValueResponseType.Set : KeyValueResponseType.MustRetry;
+        return FromGrpcCompleteOperationResponse(response.CompleteOperation!);
+    }
+
+    /// <summary>
+    /// Restores the answer of a completion from the inter-node response, the inverse of the receiver-side mapping.
+    /// A receiver built before the no-session flag never sets it, and its refusal reads as <c>MustRetry</c>.
+    /// </summary>
+    internal static (KeyValueResponseType outcome, string? anchor) FromGrpcCompleteOperationResponse(GrpcCompleteOperationResponse remoteResponse)
+    {
+        KeyValueResponseType outcome = remoteResponse.Acknowledged
+            ? KeyValueResponseType.Set
+            : remoteResponse.SessionAbsent ? OperationRegistrar.SessionAbsent : KeyValueResponseType.MustRetry;
+
         return (outcome, remoteResponse.HasRecordAnchorKey ? remoteResponse.RecordAnchorKey : null);
     }
 

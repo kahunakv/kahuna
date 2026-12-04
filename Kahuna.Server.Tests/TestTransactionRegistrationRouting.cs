@@ -1072,8 +1072,9 @@ public sealed class TestTransactionRegistrationRouting : RaftTrackingTest
     /// <summary>
     /// Completing an operation whose session no longer exists (reaped/aborted, or never started) must not
     /// be silently acknowledged as success — otherwise a participant that already applied the operation
-    /// would report a write that never entered any coordinator working set. The completion surfaces as a
-    /// failure the participant turns into a retry, which then observes the closed/absent session and aborts.
+    /// would report a write that never entered any coordinator working set. Every node answers that no node
+    /// holds the session, with no record anchor: the participant answers its caller MustRetry, and the caller's
+    /// retry registers against a session that is absent and aborts.
     /// </summary>
     [Fact]
     public async Task CompleteOperation_OnMissingSession_IsNotSilentlyAcknowledged()
@@ -1084,8 +1085,9 @@ public sealed class TestTransactionRegistrationRouting : RaftTrackingTest
         {
             string coordinatorKey = Guid.NewGuid().ToString("N");
 
-            await Assert.ThrowsAnyAsync<Exception>(() =>
-                nodes[0].Kahuna.LocateAndCompleteOperation(
+            foreach (Node node in nodes)
+            {
+                (KeyValueResponseType outcome, string? anchor) = await node.Kahuna.LocateAndCompleteOperation(
                     coordinatorKey, new HLCTimestamp(1, 77, 0), TransactionOperationId.NewRandom(),
                     new OperationCompletionPayload
                     {
@@ -1093,7 +1095,11 @@ public sealed class TestTransactionRegistrationRouting : RaftTrackingTest
                         Durability = KeyValueDurability.Persistent,
                         CachedType = KeyValueResponseType.Set
                     },
-                    ct));
+                    ct);
+
+                Assert.Equal(OperationRegistrar.SessionAbsent, outcome);
+                Assert.Null(anchor);
+            }
         }
         finally
         {

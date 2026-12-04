@@ -987,8 +987,15 @@ public sealed class TestSessionOwnerRouting : BaseCluster
                     handle.CoordinatorKey, handle.TransactionId, TransactionOperationId.NewRandom(), OperationKind.Set, null, ct);
                 Assert.Equal(OperationRegistrationOutcome.RejectedSessionClosed, outcome);
 
-                await Assert.ThrowsAsync<KahunaServerException>(async () => await managers[successor].LocateAndCompleteOperation(
-                    handle.CoordinatorKey, handle.TransactionId, pending, new OperationCompletionPayload { CachedType = KeyValueResponseType.Set }, ct));
+                // The leader cannot ask its peers here, so it cannot say that no node holds the session.
+                (KeyValueResponseType completed, _) = await managers[successor].LocateAndCompleteOperation(
+                    handle.CoordinatorKey, handle.TransactionId, pending, new OperationCompletionPayload { CachedType = KeyValueResponseType.Set }, ct);
+                Assert.Equal(KeyValueResponseType.MustRetry, completed);
+
+                // Asked by a peer, it answers for itself: it holds no session.
+                (completed, _) = await managers[successor].CompleteOperationInbound(
+                    handle.CoordinatorKey, handle.TransactionId, pending, new OperationCompletionPayload { CachedType = KeyValueResponseType.Set });
+                Assert.Equal(OperationRegistrar.SessionAbsent, completed);
 
                 Assert.Equal(KeyValueResponseType.Errored, await managers[successor].LocateAndRollbackTransaction(handle, ct));
                 Assert.Equal(KeyValueResponseType.Errored, (await managers[successor].LocateAndCommitTransaction(handle, ct)).Type);

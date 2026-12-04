@@ -330,17 +330,49 @@ rollback. So the participant also sends the completion again itself, detached fr
   operations, and answers `MustRetry` before that. An earlier copy can have cancelled the record, and the
   caller can then register the same operation ID again; a plain copy would cancel that new registration.
 - The retry stops when the coordinator acknowledges the completion, when a same-ID retry of the caller
-  completes it first, at the node shutdown, or when the transaction is older than the longest span a
-  session can matter (`MaxTransactionTimeout` plus the reaper grace and the participant-effect window,
-  by this node's clock and configuration). An effect that never folds stays on its participant until
-  its lock lease or intent lease ends.
+  completes it first, when the coordinator answers that no node holds the session, at the node
+  shutdown, or when the transaction is older than the longest span a session can matter
+  (`MaxTransactionTimeout` plus the reaper grace and the participant-effect window, by this node's
+  clock and configuration). An effect that never folds stays on its participant until its lock lease
+  or intent lease ends.
 - A node runs at most one detached retry for each result the cache can keep, and sends at most 32 of
   them at the same time.
 
-An answer that a node holds no session does not stop the retry, because the owner probe can miss the
-owner. For the same reason, a node that is a member of a cluster does not acknowledge a release for a
-session that it does not hold. A node outside a cluster is the only node, so there a missing session
-means that no record is pending.
+A session lives on the node that began it and is never created again. The leader of the coordinator
+partition that holds no session for a completion asks each peer, and each peer answers for itself. When
+every peer answers that it holds no session, no node does: the leader answers `SessionAbsent`, the
+participant drops its kept result, and the retry stops. When a peer does not answer, the owner can be
+that peer, so the leader answers `MustRetry` and the retry goes on. A release for a session that no node
+holds gets the same two answers. A node outside a cluster is the only node, so there a missing session
+means that no record is pending: it acknowledges a release, and refuses a completion with an effect.
+
+A node takes a completion that arrives past the forward budget for such a probe. Only the probe arrives
+that way: a node that routes a completion does not send it on once the budget is used, and answers
+`MustRetry`.
+
+### A registration with no answer
+
+A registration that a node forwards to the coordinator can land while its answer is lost: the link is
+cut at that moment, or the connection stalls after a partition heals. The coordinator then holds a
+pending record, and the sender has no result to complete it with. The sender answers `MustRetry`, and
+so does every retry with the same operation ID, because it reads a record of an earlier attempt and
+finds nothing kept for it. Each commit and rollback of the transaction would wait for that record
+until its drain deadline.
+
+The node that sent the registration therefore releases the record. It starts the detached release that
+a failed operation uses, with `ReleaseOnceClosed` set, because it cannot tell its own record from one
+that a later attempt registered under the same operation ID:
+
+- When the session has no pending record for the operation, the release is acknowledged at once. The
+  registration did not land, or a later attempt completed the operation.
+- While the session takes operations, the owner answers `MustRetry` and the record stays.
+- When a commit or a rollback closes the session, the next copy of the release cancels the record, and
+  the drain of that commit or rollback ends. The copies are at most 1 s apart in the first 30 s of the
+  retry and at most 5 s apart after that.
+- When no node holds the session, the release ends as any completion does.
+
+Only the node whose send got no answer starts the release. A node above it gets an answer, and a
+registration that found no leader was never sent.
 
 ---
 
@@ -1113,11 +1145,13 @@ histogram (the adaptive margin being chosen). A rising rejection/expiry rate is 
 deadline configuration; a rising `extended` rate shows the healthy commits the frozen deadline alone
 would have presumed aborted.
 
-Two counters cover completions that are not acknowledged. `kahuna.transactions.unacknowledged_completions`
+Three counters cover completions that are not acknowledged. `kahuna.transactions.unacknowledged_completions`
 has the tag `result`: `kept` (a detached retry started), `driven` (it got the completion acknowledged),
 `recovered` (a same-ID retry of the caller completed it first), `given_up` (the retry stopped with no
-acknowledgement) and `not_started` (the node already ran its limit of retries). A `given_up` or
-`not_started` count can leave a record pending. `kahuna.transactions.slow_finalize_drains` (tag `phase`:
+acknowledgement), `not_started` (the node already ran its limit of retries) and `session_gone` (no node
+holds the session, so the completion was dropped). A `given_up` or `not_started` count can leave a record
+pending. `kahuna.transactions.unanswered_registrations` counts the registrations that a node sent and got
+no answer for; each starts a detached release. `kahuna.transactions.slow_finalize_drains` (tag `phase`:
 commit, rollback, close) counts the drains that waited past the 2 s report threshold.
 
 The focused server tests are organized around the same boundaries:

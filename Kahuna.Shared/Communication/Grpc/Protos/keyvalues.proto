@@ -1323,6 +1323,9 @@ message GrpcCompleteOperationResponse
   optional string ServedFrom = 1;
   optional string RecordAnchorKey = 2;
   bool Acknowledged = 3;
+  // Set with Acknowledged false: the answering node holds no session for the transaction, or, from the leader of
+  // the coordinator partition, no node of the cluster holds one. The sender stops sending the completion.
+  bool SessionAbsent = 4;
 }
 
 message GrpcGetTransactionWorkingSetRequest
