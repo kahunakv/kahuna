@@ -222,8 +222,13 @@ public sealed class TestPartitionApplyFingerprint : BaseCluster
                     (KeyValueResponseType type, KeyValueApplyFingerprint fingerprint) = await node.GetPartitionApplyFingerprint(partition, ct);
                     (_, KeyValueApplyFingerprint current) = await leader.GetPartitionApplyFingerprint(partition, ct);
                     return type == KeyValueResponseType.Get
+                        && fingerprint.HasDigests
                         && fingerprint.AppliedLogId == current.AppliedLogId
-                        && fingerprint.CommittedHeads == current.CommittedHeads;
+                        && fingerprint.CommittedHeads == current.CommittedHeads
+                        && fingerprint.HeadDigest == current.HeadDigest
+                        && fingerprint.HeadRevisionTotal == current.HeadRevisionTotal
+                        && fingerprint.LiveIntents == current.LiveIntents
+                        && fingerprint.IntentDigest == current.IntentDigest;
                 }, timeoutMs: 30_000);
             }
 
@@ -356,6 +361,71 @@ public sealed class TestPartitionApplyFingerprint : BaseCluster
     /// one side reads the same as a prepare lost on the other), so the comparison names no side and containment
     /// is left to the heads and to recovery's peer cross-check.
     /// </summary>
+    /// <summary>
+    /// One replica holds one key at a higher committed head than the others at the same applied log id. The
+    /// head counts are equal, so only the head digest shows the divergence. The comparison reports it and
+    /// names no side, and containment gates no replica on a digest alone.
+    /// </summary>
+    [Fact]
+    public async Task ReplicaHoldingAHigherHead_AtTheSameAppliedIdAndCount_IsReportedDivergent()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ((IRaft, KahunaManager)[] nodes, int partition, string[] keys) = await Setup();
+
+        try
+        {
+            string key = keys[0];
+            (IRaft _, KahunaManager leader) = await LeaderOf(partition, nodes);
+
+            // Every replica holds the key's head before one of them is raised.
+            foreach ((IRaft _, KahunaManager kahuna) in nodes)
+                await WaitUntilAsync(() => kahuna.KeyValues.DurablePreparedIntentStore.TryGetLedgerHead(partition, key, out _, out _, out _), timeoutMs: 30_000);
+
+            KahunaManager raised = nodes.First(node => !ReferenceEquals(node.Item2, leader)).Item2;
+            Assert.True(raised.KeyValues.DurablePreparedIntentStore.TryGetLedgerHead(partition, key, out long revision, out _, out _));
+            raised.KeyValues.DurablePreparedIntentStore.RaiseCommittedHeadForTesting(key, revision + 27, partition);
+            string raisedEndpoint = raised.KeyValues.Raft.GetLocalEndpoint();
+
+            ApplyFingerprintComparison? comparison = null;
+
+            await WaitUntilAsync(async () =>
+            {
+                comparison = await nodes[0].Item2.KeyValues.CompareApplyFingerprintWithReplicasAsync(partition, ct);
+                return comparison.IsDeterminate && comparison.IsConclusive && comparison.HasDivergence;
+            }, timeoutMs: 30_000);
+
+            Assert.NotNull(comparison);
+
+            // The raised replica is the leader of the comparison (every peer differs from it) or one of its peers.
+            if (comparison.Leader == raisedEndpoint)
+                Assert.Equal(2, comparison.Divergent.Count);
+            else
+                Assert.Equal(raisedEndpoint, Assert.Single(comparison.Divergent).Peer);
+
+            foreach (ApplyDivergentPeer divergent in comparison.Divergent)
+            {
+                Assert.False(divergent.HeadsDiffer);
+                Assert.True(divergent.HeadRevisionsDiffer);
+                Assert.False(divergent.IntentsDiffer);
+                Assert.False(divergent.IntentRevisionsDiffer);
+                Assert.Equal(27, Math.Abs(divergent.Fingerprint.HeadRevisionTotal - divergent.Leader.HeadRevisionTotal));
+                Assert.Equal(ApplyDivergenceSide.Undetermined, divergent.Side);
+                Assert.Contains("head digests differ", divergent.DescribeDifference());
+                Assert.False(comparison.IsBehind(divergent.Peer));
+            }
+
+            Assert.False(comparison.IsBehind(comparison.Leader!));
+            Assert.Null(comparison.FullerPeerThanLeader());
+
+            foreach ((IRaft _, KahunaManager kahuna) in nodes)
+                Assert.False(kahuna.KeyValues.DivergenceContainment.IsGated(partition));
+        }
+        finally
+        {
+            await LeaveCluster(nodes[0].Item1, nodes[1].Item1, nodes[2].Item1);
+        }
+    }
+
     [Fact]
     public async Task ReplicaHoldingMoreLiveIntents_AtTheSameAppliedId_IsReportedDivergent()
     {

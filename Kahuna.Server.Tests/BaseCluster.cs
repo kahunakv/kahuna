@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Shared.KeyValue;
 using Kommander;
+using Kommander.Communication;
 using Kommander.Communication.Memory;
 using Kommander.Discovery;
 using Kommander.System;
@@ -413,7 +414,7 @@ public abstract class BaseCluster : IAsyncLifetime
     /// real instance. The returned raft array and the node registry keep the real instance.</param>
     protected static (IRaft, IKahuna) BuildNode(
         MemoryInterNodeCommmunication interNodeComm,
-        InMemoryCommunication raftComm,
+        ICommunication raftComm,
         string walStorage,
         int nodeId,
         int port,
@@ -425,9 +426,10 @@ public abstract class BaseCluster : IAsyncLifetime
         bool enablePlacementRebalancer = false,
         Action<RaftConfiguration>? configureRaft = null,
         Action<KahunaConfiguration>? configureKahuna = null,
-        Func<IRaft, IRaft>? wrapRaft = null)
+        Func<IRaft, IRaft>? wrapRaft = null,
+        Func<ILogger<IRaft>, IWAL>? createWal = null)
     {
-        IWAL wal = GetWAL(walStorage, raftLogger);
+        IWAL wal = createWal?.Invoke(raftLogger) ?? GetWAL(walStorage, raftLogger);
         ActorSystem actorSystem = new(logger: raftLogger);
 
         RaftConfiguration config = new()

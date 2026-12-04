@@ -177,7 +177,9 @@ public partial class GrpcInterNodeCommunication
 
         return (
             (KeyValueResponseType)response.Type,
-            new KeyValueApplyFingerprint(response.AppliedLogId, response.CommittedHeads, response.LiveIntents)
+            new KeyValueApplyFingerprint(
+                response.AppliedLogId, response.CommittedHeads, response.LiveIntents,
+                response.HeadDigest, response.HeadRevisionTotal, response.IntentDigest, response.DigestsPresent)
         );
     }
 

@@ -751,6 +751,14 @@ internal sealed partial class PreparedIntentStore
         // applyGate with every head added or removed, read lock-free.
         public long HeadCount;
 
+        // The digest of the (key, revision) pairs of the heads the slice holds (see ApplyFingerprintDigest), and
+        // the sum of their revisions. The apply fingerprint compares them across replicas: two slices with the
+        // same head count can hold one key at different revisions. Maintained under applyGate with every head
+        // added, moved or removed, read lock-free.
+        public ulong HeadDigest;
+
+        public long HeadRevisionTotal;
+
         // Heads per second of commit time (CommittedAt.L / LedgerSizeBucketMs). The size bound reads it to find
         // the lowest floor that keeps the slice inside its budget without a scan of the heads. Maintained under
         // applyGate with every head added, moved or removed.

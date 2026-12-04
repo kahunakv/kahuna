@@ -125,10 +125,14 @@ internal sealed class KeyValueSnapshotHandler
 
         return new()
         {
-            Type           = (GrpcKeyValueResponseType)type,
-            AppliedLogId   = fingerprint.AppliedLogId,
-            CommittedHeads = fingerprint.CommittedHeads,
-            LiveIntents    = fingerprint.LiveIntents
+            Type              = (GrpcKeyValueResponseType)type,
+            AppliedLogId      = fingerprint.AppliedLogId,
+            CommittedHeads    = fingerprint.CommittedHeads,
+            LiveIntents       = fingerprint.LiveIntents,
+            HeadDigest        = fingerprint.HeadDigest,
+            HeadRevisionTotal = fingerprint.HeadRevisionTotal,
+            IntentDigest      = fingerprint.IntentDigest,
+            DigestsPresent    = fingerprint.HasDigests
         };
     }
 

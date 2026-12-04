@@ -180,8 +180,8 @@ internal sealed class KeyValueReplicationDispatcher
     private const int FingerprintReadBudgetMs = 250;
 
     /// <summary>
-    /// Reads the applied id and the two store counts as one snapshot: an apply that lands between the reads
-    /// would pair one entry's counts with the previous entry's id and fake a divergence between replicas
+    /// Reads the applied id and the store counts and digests as one snapshot: an apply that lands between the
+    /// reads would pair one entry's counts with the previous entry's id and fake a divergence between replicas
     /// that agree. Null only when every attempt inside the budget raced an apply; the caller treats that as
     /// unknown, not as a count.
     /// </summary>
@@ -198,11 +198,11 @@ internal sealed class KeyValueReplicationDispatcher
             if ((before & 1) == 0)
             {
                 long lastApplied = Volatile.Read(ref progress.LastApplied);
-                int heads = runtime.PreparedIntentStore.CommittedHeadCountForPartition(partitionId);
-                int intents = runtime.PreparedIntentStore.LiveIntentCountForPartition(partitionId);
+                (long heads, ulong headDigest, long headRevisionTotal) = runtime.PreparedIntentStore.CommittedHeadFingerprintForPartition(partitionId);
+                (int intents, ulong intentDigest) = runtime.PreparedIntentStore.LiveIntentFingerprintForPartition(partitionId);
 
                 if (Volatile.Read(ref progress.Version) == before)
-                    return new KeyValueApplyFingerprint(lastApplied, heads, intents);
+                    return new KeyValueApplyFingerprint(lastApplied, heads, intents, headDigest, headRevisionTotal, intentDigest, HasDigests: true);
             }
 
             if (Environment.TickCount64 >= deadline)
@@ -594,10 +594,11 @@ internal sealed class KeyValueReplicationDispatcher
         if (logger.IsEnabled(LogLevel.Information))
         {
             long lastApplied = Volatile.Read(ref ProgressOf(partitionId).LastApplied);
+            (long heads, ulong headDigest, long headRevisionTotal) = runtime.PreparedIntentStore.CommittedHeadFingerprintForPartition(partitionId);
+            (int intents, ulong intentDigest) = runtime.PreparedIntentStore.LiveIntentFingerprintForPartition(partitionId);
             logger.LogInformation(
-                "KeyValues: leader for partition {PartitionId} is now {Node} (local applied kv log id {LastApplied}, committed heads {CommittedHeads}, live intents {LiveIntents})",
-                partitionId, node, lastApplied,
-                runtime.PreparedIntentStore.CommittedHeadCountForPartition(partitionId), runtime.PreparedIntentStore.LiveIntentCountForPartition(partitionId));
+                "KeyValues: leader for partition {PartitionId} is now {Node} (local applied kv log id {LastApplied}, committed heads {CommittedHeads}, head revision total {HeadRevisionTotal}, head digest {HeadDigest}, live intents {LiveIntents}, intent digest {IntentDigest})",
+                partitionId, node, lastApplied, heads, headRevisionTotal, headDigest, intents, intentDigest);
         }
 
         bool leadingNow = node == runtime.Raft.GetLocalEndpoint();
@@ -813,9 +814,9 @@ internal sealed class KeyValueReplicationDispatcher
             KeyValueApplyMetrics.DivergenceDetected.Add(1);
             logger.LogApplyFingerprintDivergence(
                 comparison.PartitionId, moment, comparison.Leader!,
-                comparison.LeaderFingerprint.CommittedHeads, comparison.LeaderFingerprint.LiveIntents,
-                divergent.Peer, divergent.Fingerprint.CommittedHeads, divergent.Fingerprint.LiveIntents,
-                comparison.LeaderFingerprint.AppliedLogId, divergent.DescribeSide(comparison.Leader!));
+                comparison.LeaderFingerprint.CommittedHeads, comparison.LeaderFingerprint.HeadRevisionTotal, comparison.LeaderFingerprint.LiveIntents,
+                divergent.Peer, divergent.Fingerprint.CommittedHeads, divergent.Fingerprint.HeadRevisionTotal, divergent.Fingerprint.LiveIntents,
+                comparison.LeaderFingerprint.AppliedLogId, divergent.DescribeDifference(), divergent.DescribeSide(comparison.Leader!));
         }
     }
 

@@ -10,8 +10,9 @@ namespace Kahuna.Server.KeyValues;
 /// <summary>
 /// Compares one partition's apply fingerprint across its replicas. The committed-head ledger and the
 /// prepared-intent slice are pure functions of the log, so two replicas at the same applied kv log id
-/// must hold the same number of committed heads and the same number of live prepared intents; a
-/// replica that does not is one whose apply stream diverged — a snapshot install that marked entries
+/// must hold the same committed heads and the same live prepared intents: the same counts, and the
+/// same digests when both replicas computed them. A replica that does not is one whose apply stream
+/// diverged — a snapshot install that marked entries
 /// applied without delivering them, an import that rewound the application below its cursor, a bundled
 /// commit it alone rejected. Such a replica serves reads that miss acknowledged writes once it leads,
 /// holds settled transactions' intents as read-only keys forever, and a split that copies from it moves
@@ -119,9 +120,9 @@ internal sealed class PartitionApplyFingerprintProbe
 
             compared++;
 
-            if (peerFingerprint.Value.CommittedHeads != leaderFingerprint.Value.CommittedHeads
-                || peerFingerprint.Value.LiveIntents != leaderFingerprint.Value.LiveIntents)
-                divergent.Add(new ApplyDivergentPeer(peers[i], peerFingerprint.Value, leaderFingerprint.Value));
+            ApplyDivergentPeer candidate = new(peers[i], peerFingerprint.Value, leaderFingerprint.Value);
+            if (candidate.HeadsDiffer || candidate.IntentsDiffer || candidate.HeadRevisionsDiffer || candidate.IntentRevisionsDiffer)
+                divergent.Add(candidate);
         }
 
         return new ApplyFingerprintComparison(partitionId, leader, leaderFingerprint.Value, divergent, peers.Count, answered, compared);
@@ -245,9 +246,33 @@ internal readonly record struct ApplyDivergentPeer(string Peer, KeyValueApplyFin
 
     public bool IntentsDiffer => Fingerprint.LiveIntents != Leader.LiveIntents;
 
+    /// <summary>Whether both replicas computed digests and their head digests differ: at least one key has a
+    /// different head, or a head on one side only.</summary>
+    public bool HeadRevisionsDiffer => Fingerprint.HasDigests && Leader.HasDigests && Fingerprint.HeadDigest != Leader.HeadDigest;
+
+    /// <summary>Whether both replicas computed digests and their intent digests differ: at least one key holds a
+    /// different intent, or an intent on one side only.</summary>
+    public bool IntentRevisionsDiffer => Fingerprint.HasDigests && Leader.HasDigests && Fingerprint.IntentDigest != Leader.IntentDigest;
+
+    /// <summary>What differs between the two fingerprints, for the report line.</summary>
+    public string DescribeDifference()
+    {
+        if (HeadsDiffer || IntentsDiffer)
+            return "the counts differ";
+
+        if (HeadRevisionsDiffer && IntentRevisionsDiffer)
+            return "the counts are equal, but the head digests and the intent digests differ";
+
+        return HeadRevisionsDiffer
+            ? "the counts are equal, but the head digests differ: at least one key has a different committed head"
+            : "the counts are equal, but the intent digests differ: at least one key holds a different live intent";
+    }
+
     /// <summary>
     /// The replica this divergence indicts. Committed heads only ever grow along the log, so the replica
-    /// holding fewer at the same applied id missed applies. Live-intent counts alone cannot name a side: a
+    /// holding fewer at the same applied id missed applies. Equal head counts with different head digests
+    /// do not name a side either: the report gives the revision totals of both replicas, and the replica
+    /// with the lower total is the first one to examine, but containment does not act on a digest alone. Live-intent counts alone cannot name a side: a
     /// replica that missed settlements holds more (the record-less hold shape), a replica whose prepares
     /// were erased holds fewer (the import-below-cursor shape), and either way the other replica is the
     /// complete one. Acting on the intent count would gate a healthy replica for the other's loss, so an
@@ -267,6 +292,9 @@ internal readonly record struct ApplyDivergentPeer(string Peer, KeyValueApplyFin
     {
         ApplyDivergenceSide.PeerBehind => $"replica {Peer} is the incomplete one",
         ApplyDivergenceSide.LeaderBehind => $"leader {leader} is the incomplete one",
+        _ when HeadRevisionsDiffer => Fingerprint.HeadRevisionTotal == Leader.HeadRevisionTotal
+            ? "equal head counts and equal revision totals do not name the incomplete replica"
+            : $"equal head counts do not name the incomplete replica; the lower head revision total is on {(Fingerprint.HeadRevisionTotal < Leader.HeadRevisionTotal ? $"replica {Peer}" : $"leader {leader}")}",
         _ => "only the live intents differ, which does not name the incomplete replica (a settlement missed on one side or a prepare lost on the other); the heads will, once the affected commits settle, as will recovery's peer cross-check of a held intent"
     };
 }
@@ -274,7 +302,7 @@ internal readonly record struct ApplyDivergentPeer(string Peer, KeyValueApplyFin
 /// <summary>Which replica of a divergent pair holds the incomplete apply projection.</summary>
 internal enum ApplyDivergenceSide
 {
-    /// <summary>Only the live-intent counts differ: real divergence, but the counts do not say on which side.</summary>
+    /// <summary>The head counts are equal: real divergence, but the counts do not say on which side.</summary>
     Undetermined,
 
     /// <summary>The peer missed applies the leader made.</summary>
@@ -294,7 +322,7 @@ internal sealed class ApplyFingerprintComparison
 
     public KeyValueApplyFingerprint LeaderFingerprint { get; }
 
-    /// <summary>Peers at the leader's applied log id whose committed-head or live-intent count differs from the leader's.</summary>
+    /// <summary>Peers at the leader's applied log id whose committed heads or live intents differ from the leader's, in count or in digest.</summary>
     public IReadOnlyList<ApplyDivergentPeer> Divergent { get; }
 
     public int PeersAsked { get; }

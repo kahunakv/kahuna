@@ -2192,6 +2192,13 @@ message GrpcGetPartitionApplyFingerprintResponse {
   int64 AppliedLogId = 2;
   int64 CommittedHeads = 3;
   int64 LiveIntents = 4;
+  // Digest of the (key, revision) pairs of the committed heads, the sum of their revisions, and the digest of the
+  // live intents. A node of an older build leaves them out, and DigestsPresent is then false: the asker compares
+  // the counts only.
+  uint64 HeadDigest = 5;
+  int64 HeadRevisionTotal = 6;
+  uint64 IntentDigest = 7;
+  bool DigestsPresent = 8;
 }
 
 // The replicated log types that the answering node applies, so a partition leader proposes an entry of a

@@ -86,6 +86,18 @@ internal sealed partial class PreparedIntentStore
     internal int CommittedHeadCountForPartition(int partitionId) =>
         ledgers.TryGetValue(partitionId, out PartitionLedger? ledger) ? (int)Math.Min(Volatile.Read(ref ledger.HeadCount), int.MaxValue) : 0;
 
+    /// <summary>The head count, the head digest and the head revision total of the slice of
+    /// <paramref name="partitionId"/>; zeros when the node holds no slice for it. Feeds the apply fingerprint:
+    /// two replicas at the same applied log id must report the same three values, and the digest also finds a
+    /// key whose head differs when the counts are equal. Lock-free.</summary>
+    internal (long Count, ulong Digest, long RevisionTotal) CommittedHeadFingerprintForPartition(int partitionId)
+    {
+        if (!ledgers.TryGetValue(partitionId, out PartitionLedger? ledger))
+            return (0, 0, 0);
+
+        return (Volatile.Read(ref ledger.HeadCount), Volatile.Read(ref ledger.HeadDigest), Volatile.Read(ref ledger.HeadRevisionTotal));
+    }
+
     /// <summary>Approximate bytes retained by every committed-head ledger slice (gauge).</summary>
     internal long CommittedHeadLedgerBytes
     {
@@ -236,6 +248,32 @@ internal sealed partial class PreparedIntentStore
         }
 
         return count;
+    }
+
+    /// <summary>
+    /// The number and the digest of the live prepared intents whose key routes to <paramref name="partitionId"/>
+    /// (see <see cref="ApplyFingerprintDigest.IntentTerm"/>). Feeds the apply fingerprint: prepares and
+    /// settlements apply from the log, so two replicas at the same applied log id must report the same pair.
+    /// Without a resolver every intent counts. A key the resolver cannot route is left out, as in
+    /// <see cref="LiveIntentCountForPartition"/>.
+    /// </summary>
+    internal (int Count, ulong Digest) LiveIntentFingerprintForPartition(int partitionId)
+    {
+        Func<string, int>? resolver = resolvePartition;
+        int count = 0;
+        ulong digest = 0;
+
+        foreach (KeyValuePair<string, PreparedIntent> kv in intents)
+        {
+            if (resolver is not null && !(TryResolvePartition(resolver, kv.Key, out int owner) && owner == partitionId))
+                continue;
+
+            PreparedIntent intent = kv.Value;
+            count++;
+            digest = unchecked(digest + ApplyFingerprintDigest.IntentTerm(intent.Key, intent.TransactionId, intent.Epoch, intent.Revision));
+        }
+
+        return (count, digest);
     }
 
     /// <summary>Whether this node still holds an intent for exactly this transaction attempt on <paramref name="key"/>,
@@ -442,6 +480,40 @@ internal sealed partial class PreparedIntentStore
         }
     }
 
+    /// <summary>Raises one key's committed head in one slice of this node only, at the slice's watermark,
+    /// reproducing a replica whose slice holds a head that the other replicas do not hold at the same applied
+    /// log id. Test seam; never called by production code.</summary>
+    internal void RaiseCommittedHeadForTesting(string key, long revision, int partitionId)
+    {
+        lock (applyGate)
+        {
+            HLCTimestamp committedAt = ledgers.TryGetValue(partitionId, out PartitionLedger? ledger) ? ledger.Watermark : HLCTimestamp.Zero;
+            RecordCommittedHead(key, revision, KeyValueState.Set, committedAt, partitionId);
+        }
+    }
+
+    /// <summary>The head digest and the head revision total of one slice, computed again from the heads it holds.
+    /// Test seam: the running values must always equal it. Zeros when the node holds no slice for the partition.</summary>
+    internal (ulong Digest, long RevisionTotal) RecomputeCommittedHeadDigestForTesting(int partitionId)
+    {
+        lock (applyGate)
+        {
+            if (!ledgers.TryGetValue(partitionId, out PartitionLedger? ledger))
+                return (0, 0);
+
+            ulong digest = 0;
+            long total = 0;
+
+            foreach (KeyValuePair<string, CommittedHead> entry in ledger.Heads)
+            {
+                digest = unchecked(digest + ApplyFingerprintDigest.HeadTerm(ApplyFingerprintDigest.KeyHash(entry.Key), entry.Value.Revision));
+                total = unchecked(total + entry.Value.Revision);
+            }
+
+            return (digest, total);
+        }
+    }
+
     /// <summary>
     /// Whether <paramref name="intent"/>'s leg (its transaction identity on its key) settled on
     /// <paramref name="partitionId"/>'s log within the settled-identity window: the first half of the verdict
@@ -632,13 +704,19 @@ internal sealed partial class PreparedIntentStore
             key = keyStrings.Share(key);
 
         ledger.Heads[key] = new(revision, state, committedAt);
+        ulong keyHash = ApplyFingerprintDigest.KeyHash(key);
         if (existed)
+        {
             RemoveFromHeadBucket(ledger, current.CommittedAt);
+            RemoveFromHeadDigest(ledger, keyHash, current.Revision);
+        }
         else
         {
             ledger.Bytes += LedgerEntryBytes(key);
             ledger.HeadCount++;
         }
+
+        AddToHeadDigest(ledger, keyHash, revision);
 
         AddToHeadBucket(ledger, committedAt);
 
@@ -667,6 +745,18 @@ internal sealed partial class PreparedIntentStore
             EnforceLedgerBound(ledger, partitionId);
 
         return true;
+    }
+
+    private static void AddToHeadDigest(PartitionLedger ledger, ulong keyHash, long revision)
+    {
+        ledger.HeadDigest = unchecked(ledger.HeadDigest + ApplyFingerprintDigest.HeadTerm(keyHash, revision));
+        ledger.HeadRevisionTotal = unchecked(ledger.HeadRevisionTotal + revision);
+    }
+
+    private static void RemoveFromHeadDigest(PartitionLedger ledger, ulong keyHash, long revision)
+    {
+        ledger.HeadDigest = unchecked(ledger.HeadDigest - ApplyFingerprintDigest.HeadTerm(keyHash, revision));
+        ledger.HeadRevisionTotal = unchecked(ledger.HeadRevisionTotal - revision);
     }
 
     private static void AddToHeadBucket(PartitionLedger ledger, HLCTimestamp committedAt)
@@ -862,12 +952,13 @@ internal sealed partial class PreparedIntentStore
 
             expired = true;
 
-            if (!ledger.Heads.TryRemove(entry.Key, out _))
+            if (!ledger.Heads.TryRemove(entry.Key, out CommittedHead removed))
                 continue;
 
             ledger.Bytes -= LedgerEntryBytes(entry.Key);
             ledger.HeadCount--;
-            RemoveFromHeadBucket(ledger, entry.Value.CommittedAt);
+            RemoveFromHeadBucket(ledger, removed.CommittedAt);
+            RemoveFromHeadDigest(ledger, ApplyFingerprintDigest.KeyHash(entry.Key), removed.Revision);
         }
 
         if (expired)
@@ -948,6 +1039,7 @@ internal sealed partial class PreparedIntentStore
         ledger.Bytes += LedgerEntryBytes(key);
         ledger.HeadCount++;
         AddToHeadBucket(ledger, head.CommittedAt);
+        AddToHeadDigest(ledger, ApplyFingerprintDigest.KeyHash(key), head.Revision);
     }
 
     /// <summary>Adds one settled identity to a slice that is not installed yet. An identity outside the window of

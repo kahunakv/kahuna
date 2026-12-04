@@ -31,7 +31,7 @@
     </PropertyGroup>
 
     <ItemGroup>
-	<PackageReference Include="Kommander" Version="1.16.1" />
+	<PackageReference Include="Kommander" Version="1.16.2" />
         <PackageReference Include="Grpc.Tools" Version="2.86.0">
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
             <PrivateAssets>all</PrivateAssets>

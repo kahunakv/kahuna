@@ -1,4 +1,5 @@
 using Kommander;
+using Kommander.Communication;
 using Kommander.Communication.Memory;
 using Kommander.Discovery;
 using Kahuna.Server.Communication.Internode;
@@ -48,16 +49,24 @@ public sealed class EmbeddedKahunaCluster : IAsyncDisposable
 
     private readonly InMemoryCommunication raftTransport = new();
 
+    /// <summary>The transport the members send their Raft messages through: <see cref="raftTransport"/>, or a
+    /// wrapper of it that a test installs. Routes and link blocks stay on <see cref="raftTransport"/>.</summary>
+    private readonly ICommunication raftSender;
+
     private readonly ILoggerFactory loggerFactory;
 
     private readonly SemaphoreSlim lifecycle = new(1, 1);
 
     private bool disposed;
 
-    private EmbeddedKahunaCluster(EmbeddedKahunaOptions[] nodeOptions, ILoggerFactory loggerFactory)
+    private EmbeddedKahunaCluster(
+        EmbeddedKahunaOptions[] nodeOptions,
+        ILoggerFactory loggerFactory,
+        Func<InMemoryCommunication, ICommunication>? wrapRaftTransport)
     {
         this.nodeOptions = nodeOptions;
         this.loggerFactory = loggerFactory;
+        raftSender = wrapRaftTransport?.Invoke(raftTransport) ?? raftTransport;
 
         endpoints = new string[nodeOptions.Length];
         for (int i = 0; i < nodeOptions.Length; i++)
@@ -119,11 +128,35 @@ public sealed class EmbeddedKahunaCluster : IAsyncDisposable
     /// election. docs/thread-free-embedded-mode-guide.md has the measurements.
     /// </para>
     /// </summary>
-    public static async Task<EmbeddedKahunaCluster> CreateInMemoryAsync(
+    public static Task<EmbeddedKahunaCluster> CreateInMemoryAsync(
         int nodeCount,
         EmbeddedKahunaOptions baseOptions,
         ILoggerFactory? loggerFactory = null,
+        CancellationToken cancellationToken = default) =>
+        CreateInMemoryCoreAsync(nodeCount, baseOptions, loggerFactory, null, cancellationToken);
+
+    /// <summary>
+    /// <see cref="CreateInMemoryAsync"/>, with the members sending their Raft messages through
+    /// <paramref name="wrapRaftTransport"/>'s wrapper of the shared Raft transport, so a test can drop or delay
+    /// chosen messages. The wrapper must forward every call it does not change to the transport it wraps.
+    /// </summary>
+    internal static Task<EmbeddedKahunaCluster> CreateInMemoryWithRaftTransportAsync(
+        int nodeCount,
+        EmbeddedKahunaOptions baseOptions,
+        Func<InMemoryCommunication, ICommunication> wrapRaftTransport,
+        ILoggerFactory? loggerFactory = null,
         CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(wrapRaftTransport);
+        return CreateInMemoryCoreAsync(nodeCount, baseOptions, loggerFactory, wrapRaftTransport, cancellationToken);
+    }
+
+    private static async Task<EmbeddedKahunaCluster> CreateInMemoryCoreAsync(
+        int nodeCount,
+        EmbeddedKahunaOptions baseOptions,
+        ILoggerFactory? loggerFactory,
+        Func<InMemoryCommunication, ICommunication>? wrapRaftTransport,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(baseOptions);
 
@@ -188,7 +221,7 @@ public sealed class EmbeddedKahunaCluster : IAsyncDisposable
             nodeOptions[i] = options;
         }
 
-        EmbeddedKahunaCluster cluster = new(nodeOptions, loggerFactory ?? NullLoggerFactory.Instance);
+        EmbeddedKahunaCluster cluster = new(nodeOptions, loggerFactory ?? NullLoggerFactory.Instance, wrapRaftTransport);
 
         try
         {
@@ -469,7 +502,7 @@ public sealed class EmbeddedKahunaCluster : IAsyncDisposable
 
         // Each node calls through its own view of the shared inter-node transport, so the transport
         // knows the sender of every call and can drop traffic on a blocked link.
-        return new(nodeOptions[index], interNode.ForNode(endpoints[index]), raftTransport, new StaticDiscovery(peers), loggerFactory);
+        return new(nodeOptions[index], interNode.ForNode(endpoints[index]), raftSender, new StaticDiscovery(peers), loggerFactory);
     }
 
     /// <summary>Publishes the running members to both transports.</summary>
