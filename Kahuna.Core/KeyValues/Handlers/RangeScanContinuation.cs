@@ -327,6 +327,16 @@ internal sealed class RangeScanContinuation : ReadContinuation
                         new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, Observation));
                 }
             }
+
+            // A fenced key without a row in the page is walked through its resident entry. Its place in the
+            // key order has passed only if the merge consumed a resident key above it, which the page order
+            // rules out; the page fails closed if it ever does.
+            if (arrived.HistoryFencedKeysWithoutRow is { } withoutRow && !WalkResidentEntriesOf(context, withoutRow, fencedKeys!))
+            {
+                RangeScanPage = null;
+                return new(KeyValueResponseType.MustRetry,
+                    new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, Observation));
+            }
         }
 
         // RawHasMore and RawNextCursor come from the raw (unprojected) disk page; the
@@ -745,6 +755,79 @@ internal sealed class RangeScanContinuation : ReadContinuation
         return page;
     }
 
+    // ── Fenced keys without a row (actor thread) ────────────────────────────────
+
+    /// <summary>
+    /// The ceilings of the fenced keys that <see cref="WalkResidentEntriesOf"/> added to the resident batch, by
+    /// key. The merge can consume such a key with a later page, whose own fence list does not name it, and
+    /// <see cref="EvaluateKeySync"/> still has to check that the ceiling the key was projected at has not moved.
+    /// </summary>
+    private Dictionary<string, long>? walkedFencedCeilings;
+
+    /// <summary>
+    /// Adds the resident entry of each fenced key that has no row in the page
+    /// (<see cref="RangeDiskPage.HistoryFencedKeysWithoutRow"/>) to the batch of resident entries the merge walks,
+    /// at its place in key order, unless the batch already holds the key.
+    ///
+    /// <para>The batch was copied at stage 1. A key that was not resident then, and that a write made resident
+    /// while the page was read off the actor, is not in it; the projection left it out of the page; so the merge
+    /// would never evaluate it, and a key with a revision at or before the snapshot in its archive would be
+    /// missing from the scan. A newly promoted leader meets this for a key it applied as a follower less than a
+    /// flush interval ago, when a commit moves the key past the snapshot during the scan.</para>
+    ///
+    /// <para>A key above the last key of a full batch is left to <see cref="RefillMemory"/>, which reads it from
+    /// the store. A key at or below the last disk key merged belongs to a page that was merged already. Returns
+    /// false when a key is not resident or its place is behind the merge, and the page then answers MustRetry.</para>
+    /// </summary>
+    private bool WalkResidentEntriesOf(KeyValueContext context, List<string> keys, Dictionary<string, long> fencedKeys)
+    {
+        foreach (string key in keys)
+        {
+            if (lastDiskKeyMerged is not null && string.CompareOrdinal(key, lastDiskKeyMerged) <= 0)
+                continue;
+
+            if (!context.Store.TryGetValue(key, out KeyValueEntry? entry))
+                return false;
+
+            int low = 0, high = memItems.Count - 1, at = -1;
+            while (low <= high)
+            {
+                int mid = low + ((high - low) >> 1);
+                int cmp = string.CompareOrdinal(memItems[mid].Key, key);
+
+                if (cmp == 0)
+                {
+                    at = mid;
+                    break;
+                }
+
+                if (cmp < 0)
+                    low = mid + 1;
+                else
+                    high = mid - 1;
+            }
+
+            if (at >= 0)
+            {
+                // The batch holds the key. Ahead of the merge it is walked as it is; behind it, it was walked.
+                if (at >= memIdx)
+                    (walkedFencedCeilings ??= new(StringComparer.Ordinal))[key] = fencedKeys[key];
+                continue;
+            }
+
+            if (low == memItems.Count && memMaybeMore)
+                continue;
+
+            if (low < memIdx)
+                return false;
+
+            memItems.Insert(low, (key, entry));
+            (walkedFencedCeilings ??= new(StringComparer.Ordinal))[key] = fencedKeys[key];
+        }
+
+        return true;
+    }
+
     // ── Per-key evaluation (sync; mirrors TryGetByRangeHandler.Get without disk I/O) ──────
 
     /// <summary>
@@ -947,7 +1030,11 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 // the ones the projection was taken below: a flush that landed since moved the ceiling up, and a
                 // revision the projection never saw may have been trimmed from the archive meanwhile. Fail the
                 // page closed then; the retry projects the row again at the new ceiling.
-                if (fencedKeys is not null && fencedKeys.TryGetValue(key, out long projectedCeiling)
+                // A fenced key without a row can be consumed with a later page than the one that named it; its
+                // ceiling is kept apart for that (walkedFencedCeilings).
+                long projectedCeiling = 0;
+                if (((fencedKeys is not null && fencedKeys.TryGetValue(key, out projectedCeiling))
+                        || (walkedFencedCeilings is not null && walkedFencedCeilings.TryGetValue(key, out projectedCeiling)))
                     && UnflushedHistoryFence.FlushedHistoryCeiling(context.UnflushedWrites, key) != projectedCeiling)
                     return KeyValueResponseType.MustRetry;
 

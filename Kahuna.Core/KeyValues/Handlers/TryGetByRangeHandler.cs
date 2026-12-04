@@ -336,7 +336,9 @@ internal sealed class TryGetByRangeHandler : BaseHandler
     /// serves such a row from its resident entry, whose archive holds the queued revisions, or from this
     /// projection once that archive has shown none of them at or before the snapshot, and answers
     /// MustRetry when the row is not resident, instead of serving a page that is short a row, or stale
-    /// by one. A newly promoted leader is where the non-resident case shows: the rows it applied as a
+    /// by one. A fenced row for which that part of the history holds nothing at the snapshot has no row in
+    /// the page; it is named in <see cref="RangeDiskPage.HistoryFencedKeysWithoutRow"/> as well, so the merge
+    /// can walk its resident entry. A newly promoted leader is where the non-resident case shows: the rows it applied as a
     /// follower are not resident, so a snapshot scan reads every one of them through this projection,
     /// and the youngest of them still have their first revisions queued when a later commit moves the
     /// head past the snapshot. The resident case shows on any leader whose flusher is behind: a row
@@ -369,6 +371,7 @@ internal sealed class TryGetByRangeHandler : BaseHandler
         int usableCount = rawPage.Count;
         List<(string, ReadOnlyKeyValueEntry)>? projected = null;
         Dictionary<string, long>? fencedKeys = null;
+        List<string>? fencedKeysWithoutRow = null;
         for (int i = 0; i < usableCount; i++)
         {
             // Stop projecting once the continuation is expired: each stale key costs a
@@ -405,22 +408,36 @@ internal sealed class TryGetByRangeHandler : BaseHandler
             // shown none of the queued revisions at or before the snapshot, and fails the page closed
             // when neither can answer. The window is bounded by the flush cadence.
             long historyCeiling = e.Revision - 1;
-            if (UnflushedHistoryFence.HistoryMayLag(unflushed, k, archive: null, historyCeiling, out long flushedCeiling))
+            bool fenced = UnflushedHistoryFence.HistoryMayLag(unflushed, k, archive: null, historyCeiling, out long flushedCeiling);
+            if (fenced)
             {
                 (fencedKeys ??= new(StringComparer.Ordinal))[k] = flushedCeiling;
                 historyCeiling = flushedCeiling;
 
-                // Nothing of the key is flushed yet: its resident entry is its only source.
+                // Nothing of the key is flushed yet: its resident entry is its only source. The key has no row
+                // in the page, so it is named for the merge, which adds that entry to the keys it walks.
                 if (historyCeiling < 0)
+                {
+                    (fencedKeysWithoutRow ??= []).Add(k);
                     continue;
+                }
             }
 
-            // A dropped row never reaches the stage-3 merge, so it is counted here: the merge counts only the
-            // rows it receives.
             ReadOnlyKeyValueEntry? snap = backend.GetKeyValueRevisionAtOrBefore(k, historyCeiling, snapshotTs, ref tally);
             if (snap is null || snap.State is KeyValueState.Deleted or KeyValueState.Undefined
                 || (snap.Expires != HLCTimestamp.Zero && snap.Expires.CompareTo(currentTime) < 0))
             {
+                // The flushed history below the queued revisions of a fenced key holds no row at the snapshot.
+                // One of the queued revisions can still be the key's as-of image, which only its resident entry
+                // can tell, so the key is named for the merge as above, and the merge counts it.
+                if (fenced)
+                {
+                    (fencedKeysWithoutRow ??= []).Add(k);
+                    continue;
+                }
+
+                // A dropped row never reaches the stage-3 merge, so it is counted here: the merge counts only the
+                // rows it receives.
                 tally.EntriesInspected++;
                 tally.DeadEntriesSkipped++;
                 continue;
@@ -429,7 +446,7 @@ internal sealed class TryGetByRangeHandler : BaseHandler
             // The backend's row is immutable, so it is the projection as it is.
             projected.Add((k, snap));
         }
-        return new RangeDiskPage(projected ?? rawPage, rawHasMore, rawNextCursor, tally, fencedKeys);
+        return new RangeDiskPage(projected ?? rawPage, rawHasMore, rawNextCursor, tally, fencedKeys, fencedKeysWithoutRow);
     }
 
     /// <summary>

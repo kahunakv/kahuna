@@ -50,17 +50,29 @@ internal sealed class RangeDiskPage
     /// </summary>
     internal readonly Dictionary<string, long>? HistoryFencedKeys;
 
+    /// <summary>
+    /// The keys of <see cref="HistoryFencedKeys"/> that have no row in <see cref="Projected"/>, in key order: the
+    /// flushed history below their queued revisions holds nothing for them at the snapshot (nothing of the key is
+    /// flushed yet, or the newest flushed revision at or before the snapshot is a delete). Such a key is in the
+    /// page only through this list, so the merge has to add its resident entry to the keys it walks: a key that
+    /// became resident after the scan copied its resident entries is in neither of the merge's two sources.
+    /// Null when every fenced key has a row.
+    /// </summary>
+    internal readonly List<string>? HistoryFencedKeysWithoutRow;
+
     internal RangeDiskPage(
         List<(string, ReadOnlyKeyValueEntry)> projected,
         bool rawHasMore,
         string? rawNextCursor,
         KeyValueScanTally tally = default,
-        Dictionary<string, long>? historyFencedKeys = null)
+        Dictionary<string, long>? historyFencedKeys = null,
+        List<string>? historyFencedKeysWithoutRow = null)
     {
         Projected = projected;
         RawHasMore = rawHasMore;
         RawNextCursor = rawNextCursor;
         Tally = tally;
         HistoryFencedKeys = historyFencedKeys;
+        HistoryFencedKeysWithoutRow = historyFencedKeysWithoutRow;
     }
 }

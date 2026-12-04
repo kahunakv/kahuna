@@ -22,6 +22,18 @@ namespace Kahuna.Server.Persistence.Backend;
 /// A confirmed <see cref="StoreKeyValues"/> prunes the flushed heads from the overlay; a failed
 /// flush leaves them covered.
 /// </para>
+///
+/// <para>
+/// A read looks at the inner backend and at the overlay at two moments, on a scheduler thread, while the
+/// background writer flushes. A head that is stored and pruned between the two would be in neither, and the
+/// read would answer from the state before the write: a deleted key comes back, a new key is absent. The
+/// actor serves a key it holds in memory from that entry, so this shows on a newly promoted leader, for the
+/// writes it applied as a follower, when a flush lands during the read. Every read here therefore keeps a
+/// head it saw queued before the inner read: a single-key read looks at the overlay before and after the
+/// inner read, and a scan reads again through an overlay captured first when
+/// <see cref="UnflushedKeyValueWritesIndex.RemovalEpoch"/> moved while it read. A head that was pruned before
+/// the first look was stored before it, so the inner read that follows holds it.
+/// </para>
 /// </summary>
 internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, IDisposable
 {
@@ -116,12 +128,23 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
 
     public LockRow? GetLock(string resource)
     {
+        bool heldBefore = unflushedLockWrites.TryGet(resource, out UnflushedLockWrite before);
+
         LockRow? entry = inner.GetLock(resource);
 
-        if (unflushedLockWrites.TryGet(resource, out UnflushedLockWrite queued)
-            && (entry is null
-                || !(entry.FencingToken > queued.FencingToken
-                     || (entry.FencingToken == queued.FencingToken && entry.LastModified > queued.LastModified))))
+        // The head queued now is at least as new as the one seen before the inner read. When it is gone, a
+        // flush stored and pruned it meanwhile, and the inner read may predate that store.
+        if (!unflushedLockWrites.TryGet(resource, out UnflushedLockWrite queued))
+        {
+            if (!heldBefore)
+                return entry;
+
+            queued = before;
+        }
+
+        if (entry is null
+            || !(entry.FencingToken > queued.FencingToken
+                 || (entry.FencingToken == queued.FencingToken && entry.LastModified > queued.LastModified)))
             return new(
                 queued.Owner,
                 queued.FencingToken,
@@ -135,26 +158,79 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
 
     public ReadOnlyKeyValueEntry? GetKeyValue(string keyName)
     {
+        bool heldBefore = TryGetQueuedBefore(keyName, out UnflushedKeyValueWrite before);
+
         ReadOnlyKeyValueEntry? entry = inner.GetKeyValue(keyName);
 
-        if (unflushedWrites.TryGet(keyName, out UnflushedKeyValueWrite queued)
+        if (TryGetQueued(keyName, heldBefore, before, out UnflushedKeyValueWrite queued)
             && (entry is null || !IsInnerNewer(entry, queued)))
             return Materialize(queued);
 
         return entry;
     }
 
+    /// <summary>
+    /// The head of <paramref name="keyName"/> that is queued before the inner lookup of a read. An empty overlay
+    /// holds none, and costs no lookup: every earlier write was stored before this point.
+    /// </summary>
+    private bool TryGetQueuedBefore(string keyName, out UnflushedKeyValueWrite before)
+    {
+        if (unflushedWrites.IsEmpty)
+        {
+            before = default;
+            return false;
+        }
+
+        return unflushedWrites.TryGet(keyName, out before);
+    }
+
+    /// <summary>
+    /// The queued head of <paramref name="keyName"/> for a read whose inner lookup ran after
+    /// <paramref name="before"/> was taken: the head queued now, which is at least as new, or
+    /// <paramref name="before"/> when a flush stored and pruned it during the inner lookup, which may then
+    /// predate that store.
+    /// </summary>
+    private bool TryGetQueued(string keyName, bool heldBefore, in UnflushedKeyValueWrite before, out UnflushedKeyValueWrite queued)
+    {
+        if (unflushedWrites.TryGet(keyName, out queued))
+            return true;
+
+        queued = before;
+        return heldBefore;
+    }
+
     public ReadOnlyKeyValueEntry?[] GetKeyValues(string[] keyNames)
     {
+        // The heads queued before the inner read, kept for the keys a flush prunes while it runs. An empty
+        // overlay holds none: every earlier write was stored before this point.
+        UnflushedKeyValueWrite[]? before = null;
+        bool[]? heldBefore = null;
+
+        if (!unflushedWrites.IsEmpty)
+        {
+            before = new UnflushedKeyValueWrite[keyNames.Length];
+            heldBefore = new bool[keyNames.Length];
+
+            for (int i = 0; i < keyNames.Length; i++)
+                heldBefore[i] = unflushedWrites.TryGet(keyNames[i], out before[i]);
+        }
+
         ReadOnlyKeyValueEntry?[] results = inner.GetKeyValues(keyNames);
 
-        if (unflushedWrites.IsEmpty)
+        if (before is null && unflushedWrites.IsEmpty)
             return results;
 
         for (int i = 0; i < keyNames.Length; i++)
         {
-            if (unflushedWrites.TryGet(keyNames[i], out UnflushedKeyValueWrite queued)
-                && (results[i] is null || !IsInnerNewer(results[i]!, queued)))
+            if (!unflushedWrites.TryGet(keyNames[i], out UnflushedKeyValueWrite queued))
+            {
+                if (heldBefore is null || !heldBefore[i])
+                    continue;
+
+                queued = before![i];
+            }
+
+            if (results[i] is null || !IsInnerNewer(results[i]!, queued))
                 results[i] = Materialize(queued);
         }
 
@@ -175,9 +251,11 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
 
     public KeyValueHydration GetKeyValueWithRecentRevisions(string keyName, int recentRevisions)
     {
+        bool heldBefore = TryGetQueuedBefore(keyName, out UnflushedKeyValueWrite before);
+
         KeyValueHydration hydration = inner.GetKeyValueWithRecentRevisions(keyName, recentRevisions);
 
-        if (!unflushedWrites.TryGet(keyName, out UnflushedKeyValueWrite queued)
+        if (!TryGetQueued(keyName, heldBefore, before, out UnflushedKeyValueWrite queued)
             || (hydration.Head is not null && IsInnerNewer(hydration.Head, queued)))
             return hydration;
 
@@ -203,49 +281,132 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
 
     public ReadOnlyKeyValueEntry? GetKeyValueRevisionAtOrBefore(string keyName, long maxRevision, HLCTimestamp readTimestamp, ref KeyValueScanTally tally)
     {
+        bool heldBefore = TryGetQueuedBefore(keyName, out UnflushedKeyValueWrite before);
+
         ReadOnlyKeyValueEntry? best = inner.GetKeyValueRevisionAtOrBefore(keyName, maxRevision, readTimestamp, ref tally);
 
+        // The head queued now and the one seen before the inner read are judged apart: a newer head can be past
+        // the ceiling or the snapshot while the earlier one, which a flush stored and pruned during the inner
+        // read, is the revision the read asks for.
         if (unflushedWrites.TryGet(keyName, out UnflushedKeyValueWrite queued)
-            && !queued.NoRevision
-            && queued.Revision <= maxRevision
-            && queued.LastModified.CompareTo(readTimestamp) <= 0
-            && (best is null || queued.Revision > best.Revision))
+            && IsAsOfCandidate(queued, maxRevision, readTimestamp, best))
             return Materialize(queued);
+
+        if (heldBefore && IsAsOfCandidate(before, maxRevision, readTimestamp, best))
+            return Materialize(before);
 
         return best;
     }
 
+    /// <summary>
+    /// True when a queued head answers an as-of read better than <paramref name="best"/>, the inner backend's
+    /// pick: it keeps a revision row, sits at or below the revision ceiling and the snapshot, and is above the
+    /// inner pick.
+    /// </summary>
+    private static bool IsAsOfCandidate(in UnflushedKeyValueWrite queued, long maxRevision, HLCTimestamp readTimestamp, ReadOnlyKeyValueEntry? best) =>
+        !queued.NoRevision
+        && queued.Revision <= maxRevision
+        && queued.LastModified.CompareTo(readTimestamp) <= 0
+        && (best is null || queued.Revision > best.Revision);
+
     public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByPrefix(string prefixKeyName)
     {
+        const int limit = KeyValueScanLimits.MaxPrefixScanResults;
+
+        long removals = unflushedWrites.RemovalEpoch;
+
         List<(string, ReadOnlyKeyValueEntry)> items = inner.GetKeyValueByPrefix(prefixKeyName);
+        List<KeyValuePair<string, UnflushedKeyValueWrite>> queued = CollectQueued(prefixKeyName, null, null, false, limit, PageCeiling(items, limit));
 
-        if (unflushedWrites.IsEmpty)
-            return items;
+        if (unflushedWrites.RemovalEpoch != removals)
+        {
+            List<KeyValuePair<string, UnflushedKeyValueWrite>> held = CollectQueued(prefixKeyName, null, null, false, limit, null);
+            items = inner.GetKeyValueByPrefix(prefixKeyName);
+            queued = UnionQueued(held, CollectQueued(prefixKeyName, null, null, false, limit, PageCeiling(items, limit)));
+        }
 
-        return MergeScan(
-            items,
-            unflushedWrites.Collect(prefixKeyName, null, KeyValueScanLimits.MaxPrefixScanResults, PageCeiling(items, KeyValueScanLimits.MaxPrefixScanResults)),
-            KeyValueScanLimits.MaxPrefixScanResults);
+        return MergeScan(items, queued, limit);
+    }
+
+    /// <summary>
+    /// The queued heads a scan page can contain (<see cref="UnflushedKeyValueWritesIndex.Collect(string, string?, string?, bool, int, string?)"/>),
+    /// or the shared empty list when nothing is queued.
+    /// </summary>
+    private List<KeyValuePair<string, UnflushedKeyValueWrite>> CollectQueued(
+        string prefix, string? startKey, string? endKey, bool endInclusive, int limit, string? ceilingKey) =>
+        unflushedWrites.IsEmpty ? NoQueuedWrites : unflushedWrites.Collect(prefix, startKey, endKey, endInclusive, limit, ceilingKey);
+
+    // Never added to: the merges only read their queued input.
+    private static readonly List<KeyValuePair<string, UnflushedKeyValueWrite>> NoQueuedWrites = [];
+
+    /// <summary>
+    /// The union of two selections of queued heads in ordinal key order, with the newer head of a key that is in
+    /// both. <paramref name="held"/> was collected before the inner page of a scan was read and
+    /// <paramref name="current"/> after it, so the union holds every head that was queued when the scan began,
+    /// whether or not a flush pruned it since, and every head queued since.
+    /// </summary>
+    private static List<KeyValuePair<string, UnflushedKeyValueWrite>> UnionQueued(
+        List<KeyValuePair<string, UnflushedKeyValueWrite>> held,
+        List<KeyValuePair<string, UnflushedKeyValueWrite>> current)
+    {
+        if (held.Count == 0)
+            return current;
+
+        if (current.Count == 0)
+            return held;
+
+        List<KeyValuePair<string, UnflushedKeyValueWrite>> union = new(held.Count + current.Count);
+
+        int i = 0, j = 0;
+        while (i < held.Count && j < current.Count)
+        {
+            int cmp = string.CompareOrdinal(held[i].Key, current[j].Key);
+
+            if (cmp < 0)
+                union.Add(held[i++]);
+            else if (cmp > 0)
+                union.Add(current[j++]);
+            else
+            {
+                UnflushedKeyValueWrite earlier = held[i].Value;
+                union.Add(UnflushedKeyValueWritesIndex.IsNewer(earlier, current[j].Value.Revision, current[j].Value.LastModified) ? held[i] : current[j]);
+                i++;
+                j++;
+            }
+        }
+
+        for (; i < held.Count; i++)
+            union.Add(held[i]);
+
+        for (; j < current.Count; j++)
+            union.Add(current[j]);
+
+        return union;
     }
 
     public List<(string Key, ReadOnlyKeyValueEntry Current, ReadOnlyKeyValueEntry? Snapshot)> GetKeyValueByPrefixAtOrBefore(
         string prefixKeyName, HLCTimestamp readTimestamp, Func<bool>? shouldAbort = null)
     {
+        const int limit = KeyValueScanLimits.MaxPrefixScanResults;
+
+        long removals = unflushedWrites.RemovalEpoch;
+
         List<(string Key, ReadOnlyKeyValueEntry Current, ReadOnlyKeyValueEntry? Snapshot)> items =
             inner.GetKeyValueByPrefixAtOrBefore(prefixKeyName, readTimestamp, shouldAbort);
-
-        if (unflushedWrites.IsEmpty)
-            return items;
 
         // The candidate selection is bounded exactly as for the latest-read scans: the page is the
         // first MaxPrefixScanResults keys of the ordinal union, whichever version each key resolves
         // to below. Only the selection is bounded; the per-key as-of merge is unchanged.
-        string? ceiling = items.Count >= KeyValueScanLimits.MaxPrefixScanResults && items.Count > 0
-            ? items[^1].Key
-            : null;
-
         List<KeyValuePair<string, UnflushedKeyValueWrite>> queuedItems =
-            unflushedWrites.Collect(prefixKeyName, null, KeyValueScanLimits.MaxPrefixScanResults, ceiling);
+            CollectQueued(prefixKeyName, null, null, false, limit, AsOfPageCeiling(items, limit));
+
+        if (unflushedWrites.RemovalEpoch != removals)
+        {
+            List<KeyValuePair<string, UnflushedKeyValueWrite>> held = CollectQueued(prefixKeyName, null, null, false, limit, null);
+            items = inner.GetKeyValueByPrefixAtOrBefore(prefixKeyName, readTimestamp, shouldAbort);
+            queuedItems = UnionQueued(held, CollectQueued(prefixKeyName, null, null, false, limit, AsOfPageCeiling(items, limit)));
+        }
+
         if (queuedItems.Count == 0)
             return items;
 
@@ -324,20 +485,33 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
     public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByRange(
         string prefix, string? startKey, string? endKey, bool endInclusive, int limit, ref KeyValueScanTally tally)
     {
-        List<(string, ReadOnlyKeyValueEntry)> items = inner.GetKeyValueByRange(prefix, startKey, endKey, endInclusive, limit, ref tally);
-
-        if (unflushedWrites.IsEmpty)
-            return items;
-
         // Mirror the inner seek: start at the greater of prefix and startKey, inclusive. The overlay selection
         // honors the same end bound as the inner page, so the merge never sees a queued head past it.
         string? effectiveStart = startKey is not null && string.CompareOrdinal(startKey, prefix) > 0 ? startKey : null;
 
-        return MergeScan(
-            items,
-            unflushedWrites.Collect(prefix, effectiveStart, endKey, endInclusive, limit, PageCeiling(items, limit)),
-            limit);
+        long removals = unflushedWrites.RemovalEpoch;
+
+        List<(string, ReadOnlyKeyValueEntry)> items = inner.GetKeyValueByRange(prefix, startKey, endKey, endInclusive, limit, ref tally);
+        List<KeyValuePair<string, UnflushedKeyValueWrite>> queued =
+            CollectQueued(prefix, effectiveStart, endKey, endInclusive, limit, PageCeiling(items, limit));
+
+        if (unflushedWrites.RemovalEpoch != removals)
+        {
+            // A flush started to prune the overlay while the page was read, so a head can be missing from both
+            // sides. Read again with the heads that are queued now taken first: each of them is in the union
+            // below, and a head pruned before this point is in the page that is read after it. The selection
+            // taken first has no inner page to bound it; the page limit alone is an exact bound.
+            List<KeyValuePair<string, UnflushedKeyValueWrite>> held = CollectQueued(prefix, effectiveStart, endKey, endInclusive, limit, null);
+            items = inner.GetKeyValueByRange(prefix, startKey, endKey, endInclusive, limit, ref tally);
+            queued = UnionQueued(held, CollectQueued(prefix, effectiveStart, endKey, endInclusive, limit, PageCeiling(items, limit)));
+        }
+
+        return MergeScan(items, queued, limit);
     }
+
+    /// <summary><see cref="PageCeiling"/> for a page of the as-of prefix scan.</summary>
+    private static string? AsOfPageCeiling(List<(string Key, ReadOnlyKeyValueEntry Current, ReadOnlyKeyValueEntry? Snapshot)> items, int limit) =>
+        items.Count >= limit && items.Count > 0 ? items[^1].Key : null;
 
     /// <summary>
     /// The last key of a full inner page: no overlay key above it can enter a page of

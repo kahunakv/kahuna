@@ -61,6 +61,20 @@ internal sealed class UnflushedKeyValueWritesIndex
     // looks empty, which is the common case on a read path, so emptiness is answered from this count instead.
     private int count;
 
+    // Number of calls of RemoveFlushed that have begun. See RemovalEpoch.
+    private long removals;
+
+    /// <summary>
+    /// A counter that moves each time a confirmed flush starts to take an entry out of the overlay, before the
+    /// entry leaves it. A scan reads the inner backend and then this overlay, in that order. A write that is
+    /// flushed after the scan read its inner page, and removed here before the scan looks, is in neither. The
+    /// scan reads the counter before its inner page and again after its look at the overlay: an equal value
+    /// proves that every removal it could have met belongs to a flush that was stored before the inner page was
+    /// read, so the page holds the write. An unequal value sends the scan to read again through an overlay it
+    /// captured first (<see cref="Backend.UnflushedOverlayPersistenceBackend"/>).
+    /// </summary>
+    public long RemovalEpoch => Volatile.Read(ref removals);
+
     /// <summary>Wires the observer notified with the flushed (revision, commit HLC) head after every confirmed
     /// flush of a key (manager construction). One observer; a later attach replaces the earlier one.</summary>
     public void AttachReleaseObserver(Action<string, long, HLCTimestamp> observer) => onFlushed = observer;
@@ -110,9 +124,14 @@ internal sealed class UnflushedKeyValueWritesIndex
     /// revisions in queue order, so a confirmed revision proves every lower one is on disk too. Either way
     /// the release observer learns the flushed head, so what depends on the durability of the revisions at or
     /// below it (the retained settled intents) is released exactly that far.
+    ///
+    /// <para>Called only after the backend confirmed the store of the flushed head. <see cref="RemovalEpoch"/>
+    /// moves first, so a reader that saw the entry leave can tell that its inner read may predate the store.</para>
     /// </summary>
     public void RemoveFlushed(string key, long flushedRevision, HLCTimestamp flushedLastModified)
     {
+        Interlocked.Increment(ref removals);
+
         while (entries.TryGetValue(key, out UnflushedKeyValueWrite current))
         {
             if (IsNewer(current, flushedRevision, flushedLastModified))

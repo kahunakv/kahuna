@@ -1212,6 +1212,374 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
     }
 
     /// <summary>
+    /// A key that is not resident when a snapshot scan copies its batch of resident entries, with its newest
+    /// revision at or before the snapshot still queued for the writer. A write moves the key past the snapshot
+    /// while the scan reads its page off the actor, and that write makes the key resident. The projection cannot
+    /// answer for the key from the flushed history, which holds nothing for it or a delete of an earlier life of
+    /// it, so it leaves the key out of the page and names it as fenced. The merge must still serve the key from
+    /// its resident entry, whose archive holds the queued revision. A key in that state was in neither source of
+    /// the merge and went missing from the scan: a row whose key was written less than a flush interval ago, on
+    /// a newly promoted leader, vanished from a scan that a commit on it overlapped.
+    /// </summary>
+    /// <param name="deletedBefore">The key was written and deleted before, and that history is flushed.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SnapshotRangeScan_KeyMovedPastTheSnapshotAndMadeResidentDuringThePageRead_IsServedFromItsArchive(bool deletedBefore)
+    {
+        (RaftManager raft, FairReadScheduler scheduler, KahunaConfiguration config,
+            ILogger<IKahuna> logger) = CreateRaftAndConfig("range-fenced-key-resident-after-stage-one-" + deletedBefore);
+
+        scheduler.Start();
+        try
+        {
+            HLCTimestamp queuedTs   = new(0, 1500, 0);
+            HLCTimestamp snapshotTs = new(0, 2000, 0);
+            HLCTimestamp deleteTs   = new(0, 2500, 0);
+
+            // The revision the scan must serve, and the delete that lands during the page read.
+            long queuedRevision = deletedBefore ? 2 : 0;
+
+            MemoryPersistenceBackend memory = new();
+            memory.StoreKeyValues([FlushedRow("doc/a", "a-disk"), FlushedRow("doc/c", "c-disk")]);
+
+            if (deletedBefore)
+            {
+                memory.StoreKeyValues([FlushedRow("doc/b", "b-first-life", revision: 0, physical: 500)]);
+                memory.StoreKeyValues(
+                [
+                    new PersistenceRequestItem(
+                        key: "doc/b", value: null, revision: 1,
+                        expiresNode: 0, expiresPhysical: 0, expiresCounter: 0,
+                        lastUsedNode: 0, lastUsedPhysical: 600, lastUsedCounter: 0,
+                        lastModifiedNode: 0, lastModifiedPhysical: 600, lastModifiedCounter: 0,
+                        state: (int)KeyValueState.Deleted)
+                ]);
+            }
+
+            UnflushedKeyValueWritesIndex unflushed = new();
+            unflushed.Record("doc/b", Encoding.UTF8.GetBytes("b-queued"), queuedRevision, HLCTimestamp.Zero, queuedTs, queuedTs, KeyValueState.Set, false);
+
+            IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse>? actorRef = null;
+
+            // The delete of doc/b lands while the page is read: it is queued behind the earlier revision, and the
+            // key is resident from then on, with the earlier revision in its archive.
+            AfterRangeReadBackend landing = new(memory, () =>
+            {
+                unflushed.Record("doc/b", null, queuedRevision + 1, HLCTimestamp.Zero, deleteTs, deleteTs, KeyValueState.Deleted, false);
+
+                KeyValueEntry resident = new()
+                {
+                    Bucket = "doc",
+                    Value = null,
+                    Revision = queuedRevision + 1,
+                    FlushedRevision = queuedRevision - 1,
+                    LastModified = deleteTs,
+                    LastUsed = deleteTs,
+                    State = KeyValueState.Deleted,
+                    Revisions = new()
+                };
+                resident.Revisions[queuedRevision] = new KeyValueRevisionEntry(Encoding.UTF8.GetBytes("b-queued"), queuedTs, HLCTimestamp.Zero, KeyValueState.Set);
+
+                ((KeyValueActor)actorRef!.Runner.Actor!).GetContext().InsertStoreEntry("doc/b", resident);
+            });
+
+            UnflushedOverlayPersistenceBackend overlay = new(landing, unflushed, new UnflushedLockWritesIndex());
+
+            using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
+            actorRef = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
+                "range-fenced-key-resident-after-stage-one-actor-" + deletedBefore, null!, null!, overlay, raft,
+                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+
+            KeyValueResponse? served = await actorRef.Ask(
+                MakeSnapshotRangeScan("doc/", limit: 10, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            Assert.NotNull(served);
+            Assert.Equal(1, landing.Landed);
+            Assert.Equal(KeyValueResponseType.Get, served!.Type);
+            Assert.Equal(["doc/a", "doc/b", "doc/c"], served.RangeResult!.Items.Select(static i => i.Item1).ToList());
+            Assert.Equal(queuedRevision, served.RangeResult.Items[1].Item2.Revision);
+            Assert.Equal("b-queued", Encoding.UTF8.GetString(served.RangeResult.Items[1].Item2.Value!));
+        }
+        finally { scheduler.Stop(); }
+    }
+
+    /// <summary>
+    /// The key of the case above as the last row of a disk page that did not fill the result: the page before it
+    /// holds deleted rows. The merge of that page cannot consume the key, since keys of the next page could sort
+    /// before the resident keys it has left, and the next page starts at the key and names it again. The key is
+    /// served once, in key order.
+    /// </summary>
+    [Fact]
+    public async Task SnapshotRangeScan_KeyMadeResidentDuringThePageRead_AsTheLastRowOfADiskPage_IsServedOnce()
+    {
+        (RaftManager raft, FairReadScheduler scheduler, KahunaConfiguration config,
+            ILogger<IKahuna> logger) = CreateRaftAndConfig("range-fenced-key-at-page-end");
+
+        scheduler.Start();
+        try
+        {
+            HLCTimestamp queuedTs   = new(0, 1500, 0);
+            HLCTimestamp snapshotTs = new(0, 2000, 0);
+            HLCTimestamp deleteTs   = new(0, 2500, 0);
+
+            static PersistenceRequestItem DeletedRow(string key) => new(
+                key: key, value: null, revision: 2,
+                expiresNode: 0, expiresPhysical: 0, expiresCounter: 0,
+                lastUsedNode: 0, lastUsedPhysical: 900, lastUsedCounter: 0,
+                lastModifiedNode: 0, lastModifiedPhysical: 900, lastModifiedCounter: 0,
+                state: (int)KeyValueState.Deleted);
+
+            // A page of three rows reads four: doc/a, two deleted rows and doc/b, the row that ends the page.
+            MemoryPersistenceBackend memory = new();
+            memory.StoreKeyValues(
+            [
+                FlushedRow("doc/a", "a-disk"), DeletedRow("doc/a1"), DeletedRow("doc/a2"),
+                FlushedRow("doc/c", "c-disk"), FlushedRow("doc/d", "d-disk"), FlushedRow("doc/e", "e-disk")
+            ]);
+
+            UnflushedKeyValueWritesIndex unflushed = new();
+            unflushed.Record("doc/b", Encoding.UTF8.GetBytes("b-queued"), 0, HLCTimestamp.Zero, queuedTs, queuedTs, KeyValueState.Set, false);
+
+            IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse>? actorRef = null;
+
+            AfterRangeReadBackend landing = new(memory, () =>
+            {
+                unflushed.Record("doc/b", null, 1, HLCTimestamp.Zero, deleteTs, deleteTs, KeyValueState.Deleted, false);
+
+                KeyValueEntry resident = new()
+                {
+                    Bucket = "doc",
+                    Value = null,
+                    Revision = 1,
+                    FlushedRevision = -1,
+                    LastModified = deleteTs,
+                    LastUsed = deleteTs,
+                    State = KeyValueState.Deleted,
+                    Revisions = new()
+                };
+                resident.Revisions[0] = new KeyValueRevisionEntry(Encoding.UTF8.GetBytes("b-queued"), queuedTs, HLCTimestamp.Zero, KeyValueState.Set);
+
+                ((KeyValueActor)actorRef!.Runner.Actor!).GetContext().InsertStoreEntry("doc/b", resident);
+            });
+
+            UnflushedOverlayPersistenceBackend overlay = new(landing, unflushed, new UnflushedLockWritesIndex());
+
+            using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
+            actorRef = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
+                "range-fenced-key-at-page-end-actor", null!, null!, overlay, raft,
+                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+
+            KeyValueResponse? served = await actorRef.Ask(
+                MakeSnapshotRangeScan("doc/", limit: 3, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            Assert.NotNull(served);
+            Assert.Equal(1, landing.Landed);
+            Assert.Equal(KeyValueResponseType.Get, served!.Type);
+            Assert.Equal(["doc/a", "doc/b", "doc/c"], served.RangeResult!.Items.Select(static i => i.Item1).ToList());
+            Assert.Equal("b-queued", Encoding.UTF8.GetString(served.RangeResult.Items[1].Item2.Value!));
+            Assert.True(served.RangeResult.HasMore);
+        }
+        finally { scheduler.Stop(); }
+    }
+
+    /// <summary>
+    /// A key whose only revision is still queued is the last row of a disk page, at or before the snapshot, and
+    /// the merge serves it from that row. The delete that moves it past the snapshot and makes it resident lands
+    /// before the next page is read. That page starts at the key and names it as a fenced key without a row.
+    /// The key was served with the page before, so it is not walked again.
+    /// </summary>
+    [Fact]
+    public async Task SnapshotRangeScan_KeyServedFromItsRow_ThenMovedPastTheSnapshotBeforeTheNextPage_IsServedOnce()
+    {
+        (RaftManager raft, FairReadScheduler scheduler, KahunaConfiguration config,
+            ILogger<IKahuna> logger) = CreateRaftAndConfig("range-fenced-key-served-before");
+
+        scheduler.Start();
+        try
+        {
+            HLCTimestamp queuedTs   = new(0, 1500, 0);
+            HLCTimestamp snapshotTs = new(0, 2000, 0);
+            HLCTimestamp deleteTs   = new(0, 2500, 0);
+
+            static PersistenceRequestItem DeletedRow(string key) => new(
+                key: key, value: null, revision: 2,
+                expiresNode: 0, expiresPhysical: 0, expiresCounter: 0,
+                lastUsedNode: 0, lastUsedPhysical: 900, lastUsedCounter: 0,
+                lastModifiedNode: 0, lastModifiedPhysical: 900, lastModifiedCounter: 0,
+                state: (int)KeyValueState.Deleted);
+
+            MemoryPersistenceBackend memory = new();
+            memory.StoreKeyValues(
+            [
+                FlushedRow("doc/a", "a-disk"), DeletedRow("doc/a1"), DeletedRow("doc/a2"),
+                FlushedRow("doc/c", "c-disk"), FlushedRow("doc/d", "d-disk"), FlushedRow("doc/e", "e-disk")
+            ]);
+
+            UnflushedKeyValueWritesIndex unflushed = new();
+            unflushed.Record("doc/b", Encoding.UTF8.GetBytes("b-queued"), 0, HLCTimestamp.Zero, queuedTs, queuedTs, KeyValueState.Set, false);
+
+            IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse>? actorRef = null;
+
+            // The delete lands with the read of the second page, after the first page served doc/b.
+            AfterRangeReadBackend landing = new(memory, () =>
+            {
+                unflushed.Record("doc/b", null, 1, HLCTimestamp.Zero, deleteTs, deleteTs, KeyValueState.Deleted, false);
+
+                KeyValueEntry resident = new()
+                {
+                    Bucket = "doc",
+                    Value = null,
+                    Revision = 1,
+                    FlushedRevision = -1,
+                    LastModified = deleteTs,
+                    LastUsed = deleteTs,
+                    State = KeyValueState.Deleted,
+                    Revisions = new()
+                };
+                resident.Revisions[0] = new KeyValueRevisionEntry(Encoding.UTF8.GetBytes("b-queued"), queuedTs, HLCTimestamp.Zero, KeyValueState.Set);
+
+                ((KeyValueActor)actorRef!.Runner.Actor!).GetContext().InsertStoreEntry("doc/b", resident);
+            }, afterRead: 2);
+
+            UnflushedOverlayPersistenceBackend overlay = new(landing, unflushed, new UnflushedLockWritesIndex());
+
+            using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
+            actorRef = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
+                "range-fenced-key-served-before-actor", null!, null!, overlay, raft,
+                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+
+            KeyValueResponse? served = await actorRef.Ask(
+                MakeSnapshotRangeScan("doc/", limit: 3, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            Assert.NotNull(served);
+            Assert.Equal(1, landing.Landed);
+            Assert.Equal(KeyValueResponseType.Get, served!.Type);
+            Assert.Equal(["doc/a", "doc/b", "doc/c"], served.RangeResult!.Items.Select(static i => i.Item1).ToList());
+            Assert.True(served.RangeResult.HasMore);
+        }
+        finally { scheduler.Stop(); }
+    }
+
+    /// <summary>
+    /// The key of the cases above is walked with the disk page after the one that named it, whose fence list
+    /// does not hold it. Between the projection and that merge the flush of its queued revision lands and the
+    /// archive drops the revision, so the archive cannot answer for the snapshot any more and the page that
+    /// named the key holds no row for it. The page answers MustRetry, as for a fenced key that has a row; the
+    /// retry projects the key from the flushed history and serves it.
+    /// </summary>
+    [Fact]
+    public async Task SnapshotRangeScan_KeyWalkedWithALaterPage_FlushLandsAfterItsProjection_RetriesInsteadOfLeavingItOut()
+    {
+        (RaftManager raft, FairReadScheduler scheduler, KahunaConfiguration config,
+            ILogger<IKahuna> logger) = CreateRaftAndConfig("range-fenced-key-walked-later");
+
+        scheduler.Start();
+        try
+        {
+            HLCTimestamp queuedTs   = new(0, 1500, 0);
+            HLCTimestamp snapshotTs = new(0, 2000, 0);
+            HLCTimestamp deleteTs   = new(0, 2500, 0);
+            HLCTimestamp createdTs  = new(0, 2600, 0);
+
+            // A page of two rows reads three: doc/a, doc/k and doc/m. doc/m was created after the snapshot, so
+            // it has no row in the page, and doc/k is the last key the page names.
+            MemoryPersistenceBackend memory = new();
+            memory.StoreKeyValues(
+            [
+                FlushedRow("doc/a", "a-disk"),
+                FlushedRow("doc/m", "m-disk", revision: 0, physical: createdTs.L),
+                FlushedRow("doc/z", "z-disk")
+            ]);
+
+            UnflushedKeyValueWritesIndex unflushed = new();
+            unflushed.Record("doc/k", Encoding.UTF8.GetBytes("k-v0"), 0, HLCTimestamp.Zero, queuedTs, queuedTs, KeyValueState.Set, false);
+            unflushed.Record("doc/k", null, 1, HLCTimestamp.Zero, deleteTs, deleteTs, KeyValueState.Deleted, false);
+
+            IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse>? actorRef = null;
+
+            // Right after the projection passed doc/k: its first revision is flushed, and the key is resident with
+            // an archive that no longer holds that revision.
+            FlushLandingBackend landing = new(memory, "doc/m", () =>
+            {
+                memory.StoreKeyValues([FlushedRow("doc/k", "k-v0", revision: 0, physical: queuedTs.L)]);
+                unflushed.RemoveFlushed("doc/k", 0, queuedTs);
+
+                ((KeyValueActor)actorRef!.Runner.Actor!).GetContext().InsertStoreEntry("doc/k", new KeyValueEntry
+                {
+                    Bucket = "doc",
+                    Value = null,
+                    Revision = 1,
+                    FlushedRevision = 0,
+                    LastModified = deleteTs,
+                    LastUsed = deleteTs,
+                    State = KeyValueState.Deleted,
+                    Revisions = new()
+                });
+            });
+
+            UnflushedOverlayPersistenceBackend overlay = new(landing, unflushed, new UnflushedLockWritesIndex());
+
+            using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
+            actorRef = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
+                "range-fenced-key-walked-later-actor", null!, null!, overlay, raft,
+                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+
+            KeyValueResponse? moved = await actorRef.Ask(
+                MakeSnapshotRangeScan("doc/", limit: 2, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            Assert.NotNull(moved);
+            Assert.Equal(1, landing.Landed);
+            Assert.Equal(KeyValueResponseType.MustRetry, moved!.Type);
+
+            KeyValueResponse? served = await actorRef.Ask(
+                MakeSnapshotRangeScan("doc/", limit: 2, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            Assert.NotNull(served);
+            Assert.Equal(KeyValueResponseType.Get, served!.Type);
+            Assert.Equal(["doc/a", "doc/k"], served.RangeResult!.Items.Select(static i => i.Item1).ToList());
+            Assert.Equal(0L, served.RangeResult.Items[1].Item2.Revision);
+        }
+        finally { scheduler.Stop(); }
+    }
+
+    /// <summary>
+    /// A backend that reads its pages off the actor and runs <paramref name="afterRangeRead"/> once, on the
+    /// reading thread, right after its range page number <paramref name="afterRead"/> was read: a write that
+    /// lands after a scan copied its resident entries and before the page reaches the merge.
+    /// </summary>
+    private sealed class AfterRangeReadBackend(MemoryPersistenceBackend inner, Action afterRangeRead, int afterRead = 1) : IPersistenceBackend
+    {
+        private int landed;
+
+        private int rangeReads;
+
+        internal int Landed => landed;
+
+        public bool ServesReadsFromMemory => false;
+        public bool StoreKeyValues(List<PersistenceRequestItem> items) => inner.StoreKeyValues(items);
+        public bool StoreLocks(List<PersistenceRequestItem> items) => inner.StoreLocks(items);
+        public LockRow? GetLock(string resource) => inner.GetLock(resource);
+        public ReadOnlyKeyValueEntry? GetKeyValue(string keyName) => inner.GetKeyValue(keyName);
+        public ReadOnlyKeyValueEntry? GetKeyValueRevision(string keyName, long revision) => inner.GetKeyValueRevision(keyName, revision);
+        public ReadOnlyKeyValueEntry? GetKeyValueRevisionAtOrBefore(string keyName, long maxRevision, HLCTimestamp readTimestamp) => inner.GetKeyValueRevisionAtOrBefore(keyName, maxRevision, readTimestamp);
+        public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByPrefix(string prefixKeyName) => inner.GetKeyValueByPrefix(prefixKeyName);
+
+        public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByRange(string prefix, string? startKey, int limit)
+        {
+            List<(string, ReadOnlyKeyValueEntry)> page = inner.GetKeyValueByRange(prefix, startKey, limit);
+
+            if (Interlocked.Increment(ref rangeReads) == afterRead && Interlocked.Exchange(ref landed, 1) == 0)
+                afterRangeRead();
+
+            return page;
+        }
+
+        public bool PruneKeyValueRevisions(IReadOnlyCollection<string>? keys, int retentionCount, TimeSpan retentionAge, int batchSize, HLCTimestamp floorTimestamp, out RevisionPruneResult result) => inner.PruneKeyValueRevisions(keys, retentionCount, retentionAge, batchSize, floorTimestamp, out result);
+        public Kahuna.Server.Persistence.Pitr.CheckpointResult CreateCheckpoint(string destinationPath, long appliedIndex, HLCTimestamp appliedTime) => inner.CreateCheckpoint(destinationPath, appliedIndex, appliedTime);
+    }
+
+    /// <summary>
     /// A backend that runs <paramref name="onHistoryRead"/> once, right after the first as-of history read of
     /// <paramref name="key"/>: a flush that lands between a scan's projection and its merge.
     /// </summary>
