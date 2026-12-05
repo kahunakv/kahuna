@@ -1,6 +1,8 @@
 
+using System.Collections.Concurrent;
 using Kahuna.Server.KeyValues;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Utils;
 using Kommander.Time;
 
 namespace Kahuna.Server.Tests;
@@ -205,6 +207,159 @@ public class TestKeyValueStoreAccountingCalibration
     // IsOverStoreBudget consumes the same EstimateEntryBytes signal — verified by
     // the existing cluster tests; here we just confirm the accounting path exists.
     // ---------------------------------------------------------------------------
+
+    // ---------------------------------------------------------------------------
+    // Object sizes measured on the running runtime. A constant below its measured
+    // object lets the budget under-count every resident key; these fail when a
+    // field is added to the object and the constant is left as it was.
+    // ---------------------------------------------------------------------------
+
+    private const int MeasuredCalls = 1024;
+
+    /// <summary>
+    /// Bytes this thread allocates per call of <paramref name="allocate"/>, averaged over
+    /// <see cref="MeasuredCalls"/> calls. The results are kept alive, so nothing is reclaimed in the window.
+    /// </summary>
+    private static long AllocatedBytesPerCall(Func<object> allocate)
+    {
+        object[] kept = new object[MeasuredCalls];
+        kept[0] = allocate(); // compile the factory before the measured window
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < kept.Length; i++)
+            kept[i] = allocate();
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        GC.KeepAlive(kept);
+        return (after - before) / kept.Length;
+    }
+
+    /// <summary>
+    /// Asserts that a constant covers its measured object and is not more than 1.6x it, the over-count
+    /// bound of the other constants in this class.
+    /// </summary>
+    private static void AssertCovers(long constant, long measured, string label)
+    {
+        TestContext.Current.TestOutputHelper?.WriteLine($"{label}: constant={constant} measured={measured}");
+        Assert.True(measured > 0, $"{label}: nothing was measured");
+        Assert.True(constant >= measured, $"{label}: constant={constant} is below the measured size {measured}");
+        Assert.True(constant <= measured * (1.0 + Tolerance), $"{label}: constant={constant} is far above the measured size {measured}");
+    }
+
+    [Fact]
+    public void EntryOverhead_CoversTheMeasuredKeyValueEntry()
+    {
+        long measured = AllocatedBytesPerCall(static () => new KeyValueEntry());
+
+        AssertCovers(KeyValueStoreAccounting.EntryOverheadBytes, measured, "KeyValueEntry");
+    }
+
+    [Fact]
+    public void PublishedHeadObject_CoversTheMeasuredRecord()
+    {
+        long measured = AllocatedBytesPerCall(static () =>
+            new PublishedHead(null, 1, HLCTimestamp.Zero, HLCTimestamp.Zero, KeyValueState.Set, lastUsedMs: 0));
+
+        AssertCovers(KeyValueStoreAccounting.PublishedHeadObjectBytes, measured, "PublishedHead");
+    }
+
+    [Fact]
+    public void PublishedHoldsObject_CoversTheMeasuredHolds()
+    {
+        long measured = AllocatedBytesPerCall(static () =>
+            new PublishedHolds(writeIntentHeld: true, HLCTimestamp.Zero, mvccHeld: true, pins: null));
+
+        AssertCovers(KeyValueStoreAccounting.PublishedHoldsObjectBytes, measured, "PublishedHolds");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(PublishedHead.MaxPins)]
+    public void PinsArray_CoversTheMeasuredArray(int pins)
+    {
+        long measured = AllocatedBytesPerCall(() => new PublishedPin[pins]);
+
+        AssertCovers(KeyValueStoreAccounting.ArrayObjectBytes + ((long)pins * KeyValueStoreAccounting.PublishedPinBytes), measured, $"PublishedPin[{pins}]");
+    }
+
+    [Fact]
+    public void PublishedHeadTableSlot_CoversTheNodeAndABucket()
+    {
+        // A table sized past the measured keys never resizes in the window, so it allocates one node per key.
+        ConcurrentDictionary<string, PublishedHead> table = new(concurrencyLevel: 1, capacity: MeasuredCalls * 4, StringComparer.Ordinal);
+        PublishedHead head = new(null, 1, HLCTimestamp.Zero, HLCTimestamp.Zero, KeyValueState.Set, lastUsedMs: 0);
+        string[] keys = new string[MeasuredCalls];
+        for (int i = 0; i < keys.Length; i++)
+            keys[i] = $"slot/{i:D5}";
+
+        table["warm"] = head;
+        table.TryRemove("warm", out _);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        foreach (string key in keys)
+            table[key] = head;
+        long node = (GC.GetAllocatedBytesForCurrentThread() - before) / keys.Length;
+
+        // The bucket array holds a reference per bucket, at one to two buckets per record between resizes.
+        long measured = node + (2L * IntPtr.Size);
+
+        AssertCovers(KeyValueStoreAccounting.PublishedHeadTableSlotBytes, measured, "published-head table node and bucket");
+    }
+
+    [Fact]
+    public void PublishedHeadBytes_ChargesTheRecordItsSlotAndItsHolds()
+    {
+        PublishedHead plain = new(new byte[100], 1, HLCTimestamp.Zero, HLCTimestamp.Zero, KeyValueState.Set, lastUsedMs: 0);
+        long plainBytes = KeyValueStoreAccounting.PublishedHeadBytes(plain);
+
+        // The value array is the entry's, so a record of a larger value costs the same.
+        Assert.Equal(KeyValueStoreAccounting.PublishedHeadObjectBytes + KeyValueStoreAccounting.PublishedHeadTableSlotBytes, plainBytes);
+
+        PublishedHead noPins = new(null, 1, HLCTimestamp.Zero, HLCTimestamp.Zero, KeyValueState.Set, lastUsedMs: 0,
+            holds: new PublishedHolds(writeIntentHeld: false, HLCTimestamp.Zero, mvccHeld: true, pins: []));
+        Assert.Equal(plainBytes + KeyValueStoreAccounting.PublishedHoldsObjectBytes, KeyValueStoreAccounting.PublishedHeadBytes(noPins));
+
+        PublishedHead threePins = new(null, 1, HLCTimestamp.Zero, HLCTimestamp.Zero, KeyValueState.Set, lastUsedMs: 0,
+            holds: new PublishedHolds(writeIntentHeld: false, HLCTimestamp.Zero, mvccHeld: true, pins: new PublishedPin[3]));
+        Assert.Equal(
+            plainBytes + KeyValueStoreAccounting.PublishedHoldsObjectBytes + KeyValueStoreAccounting.ArrayObjectBytes + (3 * KeyValueStoreAccounting.PublishedPinBytes),
+            KeyValueStoreAccounting.PublishedHeadBytes(threePins));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OrderedTreeSlot_CoversTheTreeAtItsFill(bool inOrder)
+    {
+        const int Keys = 32 * 1024;
+
+        string[] keys = new string[Keys];
+        for (int i = 0; i < keys.Length; i++)
+            keys[i] = $"tree/{i:D6}";
+
+        if (!inOrder)
+            new Random(17).Shuffle(keys);
+
+        KeyValueEntry value = new();
+        BTree<string, KeyValueEntry> tree = new(KeyValueStore.DefaultOrder);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        foreach (string key in keys)
+            tree.Insert(key, value);
+        long measured = (GC.GetAllocatedBytesForCurrentThread() - before) / keys.Length;
+
+        GC.KeepAlive(tree);
+        TestContext.Current.TestOutputHelper?.WriteLine($"ordered tree, in order={inOrder}: constant={KeyValueStoreAccounting.OrderedTreeSlotBytes} measured={measured}");
+
+        // Keys inserted in order leave every leaf half full, the fill the constant is charged at. Keys inserted in
+        // random order fill the leaves more, so the constant covers them with room to spare.
+        Assert.True(KeyValueStoreAccounting.OrderedTreeSlotBytes >= measured,
+            $"ordered tree, in order={inOrder}: constant={KeyValueStoreAccounting.OrderedTreeSlotBytes} is below the measured {measured} bytes per key");
+
+        if (inOrder)
+            AssertCovers(KeyValueStoreAccounting.OrderedTreeSlotBytes, measured, "ordered tree slot, keys in order");
+    }
 
     [Fact]
     public void EstimateEntryBytes_IncludesBothMvccAndRevisions()

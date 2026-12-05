@@ -413,7 +413,7 @@ internal sealed class KeyValueContext
         Unlink(entry);
         entry.StoreKey = null;
         DetachPublishedHead(entry);
-        PublishedHeads.Remove(key);
+        RemovePublishedHead(key);
 
         // A read parked on the entry runs again: it loads the key anew, or answers MustRetry when this node no
         // longer leads the key.
@@ -490,7 +490,7 @@ internal sealed class KeyValueContext
 
                 if (entry.State != KeyValueState.Set)
                 {
-                    PublishedHeads.Remove(key);
+                    RemovePublishedHead(key);
                     entry.Retired = null;
                     continue;
                 }
@@ -505,7 +505,7 @@ internal sealed class KeyValueContext
 
                 if (PublishedHeads.HasNewerPendingApply(key, entry.Revision, entry.LastModified))
                 {
-                    PublishedHeads.Remove(key);
+                    RemovePublishedHead(key);
                     entry.Retired = null;
                     continue;
                 }
@@ -523,13 +523,40 @@ internal sealed class KeyValueContext
                     holds: CopyHolds(entry));
 
                 entry.Published = head;
-                PublishedHeads.Publish(key, head);
+
+                // The record replaces the key's retracted one, or is the key's first: charge the difference.
+                PublishedHead? previous = PublishedHeads.Publish(key, head);
+                approximateStoreBytes += KeyValueStoreAccounting.PublishedHeadBytes(head);
+                if (previous is not null)
+                    approximateStoreBytes -= KeyValueStoreAccounting.PublishedHeadBytes(previous);
             }
 
             headChanges.Clear();
         }
 
         PublishedHeads.SetPrefixLocksHeld(LocksByPrefix.Count > 0);
+    }
+
+    /// <summary>Drops the published record of <paramref name="key"/>, when it has one, and reclaims its bytes.</summary>
+    private void RemovePublishedHead(string key)
+    {
+        if (PublishedHeads.Remove(key) is { } removed)
+            approximateStoreBytes -= KeyValueStoreAccounting.PublishedHeadBytes(removed);
+    }
+
+    /// <summary>
+    /// The bytes <see cref="RemoveStoreEntry"/> reclaims for the resident <paramref name="entry"/> filed under
+    /// <paramref name="key"/>: its slots in the store, the entry's own estimate, and the key's published record when
+    /// it has one. The collector projects an eviction batch with it.
+    /// </summary>
+    internal long ResidentBytes(string key, KeyValueEntry entry)
+    {
+        long bytes = KeyValueStoreAccounting.StoreKeyBytes(key) + entry.CachedBytes;
+
+        if (PublishedHeads.TryGet(key, out PublishedHead head))
+            bytes += KeyValueStoreAccounting.PublishedHeadBytes(head);
+
+        return bytes;
     }
 
     /// <summary>

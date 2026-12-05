@@ -87,11 +87,21 @@ internal sealed class PublishedHeadTable
     /// <summary>The live or retracted record for <paramref name="key"/>, when one is published.</summary>
     public bool TryGet(string key, out PublishedHead head) => heads.TryGetValue(key, out head!);
 
-    /// <summary>Publishes or replaces the record for <paramref name="key"/>. Actor thread only.</summary>
-    internal void Publish(string key, PublishedHead head) => heads[key] = head;
+    /// <summary>
+    /// Publishes or replaces the record for <paramref name="key"/> and returns the record it replaced, or null when
+    /// the key had none. Actor thread only: the actor is the only writer of the records, so no other write lands
+    /// between the read of the old record and the write of the new one.
+    /// </summary>
+    internal PublishedHead? Publish(string key, PublishedHead head)
+    {
+        heads.TryGetValue(key, out PublishedHead? previous);
+        heads[key] = head;
+        return previous;
+    }
 
-    /// <summary>Drops the record for <paramref name="key"/>. Actor thread only.</summary>
-    internal void Remove(string key) => heads.TryRemove(key, out _);
+    /// <summary>Drops the record for <paramref name="key"/> and returns it, or null when the key had none. Actor
+    /// thread only.</summary>
+    internal PublishedHead? Remove(string key) => heads.TryRemove(key, out PublishedHead? removed) ? removed : null;
 
     /// <summary>Records that the actor's prefix-lock table is non-empty (<paramref name="held"/>) or empty.
     /// Actor thread only; writes only on a change so a quiet turn costs one read.</summary>

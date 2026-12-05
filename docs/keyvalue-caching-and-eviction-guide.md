@@ -49,8 +49,9 @@ single-key lookup (a get, an exists, a lock check, a write that loads its base) 
 index, because a cold tree lookup at a million resident keys costs 700-850 ns of pointer chasing
 while the hash index answers in about 100 ns. The two structures are mutated only through the
 store's insert and remove funnels, so they always hold the same keys and the same entry objects.
-The index costs about 48 bytes per resident key (counted in the actor's byte budget) and starts at
-an eighth of `MaxEntriesPerActor`, so it reaches the cap in three doublings.
+The index costs about 48 bytes per resident key, and the tree about 44 bytes per key when its leaves
+are half full. The actor's byte budget counts both. The index starts at an eighth of
+`MaxEntriesPerActor`, so it reaches the cap in three doublings.
 
 > **Concept — sorted order.** A database asking Kahuna to "read all rows of a table" is
 > asking to "read every key with this prefix, in order." A sorted store answers that by
@@ -71,9 +72,19 @@ An actor is "over budget" when either of two limits is exceeded:
 | `MaxEntriesPerActor` | 50,000 | Maximum number of cached keys. |
 | `MaxBytesPerActor` | 256 MiB | Approximate maximum bytes of cached data. |
 
-The byte figure is an *estimate* — object headers and dictionary overhead are approximated rather
-than measured exactly. It also folds in the overhead of the helper structures (described next) so
-that their growth is visible to the budget and can trigger reclamation.
+The byte figure is an *estimate*. For each resident key it counts:
+
+- the key's characters and its slots in the tree and the hash index;
+- the `KeyValueEntry` object (360 bytes) and its value bytes;
+- the archived revisions and the MVCC entries of the key;
+- the key's published head record ([section 7.1](#71-point-reads-that-skip-the-actor-published-head-records)):
+  about 176 bytes, and more when the record carries a copy of the key's write intent and MVCC table.
+  The record shares the value bytes with the entry, so they are counted once.
+
+Object sizes are constants for the 64-bit runtime, and a calibration test fails when a constant is
+below the measured size of its object. The estimate also folds in the overhead of the helper
+structures (described next) so that their growth is visible to the budget and can trigger
+reclamation.
 
 Cache budgets apply to actor instances, not Raft partitions. Kahuna constructs `KeyValueWorkers`
 actors for each durability (persistent and ephemeral), so budget targets scale with those actor

@@ -553,15 +553,126 @@ public sealed class TestPublishedHeadTable : RaftTrackingTest
         Assert.False(context.Store.ContainsKey("p/2"));
     }
 
+    [Fact]
+    public void PublishedRecord_IsChargedWhileItIsInTheTable()
+    {
+        (KeyValueContext context, RaftManager raft) = CreateContext();
+        HLCTimestamp now = Now(raft);
+        long empty = context.ApproximateStoreBytes;
+
+        KeyValueEntry entry = Insert(context, "b/1", "v1", 1, now);
+        long resident = context.ApproximateStoreBytes;
+        Assert.Equal(empty + KeyValueStoreAccounting.StoreKeyBytes("b/1") + entry.CachedBytes, resident);
+
+        // The record enters the table at the flush, and is charged then.
+        context.FlushHeadPublications();
+        PublishedHead plain = entry.Published!;
+        Assert.Equal(resident + KeyValueStoreAccounting.PublishedHeadBytes(plain), context.ApproximateStoreBytes);
+        Assert.Equal(context.ApproximateStoreBytes, empty + context.ResidentBytes("b/1", entry));
+
+        // A record that carries the write intent and a copy of the MVCC table replaces the plain one. The charge
+        // follows the record that is in the table.
+        HLCTimestamp tx = Now(raft);
+        entry.WriteIntent = new KeyValueWriteIntent { TransactionId = tx, Expires = tx + 60_000 };
+        entry.MvccEntries = new();
+        entry.MvccEntries[tx] = new KeyValueMvccEntry { Value = null };
+        context.FlushHeadPublications();
+
+        PublishedHead held = entry.Published!;
+        Assert.NotNull(held.Holds);
+        Assert.True(KeyValueStoreAccounting.PublishedHeadBytes(held) > KeyValueStoreAccounting.PublishedHeadBytes(plain));
+        Assert.Equal(resident + KeyValueStoreAccounting.PublishedHeadBytes(held), context.ApproximateStoreBytes);
+        AssertTableMatchesStore(context);
+
+        // A tombstone drops the record and its charge.
+        entry.State = KeyValueState.Deleted;
+        context.FlushHeadPublications();
+        Assert.False(context.PublishedHeads.TryGet("b/1", out _));
+        Assert.Equal(resident, context.ApproximateStoreBytes);
+        AssertTableMatchesStore(context);
+
+        Assert.True(context.RemoveStoreEntry("b/1"));
+        Assert.Equal(empty, context.ApproximateStoreBytes);
+    }
+
+    [Fact]
+    public void ReplacedEntryObject_LeavesOneChargedRecord()
+    {
+        (KeyValueContext context, RaftManager raft) = CreateContext();
+        HLCTimestamp now = Now(raft);
+        long empty = context.ApproximateStoreBytes;
+
+        Insert(context, "b/2", "v1", 1, now);
+        context.FlushHeadPublications();
+
+        // A new object filed under the key retracts the old record. The record stays in the table, and charged,
+        // until the flush replaces it.
+        KeyValueEntry replacement = Insert(context, "b/2", "a longer value than before", 2, now);
+        Assert.True(context.PublishedHeads.TryGet("b/2", out PublishedHead retracted));
+        Assert.True(retracted.IsRetracted);
+        Assert.Equal(empty + context.ResidentBytes("b/2", replacement), context.ApproximateStoreBytes);
+
+        context.FlushHeadPublications();
+        Assert.NotSame(retracted, replacement.Published);
+        Assert.Equal(1, context.PublishedHeads.Count);
+        Assert.Equal(empty + context.ResidentBytes("b/2", replacement), context.ApproximateStoreBytes);
+        AssertTableMatchesStore(context);
+
+        Assert.True(context.RemoveStoreEntry("b/2"));
+        Assert.Equal(0, context.PublishedHeads.Count);
+        Assert.Equal(empty, context.ApproximateStoreBytes);
+    }
+
+    [Fact]
+    public void Collect_ProjectsTheRecordsItEvicts_AndStopsAtTheByteBudget()
+    {
+        KahunaConfiguration config = CreateConfiguration();
+        (KeyValueContext context, RaftManager raft) = CreateContext(config);
+        HLCTimestamp now = Now(raft);
+
+        for (int i = 0; i < 10; i++)
+            Insert(context, $"e/{i}", "value", 1, now);
+        context.FlushHeadPublications();
+
+        // Every key costs the same, and the budget holds six of them.
+        long perKey = context.ResidentBytes("e/0", context.Store.Get("e/0")!);
+        Assert.Equal(10 * perKey, context.ApproximateStoreBytes);
+        config.MaxBytesPerActor = 6 * perKey;
+
+        new TryCollectHandler(context).Execute();
+        context.FlushHeadPublications();
+
+        // Each eviction is projected to free what its removal reclaims, the record included, so the collector
+        // evicts four keys and no more.
+        Assert.Equal(6, context.Store.Count);
+        Assert.Equal(6, context.PublishedHeads.Count);
+        Assert.Equal(6 * perKey, context.ApproximateStoreBytes);
+        AssertTableMatchesStore(context);
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────────────────────
 
     /// <summary>
     /// Every resident entry has a live record exactly when its head is a <c>Set</c> head with no direct write in
     /// flight, no parked head and no newer head pending. That record is the one in the table, and it states the
-    /// entry's head, its write intent and its MVCC table as they are now.
+    /// entry's head, its write intent and its MVCC table as they are now. Every record in the table belongs to a
+    /// resident key, and the byte estimate is the sum of what each resident key holds, its record included.
     /// </summary>
     private static void AssertTableMatchesStore(KeyValueContext context)
     {
+        long residentBytes = 0;
+        int records = 0;
+
+        foreach (KeyValuePair<string, KeyValueEntry> kv in context.Store.GetItems())
+        {
+            residentBytes += context.ResidentBytes(kv.Key, kv.Value);
+            if (context.PublishedHeads.TryGet(kv.Key, out _))
+                records++;
+        }
+
+        Assert.Equal(context.PublishedHeads.Count, records);
+        Assert.Equal(residentBytes, context.ApproximateStoreBytes);
+
         foreach (KeyValuePair<string, KeyValueEntry> kv in context.Store.GetItems())
         {
             KeyValueEntry entry = kv.Value;

@@ -241,7 +241,7 @@ internal sealed class TryCollectHandler : BaseHandler
                 evicted++;
                 lruEvicted++;
                 projectedCount--;
-                projectedBytes -= (candidateKey.Length * sizeof(char)) + lruCandidate.CachedBytes;
+                projectedBytes -= context.ResidentBytes(candidateKey, lruCandidate);
             }
 
             lruCandidate = next;
@@ -562,7 +562,7 @@ internal sealed class TryCollectHandler : BaseHandler
         foreach (string key in keys)
         {
             if (context.Store.TryGetValue(key, out KeyValueEntry? entry))
-                bytes += KeyValueStoreAccounting.StoreKeyBytes(key) + entry.CachedBytes;
+                bytes += context.ResidentBytes(key, entry);
         }
 
         return bytes;

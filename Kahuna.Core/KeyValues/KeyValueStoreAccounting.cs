@@ -5,7 +5,8 @@ using Kommander.Time;
 /// <summary>
 /// Approximate in-memory footprint of a store entry for budget checks. Includes value bytes plus
 /// per-entry revision and MVCC metadata so hot keys with large histories count toward
-/// <see cref="Kahuna.Server.Configuration.KahunaConfiguration.MaxBytesPerActor"/>.
+/// <see cref="Kahuna.Server.Configuration.KahunaConfiguration.MaxBytesPerActor"/>, the key's slots in the
+/// store, and the key's published head record (<see cref="PublishedHeadBytes"/>).
 ///
 /// <para>Constants are calibrated against 64-bit .NET managed-object sizes (object header 16 bytes,
 /// Dictionary backing arrays at minimum capacity). <see cref="DictionaryOverheadBytes"/> covers the
@@ -20,7 +21,13 @@ using Kommander.Time;
 /// </summary>
 internal static class KeyValueStoreAccounting
 {
-    public const int EntryOverheadBytes = 152; // +24 for StoreKey ref + LruPrev ref + LruNext ref
+    /// <summary>
+    /// Heap size of a <see cref="KeyValueEntry"/> object: header 16, 14 references 112, 7 <c>HLCTimestamp</c>
+    /// fields 168, 7 <c>long</c> fields 56, and the state with the publish flag and padding 8. A field added to the
+    /// entry changes the size; <c>TestKeyValueStoreAccountingCalibration</c> measures the object and fails when
+    /// this constant is below it.
+    /// </summary>
+    public const int EntryOverheadBytes = 360;
 
     /// <summary>
     /// Per-key cost of the point-lookup hash index beside the ordered tree (<see cref="KeyValueStore"/>): one
@@ -31,11 +38,71 @@ internal static class KeyValueStoreAccounting
     public const int PointIndexSlotBytes = 48;
 
     /// <summary>
-    /// Bytes charged per resident key outside the entry's own estimate: the key's characters and its slot in the
-    /// point-lookup index. Charged by <see cref="KeyValueContext.InsertStoreEntry"/>, reclaimed by
-    /// <see cref="KeyValueContext.RemoveStoreEntry"/>, and projected by the collector when it sizes an eviction batch.
+    /// Per-key cost of the ordered tree (<see cref="KeyValueStore"/>, order <see cref="KeyValueStore.DefaultOrder"/>).
+    /// A leaf is a node object (72 bytes) with a key array and a value array of 32 slots (280 bytes each), 632
+    /// bytes in all. A leaf splits into two halves of 16 keys, and keys inserted in order (a load from the backend,
+    /// a scan) leave every leaf at that fill: 40 bytes per key, plus about 3 for the interior nodes above the
+    /// leaves. Keys inserted in random order fill leaves to about 70%, near 30 bytes per key. Charged at the
+    /// half-full fill.
     /// </summary>
-    public static long StoreKeyBytes(string key) => (key.Length * sizeof(char)) + PointIndexSlotBytes;
+    public const int OrderedTreeSlotBytes = 44;
+
+    /// <summary>
+    /// Bytes charged per resident key outside the entry's own estimate: the key's characters, its slot in the
+    /// ordered tree and its slot in the point-lookup index. Charged by <see cref="KeyValueContext.InsertStoreEntry"/>,
+    /// reclaimed by <see cref="KeyValueContext.RemoveStoreEntry"/>, and projected by the collector when it sizes an
+    /// eviction batch.
+    /// </summary>
+    public static long StoreKeyBytes(string key) => (key.Length * sizeof(char)) + OrderedTreeSlotBytes + PointIndexSlotBytes;
+
+    /// <summary>
+    /// Heap size of a <see cref="PublishedHead"/> object: header 16, the value, holds references 16, the revision,
+    /// the head-since and last-used <c>long</c> fields 24, the expiry and commit stamps 48, the state and the
+    /// retraction flag 8.
+    /// </summary>
+    internal const int PublishedHeadObjectBytes = 112;
+
+    /// <summary>
+    /// Per-record cost of the published-head table (<c>ConcurrentDictionary&lt;string, PublishedHead&gt;</c>): one
+    /// node (header 16 + key, value and next references 24 + hash code 4, padded to 48 bytes) plus one bucket
+    /// reference (8 bytes at full load, up to twice that after a resize). Charged at the larger bucket share.
+    /// </summary>
+    internal const int PublishedHeadTableSlotBytes = 64;
+
+    /// <summary>
+    /// Heap size of a <see cref="PublishedHolds"/> object: header 16, the pins reference 8, the write-intent owner
+    /// stamp 24, the two flags and padding 8.
+    /// </summary>
+    internal const int PublishedHoldsObjectBytes = 56;
+
+    /// <summary>Heap size of an array object with no elements: header 16 and length 8.</summary>
+    internal const int ArrayObjectBytes = 24;
+
+    /// <summary>Size of one <see cref="PublishedPin"/> array element: the transaction stamp 24 and the state, padded
+    /// to 32.</summary>
+    internal const int PublishedPinBytes = 32;
+
+    /// <summary>
+    /// Bytes a published head record costs while it is in its actor's table: the record, its table slot, and its
+    /// holds with their pins array when it has them. The value array is the entry's own head value, charged with the
+    /// entry, so it is not charged again. The actor charges a record when it enters the table and reclaims it when
+    /// the record is replaced or removed (see <see cref="KeyValueContext.FlushHeadPublications"/>).
+    /// </summary>
+    internal static long PublishedHeadBytes(PublishedHead head)
+    {
+        long bytes = PublishedHeadObjectBytes + PublishedHeadTableSlotBytes;
+
+        if (head.Holds is { } holds)
+        {
+            bytes += PublishedHoldsObjectBytes;
+
+            // An empty pins array is the shared empty instance, not an allocation of the record.
+            if (holds.Pins is { Length: > 0 } pins)
+                bytes += ArrayObjectBytes + ((long)pins.Length * PublishedPinBytes);
+        }
+
+        return bytes;
+    }
 
     /// <summary>
     /// Charged once when the first entry is added to <c>entry.MvccEntries</c> (a
