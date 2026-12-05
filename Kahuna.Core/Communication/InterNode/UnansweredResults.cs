@@ -296,6 +296,9 @@ internal static class UnansweredResults
     /// <summary>No answer: the asker reads the node as one that does not apply a new log type, and asks again later.</summary>
     public static IReadOnlyList<string>? GetAppliedLogTypes => null;
 
+    /// <summary>No comparison was started: the reporter sends again on its next streak of refusals.</summary>
+    public static bool ReportFenceWedge => false;
+
     public static (KeyValueResponseType Type, bool Held, long AppliedLogId) GetPreparedIntentPresence => (KeyValueResponseType.MustRetry, false, 0);
 
     public static KeyValueResponseType ConfirmRangeQuiesce => KeyValueResponseType.MustRetry;

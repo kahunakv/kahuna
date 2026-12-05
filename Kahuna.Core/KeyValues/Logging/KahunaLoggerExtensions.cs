@@ -401,6 +401,18 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "KeyValues: apply fingerprint comparison of partition {PartitionId} at {Moment} on {Node} ended inconclusive after {WindowMs} ms: {Compared} of {Asked} peers were compared at the leader's applied kv log id ({Answered} answered). Not a pass: an uncompared peer may be the diverged one")]
     public static partial void LogApplyFingerprintInconclusive(this ILogger<IKahuna> logger, int partitionId, string moment, string node, long windowMs, int compared, int asked, int answered);
 
+    [LoggerMessage(Level = LogLevel.Information, Message = "KeyValues: the apply fingerprint comparison of partition {PartitionId} did not compare every replica, and {Node} leads the partition; it compares again in the background, first in {DelayMs} ms, until a comparison settles or it no longer leads the partition")]
+    public static partial void LogApplyFingerprintRetryStarted(this ILogger<IKahuna> logger, int partitionId, string node, long delayMs);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "KeyValues: background apply fingerprint comparison of partition {PartitionId} on {Node} ended after {Rounds} rounds and {ElapsedMs} ms: {Reason}")]
+    public static partial void LogApplyFingerprintRetryEnded(this ILogger<IKahuna> logger, int partitionId, string node, int rounds, long elapsedMs, string reason);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "KeyValues: the fence of {Node} refused prepares of key {Key} on partition {PartitionId} again and again against its committed head {HeadRevision}; asking leader {Leader} to compare its apply fingerprint with its replicas")]
+    public static partial void LogFenceWedgeReportSent(this ILogger<IKahuna> logger, int partitionId, string node, string key, long headRevision, string leader);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "KeyValues: replica {Reporter} reports that its fence refused prepares of key {Key} on partition {PartitionId} again and again against committed head {HeadRevision}, and {Node} holds head {OwnRevision} for the key (-1: none); comparing the partition's apply fingerprint with its replicas")]
+    public static partial void LogFenceWedgeComparisonStarted(this ILogger<IKahuna> logger, int partitionId, string node, string reporter, string key, long headRevision, long ownRevision);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "KeyValues: apply divergence indicting {Node} on partition {PartitionId} was not confirmed by a second comparison; no containment")]
     public static partial void LogApplyDivergenceNotConfirmed(this ILogger<IKahuna> logger, string node, int partitionId);
 
@@ -440,8 +452,8 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Error, Message = "KeyValueRestorer: partition {PartitionId} restore on {Node} left {Unresolved} by-reference materialization(s) unresolved over {Keys} distinct key(s) (log entries {FirstLogIndex}..{LastLogIndex}): their committed values are missing on this node. The partition is gated here — every locally served operation answers MustRetry, candidacy is withheld, and the leader is asked for a whole-partition snapshot — until an install replaces the projection")]
     public static partial void LogRestoreByReferenceUnresolved(this ILogger<IKahuna> logger, int partitionId, string node, long unresolved, int keys, long firstLogIndex, long lastLogIndex);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "RangeSplitter: refusing to split {Space} at {Key}: the source partition {PartitionId} leader {Leader} holds {LeaderHeads} committed heads while replica {Peer} holds {PeerHeads} at the same applied kv log id {AppliedLogId}. A copy from an incomplete source would move the loss into the new partition")]
-    public static partial void LogRangeSplitRefusedIncompleteSource(this ILogger<IKahuna> logger, string space, string key, int partitionId, string leader, long leaderHeads, string peer, long peerHeads, long appliedLogId);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "RangeSplitter: refusing to split {Space} at {Key}: the source partition {PartitionId} leader {Leader} holds {LeaderHeads} committed heads (revision total {LeaderHeadRevisions}) while replica {Peer} holds {PeerHeads} (revision total {PeerHeadRevisions}) at the same applied kv log id {AppliedLogId}, and the evidence names the leader as the incomplete replica. A copy from an incomplete source would move the loss into the new partition")]
+    public static partial void LogRangeSplitRefusedIncompleteSource(this ILogger<IKahuna> logger, string space, string key, int partitionId, string leader, long leaderHeads, long leaderHeadRevisions, string peer, long peerHeads, long peerHeadRevisions, long appliedLogId);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Snapshot read of {Key} at {ReadTimestamp} refused: the timestamp leads this node's clock ({Now}) by {LeadMs} ms, past the {MaxLeadMs} ms clock-fence bound. Served unfenced it could disagree with a later read at the same timestamp; the caller retries once the clocks converge (a wall-clock jump on the node that minted it spreads with its next Raft message)")]
     public static partial void LogSnapshotReadRefusedClockLead(this ILogger<IKahuna> logger, string key, HLCTimestamp readTimestamp, HLCTimestamp now, long leadMs, long maxLeadMs);

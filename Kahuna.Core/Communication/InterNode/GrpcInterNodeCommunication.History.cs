@@ -184,6 +184,40 @@ public partial class GrpcInterNodeCommunication
     }
 
     /// <summary>
+    /// Tells a partition's leader that this node's fence refused prepares of a key again and again, as a plain unary
+    /// call on the shared channel: the report is rare (one each streak of refusals, limited per partition) and has
+    /// nothing to coalesce. A node of an older build answers that it does not implement the call, and any failure
+    /// answers false: the reporter sends again on its next streak.
+    /// </summary>
+    public async Task<bool> ReportFenceWedge(string node, int partitionId, string key, long headRevision, string reporter, CancellationToken cancellationToken)
+    {
+        try
+        {
+            global::KeyValuer.KeyValuerClient client = new(SharedChannels.GetChannel(ResolveNodeUrl(node), transportSecurity));
+
+            GrpcReportFenceWedgeResponse response = await client
+                .ReportFenceWedgeAsync(
+                    new GrpcReportFenceWedgeRequest { PartitionId = partitionId, Key = key, HeadRevision = headRevision, Reporter = reporter },
+                    headers: InterNodeHeaders.ForwardedCall, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            return response.ComparisonStarted;
+        }
+        catch (RpcException ex)
+        {
+            if (ex.StatusCode != StatusCode.Unimplemented)
+                LogForwardingTransportFailure("ReportFenceWedge", node, ex.StatusCode);
+
+            return UnansweredResults.ReportFenceWedge;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException && !cancellationToken.IsCancellationRequested)
+        {
+            // The channel could not be opened (a stopped node, a bad address): no answer.
+            return UnansweredResults.ReportFenceWedge;
+        }
+    }
+
+    /// <summary>
     /// Asks a node which replicated log types it applies, as a plain unary call on the shared channel: a partition leader
     /// asks when it takes the leadership or the replicas change, and has nothing to coalesce. A node of an older build
     /// answers that it does not implement the call, and any failure answers null: the leader then reads the node as one

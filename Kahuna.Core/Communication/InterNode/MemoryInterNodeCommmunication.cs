@@ -1995,6 +1995,16 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         return Task.FromResult(kahunaNode.GetAppliedLogTypes());
     }
 
+    public Task<bool> ReportFenceWedge(string node, int partitionId, string key, long headRevision, string reporter, CancellationToken cancellationToken)
+    {
+        // A node that is gone, or not yet registered here, does not answer.
+        if (!TryGetNode(node, out IKahuna? kahunaNode))
+            return Task.FromResult(UnansweredResults.ReportFenceWedge);
+
+        using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
+        return Task.FromResult(kahunaNode.ReportFenceWedge(partitionId, key, headRevision, reporter));
+    }
+
     public async Task<(KeyValueResponseType Type, KeyValueApplyFingerprint Fingerprint)>
         GetPartitionApplyFingerprint(string node, int partitionId, CancellationToken cancellationToken)
     {

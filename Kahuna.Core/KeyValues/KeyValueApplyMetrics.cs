@@ -51,6 +51,25 @@ internal static class KeyValueApplyMetrics
             description: "Leader-change fingerprint comparisons that could not compare every peer inside the retry window.");
 
     /// <summary>
+    /// Rounds of the background comparison that the leader of a partition runs after a comparison that did not
+    /// compare every replica.
+    /// </summary>
+    internal static readonly Counter<long> ComparisonRetries =
+        Meter.CreateCounter<long>(
+            "kahuna.keyvalues.apply_fingerprint_retries",
+            description: "Rounds of the background fingerprint comparison that a leader runs after a comparison that did not compare every replica.");
+
+    /// <summary>
+    /// Reports of repeated fence refusals of one key, tagged by <c>outcome</c>: <c>sent</c> (this node asked the
+    /// partition's leader to compare), and on the leader <c>compared</c>, <c>head_not_behind</c>, <c>rate_limited</c>,
+    /// <c>not_leader</c>, <c>not_hosted</c> and <c>comparison_running</c>.
+    /// </summary>
+    internal static readonly Counter<long> FenceWedgeReports =
+        Meter.CreateCounter<long>(
+            "kahuna.keyvalues.fence_wedge_reports",
+            description: "Reports of repeated fence refusals of one key, sent to the partition's leader and handled there, by outcome.");
+
+    /// <summary>
     /// Registers the applied-log-id gauge on an instance-owned meter. The caller disposes the returned
     /// meter on teardown so a disposed node's dispatcher is not kept reachable by the callback.
     /// </summary>

@@ -943,7 +943,7 @@ public sealed class TestApplyDivergenceContainment : BaseCluster
             int held = keys.Length;
             managers[@short].KeyValues.ApplyFingerprintOverrideForTesting = (partition, real) =>
                 partition == Partition && real is not null
-                    ? real.Value with { CommittedHeads = real.Value.CommittedHeads + held, LiveIntents = real.Value.LiveIntents - held }
+                    ? real.Value with { CommittedHeads = real.Value.CommittedHeads + held, LiveIntents = real.Value.LiveIntents - held, HasDigests = false }
                     : real;
 
             double staleBefore = metrics.Total("kahuna.transactions.recordless_intents_stale_detected");
@@ -993,6 +993,383 @@ public sealed class TestApplyDivergenceContainment : BaseCluster
             {
                 manager.KeyValues.ReplicationDispatcher.ApplySkipForTesting = null;
                 manager.KeyValues.ApplyFingerprintOverrideForTesting = null;
+            }
+
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// Makes replica <paramref name="odd"/> miss the second commit of <paramref name="key"/>: the key is committed as
+    /// v1 on every replica, then as v2 while the replica drops every committed entry of the partition. Afterwards
+    /// the replica reports the same applied kv log id and the same number of committed heads as its peers, and only
+    /// the head digest differs: the key is one commit behind on it.
+    /// </summary>
+    private static async Task DivergeOneHead(KahunaManager[] managers, int leader, int odd, string key, long minHeads, CancellationToken ct)
+    {
+        await CommitKey(managers[leader], key, "v1", ct);
+        await WaitForAgreement(managers, minHeads, ct);
+
+        managers[odd].KeyValues.ReplicationDispatcher.ApplySkipForTesting = (partition, _) => partition == Partition;
+
+        try
+        {
+            await CommitKey(managers[leader], key, "v2", ct);
+
+            KahunaManager oddNode = managers[odd];
+            KahunaManager leaderNode = managers[leader];
+            await WaitUntilAsync(async () =>
+            {
+                KeyValueApplyFingerprint? a = await FingerprintOf(leaderNode, ct);
+                KeyValueApplyFingerprint? b = await FingerprintOf(oddNode, ct);
+                return a is not null && b is not null
+                    && a.Value.AppliedLogId == b.Value.AppliedLogId && a.Value.CommittedHeads == b.Value.CommittedHeads
+                    && a.Value.HasDigests && b.Value.HasDigests && a.Value.HeadDigest != b.Value.HeadDigest
+                    && a.Value.LiveIntents == 0 && b.Value.LiveIntents == 0;
+            }, timeoutMs: 30_000);
+        }
+        finally
+        {
+            managers[odd].KeyValues.ReplicationDispatcher.ApplySkipForTesting = null;
+        }
+    }
+
+    /// <summary>Waits until no comparison of the partition ran on the node for <paramref name="quiet"/>.</summary>
+    private static async Task WaitUntilNoComparisonFor(KeyValueReplicationDispatcher dispatcher, TimeSpan quiet, CancellationToken ct)
+    {
+        long quietSince = -1;
+        await WaitUntilAsync(async () =>
+        {
+            if (dispatcher.IsLeaderChangeComparisonInFlight(Partition))
+            {
+                quietSince = -1;
+            }
+            else if (quietSince < 0)
+            {
+                quietSince = Environment.TickCount64;
+            }
+
+            await Task.Delay(50, ct);
+            return quietSince >= 0 && Environment.TickCount64 - quietSince >= quiet.TotalMilliseconds;
+        }, timeoutMs: 30_000);
+    }
+
+    /// <summary>Polls <paramref name="condition"/> until it holds or <paramref name="timeoutMs"/> passes; returns whether it held.</summary>
+    private static async Task<bool> Within(Func<Task<bool>> condition, int timeoutMs, CancellationToken ct)
+    {
+        long deadline = Environment.TickCount64 + timeoutMs;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (await condition())
+                return true;
+
+            await Task.Delay(50, ct);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Makes replica <paramref name="odd"/> lead the partition after a leader-change comparison that did not settle:
+    /// its background retry runs, <paramref name="armed"/> holds, and no comparison of the partition ran on it for a
+    /// while. The comparison names no replica, so containment must not act: the replica is never gated here. A stall
+    /// of the host can still depose it through check-quorum; leadership is then handed back to it, up to 5 times.
+    /// </summary>
+    private static async Task LeadAfterAnUnsettledComparison(
+        IRaft[] rafts, KahunaManager[] managers, int odd, Func<Task<bool>> armed, TimeSpan quiet, ITestOutputHelper output, CancellationToken ct)
+    {
+        KeyValueReplicationDispatcher dispatcher = managers[odd].KeyValues.ReplicationDispatcher;
+        string endpoint = EndpointOf(odd);
+
+        for (int attempt = 1; attempt <= 5; attempt++)
+        {
+            if (!await rafts[odd].AmILeaderIfHosted(Partition, ct))
+            {
+                int current = await LeaderIndexOf(Partition, rafts, ct);
+                if (current != odd)
+                {
+                    RaftOperationStatus transfer = await rafts[current].TransferLeadershipAsync(Partition, endpoint, ct);
+                    output.WriteLine($"transfer to the odd replica {endpoint}, attempt {attempt}: {transfer}");
+                }
+
+                if (!await Within(async () => await rafts[odd].AmILeaderIfHosted(Partition, ct), 30_000, ct))
+                    continue;
+            }
+
+            bool ready = await Within(async () =>
+                dispatcher.LastNotifiedLeader(Partition) == endpoint
+                && dispatcher.IsComparisonRetryRunning(Partition)
+                && await armed(), 30_000, ct);
+
+            if (ready)
+                await WaitUntilNoComparisonFor(dispatcher, quiet, ct);
+
+            Assert.False(managers[odd].KeyValues.DivergenceContainment.IsGated(Partition), "a comparison that names no replica contained the odd replica");
+
+            if (ready && await rafts[odd].AmILeaderIfHosted(Partition, ct))
+                return;
+
+            output.WriteLine($"the odd replica {endpoint} lost leadership before the comparison could name it (attempt {attempt})");
+        }
+
+        Assert.Fail("the odd replica did not keep leadership through 5 attempts");
+    }
+
+    /// <summary>Reads <paramref name="key"/> through the locating path of <paramref name="node"/>.</summary>
+    private static async Task<string> ReadThrough(KahunaManager node, string key, CancellationToken ct)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await RetryOnMustRetryAsync(
+            () => node.LocateAndTryGetValue(HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct).AsTask(),
+            r => r.Item1);
+        Assert.Equal(KeyValueResponseType.Get, type);
+        return Encoding.UTF8.GetString(entry!.Value!);
+    }
+
+    /// <summary>
+    /// One optimistic read-modify-write of <paramref name="key"/> through <paramref name="session"/>, bounded in time.
+    /// Returns the commit answer, or MustRetry when a step did not succeed or the bound ran out.
+    /// </summary>
+    private static async Task<KeyValueResponseType> TryReadModifyWrite(KahunaManager session, string key, string value, CancellationToken ct)
+    {
+        using CancellationTokenSource bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bound.CancelAfter(10_000);
+
+        try
+        {
+            (KeyValueResponseType startType, TransactionHandle handle) = await session.LocateAndStartTransaction(
+                new KeyValueTransactionOptions
+                {
+                    CoordinatorKey = key,
+                    Locking = KeyValueTransactionLocking.Optimistic,
+                    Timeout = 5_000
+                }, bound.Token);
+            if (startType != KeyValueResponseType.Set)
+                return KeyValueResponseType.MustRetry;
+
+            (KeyValueResponseType readType, _) = await session.LocateAndTryGetValue(
+                handle.TransactionId, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, bound.Token,
+                coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom());
+            if (readType != KeyValueResponseType.Get)
+                return KeyValueResponseType.MustRetry;
+
+            (KeyValueResponseType setType, _, _) = await session.LocateAndTrySetKeyValue(
+                handle.TransactionId, key, Encoding.UTF8.GetBytes(value), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, bound.Token,
+                coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom());
+            if (setType != KeyValueResponseType.Set)
+                return KeyValueResponseType.MustRetry;
+
+            return (await session.LocateAndCommitTransaction(handle, bound.Token)).Type;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return KeyValueResponseType.MustRetry;
+        }
+    }
+
+    /// <summary>
+    /// A replica that is one commit behind on one key holds as many committed heads as its peers at the same applied
+    /// log id, so the head counts name no side. The two other replicas hold the same heads, so the leader-change
+    /// comparison names the odd replica when it is promoted: it gates the partition, hands leadership to a replica of
+    /// the majority, serves the key's acknowledged value through the successor, and is repaired by an install.
+    /// </summary>
+    [Fact]
+    public async Task LeaderOneCommitBehindOnAKey_IsContainedAtTheLeaderChange_ByTheReplicasThatAgree()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            int leader = await LeaderIndexOf(Partition, rafts, ct);
+            int odd = (leader + 1) % Nodes;
+
+            string[] warm = KeysOnPartition(managers[0], Partition, "warm", 4);
+            foreach (string warmKey in warm)
+                await CommitKey(managers[leader], warmKey, "w", ct);
+            await WaitForAgreement(managers, warm.Length, ct);
+
+            string key = KeysOnPartition(managers[0], Partition, "odd", 1)[0];
+            await DivergeOneHead(managers, leader, odd, key, warm.Length + 1, ct);
+
+            RaftOperationStatus transfer = await rafts[leader].TransferLeadershipAsync(Partition, EndpointOf(odd), ct);
+            AssertHandedOverToAReplicaThatRelinquishes(transfer);
+
+            await WaitUntilAsync(() => managers[odd].KeyValues.DivergenceContainment.IsGated(Partition), timeoutMs: 40_000);
+            await WaitUntilNotLeading(rafts[odd], ct);
+            int successor = await LeaderIndexOf(Partition, rafts, ct);
+            Assert.NotEqual(odd, successor);
+            Assert.True(rafts[odd].IsCandidacyWithheld(Partition), "the gated replica did not withhold its candidacy");
+
+            // The odd replica refuses to serve the key from its own projection, and its locating path reaches the
+            // successor, which holds the acknowledged value.
+            (KeyValueResponseType localType, _) = await managers[odd].TryGetValue(
+                HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent);
+            Assert.Equal(KeyValueResponseType.MustRetry, localType);
+            Assert.Equal("v2", await ReadThrough(managers[odd], key, ct));
+
+            // The re-seed lifts the gate, and every replica then holds the same heads.
+            await WaitUntilAsync(() => !managers[odd].KeyValues.DivergenceContainment.IsGated(Partition), timeoutMs: 60_000);
+            successor = await LeaderIndexOf(Partition, rafts, ct);
+            string after = KeysOnPartition(managers[0], Partition, "after", 1)[0];
+            await CommitKey(managers[successor], after, "a", ct);
+            await WaitForAgreement(managers, warm.Length + 2, ct);
+        }
+        finally
+        {
+            foreach (KahunaManager manager in managers)
+                manager.KeyValues.ReplicationDispatcher.ApplySkipForTesting = null;
+
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// The replica that is one commit behind on a key is promoted while a third replica does not answer the
+    /// fingerprint read. The leader-change comparison compares one peer of two, finds no majority and leaves the
+    /// replica leading. The replica then compares again in the background while it leads. When the third replica
+    /// answers again, a round of that retry names the replica, and it contains itself.
+    /// </summary>
+    [Fact]
+    public async Task LeaderOneCommitBehindOnAKey_PromotedWithAPeerSilent_IsContainedByTheBackgroundRetry()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            int leader = await LeaderIndexOf(Partition, rafts, ct);
+            int odd = (leader + 1) % Nodes;
+            int silent = (leader + 2) % Nodes;
+
+            string[] warm = KeysOnPartition(managers[0], Partition, "warm", 4);
+            foreach (string warmKey in warm)
+                await CommitKey(managers[leader], warmKey, "w", ct);
+            await WaitForAgreement(managers, warm.Length, ct);
+
+            string key = KeysOnPartition(managers[0], Partition, "odd", 1)[0];
+            await DivergeOneHead(managers, leader, odd, key, warm.Length + 1, ct);
+
+            managers[silent].KeyValues.ReplicationDispatcher.ApplyFingerprintOverrideForTesting =
+                (partition, real) => partition == Partition ? null : real;
+
+            KeyValueReplicationDispatcher oddDispatcher = managers[odd].KeyValues.ReplicationDispatcher;
+
+            // Short rounds keep the time between the third replica's first answer and the next round small.
+            oddDispatcher.ComparisonRetryFirstDelay = TimeSpan.FromMilliseconds(250);
+
+            // The leader-change comparison did not settle, so the retry runs. Two of its rounds pass with the third
+            // replica silent, and the odd replica keeps leading: a comparison that names no replica contains none.
+            long roundsBefore = oddDispatcher.ComparisonRetryRounds;
+            await LeadAfterAnUnsettledComparison(
+                rafts, managers, odd, () => Task.FromResult(oddDispatcher.ComparisonRetryRounds >= roundsBefore + 2),
+                TimeSpan.FromMilliseconds(100), output, ct);
+
+            managers[silent].KeyValues.ReplicationDispatcher.ApplyFingerprintOverrideForTesting = null;
+            long roundsAtAnswer = oddDispatcher.ComparisonRetryRounds;
+
+            await WaitUntilAsync(() => managers[odd].KeyValues.DivergenceContainment.IsGated(Partition), timeoutMs: 60_000);
+            Assert.True(oddDispatcher.ComparisonRetryRounds > roundsAtAnswer, "the odd replica was contained before a round of the retry ran");
+            await WaitUntilNotLeading(rafts[odd], ct);
+            int successor = await LeaderIndexOf(Partition, rafts, ct);
+            Assert.NotEqual(odd, successor);
+            Assert.Equal(0, oddDispatcher.FenceWedgeComparisons);
+
+            Assert.Equal("v2", await ReadThrough(managers[odd], key, ct));
+        }
+        finally
+        {
+            foreach (KahunaManager manager in managers)
+            {
+                manager.KeyValues.ReplicationDispatcher.ApplySkipForTesting = null;
+                manager.KeyValues.ReplicationDispatcher.ApplyFingerprintOverrideForTesting = null;
+            }
+
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// The replica that is one commit behind on a key leads after a comparison that did not settle, and its
+    /// background retry is held back. Every write of the key that it coordinates stages a revision that its peers
+    /// already hold, so their fences refuse the prepares again and again. A peer reports the refusals to the leader,
+    /// the leader holds a lower head of the key, compares, is named, and contains itself. No write that the stale
+    /// leader acknowledged is lost, and the key takes writes again through the successor.
+    /// </summary>
+    [Fact]
+    public async Task LeaderOneCommitBehindOnAKey_WhosePeersRefuseItsPrepares_IsContainedByTheirReport()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            // Only the report of fence refusals may start the comparison that contains the odd replica.
+            foreach (KahunaManager manager in managers)
+                manager.KeyValues.ReplicationDispatcher.ComparisonRetryFirstDelay = TimeSpan.FromMinutes(30);
+
+            int leader = await LeaderIndexOf(Partition, rafts, ct);
+            int odd = (leader + 1) % Nodes;
+            int silent = (leader + 2) % Nodes;
+
+            string[] warm = KeysOnPartition(managers[0], Partition, "warm", 4);
+            foreach (string warmKey in warm)
+                await CommitKey(managers[leader], warmKey, "w", ct);
+            await WaitForAgreement(managers, warm.Length, ct);
+
+            string key = KeysOnPartition(managers[0], Partition, "odd", 1)[0];
+            await DivergeOneHead(managers, leader, odd, key, warm.Length + 1, ct);
+
+            managers[silent].KeyValues.ReplicationDispatcher.ApplyFingerprintOverrideForTesting =
+                (partition, real) => partition == Partition ? null : real;
+
+            KeyValueReplicationDispatcher oddDispatcher = managers[odd].KeyValues.ReplicationDispatcher;
+
+            // The leader-change comparison ended without a majority and started the held-back retry. A second
+            // notification of the same change runs the comparison again, so the third replica answers again only
+            // when no comparison has run for a while.
+            await LeadAfterAnUnsettledComparison(rafts, managers, odd, () => Task.FromResult(true), TimeSpan.FromSeconds(2), output, ct);
+            managers[silent].KeyValues.ReplicationDispatcher.ApplyFingerprintOverrideForTesting = null;
+
+            // The stale leader reads v1 and stages the revision that its peers hold for v2.
+            string acknowledged = "v2";
+            int attempt = 0;
+            await WaitUntilAsync(async () =>
+            {
+                if (managers[odd].KeyValues.DivergenceContainment.IsGated(Partition))
+                    return true;
+
+                string value = $"w{++attempt}";
+                KeyValueResponseType answer = await TryReadModifyWrite(managers[odd], key, value, ct);
+                output.WriteLine($"write {value} through {EndpointOf(odd)}: {answer}");
+                if (answer == KeyValueResponseType.Committed)
+                    acknowledged = value;
+
+                return managers[odd].KeyValues.DivergenceContainment.IsGated(Partition);
+            }, timeoutMs: 90_000);
+
+            await WaitUntilNotLeading(rafts[odd], ct);
+            int successor = await LeaderIndexOf(Partition, rafts, ct);
+            Assert.NotEqual(odd, successor);
+            Assert.True(oddDispatcher.FenceWedgeComparisons >= 1, "no report of fence refusals started a comparison on the odd replica");
+            Assert.Equal(0, oddDispatcher.ComparisonRetryRounds);
+
+            Assert.Equal(acknowledged, await ReadThrough(managers[successor], key, ct));
+
+            await CommitKey(managers[successor], key, "after", ct);
+            Assert.Equal("after", await ReadThrough(managers[successor], key, ct));
+        }
+        finally
+        {
+            foreach (KahunaManager manager in managers)
+            {
+                manager.KeyValues.ReplicationDispatcher.ApplySkipForTesting = null;
+                manager.KeyValues.ReplicationDispatcher.ApplyFingerprintOverrideForTesting = null;
             }
 
             await LeaveCluster(rafts[0], rafts[1], rafts[2]);

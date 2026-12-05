@@ -20,6 +20,7 @@ namespace Kahuna.Server.Tests;
 /// range from the source leader, so a leader holding fewer heads than a replica at the same log id
 /// is an incomplete source and the split is refused before its copy.
 /// </summary>
+[Collection("MaterializationMissMetrics")]
 public sealed class TestPartitionApplyFingerprint : BaseCluster
 {
     private const string Space = "t:f";
@@ -312,7 +313,8 @@ public sealed class TestPartitionApplyFingerprint : BaseCluster
             KeyValueReplicationDispatcher successorDispatcher = successor.KeyValues.ReplicationDispatcher;
             await WaitUntilAsync(() =>
                 successorDispatcher.LastNotifiedLeader(partition) == successorEndpoint
-                && !successorDispatcher.IsLeaderChangeComparisonInFlight(partition), timeoutMs: 30_000);
+                && !successorDispatcher.IsLeaderChangeComparisonInFlight(partition)
+                && !successorDispatcher.IsComparisonRetryRunning(partition), timeoutMs: 60_000);
 
             masked = successor;
             successor.KeyValues.ApplyFingerprintOverrideForTesting = (id, real) =>
@@ -356,15 +358,76 @@ public sealed class TestPartitionApplyFingerprint : BaseCluster
     }
 
     /// <summary>
-    /// Two replicas at the same applied log id with equal committed heads but different live-intent counts are
-    /// divergent and reported as such. The counts do not say which side is incomplete (a settlement missed on
-    /// one side reads the same as a prepare lost on the other), so the comparison names no side and containment
-    /// is left to the heads and to recovery's peer cross-check.
+    /// The source leader of a split holds as many committed heads as both of its peers, but other heads: the peers
+    /// agree with each other, and the leader is one commit behind on a key. The head counts name no side, the
+    /// replicas that agree name the leader, and the split refuses to copy from it.
     /// </summary>
+    [Fact]
+    public async Task SourceLeaderWithOtherHeadsThanBothPeers_AtTheSameCount_IsRefusedAsAnIncompleteSource()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ((IRaft, KahunaManager)[] nodes, int partition, string[] keys) = await Setup();
+
+        KahunaManager? masked = null;
+
+        try
+        {
+            (IRaft leaderRaft, KahunaManager leader) = await LeaderOf(partition, nodes);
+
+            // The leader's own promotion comparison and any retry of it must be over, or either would contain the
+            // leader once masked.
+            string leaderEndpoint = leaderRaft.GetLocalEndpoint();
+            KeyValueReplicationDispatcher dispatcher = leader.KeyValues.ReplicationDispatcher;
+            await WaitUntilAsync(() =>
+                dispatcher.LastNotifiedLeader(partition) == leaderEndpoint
+                && !dispatcher.IsLeaderChangeComparisonInFlight(partition)
+                && !dispatcher.IsComparisonRetryRunning(partition), timeoutMs: 60_000);
+
+            masked = leader;
+            int maskedPartition = partition;
+            leader.KeyValues.ApplyFingerprintOverrideForTesting = (id, real) =>
+                id == maskedPartition && real is { HasDigests: true }
+                    ? real.Value with { HeadDigest = real.Value.HeadDigest ^ 0x5A5AUL, HeadRevisionTotal = real.Value.HeadRevisionTotal - 1 }
+                    : real;
+
+            KahunaManager leaderNode = leader;
+            await WaitUntilAsync(async () =>
+            {
+                (_, KeyValueApplyFingerprint a) = await leaderNode.GetPartitionApplyFingerprint(partition, ct);
+                foreach ((IRaft _, KahunaManager node) in nodes)
+                {
+                    (_, KeyValueApplyFingerprint b) = await node.GetPartitionApplyFingerprint(partition, ct);
+                    if (a.AppliedLogId != b.AppliedLogId)
+                        return false;
+                }
+                return true;
+            }, timeoutMs: 30_000);
+
+            SplitOutcome refused = await SplitViaLeaders(Space, keys[keys.Length / 2], nodes, ct);
+            Assert.Equal(SplitStatus.SourceStateIncomplete, refused.Status);
+            Assert.Equal(1, leader.RangeMapStore.Current.Find(Space, keys[0])?.Generation);
+
+            leader.KeyValues.ApplyFingerprintOverrideForTesting = null;
+            masked = null;
+
+            SplitOutcome accepted = await SplitViaLeaders(Space, keys[keys.Length / 2], nodes, ct);
+            Assert.True(accepted.IsSuccess, $"expected the split to succeed once the replicas agree, got {accepted.Status} {accepted.Detail}");
+        }
+        finally
+        {
+            if (masked is not null)
+                masked.KeyValues.ApplyFingerprintOverrideForTesting = null;
+
+            await LeaveCluster(nodes[0].Item1, nodes[1].Item1, nodes[2].Item1);
+        }
+    }
+
     /// <summary>
     /// One replica holds one key at a higher committed head than the others at the same applied log id. The
-    /// head counts are equal, so only the head digest shows the divergence. The comparison reports it and
-    /// names no side, and containment gates no replica on a digest alone.
+    /// head counts are equal, so only the head digest shows the divergence. The pair rule of the counts names no
+    /// side; the two other replicas hold the same heads, so the comparison names the raised replica. A comparison
+    /// that the test calls directly contains no replica: containment acts at a leader change, on a background retry
+    /// and after a report of fence refusals, and only on the node that the comparison names.
     /// </summary>
     [Fact]
     public async Task ReplicaHoldingAHigherHead_AtTheSameAppliedIdAndCount_IsReportedDivergent()
@@ -411,11 +474,23 @@ public sealed class TestPartitionApplyFingerprint : BaseCluster
                 Assert.Equal(27, Math.Abs(divergent.Fingerprint.HeadRevisionTotal - divergent.Leader.HeadRevisionTotal));
                 Assert.Equal(ApplyDivergenceSide.Undetermined, divergent.Side);
                 Assert.Contains("head digests differ", divergent.DescribeDifference());
-                Assert.False(comparison.IsBehind(divergent.Peer));
+                Assert.Contains($"{raisedEndpoint} is the incomplete one", comparison.DescribeSide(divergent));
             }
 
-            Assert.False(comparison.IsBehind(comparison.Leader!));
-            Assert.Null(comparison.FullerPeerThanLeader());
+            Assert.Equal(new[] { raisedEndpoint }, comparison.HeadMinority);
+            Assert.Equal(2, comparison.HeadMajority.Count);
+            Assert.DoesNotContain(raisedEndpoint, comparison.HeadMajority);
+
+            foreach ((IRaft raft, KahunaManager _) in nodes)
+            {
+                string endpoint = raft.GetLocalEndpoint();
+                Assert.Equal(endpoint == raisedEndpoint, comparison.Indicts(endpoint));
+            }
+
+            if (comparison.Leader == raisedEndpoint)
+                Assert.Contains(comparison.SuccessorForLeader(), comparison.HeadMajority);
+            else
+                Assert.Null(comparison.SuccessorForLeader());
 
             foreach ((IRaft _, KahunaManager kahuna) in nodes)
                 Assert.False(kahuna.KeyValues.DivergenceContainment.IsGated(partition));
@@ -426,6 +501,12 @@ public sealed class TestPartitionApplyFingerprint : BaseCluster
         }
     }
 
+    /// <summary>
+    /// Two replicas at the same applied log id with equal committed heads but different live-intent counts are
+    /// divergent and reported as such. The counts do not say which side is incomplete (a settlement missed on
+    /// one side reads the same as a prepare lost on the other), so the comparison names no side and containment
+    /// is left to the heads and to recovery's peer cross-check.
+    /// </summary>
     [Fact]
     public async Task ReplicaHoldingMoreLiveIntents_AtTheSameAppliedId_IsReportedDivergent()
     {
@@ -491,9 +572,9 @@ public sealed class TestPartitionApplyFingerprint : BaseCluster
             Assert.False(divergent.HeadsDiffer);
             Assert.True(divergent.IntentsDiffer);
             Assert.Equal(ApplyDivergenceSide.Undetermined, divergent.Side);
-            Assert.False(comparison.IsBehind(divergent.Peer));
-            Assert.False(comparison.IsBehind(comparison.Leader!));
-            Assert.Null(comparison.FullerPeerThanLeader());
+            Assert.False(comparison.Indicts(divergent.Peer));
+            Assert.False(comparison.Indicts(comparison.Leader!));
+            Assert.Null(comparison.SuccessorForLeader());
             Assert.False(maskedNode.KeyValues.DivergenceContainment.IsGated(partition));
             Assert.False(leader.KeyValues.DivergenceContainment.IsGated(partition));
         }

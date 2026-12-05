@@ -833,6 +833,14 @@ public interface IKahuna
     public IReadOnlyList<string>? GetAppliedLogTypes() => null;
 
     /// <summary>
+    /// A replica reports that its fence refused prepares of <paramref name="key"/> on <paramref name="partitionId"/>
+    /// again and again against its committed head <paramref name="headRevision"/>. When this node leads the partition
+    /// and holds a lower head of the key, it compares the partition's apply fingerprint with its replicas and contains
+    /// itself when the comparison indicts it. Returns whether the comparison was started.
+    /// </summary>
+    public bool ReportFenceWedge(int partitionId, string key, long headRevision, string reporter) => false;
+
+    /// <summary>
     /// Whether this node still holds a prepared intent for exactly this transaction attempt on
     /// <paramref name="key"/>, with its applied kv log id for <paramref name="partitionId"/> so the asker
     /// can tell "settled in a range I missed" from "settled in a range I have not applied yet". Type is

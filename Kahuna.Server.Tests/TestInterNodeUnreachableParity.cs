@@ -198,6 +198,7 @@ public sealed class TestInterNodeUnreachableParity
         [nameof(IInterNodeCommunication.HistoryHold)] = Call((t, n, ct) => t.HistoryHold(n, new HistoryHoldRequest(HistoryHoldOperation.Acquire, "holder", [1], CommitId, 1000), ct)),
         [nameof(IInterNodeCommunication.GetPartitionApplyFingerprint)] = Call((t, n, ct) => t.GetPartitionApplyFingerprint(n, 1, ct)),
         [nameof(IInterNodeCommunication.GetAppliedLogTypes)] = Call((t, n, ct) => t.GetAppliedLogTypes(n, ct)),
+        [nameof(IInterNodeCommunication.ReportFenceWedge)] = Call((t, n, ct) => t.ReportFenceWedge(n, 1, "kv/a", 3, Caller, ct)),
         [nameof(IInterNodeCommunication.CaptureBackupPart)] = Call((t, n, ct) =>
             t.CaptureBackupPart(n, new BackupPartRequest(BackupPartKind.Full, [1], 1, []), new DiscardingSink(), ct)),
         [nameof(IInterNodeCommunication.GetPreparedIntentPresence)] = Call((t, n, ct) => t.GetPreparedIntentPresence(n, 1, TransactionId, 1, "kv/a", ct)),

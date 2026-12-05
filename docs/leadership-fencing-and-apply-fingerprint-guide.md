@@ -4,8 +4,9 @@ This guide explains two defenses against a write that a client saw acknowledged 
 later did not have: the **quorum-confirmed gate on actor-only mutations**, which stops a leader that
 lost its voters from staging writes and handing out locks from a memory nobody else sees, and the
 **per-partition apply fingerprint**, which makes a replica whose apply stream diverged from the log
-visible in the cluster's own signals, contains an identified incomplete projection and stops a range
-split from copying out of an identified incomplete leader. It is written
+visible in the cluster's own signals, contains an identified incomplete projection (at a leader change,
+in a background comparison after an inconclusive one, and after the peers report repeated fence
+refusals) and stops a range split from copying out of an identified incomplete leader. It is written
 for operators running a clustered Kahuna deployment.
 
 Related guides: [cluster membership operations](cluster-membership-operations-guide.md),
@@ -326,20 +327,29 @@ Every node keeps, per partition, an **apply fingerprint**:
 |---|---|
 | applied kv log id | the highest key-value log id the node applied for the partition |
 | committed heads | the number of keys the node's committed-head ledger holds for the partition |
+| head digest | the sum, modulo 2^64, of a mixed hash of the key and the revision of each committed head |
+| head revision total | the sum of the revisions of the committed heads |
 | live intents | the number of prepared intents the node holds whose keys route to the partition |
+| intent digest | the sum, modulo 2^64, of a mixed hash of the key, the transaction attempt and the staged revision of each live intent |
 
-The committed-head ledger and the prepared-intent slice are pure functions of the log. Two replicas at
-the same applied log id must therefore hold the same number of committed heads and the same number of
-live intents. A replica that does not is a replica whose apply stream diverged: a snapshot install
-marked entries applied without delivering them, an import rewound the application below its cursor,
-or it alone rejected a bundled commit. Such a replica misses acknowledged writes and holds settled
+The committed-head ledger is a pure function of the log. Two replicas at the same applied log id must
+therefore hold the same committed heads: the same count, the same head digest and the same revision
+total. A replica that does not is a replica whose apply stream diverged: a snapshot install marked
+entries applied without delivering them, an import rewound the application below its cursor, or it
+alone rejected a bundled commit. Such a replica misses acknowledged writes and holds settled
 transactions' intents as read-only keys, and nothing else in normal operation reveals that.
 
-This is a count-based fingerprint, **not a hash of values or a complete equivalence proof**.
-Equal counts cannot detect different values or a different key/intent set of the same size.
-An inconclusive comparison does not certify a replica.
+The live-intent fields are not a pure function of one partition's log. They count the intents whose
+keys route to the partition, and after a range move the log that carried an intent can be the source
+partition's log. A difference in the live intents is reported, and it never names a side by itself.
 
-The three fields are read as one snapshot: the apply path brackets every entry with a per-partition
+The digests detect a key held at another revision when the counts are equal: a replica that missed
+the second commit of a key holds as many heads as its peers. The digests are **not a hash of values or
+a complete equivalence proof**: two replicas can hold different values at the same revisions and
+report equal digests. An inconclusive comparison does not certify a replica. A node of an older build
+reports the counts without the digests, and the comparison uses the counts alone for that node.
+
+The fields are read as one snapshot: the apply path brackets every entry with a per-partition
 version, and the read retries until it sees the same even version before and after, so an apply
 landing between the reads cannot pair one entry's counts with the previous entry's id.
 
@@ -362,20 +372,76 @@ without comparing every peer is logged at warning level and counted in
 `kahuna.keyvalues.apply_fingerprint_inconclusive`: that is not a pass, an uncompared peer may be the
 diverged one.
 
-A peer at the same applied log id with a different committed-head or live-intent count is reported
-by the leader:
+A peer at the same applied log id with different committed heads or live intents is reported by the
+leader:
 
 ```
-KeyValues: apply divergence on partition 2 at leader change: leader n4:8082 holds 107 committed heads and 0 live intents but replica n5:8084 holds 122 heads and 0 intents at the same applied kv log id 4909. One replica's apply stream diverged from the log (leader n4:8082 is the incomplete one); served from the incomplete state, reads miss acknowledged writes and settled intents hold their keys
+KeyValues: apply divergence on partition 2 at leader change: leader n4:8082 holds 107 committed heads (revision total 3120) and 0 live intents but replica n5:8084 holds 122 heads (revision total 3398) and 0 intents at the same applied kv log id 4909; the counts differ. One replica's apply stream diverged from the log (leader n4:8082 is the incomplete one); served from the incomplete state, reads miss acknowledged writes and settled intents hold their keys
+KeyValues: apply divergence on partition 3 at leader change: leader n4:8082 holds 12000 committed heads (revision total 39999) and 0 live intents but replica n5:8084 holds 12000 heads (revision total 40000) and 0 intents at the same applied kv log id 5120; the counts are equal, but the head digests differ: at least one key has a different committed head. One replica's apply stream diverged from the log (leader n4:8082 is the incomplete one: its committed heads differ from the heads that 2 of the 3 replicas hold); served from the incomplete state, reads miss acknowledged writes and settled intents hold their keys
 ```
 
 The line is at error level and the counter `kahuna.keyvalues.apply_divergence_detected` increases
-once per divergent peer. The line names the side: **fewer committed heads** at the same applied id is
-the incomplete replica (heads only grow along the log). When only the live intents differ the counts
-do not name a side — a replica that missed settlements holds more, a replica whose prepares were
-erased holds fewer — so the divergence is reported but nothing is contained; the heads name the side
-once the affected commits settle, and recovery's peer cross-check (transaction lifecycle guide, §6.7)
-names it for a held intent.
+once per divergent peer. The comparison names the incomplete replica by two rules:
+
+- **Fewer committed heads** at the same applied id is the incomplete replica, because heads only grow
+  along the log.
+- **Other heads at an equal count** name a replica when a majority of the replica set holds the same
+  heads (the same count, head digest and revision total) and the replica does not. With three
+  replicas, two replicas that agree name the third. A replica that was not compared counts in the
+  size of the replica set but in no group. With two replicas, or with three replicas and one not
+  compared, no majority can form and no side is named.
+
+A replica in the majority is never named. When the count rule points at a replica of the majority, the
+line says so and names no side. When only the live intents differ, no side is named: a replica that
+missed settlements holds more, and a replica whose prepares were erased holds fewer. The divergence is
+reported but nothing is contained. The heads name the side once the affected commits settle, and
+recovery's peer cross-check (transaction lifecycle guide, §6.7) names it for a held intent.
+
+### The comparison after an inconclusive comparison
+
+A comparison that does not compare every replica can miss an incomplete leader: with three replicas
+and one not compared, only the count rule applies, and a leader one commit behind on a key keeps
+serving the partition. A leader whose comparison ended without comparing every replica, and without
+naming itself, compares again in the background:
+
+- The first round runs 1 s after the comparison. The delay doubles after each round, up to 60 s.
+- Each round tries for 2 s to compare every replica. A round that does not settle is logged at debug
+  level and is not counted as inconclusive.
+- The rounds stop when a comparison is conclusive, when a comparison names this node and the node
+  contains itself, or when the node no longer leads the partition. A leader-change comparison or a
+  comparison started by a report of fence refusals (below) also ends the rounds when it settles.
+- The node keeps serving the partition while it waits. With a replica down, every comparison is
+  inconclusive, and a gate would stop every partition that the replica holds.
+
+Each round increases `kahuna.keyvalues.apply_fingerprint_retries`. The node logs the start and the end
+of the rounds for a partition at information level:
+
+```
+KeyValues: the apply fingerprint comparison of partition 3 did not compare every replica, and n4:8082 leads the partition; it compares again in the background, first in 1000 ms, until a comparison settles or it no longer leads the partition
+KeyValues: background apply fingerprint comparison of partition 3 on n4:8082 ended after 4 rounds and 15210 ms: a comparison settled
+```
+
+### Reports of repeated fence refusals
+
+A leader one commit behind on a key builds each write of the key on a base below the head that its
+peers hold. The peers' fences refuse every such prepare, and the key takes no writes. The leader's own
+fence judges against the same stale projection, so the leader alone has no evidence.
+
+When a replica's fence refuses prepares of one key 5 times in a row at the same (base, head) pair, the
+replica sends a report to the partition's leader (inter-node call `ReportFenceWedge`). The leader
+compares the partition's fingerprint with its replicas when it holds a lower head of the key, or none.
+The report is not evidence: only the comparison names a side, by the rules above. A replica sends at
+most one report each 10 s for a partition, and a leader starts at most one comparison each 10 s for a
+partition. A node of an older build does not answer the call, and the report is then dropped.
+
+```
+KeyValues: the fence of n5:8084 refused prepares of key acct/17 on partition 3 again and again against its committed head 9; asking leader n4:8082 to compare its apply fingerprint with its replicas
+KeyValues: replica n5:8084 reports that its fence refused prepares of key acct/17 on partition 3 again and again against committed head 9, and n4:8082 holds head 8 for the key (-1: none); comparing the partition's apply fingerprint with its replicas
+```
+
+`kahuna.keyvalues.fence_wedge_reports{outcome}` counts the reports: `sent` on the replica, and on the
+leader `compared`, `head_not_behind`, `rate_limited`, `not_leader`, `not_hosted` and
+`comparison_running`.
 
 ### Containment
 
@@ -387,10 +453,11 @@ A divergence that indicts the local node is confirmed by a second comparison and
   answers `MustRetry` and routes to the leader: the locator's leadership helpers answer "not the
   leader here", a leader resolution naming the node answers "no target", and a read of the key
   served from the local actors answers `MustRetry`. Logged once at error level
-  (`KeyValues: partition {P} is gated on {Node} after leader change: …`), counted as
+  (`KeyValues: partition {P} is gated on {Node} after {moment}: …`, where the moment is `leader
+  change`, `comparison retry` or `fence refusals`), counted as
   `kahuna.keyvalues.apply_divergence_contained{action=gated}`.
-- **A gated leader relinquishes.** It hands the partition to the fullest peer the evidence names
-  (`TransferLeadershipAsync`; `action=transferred`), or steps down when the transfer is refused
+- **A gated leader relinquishes.** It hands the partition to the fullest peer the evidence names, or
+  to a replica of the majority when the heads named it (`TransferLeadershipAsync`; `action=transferred`), or steps down when the transfer is refused
   (`action=stepped_down`; `action=relinquish_failed` when neither worked). A gated node elected again
   relinquishes at once on the flag, without re-probing.
 - **A gated replica withholds its candidacy** (`IRaft.SetCandidacyWithheld`, Kommander 1.8.1): it
@@ -426,7 +493,8 @@ on the meta-partition leader, not on the diverged node.
 
 A range split copies the moving half through the source partition's leader. Before the bulk copy,
 the split runs the same comparison on the source partition. If the comparison names the leader as the
-incomplete side, the split is refused with the retryable outcome `SourceStateIncomplete`, and
+incomplete side, by its head count or by the heads of a majority, the split is refused with the
+retryable outcome `SourceStateIncomplete`, and
 `kahuna.range.split.incomplete_source_refusals` increases. The trigger retries the split on its next
 cadence. A replica behind the leader is reported through the leader-change path and the split
 proceeds, because the copy reads the leader.
@@ -481,8 +549,10 @@ Completion of committed durable entry #4917 on partition 2 (PreparedIntent) did 
 | `kahuna.durable_tx.committed_head_ledger_entries{partition}` | gauge | Committed heads this node holds for the partition |
 | `kahuna.durable_tx.committed_head_ledger_size_floor_raises` | counter | Times a partition's ledger passed `CommittedHeadLedgerMaxEntries` and moved its horizon nearer |
 | `kahuna.durable_tx.committed_head_ledger_over_budget` | counter | Warnings that a ledger stays over its budget with its horizon at the 15-second minimum |
-| `kahuna.keyvalues.apply_divergence_detected` | counter | Replicas found divergent at a leader change or before a split |
+| `kahuna.keyvalues.apply_divergence_detected` | counter | Replicas found divergent at a leader change, in a background comparison, after a report of fence refusals, or before a split |
 | `kahuna.keyvalues.apply_fingerprint_inconclusive` | counter | Leader-change comparisons that could not compare every peer inside the retry window |
+| `kahuna.keyvalues.apply_fingerprint_retries` | counter | Rounds of the background comparison that a leader runs after a comparison that did not compare every replica |
+| `kahuna.keyvalues.fence_wedge_reports{outcome}` | counter | Reports of repeated fence refusals of one key: `sent` on the replica; `compared`, `head_not_behind`, `rate_limited`, `not_leader`, `not_hosted`, `comparison_running` on the leader |
 | `kahuna.keyvalues.apply_divergence_contained{action}` | counter | Containment actions on this node: `gated`, `transferred`, `stepped_down`, `relinquish_failed` |
 | `kahuna.keyvalues.apply_divergence_repaired` | counter | Gated partitions whose projection a whole-partition install replaced |
 | `kahuna.kv.materialization_intent_missing` | counter | Committed values with no source at apply: a by-reference record or a materializing resolve found no prepared intent, and the node's state is below the commit |

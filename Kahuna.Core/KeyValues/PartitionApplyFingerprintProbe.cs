@@ -90,7 +90,7 @@ internal sealed class PartitionApplyFingerprintProbe
 
         List<string> peers = PeersOf(partitionId, leader);
         if (peers.Count == 0)
-            return new ApplyFingerprintComparison(partitionId, leader, leaderFingerprint.Value, [], 0, 0, 0);
+            return new ApplyFingerprintComparison(partitionId, leader, leaderFingerprint.Value, [], [], 0, 0);
 
         Task<KeyValueApplyFingerprint?>[] fetches = new Task<KeyValueApplyFingerprint?>[peers.Count];
         for (int i = 0; i < peers.Count; i++)
@@ -104,8 +104,8 @@ internal sealed class PartitionApplyFingerprintProbe
         await Task.WhenAll(fetches).ConfigureAwait(false);
 
         List<ApplyDivergentPeer> divergent = [];
+        List<(string Peer, KeyValueApplyFingerprint Fingerprint)> compared = new(peers.Count);
         int answered = 0;
-        int compared = 0;
 
         for (int i = 0; i < peers.Count; i++)
         {
@@ -118,14 +118,14 @@ internal sealed class PartitionApplyFingerprintProbe
             if (peerFingerprint.Value.AppliedLogId != leaderFingerprint.Value.AppliedLogId)
                 continue;
 
-            compared++;
+            compared.Add((peers[i], peerFingerprint.Value));
 
             ApplyDivergentPeer candidate = new(peers[i], peerFingerprint.Value, leaderFingerprint.Value);
             if (candidate.HeadsDiffer || candidate.IntentsDiffer || candidate.HeadRevisionsDiffer || candidate.IntentRevisionsDiffer)
                 divergent.Add(candidate);
         }
 
-        return new ApplyFingerprintComparison(partitionId, leader, leaderFingerprint.Value, divergent, peers.Count, answered, compared);
+        return new ApplyFingerprintComparison(partitionId, leader, leaderFingerprint.Value, divergent, compared, peers.Count, answered);
     }
 
     /// <summary>
@@ -269,10 +269,10 @@ internal readonly record struct ApplyDivergentPeer(string Peer, KeyValueApplyFin
     }
 
     /// <summary>
-    /// The replica this divergence indicts. Committed heads only ever grow along the log, so the replica
+    /// The replica this pair's head counts indict. Committed heads only ever grow along the log, so the replica
     /// holding fewer at the same applied id missed applies. Equal head counts with different head digests
-    /// do not name a side either: the report gives the revision totals of both replicas, and the replica
-    /// with the lower total is the first one to examine, but containment does not act on a digest alone. Live-intent counts alone cannot name a side: a
+    /// do not name a side in a pair: the comparison names it when a majority of the replica set agrees on the
+    /// heads (<see cref="ApplyFingerprintComparison.Indicts"/>). Live-intent counts alone cannot name a side: a
     /// replica that missed settlements holds more (the record-less hold shape), a replica whose prepares
     /// were erased holds fewer (the import-below-cursor shape), and either way the other replica is the
     /// complete one. Acting on the intent count would gate a healthy replica for the other's loss, so an
@@ -325,12 +325,15 @@ internal sealed class ApplyFingerprintComparison
     /// <summary>Peers at the leader's applied log id whose committed heads or live intents differ from the leader's, in count or in digest.</summary>
     public IReadOnlyList<ApplyDivergentPeer> Divergent { get; }
 
+    /// <summary>Every peer compared at the leader's applied log id, divergent or not, with its fingerprint.</summary>
+    public IReadOnlyList<(string Peer, KeyValueApplyFingerprint Fingerprint)> Compared { get; }
+
     public int PeersAsked { get; }
 
     public int PeersAnswered { get; }
 
     /// <summary>Peers that answered at the leader's applied log id, i.e. whose counts were actually compared.</summary>
-    public int PeersCompared { get; }
+    public int PeersCompared => Compared.Count;
 
     /// <summary>False when no leader resolved or the leader's own fingerprint could not be read.</summary>
     public bool IsDeterminate { get; }
@@ -344,23 +347,37 @@ internal sealed class ApplyFingerprintComparison
 
     public bool HasDivergence => Divergent.Count > 0;
 
+    /// <summary>
+    /// The replicas whose committed heads differ only in digest from the heads a majority of the replica set
+    /// holds, at the same applied log id. Empty when no such majority exists.
+    /// </summary>
+    public IReadOnlyList<string> HeadMinority { get; }
+
+    /// <summary>
+    /// The replicas, compared at the leader's applied log id, that hold the same committed heads and are more
+    /// than half of the replica set. Empty when no group of replicas is that large.
+    /// </summary>
+    public IReadOnlyList<string> HeadMajority { get; }
+
     public ApplyFingerprintComparison(
         int partitionId,
         string leader,
         KeyValueApplyFingerprint leaderFingerprint,
         IReadOnlyList<ApplyDivergentPeer> divergent,
+        IReadOnlyList<(string Peer, KeyValueApplyFingerprint Fingerprint)> compared,
         int peersAsked,
-        int peersAnswered,
-        int peersCompared)
+        int peersAnswered)
     {
         PartitionId = partitionId;
         Leader = leader;
         LeaderFingerprint = leaderFingerprint;
         Divergent = divergent;
+        Compared = compared;
         PeersAsked = peersAsked;
         PeersAnswered = peersAnswered;
-        PeersCompared = peersCompared;
         IsDeterminate = true;
+
+        (HeadMajority, HeadMinority) = FindHeadMajority(leader, leaderFingerprint, compared, peersAsked + 1);
     }
 
     private ApplyFingerprintComparison(int partitionId, string? leader)
@@ -368,14 +385,91 @@ internal sealed class ApplyFingerprintComparison
         PartitionId = partitionId;
         Leader = leader;
         Divergent = [];
+        Compared = [];
+        HeadMajority = [];
+        HeadMinority = [];
         IsDeterminate = false;
     }
 
     public static ApplyFingerprintComparison Indeterminate(int partitionId, string? leader = null) => new(partitionId, leader);
 
-    /// <summary>Whether the evidence indicts <paramref name="endpoint"/>: the leader when any peer holds more than it, a peer when it holds less than the leader.</summary>
-    public bool IsBehind(string endpoint)
+    /// <summary>
+    /// Groups the replicas compared at one applied log id by their committed heads (count, digest and revision
+    /// total). The heads are a function of the log, so replicas that applied the same entries hold the same three
+    /// values. A group that holds more than half of the replica set (<paramref name="replicaSetSize"/>, the leader
+    /// included) is the majority. A compared replica outside it with the same head count is in the minority: its
+    /// heads differ from the majority's only in digest, so at least one key has a different head there. A replica
+    /// with a different head count is left to the count rule of <see cref="ApplyDivergentPeer.Side"/>, and a
+    /// replica that sent no digests (an older build) is in neither group. With two replicas, or with one replica of
+    /// three not compared, no group of two can leave a compared replica out, so no replica is in the minority.
+    /// </summary>
+    private static (IReadOnlyList<string> Majority, IReadOnlyList<string> Minority) FindHeadMajority(
+        string leader,
+        KeyValueApplyFingerprint leaderFingerprint,
+        IReadOnlyList<(string Peer, KeyValueApplyFingerprint Fingerprint)> compared,
+        int replicaSetSize)
     {
+        int needed = replicaSetSize / 2 + 1;
+        int count = compared.Count + 1;
+
+        // A group of one names nothing: a single node agrees with itself.
+        if (needed < 2 || count < needed)
+            return ([], []);
+
+        for (int i = 0; i < count; i++)
+        {
+            KeyValueApplyFingerprint candidate = i == 0 ? leaderFingerprint : compared[i - 1].Fingerprint;
+            if (!candidate.HasDigests)
+                continue;
+
+            int agreeing = 0;
+            for (int j = 0; j < count; j++)
+            {
+                KeyValueApplyFingerprint other = j == 0 ? leaderFingerprint : compared[j - 1].Fingerprint;
+                if (SameHeads(candidate, other))
+                    agreeing++;
+            }
+
+            if (agreeing < needed)
+                continue;
+
+            List<string> majority = new(agreeing);
+            List<string> minority = [];
+
+            for (int j = 0; j < count; j++)
+            {
+                (string endpoint, KeyValueApplyFingerprint other) = j == 0 ? (leader, leaderFingerprint) : compared[j - 1];
+
+                if (SameHeads(candidate, other))
+                    majority.Add(endpoint);
+                else if (other.HasDigests && other.CommittedHeads == candidate.CommittedHeads)
+                    minority.Add(endpoint);
+            }
+
+            return (majority, minority);
+        }
+
+        return ([], []);
+    }
+
+    private static bool SameHeads(KeyValueApplyFingerprint a, KeyValueApplyFingerprint b) =>
+        a.HasDigests && b.HasDigests
+        && a.CommittedHeads == b.CommittedHeads
+        && a.HeadDigest == b.HeadDigest
+        && a.HeadRevisionTotal == b.HeadRevisionTotal;
+
+    /// <summary>
+    /// Whether the evidence indicts <paramref name="endpoint"/>'s projection: the leader when any peer holds
+    /// more committed heads than it, a peer when it holds fewer than the leader, and any replica whose heads
+    /// differ in digest from the heads a majority of the replica set holds. A replica of the head majority is
+    /// never indicted: the count rule compares two replicas, and when it contradicts the majority (a peer holds
+    /// more heads than a leader that the third replica agrees with), the pair alone does not name a side.
+    /// </summary>
+    public bool Indicts(string endpoint)
+    {
+        if (Contains(HeadMajority, endpoint))
+            return false;
+
         foreach (ApplyDivergentPeer peer in Divergent)
         {
             if (peer.LeaderIsBehind && endpoint == Leader)
@@ -385,15 +479,28 @@ internal sealed class ApplyFingerprintComparison
                 return true;
         }
 
+        return Contains(HeadMinority, endpoint);
+    }
+
+    private static bool Contains(IReadOnlyList<string> endpoints, string endpoint)
+    {
+        foreach (string candidate in endpoints)
+            if (candidate == endpoint)
+                return true;
+
         return false;
     }
 
     /// <summary>
-    /// The peer holding the fullest projection among those the leader is behind: the most committed heads,
-    /// then the fewest live intents. Null when the leader is behind no peer.
+    /// The peer to hand leadership to when the evidence indicts the leader: the peer with the most committed
+    /// heads, then the fewest live intents, among those the leader is behind by count; else a peer of the head
+    /// majority. Null when the evidence does not indict the leader.
     /// </summary>
-    public string? FullerPeerThanLeader()
+    public string? SuccessorForLeader()
     {
+        if (Leader is null || !Indicts(Leader))
+            return null;
+
         string? fuller = null;
         KeyValueApplyFingerprint best = default;
 
@@ -411,6 +518,53 @@ internal sealed class ApplyFingerprintComparison
             }
         }
 
-        return fuller;
+        if (fuller is not null)
+            return fuller;
+
+        foreach (string peer in HeadMajority)
+            if (peer != Leader)
+                return peer;
+
+        return null;
+    }
+
+    /// <summary>Whether <paramref name="endpoint"/> is in <see cref="HeadMinority"/>.</summary>
+    public bool IsInHeadMinority(string endpoint) => Contains(HeadMinority, endpoint);
+
+    /// <summary>The fingerprint the comparison holds for <paramref name="endpoint"/>: the leader's, or a compared peer's.</summary>
+    public KeyValueApplyFingerprint? FingerprintOf(string endpoint)
+    {
+        if (endpoint == Leader)
+            return LeaderFingerprint;
+
+        foreach ((string peer, KeyValueApplyFingerprint fingerprint) in Compared)
+            if (peer == endpoint)
+                return fingerprint;
+
+        return null;
+    }
+
+    /// <summary>What the evidence says about which replica of <paramref name="divergent"/>'s pair is incomplete, for the report line.</summary>
+    public string DescribeSide(ApplyDivergentPeer divergent)
+    {
+        string leader = Leader ?? string.Empty;
+
+        if (IsInHeadMinority(divergent.Peer))
+            return $"replica {divergent.Peer} is the incomplete one: its committed heads differ from the heads that {HeadMajority.Count} of the {PeersAsked + 1} replicas hold";
+
+        if (IsInHeadMinority(leader))
+            return $"leader {leader} is the incomplete one: its committed heads differ from the heads that {HeadMajority.Count} of the {PeersAsked + 1} replicas hold";
+
+        string? pointed = divergent.Side switch
+        {
+            ApplyDivergenceSide.PeerBehind => divergent.Peer,
+            ApplyDivergenceSide.LeaderBehind => leader,
+            _ => null
+        };
+
+        if (pointed is not null && !Indicts(pointed))
+            return $"the head counts of this pair point at {pointed}, but {pointed} is one of the {HeadMajority.Count} of {PeersAsked + 1} replicas that hold the same heads, so no side is named";
+
+        return divergent.DescribeSide(leader);
     }
 }

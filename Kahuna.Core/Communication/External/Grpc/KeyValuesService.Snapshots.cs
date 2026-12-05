@@ -60,6 +60,12 @@ public sealed partial class KeyValuesService
         return Task.FromResult(response);
     }
 
+    public override Task<GrpcReportFenceWedgeResponse> ReportFenceWedge(GrpcReportFenceWedgeRequest request, ServerCallContext context) =>
+        Task.FromResult(new GrpcReportFenceWedgeResponse
+        {
+            ComparisonStarted = keyValues.ReportFenceWedge(request.PartitionId, request.Key, request.HeadRevision, request.Reporter)
+        });
+
     public override Task<GrpcGetPreparedIntentPresenceResponse> GetPreparedIntentPresence(GrpcGetPreparedIntentPresenceRequest request, ServerCallContext context)
         => Guard(request, context, static (s, r, c) => s.snapshots.GetPreparedIntentPresenceCore(r, c), static _ => KeyValueMustRetry.GetPreparedIntentPresence());
 

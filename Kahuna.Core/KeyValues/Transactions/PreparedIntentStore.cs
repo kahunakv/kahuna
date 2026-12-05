@@ -1451,6 +1451,17 @@ internal sealed partial class PreparedIntentStore
     /// refusal streak, and must not block or re-enter the store.</summary>
     public void AttachFenceWedgeRepairer(Action<string, long, long> repairer) => onFenceWedgeRepair = repairer;
 
+    // Invoked (outside the apply gate) with the partition whose log carried the refused prepares, the key and the
+    // committed head the fence judged against, when the same fence-refusal streak makes the repair due. The
+    // repair above heals this node; the leader of the partition proposed the refused prepares on a base below
+    // that head, and this hook tells it so. Must not block and must not re-enter this store.
+    private Action<int, string, long>? onFenceWedgeReport;
+
+    /// <summary>Wires the fence-wedge report hook (manager construction): (partition whose log carried the refused
+    /// prepares, key, committed head revision). Runs on the apply path outside the gate with the same rate limit
+    /// as the repair hook, and must not block or re-enter the store.</summary>
+    public void AttachFenceWedgeReporter(Action<int, string, long> reporter) => onFenceWedgeReport = reporter;
+
     // Invoked (outside the apply gate) with the refused prepare's intent and the remembered committed-head
     // revision whenever THIS node's fence flags a replicated validated-base prepare as stale. The verdict is
     // deterministically correct at the prepare's apply position (heads record only real commits, in log
@@ -1924,7 +1935,10 @@ internal sealed partial class PreparedIntentStore
             watchBroker?.PublishIntentSettled(partitionId, key, logIndex);
 
         if (wedgeRepairDue)
+        {
             onFenceWedgeRepair?.Invoke(key, wedgeBaseRevision, wedgeHeadRevision);
+            onFenceWedgeReport?.Invoke(partitionId, key, wedgeHeadRevision);
+        }
 
         return result;
     }

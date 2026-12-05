@@ -275,6 +275,15 @@ public interface IInterNodeCommunication
     public Task<IReadOnlyList<string>?> GetAppliedLogTypes(string node, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Tells <paramref name="node"/>, the leader of <paramref name="partitionId"/>, that the fence of
+    /// <paramref name="reporter"/> refused prepares of <paramref name="key"/> again and again against its committed
+    /// head <paramref name="headRevision"/>. The leader compares the partition's apply fingerprint with its replicas
+    /// when it holds a lower head of the key. True when the node started that comparison. False when it did not, when
+    /// it cannot be reached, and when it does not implement the call (an older build).
+    /// </summary>
+    public Task<bool> ReportFenceWedge(string node, int partitionId, string key, long headRevision, string reporter, CancellationToken cancellationToken);
+
+    /// <summary>
     /// Asks <paramref name="node"/> to capture its share of a cluster-wide backup — the partitions in
     /// <paramref name="request"/>, which it hosts — and streams the share's artifacts into
     /// <paramref name="sink"/> before it returns the share's manifest. A refusal is an answer, not an exception;

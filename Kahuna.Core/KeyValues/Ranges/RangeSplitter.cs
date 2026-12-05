@@ -229,15 +229,18 @@ internal sealed class RangeSplitter
 
             if (completeness.HasDivergence)
             {
-                foreach (ApplyDivergentPeer divergent in completeness.Divergent)
+                // The leader is incomplete when a peer holds more committed heads, or when its heads differ in
+                // digest from the heads a majority of the replica set holds (a key one commit behind).
+                if (completeness.Indicts(completeness.Leader!))
                 {
-                    if (!divergent.LeaderIsBehind)
-                        continue;
+                    string witness = completeness.SuccessorForLeader()!;
+                    KeyValueApplyFingerprint witnessFingerprint = completeness.FingerprintOf(witness) ?? default;
 
                     RangeSplitMetrics.IncompleteSourceRefusals.Add(1);
                     logger.LogRangeSplitRefusedIncompleteSource(
                         keySpace, splitKey, descriptor.PartitionId, completeness.Leader!,
-                        completeness.LeaderFingerprint.CommittedHeads, divergent.Peer, divergent.Fingerprint.CommittedHeads,
+                        completeness.LeaderFingerprint.CommittedHeads, completeness.LeaderFingerprint.HeadRevisionTotal,
+                        witness, witnessFingerprint.CommittedHeads, witnessFingerprint.HeadRevisionTotal,
                         completeness.LeaderFingerprint.AppliedLogId);
                     return SplitOutcome.SourceStateIncomplete;
                 }

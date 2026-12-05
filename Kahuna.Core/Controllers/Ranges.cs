@@ -617,6 +617,9 @@ public sealed partial class KahunaManager
 
     public IReadOnlyList<string>? GetAppliedLogTypes() => keyValues.GetAppliedLogTypes();
 
+    public bool ReportFenceWedge(int partitionId, string key, long headRevision, string reporter) =>
+        keyValues.ReportFenceWedge(partitionId, key, headRevision, reporter);
+
     public Task<(KeyValueResponseType Type, bool Held, long AppliedLogId)>
         GetPreparedIntentPresence(int partitionId, HLCTimestamp transactionId, long epoch, string key, CancellationToken ct) =>
         keyValues.GetPreparedIntentPresence(partitionId, transactionId, epoch, key, ct);

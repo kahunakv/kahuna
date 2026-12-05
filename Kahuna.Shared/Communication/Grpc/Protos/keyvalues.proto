@@ -45,6 +45,7 @@ service KeyValuer {
   rpc GetSnapshotFloor    (GrpcGetSnapshotFloorRequest)     returns (GrpcGetSnapshotFloorResponse);
   rpc GetPartitionApplyFingerprint (GrpcGetPartitionApplyFingerprintRequest) returns (GrpcGetPartitionApplyFingerprintResponse);
   rpc GetAppliedLogTypes (GrpcGetAppliedLogTypesRequest) returns (GrpcGetAppliedLogTypesResponse);
+  rpc ReportFenceWedge (GrpcReportFenceWedgeRequest) returns (GrpcReportFenceWedgeResponse);
   rpc GetPreparedIntentPresence (GrpcGetPreparedIntentPresenceRequest) returns (GrpcGetPreparedIntentPresenceResponse);
   rpc ConfirmRangeQuiesce (GrpcConfirmRangeQuiesceRequest) returns (GrpcConfirmRangeQuiesceResponse);
   rpc SettleDecidedBlockers (GrpcSettleDecidedBlockersRequest) returns (GrpcSettleDecidedBlockersResponse);
@@ -2212,6 +2213,21 @@ message GrpcGetAppliedLogTypesRequest {
 
 message GrpcGetAppliedLogTypesResponse {
   repeated string LogTypes = 1;
+}
+
+// A replica tells a partition's leader that its fence refused prepares of one key again and again against its
+// committed head HeadRevision: the leader built them on a base below that head. The leader compares the partition's
+// apply fingerprint with its replicas when it holds a lower head of the key. A node of an older build does not
+// implement the call, and the reporter reads that as "no comparison started".
+message GrpcReportFenceWedgeRequest {
+  int32 PartitionId = 1;
+  string Key = 2;
+  int64 HeadRevision = 3;
+  string Reporter = 4;
+}
+
+message GrpcReportFenceWedgeResponse {
+  bool ComparisonStarted = 1;
 }
 
 // Whether the answering node still holds a prepared intent for one transaction attempt on one key,

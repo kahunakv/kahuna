@@ -568,6 +568,11 @@ internal sealed class KeyValuesManagerBuilder
         });
         replicationDispatcher = new(runtime, restorer, replicator);
 
+        // The repair above heals this node. When the refusals come from prepares that the partition's leader built on
+        // a base below this node's head, the leader can be the replica missing the commit, and only a comparison on
+        // the leader can contain it: tell the leader.
+        preparedIntentStore.AttachFenceWedgeReporter(replicationDispatcher.ReportFenceWedge);
+
         // An install certifies the projection through its boundary; the apply high-water mark the fingerprint
         // reports must say so, or a freshly seeded replica would compare as behind its peers until the next apply.
         partitionStateTransfer.AddInstalledThroughObserver(replicationDispatcher.NoteInstalledThrough);

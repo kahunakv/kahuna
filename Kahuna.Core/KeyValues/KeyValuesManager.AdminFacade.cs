@@ -281,6 +281,10 @@ internal sealed partial class KeyValuesManager
             : (KeyValueResponseType.Get, fingerprint.Value));
     }
 
+    /// <summary>A replica's report of repeated fence refusals of one key (see <see cref="IKahuna.ReportFenceWedge"/>).</summary>
+    internal bool ReportFenceWedge(int partitionId, string key, long headRevision, string reporter) =>
+        replicationDispatcher.OnFenceWedgeReported(partitionId, key, headRevision, reporter);
+
     /// <summary>The replicated log types that this node applies (see <see cref="IKahuna.GetAppliedLogTypes"/>), or what
     /// the test seam of the peer guard answers in their place.</summary>
     internal IReadOnlyList<string>? GetAppliedLogTypes()

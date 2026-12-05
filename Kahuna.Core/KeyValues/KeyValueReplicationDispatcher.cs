@@ -128,6 +128,82 @@ internal sealed class KeyValueReplicationDispatcher
     /// <summary>Delay between comparison attempts inside the retry window.</summary>
     private const int ComparisonRetryDelayMs = 250;
 
+    /// <summary>The moment label of the comparison that a leader-change notification starts.</summary>
+    private const string LeaderChangeMoment = "leader change";
+
+    /// <summary>The moment label of a comparison that the leader runs again after one that did not settle.</summary>
+    private const string RetryMoment = "comparison retry";
+
+    /// <summary>The moment label of a comparison that a replica's report of repeated fence refusals starts.</summary>
+    private const string FenceRefusalsMoment = "fence refusals";
+
+    /// <summary>
+    /// How long one round of the background retry tries to compare every peer. Shorter than the leader-change
+    /// window: the rounds repeat, and a round that does not settle is not logged at warning level.
+    /// </summary>
+    private const int ComparisonRetryRoundWindowMs = 2_000;
+
+    /// <summary>Upper bound of the delay between two rounds of the background retry; the delay doubles from <see cref="ComparisonRetryFirstDelay"/>.</summary>
+    private const int ComparisonRetryMaxDelayMs = 60_000;
+
+    /// <summary>Least time between two reports of fence refusals that this node sends for one partition.</summary>
+    private const int FenceWedgeReportIntervalMs = 10_000;
+
+    /// <summary>Least time between two comparisons that reports of fence refusals start on this node for one partition.</summary>
+    private const int FenceWedgeComparisonIntervalMs = 10_000;
+
+    /// <summary>Bound on resolving the leader and sending one report of fence refusals.</summary>
+    private const int FenceWedgeReportTimeoutMs = 5_000;
+
+    /// <summary>Bound on one leadership check of the background comparison work.</summary>
+    private const int LeadershipCheckTimeoutMs = 5_000;
+
+    /// <summary>
+    /// The delay before the first round of the background retry of a comparison that did not settle. Tests raise
+    /// it to keep the retry out of a scenario that another path must handle.
+    /// </summary>
+    internal TimeSpan ComparisonRetryFirstDelay { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>What one comparison run decided for this node.</summary>
+    private enum ComparisonOutcome
+    {
+        /// <summary>The comparison was conclusive, or it indicted this node and this node acted on it.</summary>
+        Settled,
+
+        /// <summary>The comparison did not compare every peer and did not indict this node: it must run again.</summary>
+        Unsettled
+    }
+
+    // Cancelled when the node begins to shut down: ends the background comparison work (the retry rounds and the
+    // reports of fence refusals). The node's shutdown source, read once, so a read after its disposal cannot throw.
+    private readonly CancellationToken lifetime;
+
+    // The outcome of the most recent comparison of each partition on this node. A retry loop runs while the
+    // outcome is unsettled and this node leads the partition.
+    private readonly ConcurrentDictionary<int, ComparisonOutcome> lastComparisonOutcome = new();
+
+    // Partitions with a background retry loop running on this node.
+    private readonly ConcurrentDictionary<int, byte> comparisonRetries = new();
+
+    // The tick count of the last report of fence refusals this node sent for each partition.
+    private readonly ConcurrentDictionary<int, long> fenceWedgeReportsSent = new();
+
+    // The tick count of the last comparison that a report of fence refusals started on this node for each partition.
+    private readonly ConcurrentDictionary<int, long> fenceWedgeComparisonsStarted = new();
+
+    private long comparisonRetryRounds;
+
+    private long fenceWedgeComparisons;
+
+    /// <summary>Rounds of the background retry that this node ran, over all partitions. Test access.</summary>
+    internal long ComparisonRetryRounds => Interlocked.Read(ref comparisonRetryRounds);
+
+    /// <summary>Comparisons that reports of fence refusals started on this node, over all partitions. Test access.</summary>
+    internal long FenceWedgeComparisons => Interlocked.Read(ref fenceWedgeComparisons);
+
+    /// <summary>Whether the background retry of the partition's comparison runs on this node. Test access.</summary>
+    internal bool IsComparisonRetryRunning(int partitionId) => comparisonRetries.ContainsKey(partitionId);
+
     internal KeyValueReplicationDispatcher(KeyValuesRuntime runtime, KeyValueRestorer restorer, KeyValueReplicator replicator)
     {
         this.runtime = runtime;
@@ -135,6 +211,7 @@ internal sealed class KeyValueReplicationDispatcher
         this.replicator = replicator;
 
         ApplyFingerprintProbe = new PartitionApplyFingerprintProbe(runtime.Raft, runtime.InterNodeCommunication, GetApplyFingerprint);
+        lifetime = runtime.Shutdown.Token;
         ApplyTotals = new KeyValueApplyTotals(EnumeratePartitionTotals);
     }
 
@@ -622,7 +699,7 @@ internal sealed class KeyValueReplicationDispatcher
         leaderChangeGeneration.AddOrUpdate(partitionId, 1, static (_, generation) => generation + 1);
 
         if (leaderChangeComparisonsInFlight.TryAdd(partitionId, 0))
-            _ = RunLeaderChangeComparisonsAsync(partitionId);
+            _ = RunComparisonsAsync(partitionId, LeaderChangeMoment);
 
         // After the run is claimed or queued, so that this leader with no run in flight means its comparison
         // has completed.
@@ -644,17 +721,20 @@ internal sealed class KeyValueReplicationDispatcher
     internal bool IsLeaderChangeComparisonInFlight(int partitionId) => leaderChangeComparisonsInFlight.ContainsKey(partitionId);
 
     /// <summary>
-    /// Runs the leader-change comparison for the partition, and again for every leader change that landed
-    /// while it ran: the comparison takes seconds under retry, and the change it would have missed is
-    /// typically the one that promoted this node.
+    /// Runs one comparison for the partition, and the leader-change comparison again for every leader change that
+    /// landed while it ran: the comparison takes seconds under retry, and the change it would have missed is
+    /// typically the one that promoted this node. The caller holds the partition's slot in
+    /// <see cref="leaderChangeComparisonsInFlight"/>; this releases it.
     /// </summary>
-    private async Task RunLeaderChangeComparisonsAsync(int partitionId)
+    private async Task RunComparisonsAsync(int partitionId, string moment)
     {
         while (true)
         {
             leaderChangeGeneration.TryGetValue(partitionId, out long seen);
 
-            await CompareAtLeaderChangeAsync(partitionId).ConfigureAwait(false);
+            await CompareAndContainAsync(partitionId, moment).ConfigureAwait(false);
+
+            moment = LeaderChangeMoment;
 
             leaderChangeGeneration.TryGetValue(partitionId, out long now);
             if (now != seen)
@@ -690,9 +770,15 @@ internal sealed class KeyValueReplicationDispatcher
             logger.LogDurableCompletionsReleasedOnShutdown(released);
     }
 
-    private async Task CompareAtLeaderChangeAsync(int partitionId)
+    /// <summary>
+    /// Compares the partition's fingerprint with its replicas, reports a divergence from the leader, and contains
+    /// this node when the evidence indicts it. Records the outcome, and when the comparison did not settle while
+    /// this node leads the partition, starts the background retry.
+    /// </summary>
+    private async Task CompareAndContainAsync(int partitionId, string moment)
     {
-        const string moment = "leader change";
+        ComparisonOutcome outcome = ComparisonOutcome.Settled;
+        bool leading = false;
 
         try
         {
@@ -701,46 +787,291 @@ internal sealed class KeyValueReplicationDispatcher
                 return;
 
             string local = raft.GetLocalEndpoint();
+            bool retryRound = moment == RetryMoment;
 
-            ApplyFingerprintComparison? comparison = await CompareUntilConclusiveAsync(partitionId, moment).ConfigureAwait(false);
-            if (comparison is null || !comparison.HasDivergence)
+            ApplyFingerprintComparison? comparison = await CompareUntilConclusiveAsync(partitionId, moment, retryRound).ConfigureAwait(false);
+            if (comparison is null)
+            {
+                outcome = ComparisonOutcome.Unsettled;
+                leading = await LeadsAsync(partitionId).ConfigureAwait(false);
                 return;
+            }
 
             // Whether this node reports is decided by the comparison's own view of who leads, not by the
             // notification that started it: leadership can move again while the comparison retries.
-            bool leadingNow = comparison.Leader == local;
+            leading = comparison.Leader == local;
 
             // Each replica's fingerprint is one consistent snapshot, but the leader's and a peer's are taken
             // moments apart, and containment moves leadership, which is not free: a divergence that indicts
             // this node is acted on only when a second, independent pass still indicts it.
-            if (comparison.IsBehind(local))
+            if (comparison.Indicts(local))
             {
-                ApplyFingerprintComparison? confirmation = await CompareUntilConclusiveAsync(partitionId, moment).ConfigureAwait(false);
+                ApplyFingerprintComparison? confirmation = await CompareUntilConclusiveAsync(partitionId, moment, retryRound).ConfigureAwait(false);
 
-                if (confirmation is null || !confirmation.IsBehind(local))
+                if (confirmation is null || !confirmation.Indicts(local))
                 {
                     logger.LogApplyDivergenceNotConfirmed(local, partitionId);
 
                     if (confirmation is { HasDivergence: true } && confirmation.Leader == local)
                         ReportDivergence(confirmation, moment);
 
+                    if (confirmation is not null)
+                        leading = confirmation.Leader == local;
+
+                    outcome = confirmation is { IsConclusive: true } ? ComparisonOutcome.Settled : ComparisonOutcome.Unsettled;
                     return;
                 }
 
                 comparison = confirmation;
-                leadingNow = comparison.Leader == local;
+                leading = comparison.Leader == local;
             }
 
             // One report per detection, from the leader: every replica compares, and the leader's report is
             // the one that names each peer once.
-            if (leadingNow)
+            if (leading && comparison.HasDivergence)
                 ReportDivergence(comparison, moment);
 
-            await ContainIfLocalBehindAsync(comparison, moment).ConfigureAwait(false);
+            if (comparison.Indicts(local))
+            {
+                await ContainLocalAsync(comparison, moment).ConfigureAwait(false);
+                return;
+            }
+
+            outcome = comparison.IsConclusive ? ComparisonOutcome.Settled : ComparisonOutcome.Unsettled;
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "KeyValues: apply fingerprint comparison at leader change of partition {PartitionId} did not complete", partitionId);
+            outcome = ComparisonOutcome.Unsettled;
+            logger.LogWarning(ex, "KeyValues: apply fingerprint comparison at {Moment} of partition {PartitionId} did not complete", moment, partitionId);
+        }
+        finally
+        {
+            NoteComparisonOutcome(partitionId, outcome, leading);
+        }
+    }
+
+    /// <summary>
+    /// Records the outcome of a comparison of the partition. An unsettled comparison on the node that leads the
+    /// partition starts the background retry: the comparison did not compare every replica, so the node can be the
+    /// incomplete one and serve the partition with no evidence either way.
+    /// </summary>
+    private void NoteComparisonOutcome(int partitionId, ComparisonOutcome outcome, bool leading)
+    {
+        lastComparisonOutcome[partitionId] = outcome;
+
+        if (outcome == ComparisonOutcome.Unsettled && leading)
+            ScheduleComparisonRetry(partitionId);
+    }
+
+    private bool IsUnsettled(int partitionId) =>
+        lastComparisonOutcome.TryGetValue(partitionId, out ComparisonOutcome outcome) && outcome == ComparisonOutcome.Unsettled;
+
+    private void ScheduleComparisonRetry(int partitionId)
+    {
+        if (lifetime.IsCancellationRequested || !comparisonRetries.TryAdd(partitionId, 0))
+            return;
+
+        _ = RetryComparisonAsync(partitionId);
+    }
+
+    /// <summary>
+    /// Compares the partition again in rounds, with a delay that doubles from <see cref="ComparisonRetryFirstDelay"/>
+    /// up to <see cref="ComparisonRetryMaxDelayMs"/>, while this node leads the partition and the last comparison of
+    /// the partition did not settle. Any comparison that settles ends the loop: a round of this loop, a leader-change
+    /// comparison, or one that a report of fence refusals started. The node is not gated while it waits. With a
+    /// replica down every comparison is inconclusive, and a gate would stop every partition that the replica holds.
+    /// </summary>
+    private async Task RetryComparisonAsync(int partitionId)
+    {
+        string local = raft.GetLocalEndpoint();
+        long started = Stopwatch.GetTimestamp();
+        int rounds = 0;
+        TimeSpan delay = ComparisonRetryFirstDelay;
+
+        logger.LogApplyFingerprintRetryStarted(partitionId, local, (long)delay.TotalMilliseconds);
+
+        try
+        {
+            while (true)
+            {
+                while (true)
+                {
+                    await Task.Delay(delay, lifetime).ConfigureAwait(false);
+                    delay = TimeSpan.FromMilliseconds(Math.Min(delay.TotalMilliseconds * 2, ComparisonRetryMaxDelayMs));
+
+                    if (!IsUnsettled(partitionId) || !await LeadsAsync(partitionId).ConfigureAwait(false))
+                        break;
+
+                    // A comparison that is running records its own outcome; this loop looks again after it.
+                    if (!leaderChangeComparisonsInFlight.TryAdd(partitionId, 0))
+                        continue;
+
+                    rounds++;
+                    Interlocked.Increment(ref comparisonRetryRounds);
+                    KeyValueApplyMetrics.ComparisonRetries.Add(1);
+                    await RunComparisonsAsync(partitionId, RetryMoment).ConfigureAwait(false);
+                }
+
+                comparisonRetries.TryRemove(partitionId, out _);
+
+                // An unsettled outcome recorded after the last check found this loop still registered and did not
+                // start one of its own: take the registration back for it.
+                if (!IsUnsettled(partitionId) || !await LeadsAsync(partitionId).ConfigureAwait(false) || !comparisonRetries.TryAdd(partitionId, 0))
+                    break;
+            }
+
+            long elapsedMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            string reason = IsUnsettled(partitionId) ? "this node no longer leads the partition" : "a comparison settled";
+            logger.LogApplyFingerprintRetryEnded(partitionId, local, rounds, elapsedMs, reason);
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        {
+            comparisonRetries.TryRemove(partitionId, out _);
+        }
+        catch (Exception ex)
+        {
+            comparisonRetries.TryRemove(partitionId, out _);
+            logger.LogWarning(ex, "KeyValues: background apply fingerprint comparison of partition {PartitionId} stopped", partitionId);
+        }
+    }
+
+    /// <summary>Whether this node leads the partition; false when the check fails or the node is shutting down.</summary>
+    private async Task<bool> LeadsAsync(int partitionId)
+    {
+        try
+        {
+            using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+            timeout.CancelAfter(LeadershipCheckTimeoutMs);
+            return await raft.AmILeaderIfHosted(partitionId, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or RaftException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The fence of this node refused prepares of <paramref name="key"/> again and again at one frozen (validated
+    /// base, committed head) pair, prepares that the log of <paramref name="partitionId"/> carried. The partition's
+    /// leader proposed each of them on a base below <paramref name="headRevision"/>, the head this node holds, so the
+    /// leader's projection can be missing a commit of the key, and its peers' fences then refuse every write of the
+    /// key that reads through it. The leader has no evidence of its own: its fence judges against the same stale
+    /// projection. Sends a report to the leader, which compares its fingerprint with its replicas. Called from the
+    /// apply path outside the apply gate. Does not block. Sends at most one report each
+    /// <see cref="FenceWedgeReportIntervalMs"/> for each partition.
+    /// </summary>
+    internal void ReportFenceWedge(int partitionId, string key, long headRevision)
+    {
+        if (lifetime.IsCancellationRequested)
+            return;
+
+        long now = Environment.TickCount64;
+        if (fenceWedgeReportsSent.TryGetValue(partitionId, out long last) && now - last < FenceWedgeReportIntervalMs)
+            return;
+
+        // Two reports that race past the check send twice; the receiver limits its comparisons as well.
+        fenceWedgeReportsSent[partitionId] = now;
+
+        _ = Task.Run(() => SendFenceWedgeReportAsync(partitionId, key, headRevision));
+    }
+
+    private async Task SendFenceWedgeReportAsync(int partitionId, string key, long headRevision)
+    {
+        try
+        {
+            using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+            timeout.CancelAfter(FenceWedgeReportTimeoutMs);
+
+            string local = raft.GetLocalEndpoint();
+            string? leader = await raft.AmILeaderIfHosted(partitionId, timeout.Token).ConfigureAwait(false)
+                ? local
+                : await raft.TryResolveLeader(partitionId, timeout.Token).ConfigureAwait(false);
+
+            if (string.IsNullOrEmpty(leader))
+                return;
+
+            if (leader == local)
+            {
+                OnFenceWedgeReported(partitionId, key, headRevision, local);
+                return;
+            }
+
+            KeyValueApplyMetrics.FenceWedgeReports.Add(1, new KeyValuePair<string, object?>("outcome", "sent"));
+            logger.LogFenceWedgeReportSent(partitionId, local, key, headRevision, leader);
+
+            await runtime.InterNodeCommunication.ReportFenceWedge(leader, partitionId, key, headRevision, local, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // The report only starts a comparison sooner; the leader's own comparisons and the peers' next report
+            // cover a report that did not arrive.
+            if (logger.IsEnabled(LogLevel.Debug))
+                logger.LogDebug(ex, "KeyValues: report of fence refusals of key {Key} on partition {PartitionId} was not delivered", key, partitionId);
+        }
+    }
+
+    /// <summary>
+    /// A replica reports that its fence refused prepares of <paramref name="key"/> again and again against its
+    /// committed head <paramref name="headRevision"/> (see <see cref="ReportFenceWedge"/>). When this node holds a
+    /// lower head of the key for the partition, or none, it compares the partition's fingerprint with its replicas
+    /// as at a leader change, and contains itself when the comparison indicts it. The report itself is not evidence:
+    /// only the comparison decides. Returns whether a comparison was started. Starts at most one comparison each
+    /// <see cref="FenceWedgeComparisonIntervalMs"/> for each partition.
+    /// </summary>
+    internal bool OnFenceWedgeReported(int partitionId, string key, long headRevision, string reporter)
+    {
+        if (lifetime.IsCancellationRequested || !raft.HostsPartition(partitionId))
+        {
+            KeyValueApplyMetrics.FenceWedgeReports.Add(1, new KeyValuePair<string, object?>("outcome", "not_hosted"));
+            return false;
+        }
+
+        bool holdsHead = preparedIntentStore.TryGetLedgerHead(partitionId, key, out long ownRevision, out _, out _);
+        if (holdsHead && ownRevision >= headRevision)
+        {
+            KeyValueApplyMetrics.FenceWedgeReports.Add(1, new KeyValuePair<string, object?>("outcome", "head_not_behind"));
+            return false;
+        }
+
+        long now = Environment.TickCount64;
+        if (fenceWedgeComparisonsStarted.TryGetValue(partitionId, out long last) && now - last < FenceWedgeComparisonIntervalMs)
+        {
+            KeyValueApplyMetrics.FenceWedgeReports.Add(1, new KeyValuePair<string, object?>("outcome", "rate_limited"));
+            return false;
+        }
+
+        fenceWedgeComparisonsStarted[partitionId] = now;
+
+        _ = Task.Run(() => CompareAfterFenceWedgeAsync(partitionId, key, headRevision, holdsHead ? ownRevision : -1, reporter));
+        return true;
+    }
+
+    private async Task CompareAfterFenceWedgeAsync(int partitionId, string key, long headRevision, long ownRevision, string reporter)
+    {
+        try
+        {
+            if (!await LeadsAsync(partitionId).ConfigureAwait(false))
+            {
+                KeyValueApplyMetrics.FenceWedgeReports.Add(1, new KeyValuePair<string, object?>("outcome", "not_leader"));
+                return;
+            }
+
+            // A comparison that is running compares the same replicas.
+            if (!leaderChangeComparisonsInFlight.TryAdd(partitionId, 0))
+            {
+                KeyValueApplyMetrics.FenceWedgeReports.Add(1, new KeyValuePair<string, object?>("outcome", "comparison_running"));
+                return;
+            }
+
+            Interlocked.Increment(ref fenceWedgeComparisons);
+            KeyValueApplyMetrics.FenceWedgeReports.Add(1, new KeyValuePair<string, object?>("outcome", "compared"));
+            logger.LogFenceWedgeComparisonStarted(partitionId, raft.GetLocalEndpoint(), reporter, key, headRevision, ownRevision);
+
+            await RunComparisonsAsync(partitionId, FenceRefusalsMoment).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "KeyValues: comparison of partition {PartitionId} after a report of fence refusals did not complete", partitionId);
         }
     }
 
@@ -748,11 +1079,13 @@ internal sealed class KeyValueReplicationDispatcher
     /// Runs the comparison until it is conclusive (every peer compared at the leader's applied kv log id), a
     /// divergence is found, or the retry window closes. Returns the last determinate comparison — which may
     /// be partial, and is then logged and counted as inconclusive — or null when no attempt was determinate
-    /// (routine at startup, when the cluster is still initializing).
+    /// (routine at startup, when the cluster is still initializing). A round of the background retry uses a
+    /// shorter window and does not log or count a window that closes.
     /// </summary>
-    private async Task<ApplyFingerprintComparison?> CompareUntilConclusiveAsync(int partitionId, string moment)
+    private async Task<ApplyFingerprintComparison?> CompareUntilConclusiveAsync(int partitionId, string moment, bool retryRound = false)
     {
-        long deadline = Environment.TickCount64 + ComparisonRetryWindowMs;
+        int windowMs = retryRound ? ComparisonRetryRoundWindowMs : ComparisonRetryWindowMs;
+        long deadline = Environment.TickCount64 + windowMs;
         ApplyFingerprintComparison? last = null;
 
         while (true)
@@ -776,16 +1109,16 @@ internal sealed class KeyValueReplicationDispatcher
             await Task.Delay(ComparisonRetryDelayMs).ConfigureAwait(false);
         }
 
-        if (last is null)
+        if (last is null || retryRound)
         {
             if (logger.IsEnabled(LogLevel.Debug))
-                logger.LogDebug("KeyValues: apply fingerprint comparison at {Moment} of partition {PartitionId} was indeterminate for the whole retry window", moment, partitionId);
+                logger.LogDebug("KeyValues: apply fingerprint comparison at {Moment} of partition {PartitionId} did not compare every peer in {WindowMs} ms", moment, partitionId, windowMs);
         }
         else
         {
             KeyValueApplyMetrics.InconclusiveComparisons.Add(1);
             logger.LogApplyFingerprintInconclusive(
-                partitionId, moment, raft.GetLocalEndpoint(), ComparisonRetryWindowMs, last.PeersCompared, last.PeersAsked, last.PeersAnswered);
+                partitionId, moment, raft.GetLocalEndpoint(), windowMs, last.PeersCompared, last.PeersAsked, last.PeersAnswered);
         }
 
         return last;
@@ -816,58 +1149,49 @@ internal sealed class KeyValueReplicationDispatcher
                 comparison.PartitionId, moment, comparison.Leader!,
                 comparison.LeaderFingerprint.CommittedHeads, comparison.LeaderFingerprint.HeadRevisionTotal, comparison.LeaderFingerprint.LiveIntents,
                 divergent.Peer, divergent.Fingerprint.CommittedHeads, divergent.Fingerprint.HeadRevisionTotal, divergent.Fingerprint.LiveIntents,
-                comparison.LeaderFingerprint.AppliedLogId, divergent.DescribeDifference(), divergent.DescribeSide(comparison.Leader!));
+                comparison.LeaderFingerprint.AppliedLogId, divergent.DescribeDifference(), comparison.DescribeSide(divergent));
         }
     }
 
     /// <summary>
     /// Hands a comparison that indicts this node to containment: gate the partition here and, when this
-    /// node leads it, relinquish leadership to the fullest peer. A comparison that indicts only other
-    /// replicas changes nothing here — each of them runs the same comparison at the same leader change and
-    /// gates itself.
+    /// node leads it, relinquish leadership to a peer that the evidence names complete. A comparison that
+    /// indicts only other replicas changes nothing here — each of them runs the same comparison at the same
+    /// leader change and gates itself.
     /// </summary>
-    internal async Task ContainIfLocalBehindAsync(ApplyFingerprintComparison comparison, string moment)
+    private async Task ContainLocalAsync(ApplyFingerprintComparison comparison, string moment)
     {
         if (!comparison.IsDeterminate || comparison.Leader is null)
             return;
 
         string local = raft.GetLocalEndpoint();
 
-        if (!comparison.IsBehind(local))
+        if (!comparison.Indicts(local))
             return;
 
         string fuller;
         string evidence;
+        KeyValueApplyFingerprint self = comparison.FingerprintOf(local) ?? default;
 
-        if (local == comparison.Leader)
+        if (comparison.IsInHeadMinority(local))
         {
-            fuller = comparison.FullerPeerThanLeader()!;
-            ApplyDivergentPeer witness = default;
-            foreach (ApplyDivergentPeer divergent in comparison.Divergent)
-            {
-                if (divergent.Peer == fuller)
-                {
-                    witness = divergent;
-                    break;
-                }
-            }
+            fuller = local == comparison.Leader ? comparison.SuccessorForLeader() ?? string.Empty : comparison.Leader;
+            KeyValueApplyFingerprint majority = comparison.FingerprintOf(comparison.HeadMajority[0]) ?? default;
 
-            evidence = $"as leader it holds {comparison.LeaderFingerprint.CommittedHeads} committed heads and {comparison.LeaderFingerprint.LiveIntents} live intents while replica {fuller} holds {witness.Fingerprint.CommittedHeads} heads and {witness.Fingerprint.LiveIntents} intents at the same applied kv log id {comparison.LeaderFingerprint.AppliedLogId}";
+            evidence = $"as {(local == comparison.Leader ? "leader" : "a follower")} it holds {self.CommittedHeads} committed heads with head digest {self.HeadDigest} and revision total {self.HeadRevisionTotal}, while {comparison.HeadMajority.Count} of the {comparison.PeersAsked + 1} replicas ({string.Join(", ", comparison.HeadMajority)}) hold {majority.CommittedHeads} heads with head digest {majority.HeadDigest} and revision total {majority.HeadRevisionTotal} at the same applied kv log id {comparison.LeaderFingerprint.AppliedLogId}: at least one key has another committed head on this node";
+        }
+        else if (local == comparison.Leader)
+        {
+            fuller = comparison.SuccessorForLeader()!;
+            KeyValueApplyFingerprint witness = comparison.FingerprintOf(fuller) ?? default;
+
+            evidence = $"as leader it holds {comparison.LeaderFingerprint.CommittedHeads} committed heads and {comparison.LeaderFingerprint.LiveIntents} live intents while replica {fuller} holds {witness.CommittedHeads} heads and {witness.LiveIntents} intents at the same applied kv log id {comparison.LeaderFingerprint.AppliedLogId}";
         }
         else
         {
             fuller = comparison.Leader;
-            ApplyDivergentPeer self = default;
-            foreach (ApplyDivergentPeer divergent in comparison.Divergent)
-            {
-                if (divergent.Peer == local)
-                {
-                    self = divergent;
-                    break;
-                }
-            }
 
-            evidence = $"as a follower it holds {self.Fingerprint.CommittedHeads} committed heads and {self.Fingerprint.LiveIntents} live intents while leader {fuller} holds {comparison.LeaderFingerprint.CommittedHeads} heads and {comparison.LeaderFingerprint.LiveIntents} intents at the same applied kv log id {comparison.LeaderFingerprint.AppliedLogId}";
+            evidence = $"as a follower it holds {self.CommittedHeads} committed heads and {self.LiveIntents} live intents while leader {fuller} holds {comparison.LeaderFingerprint.CommittedHeads} heads and {comparison.LeaderFingerprint.LiveIntents} intents at the same applied kv log id {comparison.LeaderFingerprint.AppliedLogId}";
         }
 
         await containment.ContainAsync(comparison.PartitionId, fuller, evidence, moment).ConfigureAwait(false);
