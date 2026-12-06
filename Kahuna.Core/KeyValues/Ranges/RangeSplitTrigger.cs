@@ -42,9 +42,28 @@ namespace Kahuna.Server.KeyValues.Ranges;
 /// is recorded only on nodes that host the partition, so the load branch skips a range this node does not host,
 /// and the count branch splits such a range by key count only.
 /// </para>
+///
+/// <para>
+/// <b>Per-range state.</b> A partition holds ranges of many key spaces, and one key space can hold several ranges on
+/// one partition, so a partition id does not name a range. The settle window, the indivisibility cooldown, the drain
+/// backoff and the unhosted-skip warning are kept per range (<see cref="RangeKey"/>). The load signals are per
+/// partition, so the load branch debounces each partition and then chooses one range of it
+/// (<see cref="ChooseLoadSplitRange"/>).
+/// </para>
 /// </summary>
 internal sealed class RangeSplitTrigger : IDisposable
 {
+    /// <summary>
+    /// Names one range in the trigger's per-range state: its key space and bounds. A split or a merge gives its
+    /// result ranges other bounds, so they do not inherit the cooldown or the backoff of the ranges they replaced, and
+    /// the entries of the replaced ranges are pruned. A split records the settle window of its two result ranges.
+    /// </summary>
+    private readonly record struct RangeKey(string KeySpace, string? StartKey, string? EndKey)
+    {
+        public static RangeKey Of(RangeDescriptor descriptor) =>
+            new(descriptor.KeySpace, descriptor.StartKey, descriptor.EndKey);
+    }
+
     /// <summary>Keys fetched per sample page.</summary>
     private const int SamplePageSize = 512;
 
@@ -74,27 +93,27 @@ internal sealed class RangeSplitTrigger : IDisposable
     // Post-split settle window
     private readonly TimeSpan settleWindow;
 
-    // Per-descriptor post-split cooldown: partitionId → Stopwatch timestamp of the split.
-    // Both the left child (which inherits the parent partition ID) and the right child (newId) are
-    // recorded so neither can re-split until settleWindow elapses. Cleared on leadership loss.
-    private readonly ConcurrentDictionary<int, long> settledAt = new();
+    // Post-split settle window per range: range → Stopwatch timestamp of the split. Both children of a split are
+    // recorded, so neither can split again until settleWindow elapses. The other ranges on the parent's partition
+    // are not held. Cleared on leadership loss.
+    private readonly ConcurrentDictionary<RangeKey, long> settledAt = new();
 
-    // Per-descriptor debounce state for the load branch:
-    //   partitionId → Stopwatch.GetTimestamp() when the AND-predicate first held.
-    // Cleared on predicate failure, on split (success or refusal), and on leadership loss.
+    // Load-branch debounce per partition: partitionId → Stopwatch.GetTimestamp() when the load predicate first held.
+    // The load signals are per partition, so the debounce is too. When the window elapses, the branch chooses one
+    // range of the partition. Cleared when the predicate fails, when the window elapses (whatever the attempt does),
+    // when a range of the partition splits, and on leadership loss.
     private readonly ConcurrentDictionary<int, long> hotSince = new();
 
-    // Per-descriptor indivisibility refusal cooldown: partitionId → Stopwatch timestamp of last refusal.
-    // After a split is refused as indivisible, the count branch skips sampling for indivisibleCooldown
-    // so a persistently-skewed large range is not re-walked+re-logged every CollectionInterval.
-    // The load branch is already rate-limited by the hotSince reset on refusal (one re-attempt
-    // per loadWindow); this dict adds the same protection for the count branch.
-    // Cleared when a split succeeds (histogram transferred, situation changed).
-    private readonly ConcurrentDictionary<int, long> indivisibleAt = new();
+    // Indivisibility refusal cooldown per range: range → Stopwatch timestamp of the last refusal. After a split is
+    // refused as indivisible, the count branch skips the range for indivisibleCooldown, so a persistently skewed
+    // large range is not walked and logged again every CollectionInterval. The load branch re-attempts a hot range at
+    // most once per loadWindow, and it chooses a range in this cooldown only when no other range on the partition has
+    // recorded writes. The entry of the parent range is removed when a split succeeds.
+    private readonly ConcurrentDictionary<RangeKey, long> indivisibleAt = new();
 
     private readonly TimeSpan indivisibleCooldown;
 
-    // Per-descriptor backoff after a move was refused because the moving range still held unsettled
+    // Per-range backoff after a move was refused because the moving range still held unsettled
     // durable intents. Unlike the indivisibility guard, which refuses a range whose shape cannot be
     // improved, this refusal says "not right now": the range is being written and its coordinators
     // have not all decided. Without a backoff the checker re-attempts on the very next pass, and each
@@ -102,9 +121,9 @@ internal sealed class RangeSplitTrigger : IDisposable
     // so a range that is busy enough to be worth splitting pays that cost every pass while making no
     // progress. The delay doubles per consecutive refusal so a range that stays busy is retried
     // rarely, and it is cleared the moment a split succeeds.
-    private readonly ConcurrentDictionary<int, DrainRefusal> drainRefusedAt = new();
+    private readonly ConcurrentDictionary<RangeKey, DrainRefusal> drainRefusedAt = new();
 
-    /// <summary>When a descriptor's drain was last refused, and how many times in a row.</summary>
+    /// <summary>When a range's drain was last refused, and how many times in a row.</summary>
     private readonly record struct DrainRefusal(long Tick, int Consecutive);
 
     /// <summary>Delay after the first drain refusal; doubles per consecutive refusal.</summary>
@@ -136,10 +155,10 @@ internal sealed class RangeSplitTrigger : IDisposable
     // entry is dropped (and the resume logged) when a pass sees the space below its quota again.
     private readonly ConcurrentDictionary<string, byte> keySpacesAtQuota = new(StringComparer.Ordinal);
 
-    // Partitions whose load split was skipped because this node does not host them, so the skip logs a warning once
-    // per range. An entry is dropped when the node hosts the range at its next load decision, when the descriptor
-    // is gone, and on leadership loss.
-    private readonly ConcurrentDictionary<int, byte> unhostedLoadSkips = new();
+    // Ranges whose load split was skipped because this node does not host their partition, so the skip logs a warning
+    // once per range. An entry is dropped when the node hosts the range at its next load decision, when the range is
+    // gone, and on leadership loss.
+    private readonly ConcurrentDictionary<RangeKey, byte> unhostedLoadSkips = new();
 
     // Serializes the allocate + create-partition + split-async region across every split entry
     // point. RangeSplitCheckerActor (count, ~60s), RangeSplitLoadCheckerActor (load, ~5s) and the
@@ -263,11 +282,13 @@ internal sealed class RangeSplitTrigger : IDisposable
             {
                 ct.ThrowIfCancellationRequested();
 
+                RangeKey range = RangeKey.Of(descriptor);
+
                 try
                 {
-                    // Skip descriptors that just split (settle window): a still-hot child must not
+                    // Skip ranges that just split (settle window): a still-hot child must not
                     // re-split while its predecessor's leadership transfer is in flight.
-                    if (IsInSettleWindow(descriptor.PartitionId))
+                    if (IsInSettleWindow(range))
                     {
                         RangeSplitMetrics.SettleSkips.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
                         continue;
@@ -275,13 +296,13 @@ internal sealed class RangeSplitTrigger : IDisposable
 
                     // Skip if the indivisibility guard refused this descriptor recently — avoids
                     // re-walking the range every CollectionInterval for a persistently-skewed range.
-                    if (IsInIndivisibleCooldown(descriptor.PartitionId))
+                    if (IsInIndivisibleCooldown(range))
                         continue;
 
                     // Skip if the moving half could not be drained recently. The range is simply
                     // busy, so re-attempting now would re-quiesce it and refuse its writes again for
                     // nothing.
-                    if (IsInDrainRefusalBackoff(descriptor.PartitionId))
+                    if (IsInDrainRefusalBackoff(range))
                         continue;
 
                     // Skip a key space whose split was refused at its range quota while it stays there.
@@ -318,16 +339,16 @@ internal sealed class RangeSplitTrigger : IDisposable
     }
 
     /// <summary>
-    /// Fast-path load poll. Evaluates the load predicate for every KeyRange descriptor
-    /// and fires a split when the predicate has held continuously for
-    /// <see cref="KahunaConfiguration.RangeSplitLoadWindow"/>. Returns the number of splits done.
+    /// Fast-path load poll. Evaluates the load predicate for each partition that holds a KeyRange descriptor, and
+    /// when the predicate has held continuously for <see cref="KahunaConfiguration.RangeSplitLoadWindow"/>, tries a
+    /// split of one range of that partition (<see cref="ChooseLoadSplitRange"/>). Returns the number of splits done.
     /// </summary>
     /// <remarks>
     /// Called at <see cref="KahunaConfiguration.RangeSplitLoadPollInterval"/> (~5 s) by
     /// <see cref="RangeSplitLoadCheckerActor"/>, decoupled from the slow count-check cadence
     /// (<see cref="TriggerAsync"/> at <see cref="KahunaConfiguration.CollectionInterval"/> ~60 s).
     /// The typical poll is O(descriptors) with only three cheap <see cref="IRaft"/> accessor
-    /// reads per descriptor; the expensive key-sampling step fires only when the debounce window
+    /// reads per partition; the expensive key-sampling step fires only when the debounce window
     /// elapses, which for normal workloads is rare.
     /// </remarks>
     public async Task<int> LoadCheckAsync(CancellationToken ct = default)
@@ -356,23 +377,16 @@ internal sealed class RangeSplitTrigger : IDisposable
         Dictionary<string, int> rangesPerKeySpace = CountRangesPerKeySpace(map);
         PartitionLimitEpisode? limitAtPassStart = Volatile.Read(ref partitionLimitEpisode);
 
-        foreach (RangeDescriptor descriptor in map.Descriptors)
+        // The load signals are per partition, so each partition is evaluated once per poll, in map order.
+        HashSet<int> evaluated = [];
+
+        foreach (RangeDescriptor rangeOnPartition in map.Descriptors)
         {
             ct.ThrowIfCancellationRequested();
 
-            int partitionId = descriptor.PartitionId;
+            int partitionId = rangeOnPartition.PartitionId;
 
-            // Skip descriptors still within the post-split settle window.
-            if (IsInSettleWindow(partitionId))
-            {
-                RangeSplitMetrics.SettleSkips.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
-                continue;
-            }
-
-            // Same backoff the count branch honours: a range whose drain was just refused is busy,
-            // and the load branch polls far more often, so without this it would carry the whole
-            // re-attempt cost on its own.
-            if (IsInDrainRefusalBackoff(partitionId))
+            if (!evaluated.Add(partitionId))
                 continue;
 
             if (!EvaluateLoadPredicate(partitionId, out double ops, out int depth, out double commitWait))
@@ -382,20 +396,25 @@ internal sealed class RangeSplitTrigger : IDisposable
                 continue;
             }
 
-            // Record when this descriptor first went hot; no-op if already tracked.
+            // Record when this partition first went hot; no-op if already tracked.
             long since = hotSince.GetOrAdd(partitionId, now);
             double elapsedMs = (now - since) * 1000.0 / Stopwatch.Frequency;
 
             if (elapsedMs < loadWindow.TotalMilliseconds)
                 continue; // debounce window not yet elapsed
 
-            // A split now would need a partition the cluster or the key space cannot have. Re-arm a
-            // full window, as the other skips below do, so the range is not re-evaluated every poll.
-            if (pausedAtPartitionLimit || IsPausedAtKeySpaceQuota(descriptor.KeySpace, rangesPerKeySpace))
-            {
-                hotSince.TryRemove(partitionId, out _);
+            // Whatever happens below (no range to split, a skip, a refusal, a failure or a split), the partition
+            // re-arms a full window, so it is not evaluated again on every poll.
+            hotSince.TryRemove(partitionId, out _);
+
+            // A split now would need a partition the cluster cannot have.
+            if (pausedAtPartitionLimit)
                 continue;
-            }
+
+            RangeDescriptor? descriptor = ChooseLoadSplitRange(map, partitionId, rangesPerKeySpace);
+
+            if (descriptor is null)
+                continue; // no range of the partition can split now — already logged and counted
 
             // Debounce window satisfied — log using the values already read by EvaluateLoadPredicate.
             logger.LogRangeSplitTriggerLoadHot(descriptor.KeySpace, partitionId, elapsedMs, ops, depth, commitWait);
@@ -405,8 +424,8 @@ internal sealed class RangeSplitTrigger : IDisposable
             // Raft consensus overhead with zero throughput benefit — the parent and child both run
             // on the same saturated node. Skip when no peer has been heard from within the
             // debounce window (single-node cluster, or balancer disabled and all peers silent).
-            // Reset the debounce so the check repeats after a full loadWindow rather than every
-            // poll tick.
+            // The debounce was reset above, so the check repeats after a full loadWindow rather
+            // than every poll tick.
             //
             // Liveness proxy, not placement guarantee: GetActiveNodes > 0 confirms at least one
             // peer is alive, but does not guarantee the balancer will actually move the child
@@ -418,13 +437,8 @@ internal sealed class RangeSplitTrigger : IDisposable
             {
                 logger.LogRangeSplitTriggerLoadNoReliefTarget(descriptor.KeySpace, partitionId);
                 RangeSplitMetrics.NoReliefSkips.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
-                hotSince.TryRemove(partitionId, out _);
                 continue;
             }
-
-            // Whether the attempt is indivisible, too small, fails, or succeeds, reset the debounce
-            // so the load branch re-arms a full window instead of retrying on every poll interval.
-            hotSince.TryRemove(partitionId, out _);
 
             try
             {
@@ -454,6 +468,125 @@ internal sealed class RangeSplitTrigger : IDisposable
         }
 
         return splitsDone;
+    }
+
+    /// <summary>
+    /// The range of the load-hot partition <paramref name="partitionId"/> that the load branch tries to split in this
+    /// window, or <c>null</c> when it splits none of them.
+    ///
+    /// <para>A range in its settle window or its drain backoff, or of a key space at its range quota, is not a
+    /// candidate. A node that does not host the partition has no write histogram for it, so each candidate is counted
+    /// as an unhosted skip. When the partition holds one range, that range is the candidate, and a cold histogram makes
+    /// its split fall back to the key-count median. When it holds several ranges, the load signals do not tell which
+    /// of them is hot, so the branch chooses the candidate with the most recorded writes
+    /// (<see cref="MostWrittenRange"/>).</para>
+    /// </summary>
+    private RangeDescriptor? ChooseLoadSplitRange(RangeMap map, int partitionId, Dictionary<string, int> rangesPerKeySpace)
+    {
+        List<RangeDescriptor>? candidates = null;
+        int rangesOnPartition = 0;
+
+        foreach (RangeDescriptor descriptor in map.Descriptors)
+        {
+            if (descriptor.PartitionId != partitionId)
+                continue;
+
+            rangesOnPartition++;
+
+            RangeKey range = RangeKey.Of(descriptor);
+
+            // Skip ranges still within the post-split settle window.
+            if (IsInSettleWindow(range))
+            {
+                RangeSplitMetrics.SettleSkips.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
+                continue;
+            }
+
+            // Same backoff the count branch honours: a range whose drain was just refused is busy, and the load
+            // branch polls far more often, so without this it would carry the whole re-attempt cost on its own.
+            if (IsInDrainRefusalBackoff(range))
+                continue;
+
+            if (IsPausedAtKeySpaceQuota(descriptor.KeySpace, rangesPerKeySpace))
+                continue;
+
+            (candidates ??= []).Add(descriptor);
+        }
+
+        if (candidates is null)
+            return null;
+
+        if (!raft.HostsPartition(partitionId))
+        {
+            foreach (RangeDescriptor candidate in candidates)
+                RecordUnhostedLoadSkip(candidate);
+
+            return null;
+        }
+
+        foreach (RangeDescriptor candidate in candidates)
+            unhostedLoadSkips.TryRemove(RangeKey.Of(candidate), out _);
+
+        return rangesOnPartition == 1 ? candidates[0] : MostWrittenRange(map, partitionId, candidates);
+    }
+
+    /// <summary>
+    /// The candidate with the most writes in the write histogram of <paramref name="partitionId"/>, or <c>null</c> when
+    /// no candidate has a recorded write: a split of such a range moves none of the partition's load. A candidate in its
+    /// indivisible cooldown is chosen only when no other candidate has a recorded write, because its writes concentrate
+    /// on one key that no split divides. Ties go to the first candidate in map order.
+    /// </summary>
+    private RangeDescriptor? MostWrittenRange(RangeMap map, int partitionId, List<RangeDescriptor> candidates)
+    {
+        Dictionary<RangeKey, long> writes = new(candidates.Count);
+
+        foreach (RangeDescriptor candidate in candidates)
+            writes[RangeKey.Of(candidate)] = 0;
+
+        KeyWriteFrequencyTracker? tracker = writeFrequencyRegistry.TryGet(partitionId);
+
+        if (tracker is not null)
+        {
+            foreach ((string key, long count) in tracker.GetSnapshot())
+            {
+                // The histogram holds the keys of every key-range space the partition applied writes for. A key
+                // belongs to the range of its own key space that covers it.
+                RangeDescriptor? range = map.FindCovering(key);
+                if (range is null || range.PartitionId != partitionId)
+                    continue;
+
+                RangeKey rangeKey = RangeKey.Of(range);
+                if (writes.TryGetValue(rangeKey, out long total))
+                    writes[rangeKey] = total + count;
+            }
+        }
+
+        RangeDescriptor? best = null;
+        long bestWrites = 0;
+        bool bestCooling = false;
+
+        foreach (RangeDescriptor candidate in candidates)
+        {
+            RangeKey range = RangeKey.Of(candidate);
+            long total = writes[range];
+
+            if (total <= 0)
+                continue;
+
+            bool cooling = IsInIndivisibleCooldown(range);
+
+            if (best is null || (bestCooling && !cooling) || (bestCooling == cooling && total > bestWrites))
+            {
+                best = candidate;
+                bestWrites = total;
+                bestCooling = cooling;
+            }
+        }
+
+        if (best is null)
+            logger.LogRangeSplitTriggerLoadNoWrittenRange(partitionId, candidates.Count);
+
+        return best;
     }
 
     // ── private helpers ──────────────────────────────────────────────────────
@@ -510,21 +643,23 @@ internal sealed class RangeSplitTrigger : IDisposable
         // the cutover bumped the parent's generation — so the settle window does not have to be
         // recorded under the lock to be effective.
 
-        // Transfer write-frequency histogram to the two child ranges.
+        // Move the write counts of the upper child to the new partition's histogram.
         TransferTrackerOnSplit(descriptor, splitKey, newId);
 
-        // Record settle-window timestamps for both children: the left child
-        // inherits the parent partition ID; the right child gets newId. Neither
-        // will be re-evaluated until settleWindow elapses.
+        // Record settle-window timestamps for both children: the lower child keeps the parent's
+        // partition and ends at the split key; the upper child starts at it on newId. Neither will be
+        // re-evaluated until settleWindow elapses. The other ranges on the parent's partition are not held.
         long splitTick = Stopwatch.GetTimestamp();
-        settledAt[descriptor.PartitionId] = splitTick;
-        settledAt[newId]                  = splitTick;
+        settledAt[new RangeKey(descriptor.KeySpace, descriptor.StartKey, splitKey)] = splitTick;
+        settledAt[new RangeKey(descriptor.KeySpace, splitKey, descriptor.EndKey)]   = splitTick;
 
-        // Reset load-branch debounce and indivisibility cooldown for the left child
-        // (which inherits the parent partition ID) — the split changed the situation.
+        // The parent range is gone, so its entries go. The split moved load off the parent's partition,
+        // so that partition's load debounce starts again.
+        RangeKey parent = RangeKey.Of(descriptor);
+        indivisibleAt.TryRemove(parent, out _);
+        drainRefusedAt.TryRemove(parent, out _);
+        unhostedLoadSkips.TryRemove(parent, out _);
         hotSince.TryRemove(descriptor.PartitionId, out _);
-        indivisibleAt.TryRemove(descriptor.PartitionId, out _);
-        drainRefusedAt.TryRemove(descriptor.PartitionId, out _);
 
         RangeSplitMetrics.Splits.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
 
@@ -859,15 +994,15 @@ internal sealed class RangeSplitTrigger : IDisposable
     }
 
     /// <summary>
-    /// Returns <c>true</c> when <paramref name="partitionId"/> is still within the post-split
+    /// Returns <c>true</c> when <paramref name="range"/> is still within the post-split
     /// settle window, meaning neither branch should re-evaluate it yet.
     /// </summary>
-    private bool IsInSettleWindow(int partitionId)
+    private bool IsInSettleWindow(RangeKey range)
     {
         if (settleWindow <= TimeSpan.Zero)
             return false;
 
-        if (!settledAt.TryGetValue(partitionId, out long splitTick))
+        if (!settledAt.TryGetValue(range, out long splitTick))
             return false;
 
         double elapsedMs = (Stopwatch.GetTimestamp() - splitTick) * 1000.0 / Stopwatch.Frequency;
@@ -875,44 +1010,53 @@ internal sealed class RangeSplitTrigger : IDisposable
     }
 
     /// <summary>
-    /// Removes expired and partition-no-longer-exists entries from <see cref="settledAt"/>,
-    /// <see cref="indivisibleAt"/>, <see cref="hotSince"/> and <see cref="unhostedLoadSkips"/>, and quota episodes of key spaces
-    /// that no longer have a descriptor from <see cref="keySpacesAtQuota"/>. Called once per slow-cadence
-    /// <see cref="TriggerAsync"/> pass to bound dict growth within a leadership tenure.
+    /// Removes expired entries and the entries of ranges (or, for <see cref="hotSince"/>, partitions) that the map no
+    /// longer holds from <see cref="settledAt"/>, <see cref="indivisibleAt"/>, <see cref="hotSince"/>,
+    /// <see cref="unhostedLoadSkips"/> and <see cref="drainRefusedAt"/>, and quota episodes of key spaces that no longer
+    /// have a descriptor from <see cref="keySpacesAtQuota"/>. Called once per slow-cadence <see cref="TriggerAsync"/>
+    /// pass to bound dict growth within a leadership tenure.
     /// </summary>
     private void PruneExpiredCooldowns(RangeMap map)
     {
-        HashSet<int> activeIds = map.Descriptors.Select(d => d.PartitionId).ToHashSet();
+        HashSet<RangeKey> activeRanges = new(map.Descriptors.Count);
+        HashSet<int> activePartitions = [];
+
+        foreach (RangeDescriptor descriptor in map.Descriptors)
+        {
+            activeRanges.Add(RangeKey.Of(descriptor));
+            activePartitions.Add(descriptor.PartitionId);
+        }
+
         long now = Stopwatch.GetTimestamp();
         double settleMs      = settleWindow.TotalMilliseconds;
         double cooldownMs    = indivisibleCooldown.TotalMilliseconds;
 
-        foreach (int id in settledAt.Keys)
+        foreach (RangeKey range in settledAt.Keys)
         {
-            if (!activeIds.Contains(id) ||
-                (settledAt.TryGetValue(id, out long tick) &&
+            if (!activeRanges.Contains(range) ||
+                (settledAt.TryGetValue(range, out long tick) &&
                  (now - tick) * 1000.0 / Stopwatch.Frequency >= settleMs))
-                settledAt.TryRemove(id, out _);
+                settledAt.TryRemove(range, out _);
         }
 
-        foreach (int id in indivisibleAt.Keys)
+        foreach (RangeKey range in indivisibleAt.Keys)
         {
-            if (!activeIds.Contains(id) ||
-                (indivisibleAt.TryGetValue(id, out long tick) &&
+            if (!activeRanges.Contains(range) ||
+                (indivisibleAt.TryGetValue(range, out long tick) &&
                  (now - tick) * 1000.0 / Stopwatch.Frequency >= cooldownMs))
-                indivisibleAt.TryRemove(id, out _);
+                indivisibleAt.TryRemove(range, out _);
         }
 
         foreach (int id in hotSince.Keys)
         {
-            if (!activeIds.Contains(id))
+            if (!activePartitions.Contains(id))
                 hotSince.TryRemove(id, out _);
         }
 
-        foreach (int id in unhostedLoadSkips.Keys)
+        foreach (RangeKey range in unhostedLoadSkips.Keys)
         {
-            if (!activeIds.Contains(id))
-                unhostedLoadSkips.TryRemove(id, out _);
+            if (!activeRanges.Contains(range))
+                unhostedLoadSkips.TryRemove(range, out _);
         }
 
         // A key space with no descriptor left cannot split, so its quota episode has nothing to pause.
@@ -922,26 +1066,26 @@ internal sealed class RangeSplitTrigger : IDisposable
                 keySpacesAtQuota.TryRemove(space, out _);
         }
 
-        foreach (int id in drainRefusedAt.Keys)
+        foreach (RangeKey range in drainRefusedAt.Keys)
         {
-            // Only a descriptor that no longer exists is dropped here. Removing an entry once its
+            // Only a range that no longer exists is dropped here. Removing an entry once its
             // delay expired would discard the consecutive count with it, so the next refusal would
             // start again at one delay and the doubling could never get past the second step — the
             // range would be re-attempted every other pass forever, which is most of what the
             // backoff exists to prevent. The count is cleared where it should be: on a split that
             // succeeds, and on leadership loss. Growth stays bounded by the descriptor count.
-            if (!activeIds.Contains(id))
-                drainRefusedAt.TryRemove(id, out _);
+            if (!activeRanges.Contains(range))
+                drainRefusedAt.TryRemove(range, out _);
         }
     }
 
     /// <summary>
-    /// Returns <c>true</c> when the descriptor's last indivisibility refusal is still within the
+    /// Returns <c>true</c> when the range's last indivisibility refusal is still within the
     /// <see cref="indivisibleCooldown"/> window, meaning the count branch should skip sampling.
     /// </summary>
-    private bool IsInIndivisibleCooldown(int partitionId)
+    private bool IsInIndivisibleCooldown(RangeKey range)
     {
-        if (!indivisibleAt.TryGetValue(partitionId, out long refusedTick))
+        if (!indivisibleAt.TryGetValue(range, out long refusedTick))
             return false;
 
         double elapsedMs = (Stopwatch.GetTimestamp() - refusedTick) * 1000.0 / Stopwatch.Frequency;
@@ -956,7 +1100,7 @@ internal sealed class RangeSplitTrigger : IDisposable
     {
         long nowTick = Stopwatch.GetTimestamp();
         DrainRefusal refusal = drainRefusedAt.AddOrUpdate(
-            descriptor.PartitionId,
+            RangeKey.Of(descriptor),
             _ => new DrainRefusal(nowTick, 1),
             (_, previous) => new DrainRefusal(
                 nowTick,
@@ -981,7 +1125,7 @@ internal sealed class RangeSplitTrigger : IDisposable
         drainRefusalBackoff.TotalMilliseconds, drainRefusalBackoffMax.TotalMilliseconds, consecutive);
 
     /// <summary>
-    /// The streak value for a fresh refusal on a descriptor that has refused before. A refusal that
+    /// The streak value for a fresh refusal on a range that has refused before. A refusal that
     /// follows the previous one closely continues the streak, so a range that keeps failing to drain
     /// is retried ever more rarely. One that arrives long after the last — more than twice the
     /// maximum delay, meaning the range drained or was left alone for that whole time — starts over,
@@ -1002,12 +1146,12 @@ internal sealed class RangeSplitTrigger : IDisposable
     }
 
     /// <summary>
-    /// Returns <c>true</c> while a descriptor whose drain was refused is still inside its backoff,
+    /// Returns <c>true</c> while a range whose drain was refused is still inside its backoff,
     /// meaning neither branch should attempt it again yet.
     /// </summary>
-    private bool IsInDrainRefusalBackoff(int partitionId)
+    private bool IsInDrainRefusalBackoff(RangeKey range)
     {
-        if (!drainRefusedAt.TryGetValue(partitionId, out DrainRefusal refusal))
+        if (!drainRefusedAt.TryGetValue(range, out DrainRefusal refusal))
             return false;
 
         double elapsedMs = (Stopwatch.GetTimestamp() - refusal.Tick) * 1000.0 / Stopwatch.Frequency;
@@ -1101,7 +1245,7 @@ internal sealed class RangeSplitTrigger : IDisposable
             && RangeSplitPolicy.HasIndivisibleWriteConcentration(sample.Entries, writeFreq, loadImbalanceMax, out double topShare))
         {
             logger.LogRangeSplitTriggerIndivisible(descriptor.KeySpace, descriptor.PartitionId, topShare, loadImbalanceMax);
-            indivisibleAt[descriptor.PartitionId] = Stopwatch.GetTimestamp();
+            indivisibleAt[RangeKey.Of(descriptor)] = Stopwatch.GetTimestamp();
             RangeSplitMetrics.IndivisibleRefusals.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
             return null;
         }
@@ -1123,7 +1267,7 @@ internal sealed class RangeSplitTrigger : IDisposable
         if (loadImbalanceMax > 0 && achievableImbalance > 0 && achievableImbalance >= loadImbalanceMax)
         {
             logger.LogRangeSplitTriggerIndivisible(descriptor.KeySpace, descriptor.PartitionId, achievableImbalance, loadImbalanceMax);
-            indivisibleAt[descriptor.PartitionId] = Stopwatch.GetTimestamp();
+            indivisibleAt[RangeKey.Of(descriptor)] = Stopwatch.GetTimestamp();
             RangeSplitMetrics.IndivisibleRefusals.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
             return null;
         }
@@ -1239,7 +1383,7 @@ internal sealed class RangeSplitTrigger : IDisposable
             return null;
         }
 
-        unhostedLoadSkips.TryRemove(descriptor.PartitionId, out _);
+        unhostedLoadSkips.TryRemove(RangeKey.Of(descriptor), out _);
 
         // Load branch uses 2*minRangeSize as the effective threshold — a small-but-hot range
         // can split even if it is far below the count threshold. rangeIsHot: the debounced
@@ -1256,7 +1400,7 @@ internal sealed class RangeSplitTrigger : IDisposable
     {
         RangeSplitMetrics.UnhostedLoadSkips.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
 
-        if (unhostedLoadSkips.TryAdd(descriptor.PartitionId, 0))
+        if (unhostedLoadSkips.TryAdd(RangeKey.Of(descriptor), 0))
             logger.LogRangeSplitTriggerLoadUnhosted(descriptor.KeySpace, descriptor.PartitionId);
         else
             logger.LogRangeSplitTriggerLoadUnhostedAgain(descriptor.KeySpace, descriptor.PartitionId);
@@ -1265,15 +1409,16 @@ internal sealed class RangeSplitTrigger : IDisposable
     // ── split-tracker transfer ───────────────────────────────────────────────
 
     /// <summary>
-    /// After a successful split of <paramref name="parentDescriptor"/> at <paramref name="splitKey"/>,
-    /// partitions the parent's write-frequency tracker into two child trackers keyed by the new
-    /// partition IDs so each child starts with a warm histogram rather than rebuilding from zero.
+    /// After a successful split of <paramref name="parentDescriptor"/> at <paramref name="splitKey"/>, moves the write
+    /// counts of the keys that went to <paramref name="childPartitionId"/> (the keys of the parent's key space in
+    /// <c>[splitKey, parent end)</c>) from the parent partition's tracker to the new partition's tracker, so the new
+    /// range starts with a warm histogram.
     ///
     /// <para>
-    /// The parent tracker is removed from the registry; the two children (parent-range and
-    /// child-range) are installed under their respective partition IDs. If the parent tracker is
-    /// absent (no writes recorded, or leadership was lost), this is a no-op — both children start
-    /// cold and fall back to the count-based median until their histograms warm up.
+    /// The parent partition's tracker keeps every other count: the lower child's keys, the other ranges of the parent's
+    /// key space on that partition, and the ranges of the other key spaces there. If the parent partition has no tracker
+    /// (no writes recorded), this is a no-op: both children start cold and fall back to the count-based median until
+    /// their histograms warm up.
     /// </para>
     /// </summary>
     internal void TransferTrackerOnSplit(
@@ -1287,21 +1432,18 @@ internal sealed class RangeSplitTrigger : IDisposable
         if (parent is null)
             return;
 
-        // Left child: [parentStart, splitKey) stays on the original partition.
-        KeyWriteFrequencyTracker leftTracker =
-            parent.FilterForChild(parentDescriptor.StartKey, splitKey);
-        writeFrequencyRegistry.Replace(parentDescriptor.PartitionId, leftTracker);
-
-        // Right child: [splitKey, parentEnd) moves to the new partition.
-        KeyWriteFrequencyTracker rightTracker =
-            parent.FilterForChild(splitKey, parentDescriptor.EndKey);
-        writeFrequencyRegistry.Replace(childPartitionId, rightTracker);
+        parent.MoveRangeTo(
+            writeFrequencyRegistry.GetOrCreate(childPartitionId),
+            parentDescriptor.KeySpace,
+            splitKey,
+            parentDescriptor.EndKey);
 
         // Note: this transfer only updates the trigger node's (meta-leader's) registry. Other
-        // replicas keep the parent-id tracker carrying both halves' keys until their out-of-range
-        // entries decay away. If meta leadership migrates before decay completes, the new trigger
-        // reads the un-split parent tracker for one or more passes — harmless since Decay() heals
-        // it within a few half-lives and the count-based fallback remains correct throughout.
+        // replicas keep the moved keys in the parent partition's tracker until those entries decay
+        // away. If meta leadership migrates before decay completes, the new trigger reads them for
+        // one or more passes — harmless since a moved key no longer routes to the parent partition,
+        // Decay() removes it within a few half-lives, and the count-based fallback remains correct
+        // throughout.
     }
 
     public void Dispose()

@@ -15,9 +15,10 @@ namespace Kahuna.Server.KeyValues.Ranges;
 /// <see cref="KeyWriteFrequencyTracker"/> instances.
 ///
 /// <para>
-/// One tracker per partition is created on first write and lives until the partition is
-/// removed (split or merged). The registry is a shared singleton: proposal actors record
-/// writes into it; the split trigger reads snapshots from it to locate the write centroid.
+/// One tracker per partition is created on first write and lives until a merge retires the
+/// partition. A partition holds ranges of many key spaces, so its tracker counts the writes of all
+/// of them. The registry is a shared singleton: the replicator records writes into it; the split
+/// trigger reads snapshots from it to locate the write centroid.
 /// </para>
 /// </summary>
 internal sealed class KeyWriteFrequencyRegistry
@@ -39,16 +40,9 @@ internal sealed class KeyWriteFrequencyRegistry
 
     /// <summary>
     /// Removes the tracker for <paramref name="partitionId"/>.
-    /// Called after a split or merge so stale tracker memory is released.
+    /// Called when a merge retires the partition, so its tracker memory is released.
     /// </summary>
     public void Remove(int partitionId) => _trackers.TryRemove(partitionId, out _);
-
-    /// <summary>
-    /// Replaces the tracker for <paramref name="partitionId"/> with <paramref name="tracker"/>.
-    /// Used during split transfer to install a pre-filtered child tracker atomically.
-    /// </summary>
-    public void Replace(int partitionId, KeyWriteFrequencyTracker tracker) =>
-        _trackers[partitionId] = tracker;
 
     /// <summary>
     /// Returns all (partitionId, tracker) pairs currently registered.

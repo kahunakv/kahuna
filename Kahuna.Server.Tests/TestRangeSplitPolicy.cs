@@ -249,26 +249,56 @@ public sealed class TestRangeSplitPolicy
     }
 
     [Fact]
-    public void Tracker_FilterForChild_KeepsInRangeOnly()
+    public void Tracker_MoveRangeTo_MovesOnlyTheKeysOfTheKeySpaceInTheBounds()
     {
         var tracker = new KeyWriteFrequencyTracker();
-        tracker.RecordWrite("k0010");
-        tracker.RecordWrite("k0050");
-        tracker.RecordWrite("k0090");
 
-        // Left child: [null, k0050) — should include k0010, exclude k0050 and k0090
-        KeyWriteFrequencyTracker left = tracker.FilterForChild(null, "k0050");
-        IReadOnlyDictionary<string, long> snap = left.GetSnapshot();
-        Assert.True(snap.ContainsKey("k0010"));
-        Assert.False(snap.ContainsKey("k0050"));
-        Assert.False(snap.ContainsKey("k0090"));
+        // Key space "s" around the split key "s/k0050".
+        tracker.RecordWrite("s/k0010");
+        tracker.RecordWrite("s/k0050");
+        tracker.RecordWrite("s/k0090");
+        tracker.RecordWrite("s/k0090");
+        tracker.RecordWrite("s/k0200");
 
-        // Right child: [k0050, null) — should include k0050 and k0090, exclude k0010
-        KeyWriteFrequencyTracker right = tracker.FilterForChild("k0050", null);
-        snap = right.GetSnapshot();
-        Assert.False(snap.ContainsKey("k0010"));
-        Assert.True(snap.ContainsKey("k0050"));
-        Assert.True(snap.ContainsKey("k0090"));
+        // Other key spaces: "s/c" and "r" sort below the split key, "s/x" and "t" above it.
+        tracker.RecordWrite("s/c/k1");
+        tracker.RecordWrite("r/k1");
+        tracker.RecordWrite("s/x/k1");
+        tracker.RecordWrite("t/k1");
+
+        var target = new KeyWriteFrequencyTracker();
+        target.RecordWrite("s/k0090");
+
+        // A null end is the end of key space "s", not of every key.
+        tracker.MoveRangeTo(target, "s", "s/k0050", null);
+
+        IReadOnlyDictionary<string, long> kept = tracker.GetSnapshot();
+        IReadOnlyDictionary<string, long> moved = target.GetSnapshot();
+
+        Assert.Equal(["r/k1", "s/c/k1", "s/k0010", "s/x/k1", "t/k1"], kept.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(["s/k0050", "s/k0090", "s/k0200"], moved.Keys.Order(StringComparer.Ordinal));
+
+        // The moved counts add to the counts the target already held.
+        Assert.Equal(3, moved["s/k0090"]);
+        Assert.Equal(1, moved["s/k0050"]);
+        Assert.Equal(5, tracker.Count);
+        Assert.Equal(3, target.Count);
+    }
+
+    [Fact]
+    public void Tracker_MoveRangeTo_StopsAtTheEndKey()
+    {
+        var tracker = new KeyWriteFrequencyTracker();
+        tracker.RecordWrite("s/k0010");
+        tracker.RecordWrite("s/k0050");
+        tracker.RecordWrite("s/k0090");
+        tracker.RecordWrite("s/k0100");
+
+        var target = new KeyWriteFrequencyTracker();
+        tracker.MoveRangeTo(target, "s", "s/k0050", "s/k0100");
+
+        Assert.Equal(["s/k0010", "s/k0100"], tracker.GetSnapshot().Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(["s/k0050", "s/k0090"], target.GetSnapshot().Keys.Order(StringComparer.Ordinal));
     }
 
     // ── Indivisibility guard (policy layer) ──────────────────────────────────

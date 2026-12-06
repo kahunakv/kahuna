@@ -29,9 +29,9 @@ namespace Kahuna.Server.KeyValues.Ranges;
 ///   <item><b>Leadership-failover aware.</b> <see cref="Clear"/> wipes the histogram when the
 ///     range-partition leadership changes; the new leader falls back to the count-based median
 ///     split until the histogram re-warms (one half-life).</item>
-///   <item><b>Transfer on split.</b> <see cref="FilterForChild"/> returns a new tracker seeded
-///     with only the entries that fall within a child range's key bounds, so each child starts
-///     with a warm histogram rather than rebuilding from zero.</item>
+///   <item><b>Transfer on split.</b> <see cref="MoveRangeTo"/> moves the counts of the keys that a
+///     split sends to a new partition into that partition's tracker, so the new range starts with a
+///     warm histogram. The counts of every other range on the partition stay where they are.</item>
 /// </list>
 /// </para>
 /// </summary>
@@ -161,35 +161,59 @@ internal sealed class KeyWriteFrequencyTracker
         new Dictionary<string, long>(_counts, StringComparer.Ordinal);
 
     /// <summary>
-    /// Returns a new <see cref="KeyWriteFrequencyTracker"/> seeded with only the entries whose
-    /// key falls within <c>[<paramref name="startKey"/>, <paramref name="endKey"/>)</c>.
-    /// Null bounds are treated as −∞ and +∞ respectively, matching <see cref="RangeDescriptor"/>
-    /// conventions.
+    /// Moves the counts of the keys of <paramref name="keySpace"/> in
+    /// <c>[<paramref name="startKey"/>, <paramref name="endKey"/>)</c> from this tracker to <paramref name="target"/>,
+    /// and keeps every other count here. A null <paramref name="endKey"/> is the end of the key space.
     ///
     /// <para>
-    /// Called immediately after a split completes to seed the two child trackers from the parent,
-    /// so each child has a warm histogram from the moment it starts accepting writes.
-    /// Any bucket that straddles the split key is dropped; it re-warms in the next half-life.
+    /// A partition holds ranges of many key spaces, and this tracker counts the writes of all of them. A key belongs to
+    /// the key space that routing gives it (its text before the last <c>'/'</c>), so the keys of a key space that sorts
+    /// inside these bounds, such as <c>"a/b"</c> inside a range of <c>"a"</c>, stay here. The move is in place: a write
+    /// that the replicator records for another key during the move is kept.
     /// </para>
     /// </summary>
-    public KeyWriteFrequencyTracker FilterForChild(string? startKey, string? endKey)
+    public void MoveRangeTo(KeyWriteFrequencyTracker target, string keySpace, string startKey, string? endKey)
     {
-        KeyWriteFrequencyTracker child = new();
-
         foreach (KeyValuePair<string, long> pair in _counts)
         {
-            bool afterStart = startKey is null ||
-                              string.Compare(pair.Key, startKey, StringComparison.Ordinal) >= 0;
-            bool beforeEnd = endKey is null ||
-                             string.Compare(pair.Key, endKey, StringComparison.Ordinal) < 0;
+            string key = pair.Key;
 
-            if (afterStart && beforeEnd && pair.Value > 0)
-            {
-                child._counts[pair.Key] = pair.Value;
-                child._approxCount++;
-            }
+            if (string.CompareOrdinal(key, startKey) < 0
+                || (endKey is not null && string.CompareOrdinal(key, endKey) >= 0)
+                || !IsOfKeySpace(key, keySpace))
+                continue;
+
+            if (!_counts.TryRemove(key, out long count))
+                continue;
+
+            Interlocked.Decrement(ref _approxCount);
+
+            if (count > 0)
+                target.Add(key, count);
+        }
+    }
+
+    /// <summary>
+    /// Adds <paramref name="count"/> writes to <paramref name="key"/>. The entry cap is not applied here: a move adds at
+    /// most the entries of another capped tracker, and the next writes and decays bring the count back down.
+    /// </summary>
+    private void Add(string key, long count)
+    {
+        if (_counts.TryAdd(key, count))
+        {
+            Interlocked.Increment(ref _approxCount);
+            return;
         }
 
-        return child;
+        _counts.AddOrUpdate(key, static (_, added) => added, static (_, current, added) => current + added, count);
+    }
+
+    /// <summary>True when the text of <paramref name="key"/> before its last <c>'/'</c> (the whole key when it has
+    /// none) is <paramref name="keySpace"/>, compared ordinally.</summary>
+    private static bool IsOfKeySpace(string key, string keySpace)
+    {
+        int separator = key.LastIndexOf('/');
+        ReadOnlySpan<char> space = separator < 0 ? key.AsSpan() : key.AsSpan(0, separator);
+        return space.SequenceEqual(keySpace);
     }
 }

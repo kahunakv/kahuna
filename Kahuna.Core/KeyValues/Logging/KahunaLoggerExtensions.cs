@@ -312,6 +312,9 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Information, Message = "RangeSplitTrigger: {Space} P{PartitionId} load-hot for {ElapsedMs:F0} ms (ops={Ops:F1}/s depth={Depth} commitWait={CommitWait:F1} ms) — triggering split")]
     public static partial void LogRangeSplitTriggerLoadHot(this ILogger<IKahuna> logger, string space, int partitionId, double elapsedMs, double ops, int depth, double commitWait);
 
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RangeSplitTrigger: P{PartitionId} is load-hot, but none of its {Candidates} candidate ranges has recorded writes on this node; no load split in this window")]
+    public static partial void LogRangeSplitTriggerLoadNoWrittenRange(this ILogger<IKahuna> logger, int partitionId, int candidates);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "RangeSplitTrigger: {Space} P{PartitionId} load-hot but no active peer nodes visible — skipping split (no relocation target; split would add Raft overhead with zero relief)")]
     public static partial void LogRangeSplitTriggerLoadNoReliefTarget(this ILogger<IKahuna> logger, string space, int partitionId);
 

@@ -734,6 +734,9 @@ internal sealed partial class KeyValuesManager : IDisposable
     /// </summary>
     internal RangeMapStore RangeMapStore => rangeMapStore;
 
+    /// <summary>The per-partition write histograms that the split triggers read. Diagnostic/test access.</summary>
+    internal KeyWriteFrequencyRegistry WriteFrequencyRegistry => writeFrequencyRegistry;
+
     /// <summary>Enumerates the backend data owned by one partition (snapshot export / un-host purge).</summary>
     internal PartitionDataEnumerator PartitionDataEnumerator => partitionDataEnumerator;
 
