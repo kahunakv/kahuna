@@ -155,6 +155,7 @@ public sealed class TestInterNodeMessageSize : BaseCluster
 
         string space = "msgsize-" + Guid.NewGuid().ToString("N")[..8];
         await cluster.RegisterKeyRange(space, ct);
+        await cluster.LeadAPartitionAwayFrom(space + "/probe", ct);
 
         await RunUnderStableLeadership(cluster.Raft, Partitions, async () =>
         {
@@ -412,6 +413,38 @@ public sealed class TestInterNodeMessageSize : BaseCluster
             }, timeoutMs: 30_000);
 
             return leader;
+        }
+
+        /// <summary>
+        /// Moves the leadership of one partition when the node that leads the partition of <paramref name="dataKey"/> leads
+        /// every other partition too. The elections can give all of them to one node, and no coordinator key then routes to
+        /// another node.
+        /// </summary>
+        public async Task LeadAPartitionAwayFrom(string dataKey, CancellationToken ct)
+        {
+            int dataPartition = ((KahunaManager)nodes[0].Kahuna).KeyValues.LocateDurablePartition(dataKey).PartitionId;
+
+            await WaitUntilAsync(async () =>
+            {
+                string dataLeader = await Raft.WaitForLeader(dataPartition, ct);
+                int movable = -1;
+
+                for (int partition = 1; partition <= Partitions; partition++)
+                {
+                    if (partition == dataPartition)
+                        continue;
+
+                    if (await Raft.WaitForLeader(partition, ct) != dataLeader)
+                        return true;
+
+                    movable = partition;
+                }
+
+                // A transfer that does not land is tried again on the next pass.
+                int from = Array.FindIndex(ports, port => $"localhost:{port}" == dataLeader);
+                await nodes[from].Raft.TransferLeadershipAsync(movable, $"localhost:{ports[(from + 1) % Size]}", ct);
+                return false;
+            }, timeoutMs: 30_000);
         }
 
         /// <summary>A coordinator key of a hash-routed space whose partition a node other than <paramref name="node"/>

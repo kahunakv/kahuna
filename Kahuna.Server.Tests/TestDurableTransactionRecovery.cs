@@ -1,6 +1,4 @@
-using System.Diagnostics;
 using System.Collections.Concurrent;
-using System.Diagnostics.Metrics;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
@@ -220,23 +218,14 @@ public sealed class TestDurableTransactionRecovery
         Assert.Equal(0, aborts);
     }
 
-    // Sums the increments of a named counter on the "Kahuna" meter emitted while <paramref name="action"/> runs.
+    // Sums the increments of a named counter on the "Kahuna" meter that <paramref name="action"/> makes.
     private static async Task<long> MeasureCounter(string instrumentName, Func<Task> action)
     {
-        long total = 0;
-        using MeterListener listener = new();
-        listener.InstrumentPublished = (instrument, l) =>
-        {
-            if (instrument.Meter.Name == "Kahuna" && instrument.Name == instrumentName)
-                l.EnableMeasurementEvents(instrument);
-        };
-        listener.SetMeasurementEventCallback<long>((_, measurement, _, _) => Interlocked.Add(ref total, measurement));
-        listener.Start();
+        using MetricCapture capture = MetricCapture.OfThisFlow("", instrumentName);
 
         await action();
 
-        listener.Dispose();
-        return Interlocked.Read(ref total);
+        return (long)capture.Total(instrumentName);
     }
 
     [Fact]
@@ -463,12 +452,14 @@ public sealed class TestDurableTransactionRecovery
     // -----------------------------------------------------------------------
 
     /// <summary>A seam whose materializations take real time and that records how many were in flight at once,
-    /// so a test can tell one coalesced window from one durable round per key.</summary>
+    /// so a test can tell one coalesced window from one durable round per key. A materialization lasts far longer than
+    /// a pause of the thread that submits the window, so the submissions of one window always overlap.</summary>
     private sealed class SlowSeam
     {
+        private const int DelayMs = 100;
+
         private int inFlight;
         public int MaxInFlight;
-        public int DelayMs = 5;
         public PreparedIntentStore? Store;
 
         public async Task<bool> Replicate(int partitionId, string logType, byte[] data, WriteAdmissionClass admissionClass, WriteSubmissionStage stage, CancellationToken ct)
@@ -517,13 +508,8 @@ public sealed class TestDurableTransactionRecovery
         SlowSeam wideSeam = new();
         DurableTransactionRecovery windowed = SlowRecovery(wide, wideSeam, maxItems: 512);
 
-        long start = Stopwatch.GetTimestamp();
-        int settled = await Help(windowed, keys);
-        double elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-
-        Assert.Equal(5, settled);
+        Assert.Equal(5, await Help(windowed, keys));
         Assert.Equal(5, wideSeam.MaxInFlight);
-        Assert.True(elapsedMs < 5 * wideSeam.DelayMs, $"five 5 ms materializations took {elapsedMs:F1} ms; they were not overlapped");
         Assert.Equal(0, wide.Count);
 
         PreparedIntentStore capped = StoreWith([.. keys.Select(k => PendingIntent(k, Ts(5000)))]);

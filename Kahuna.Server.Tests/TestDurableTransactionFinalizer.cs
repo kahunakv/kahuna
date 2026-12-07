@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Diagnostics.Metrics;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
@@ -706,23 +705,14 @@ public sealed class TestDurableTransactionFinalizer
         Assert.Equal(0, lateRejections);
     }
 
-    // Sums the increments of a named counter on the "Kahuna" meter emitted while <paramref name="action"/> runs.
+    // Sums the increments of a named counter on the "Kahuna" meter that <paramref name="action"/> makes.
     private static async Task<long> MeasureCounter(string instrumentName, Func<Task> action)
     {
-        long total = 0;
-        using MeterListener listener = new();
-        listener.InstrumentPublished = (instrument, l) =>
-        {
-            if (instrument.Meter.Name == "Kahuna" && instrument.Name == instrumentName)
-                l.EnableMeasurementEvents(instrument);
-        };
-        listener.SetMeasurementEventCallback<long>((_, measurement, _, _) => Interlocked.Add(ref total, measurement));
-        listener.Start();
+        using MetricCapture capture = MetricCapture.OfThisFlow("", instrumentName);
 
         await action();
 
-        listener.Dispose();
-        return Interlocked.Read(ref total);
+        return (long)capture.Total(instrumentName);
     }
 
     [Fact]
@@ -764,7 +754,7 @@ public sealed class TestDurableTransactionFinalizer
         Assert.Equal(DurableFinalizeResult.Committed, first.Result);
         Assert.Null(intents.Get("acct/1"));
 
-        using MetricCapture capture = new("outcome",
+        using MetricCapture capture = MetricCapture.OfThisFlow("outcome",
             "kahuna.transactions.staged_base_prepare_rejections", "kahuna.durable_tx.settled_prepare_replays",
             "kahuna.durable_tx.finalize_prepare_retries", "kahuna.durable_tx.prepare_retry_loops");
         int recordCallsBefore = seam.Calls.Count(c => c.Type == ReplicationTypes.TransactionRecord);
@@ -1879,7 +1869,7 @@ public sealed class TestDurableTransactionFinalizer
             return TransactionAbortClass.Conflict;
         }
 
-        using MetricCapture capture = new("route",
+        using MetricCapture capture = MetricCapture.OfThisFlow("route",
             "kahuna.durable_tx.one_phase_bundle_ms", "kahuna.durable_tx.one_phase_pre_bundle_ms",
             "kahuna.durable_tx.finalize_prepare_ms");
         using MetricCapture fallbacks = new("reason", "kahuna.durable_tx.one_phase_fallbacks");
@@ -2106,7 +2096,7 @@ public sealed class TestDurableTransactionFinalizer
         Assert.True(intents.TryGetCommittedHead("acct/1", out long head, out _));
         Assert.Equal(2, head);
 
-        using MetricCapture capture = new("outcome",
+        using MetricCapture capture = MetricCapture.OfThisFlow("outcome",
             "kahuna.transactions.staged_base_prepare_rejections", "kahuna.durable_tx.settled_prepare_replays");
 
         DurableFinalizeOutcome redriven = await finalizer.FinalizeAsync(input, Validate(true), opId: Ts(2000), CancellationToken.None);
@@ -2903,7 +2893,7 @@ public sealed class TestDurableTransactionFinalizer
             attemptClock: Clock(2000, 2100, 2200, 2300, 2400, 2500, 2600, 2700, 2800, 2900, 3000, 3100, 3200, 3300, 3400, 3500),
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync);
 
-        using MetricCapture capture = new("outcome", "kahuna.durable_tx.prepare_retry_loops", "kahuna.durable_tx.finalize_helper_calls");
+        using MetricCapture capture = MetricCapture.OfThisFlow("outcome", "kahuna.durable_tx.prepare_retry_loops", "kahuna.durable_tx.finalize_helper_calls");
 
         HLCTimestamp txId = Ts(1000);
         DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(
@@ -2941,7 +2931,7 @@ public sealed class TestDurableTransactionFinalizer
             attemptClock: Clock(2000, 2500, 9500),
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync);
 
-        using MetricCapture capture = new("outcome", "kahuna.durable_tx.prepare_retry_loops");
+        using MetricCapture capture = MetricCapture.OfThisFlow("outcome", "kahuna.durable_tx.prepare_retry_loops");
 
         HLCTimestamp txId = Ts(1000);
         DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(
@@ -2988,7 +2978,7 @@ public sealed class TestDurableTransactionFinalizer
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync,
             maxDeadlineExtensions: 4);
 
-        using MetricCapture capture = new("outcome", "kahuna.durable_tx.deadline_extensions", "kahuna.durable_tx.late_commit_rejections");
+        using MetricCapture capture = MetricCapture.OfThisFlow("outcome", "kahuna.durable_tx.deadline_extensions", "kahuna.durable_tx.late_commit_rejections");
 
         HLCTimestamp txId = Ts(1000);
         DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(
@@ -3063,7 +3053,7 @@ public sealed class TestDurableTransactionFinalizer
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync,
             maxDeadlineExtensions: 4);
 
-        using MetricCapture capture = new("outcome", "kahuna.durable_tx.deadline_extensions", "kahuna.durable_tx.prepare_retry_loops");
+        using MetricCapture capture = MetricCapture.OfThisFlow("outcome", "kahuna.durable_tx.deadline_extensions", "kahuna.durable_tx.prepare_retry_loops");
 
         HLCTimestamp txId = Ts(1000);
         DurableFinalizeInput input = Input(txId, 1, revision: 2, baseRevision: 1, (5, "acct/2")) with { DecisionDeadline = Ts(1100 + leaseMs) };
@@ -3375,7 +3365,7 @@ public sealed class TestDurableTransactionFinalizer
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync,
             maxDeadlineExtensions: 4);
 
-        using MetricCapture capture = new("outcome", "kahuna.durable_tx.deadline_extensions", "kahuna.durable_tx.prepare_retry_loops");
+        using MetricCapture capture = MetricCapture.OfThisFlow("outcome", "kahuna.durable_tx.deadline_extensions", "kahuna.durable_tx.prepare_retry_loops");
 
         HLCTimestamp txId = Ts(1000);
         DurableFinalizeInput input = Input(txId, 1, revision: 2, baseRevision: 1, (5, "acct/2")) with { DecisionDeadline = Ts(1100 + leaseMs) };
@@ -3417,7 +3407,7 @@ public sealed class TestDurableTransactionFinalizer
             attemptClock: () => Ts(1100 + clock.ElapsedMilliseconds),
             maxDeadlineExtensions: 4);
 
-        using MetricCapture capture = new("outcome", "kahuna.durable_tx.deadline_extensions");
+        using MetricCapture capture = MetricCapture.OfThisFlow("outcome", "kahuna.durable_tx.deadline_extensions");
 
         HLCTimestamp txId = Ts(1000);
         DurableFinalizeInput input = Input(txId, 1, (5, "acct/2")) with { DecisionDeadline = Ts(1100 + leaseMs) };

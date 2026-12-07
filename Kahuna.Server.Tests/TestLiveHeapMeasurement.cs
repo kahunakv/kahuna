@@ -27,44 +27,53 @@ public sealed class TestLiveHeapMeasurement
     [Fact]
     public void Measure_FollowsLiveObjects_UpAndDown()
     {
-        long before = LiveHeapMeasurement.Measure();
+        LiveHeapMeasurement.Repeat(() =>
+        {
+            long before = LiveHeapMeasurement.Measure();
 
-        Hold();
-        long holding = LiveHeapMeasurement.Measure();
+            Hold();
+            long holding = LiveHeapMeasurement.Measure();
 
-        Release();
-        long released = LiveHeapMeasurement.Measure();
+            Release();
+            long released = LiveHeapMeasurement.Measure();
 
-        Assert.InRange(holding - before, HeldBytes - Tolerance, HeldBytes + Tolerance);
-        Assert.InRange(holding - released, HeldBytes - Tolerance, HeldBytes + Tolerance);
+            Assert.InRange(holding - before, HeldBytes - Tolerance, HeldBytes + Tolerance);
+            Assert.InRange(holding - released, HeldBytes - Tolerance, HeldBytes + Tolerance);
+        });
     }
 
     [Fact]
     public void Measure_OfAnUnchangedHeap_IsRepeatable()
     {
-        long first = LiveHeapMeasurement.Measure();
+        LiveHeapMeasurement.Repeat(() =>
+        {
+            long first = LiveHeapMeasurement.Measure();
 
-        for (int i = 0; i < 10; i++)
-            Assert.InRange(LiveHeapMeasurement.Measure() - first, -Tolerance / 8, Tolerance / 8);
+            for (int i = 0; i < 10; i++)
+                Assert.InRange(LiveHeapMeasurement.Measure() - first, -Tolerance / 8, Tolerance / 8);
+        });
     }
 
     [Fact]
     public void Sampler_SeesMemoryHeldOnlyWhileItRuns()
     {
-        long before = LiveHeapMeasurement.Measure();
-        long peak;
-
-        using (LiveHeapPeakSampler sampler = new("test-heap-sampler"))
+        LiveHeapMeasurement.Repeat(() =>
         {
-            Hold();
-            Thread.Sleep(200);
-            Release();
+            long before = LiveHeapMeasurement.Measure();
+            long peak;
 
-            peak = sampler.Stop();
-        }
+            using (LiveHeapPeakSampler sampler = new("test-heap-sampler"))
+            {
+                Hold();
+                Thread.Sleep(200);
+                Release();
 
-        long after = LiveHeapMeasurement.Measure();
+                peak = sampler.Stop();
+            }
 
-        Assert.InRange(peak - Math.Max(before, after), HeldBytes - Tolerance, HeldBytes + Tolerance);
+            long after = LiveHeapMeasurement.Measure();
+
+            Assert.InRange(peak - Math.Max(before, after), HeldBytes - Tolerance, HeldBytes + Tolerance);
+        });
     }
 }

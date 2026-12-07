@@ -83,7 +83,7 @@ public sealed class TestSettledPrepareReplay : IDisposable
 
         int vetoes = 0;
         store.AttachStaleBaseVetoer((_, _) => vetoes++);
-        using MetricCapture capture = new("outcome",
+        using MetricCapture capture = MetricCapture.OfThisFlow("outcome",
             "kahuna.transactions.staged_base_prepare_rejections", "kahuna.durable_tx.settled_prepare_replays");
 
         // The re-driven copy of T's prepare lands after T settled. Before the memory existed this installed a

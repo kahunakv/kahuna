@@ -10,7 +10,7 @@ namespace Kahuna.Server.Tests;
 /// <para>The meter is process-wide and the test project runs classes in parallel, so another test's activity can
 /// add samples to the same instrument. Assertions therefore check for the presence of the expected samples
 /// (<c>Contains</c>, <c>&gt;=</c>), never for an exact total, unless the instrument is one only the test itself
-/// can move.</para>
+/// can move, or the capture is one of <see cref="OfThisFlow"/>.</para>
 /// </summary>
 internal sealed class MetricCapture : IDisposable
 {
@@ -19,11 +19,19 @@ internal sealed class MetricCapture : IDisposable
     private readonly Dictionary<(string Instrument, string Tag), List<double>> samples = [];
     private readonly string tagName;
 
+    // True in the flow of the caller that created the capture. Null when the capture takes the samples of the process.
+    private readonly AsyncLocal<bool>? ownFlow;
+
     /// <param name="tagName">The tag whose value keys the samples; a measurement without it is keyed by "".</param>
     /// <param name="instruments">Instrument names to capture.</param>
-    public MetricCapture(string tagName, params string[] instruments)
+    public MetricCapture(string tagName, params string[] instruments) : this(tagName, instruments, ownFlow: null)
+    {
+    }
+
+    private MetricCapture(string tagName, string[] instruments, AsyncLocal<bool>? ownFlow)
     {
         this.tagName = tagName;
+        this.ownFlow = ownFlow;
         HashSet<string> wanted = [.. instruments];
 
         listener.InstrumentPublished = (instrument, l) =>
@@ -37,8 +45,22 @@ internal sealed class MetricCapture : IDisposable
         listener.Start();
     }
 
+    /// <summary>
+    /// A capture that takes only the samples recorded in the async flow of the caller: by the caller, and by the tasks
+    /// it starts after this call. An exact total is then safe beside parallel tests. A sample recorded by an actor or by
+    /// a thread that another flow started is not taken, so this is for code that the test calls directly.
+    /// </summary>
+    public static MetricCapture OfThisFlow(string tagName, params string[] instruments)
+    {
+        AsyncLocal<bool> flow = new() { Value = true };
+        return new MetricCapture(tagName, instruments, flow);
+    }
+
     private void Record(string instrument, ReadOnlySpan<KeyValuePair<string, object?>> tags, double value)
     {
+        if (ownFlow is { Value: false })
+            return;
+
         string tag = "";
         foreach (KeyValuePair<string, object?> pair in tags)
         {

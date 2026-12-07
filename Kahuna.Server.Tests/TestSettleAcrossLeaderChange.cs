@@ -444,6 +444,11 @@ public sealed class TestSettleAcrossLeaderChange : BaseCluster
 
         HLCTimestamp holder = await InstallUndecidedHolder(cluster.Managers[successor], cluster.Rafts[successor], key, withRecord: true, ct);
 
+        // The node that finalizes is a follower of the partition and checks its own store for a holder before it
+        // proposes. A commit answers MustRetry when the follower applies the holder between that check and the refusal
+        // of the leader.
+        await WaitUntilAsync(() => Task.FromResult(cluster.IntentLiveEverywhere(key)), timeoutMs: 10_000);
+
         long start = Stopwatch.GetTimestamp();
         TransactionCommitAnswer answer = await cluster.Managers[leader].LocateAndCommitTransaction(session, ct);
         TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
@@ -697,6 +702,9 @@ public sealed class TestSettleAcrossLeaderChange : BaseCluster
 
         await CommitWrite(cluster.Managers[leader], key, "w", ct);
         await cluster.Taps[leader].Reached;
+
+        // A quorum holds the intent when the commit answers. The third replica can apply it later.
+        await WaitUntilAsync(() => Task.FromResult(cluster.IntentLiveEverywhere(key)), timeoutMs: 10_000);
         await cluster.MoveLeadership(1, leader, successor, ct);
 
         Assert.True(cluster.IntentLiveEverywhere(key));
@@ -760,6 +768,7 @@ public sealed class TestSettleAcrossLeaderChange : BaseCluster
 
         await CommitWrite(cluster.Managers[leader], key, "w", ct);
         await cluster.Taps[leader].Reached;
+        await WaitUntilAsync(() => Task.FromResult(cluster.IntentLiveEverywhere(key)), timeoutMs: 10_000);
 
         cluster.Managers[leader].KeyValues.SignalShutdown();
         gate.SetResult(RaftOperationStatus.NodeIsNotLeader);

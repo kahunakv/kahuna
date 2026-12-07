@@ -88,12 +88,15 @@ public sealed class TestDurableStoreLoadMemory : IDisposable
 
         _ = new TransactionRecordStore(dir, "rev", null); // warm-up
 
-        (TransactionRecordStore loaded, long excess, long installed) = MeasureLoad(() => new TransactionRecordStore(dir, "rev", null));
+        LiveHeapMeasurement.Repeat(() =>
+        {
+            (TransactionRecordStore loaded, long excess, long installed) = MeasureLoad(() => new TransactionRecordStore(dir, "rev", null));
 
-        Assert.Equal(Entries, loaded.Count);
-        TestContext.Current.TestOutputHelper?.WriteLine(
-            $"record file {fileBytes} B, loaded live heap {installed} B, excess {excess} B ({(double)excess / fileBytes:F2}x the file)");
-        Assert.True(excess < fileBytes / 2, $"loading a {fileBytes} B record file peaked {excess} B above the loaded set");
+            Assert.Equal(Entries, loaded.Count);
+            TestContext.Current.TestOutputHelper?.WriteLine(
+                $"record file {fileBytes} B, loaded live heap {installed} B, excess {excess} B ({(double)excess / fileBytes:F2}x the file)");
+            Assert.True(excess < fileBytes / 2, $"loading a {fileBytes} B record file peaked {excess} B above the loaded set");
+        });
     }
 
     [Fact]
@@ -112,11 +115,14 @@ public sealed class TestDurableStoreLoadMemory : IDisposable
 
         _ = new CompletionReceiptStore(dir, "rev", NullLogger<IKahuna>.Instance); // warm-up
 
-        (CompletionReceiptStore loaded, long excess, long installed) = MeasureLoad(() => new CompletionReceiptStore(dir, "rev", NullLogger<IKahuna>.Instance));
+        LiveHeapMeasurement.Repeat(() =>
+        {
+            (CompletionReceiptStore loaded, long excess, long installed) = MeasureLoad(() => new CompletionReceiptStore(dir, "rev", NullLogger<IKahuna>.Instance));
 
-        Assert.Equal(Entries * 2, loaded.Count);
-        TestContext.Current.TestOutputHelper?.WriteLine(
-            $"receipt file {fileBytes} B, loaded live heap {installed} B, excess {excess} B ({(double)excess / fileBytes:F2}x the file)");
-        Assert.True(excess < fileBytes / 2, $"loading a {fileBytes} B receipt file peaked {excess} B above the loaded set");
+            Assert.Equal(Entries * 2, loaded.Count);
+            TestContext.Current.TestOutputHelper?.WriteLine(
+                $"receipt file {fileBytes} B, loaded live heap {installed} B, excess {excess} B ({(double)excess / fileBytes:F2}x the file)");
+            Assert.True(excess < fileBytes / 2, $"loading a {fileBytes} B receipt file peaked {excess} B above the loaded set");
+        });
     }
 }

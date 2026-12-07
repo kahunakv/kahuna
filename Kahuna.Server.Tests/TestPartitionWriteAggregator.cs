@@ -592,6 +592,25 @@ public sealed class TestPartitionWriteAggregator
     private static AggregatorHarness Build(RecordingExecutor exec, PartitionWriteAggregatorOptions options, IWriteRangeFence? fence = null, TimeProvider? timeProvider = null) =>
         new(exec, timeProvider is null ? options : options with { PreciseWake = false }, fence, timeProvider);
 
+    /// <summary>
+    /// The system clock, which also marks each thread that reads it. The wake samples are on a static meter that every
+    /// aggregator of the process shares, and the timer thread of an aggregator reads the clock of that aggregator alone:
+    /// a sample recorded on a marked thread is one of this aggregator.
+    /// </summary>
+    private sealed class ReaderMarkingClock : TimeProvider
+    {
+        [ThreadStatic]
+        private static ReaderMarkingClock? lastRead;
+
+        public bool ReadByThisThread => ReferenceEquals(lastRead, this);
+
+        public override long GetTimestamp()
+        {
+            lastRead = this;
+            return base.GetTimestamp();
+        }
+    }
+
     /// <summary>Minimal controllable <see cref="TimeProvider"/>: <see cref="GetTimestamp"/> advances only on
     /// <see cref="Advance"/>, and timers created by <c>Task.Delay(delay, provider)</c> fire when advanced past
     /// their due time. Enough for the aggregator's queue-age deadline (it uses GetTimestamp + Task.Delay).</summary>
@@ -1348,11 +1367,15 @@ public sealed class TestPartitionWriteAggregator
     {
         // The spin-tailed wake keeps the hold's semantics — nothing dispatches inside the hold, the held backlog
         // dispatches once it passes — and reports how late it fired against the requested delay.
+        ReaderMarkingClock clock = new();
         List<double> preciseLateness = [];
         using MeterListener listener = new();
         listener.InstrumentPublished = (inst, l) => { if (inst.Name == "kahuna.kv.write.wake_lateness") l.EnableMeasurementEvents(inst); };
         listener.SetMeasurementEventCallback<double>((inst, val, tags, s) =>
         {
+            if (!clock.ReadByThisThread)
+                return;
+
             foreach (KeyValuePair<string, object?> tag in tags)
                 if (tag.Key == "timer" && (string?)tag.Value == "precise")
                     lock (preciseLateness) preciseLateness.Add(val);
@@ -1363,7 +1386,7 @@ public sealed class TestPartitionWriteAggregator
         RecordingRouter router = new();
         exec.Gate(71);
 
-        using AggregatorHarness agg = Build(exec, new PartitionWriteAggregatorOptions
+        using AggregatorHarness agg = new(exec, new PartitionWriteAggregatorOptions
         {
             MaxBatchItems = 64,
             LingerMs = 0,
@@ -1371,7 +1394,7 @@ public sealed class TestPartitionWriteAggregator
             PreciseWake = true,
             MaxQueueDelayMs = 10_000,
             MaxQueuedItemsPerPartition = 1024
-        });
+        }, fence: null, clock);
 
         Assert.True(agg.TryEnqueue(Item(71, 1, sink: router))); // dispatched immediately, gated
         await WaitUntil(() => exec.Calls.Count == 1);
@@ -1396,11 +1419,15 @@ public sealed class TestPartitionWriteAggregator
         // On the dedicated timer a partition has one outstanding wake: the hold wake armed at completion
         // replaces the queue-age wake armed while the round was in flight, so the age wake never fires (on the
         // timer queue it would fire, late and idle, at its deadline).
+        ReaderMarkingClock clock = new();
         ConcurrentDictionary<string, int> preciseWakes = new();
         using MeterListener listener = new();
         listener.InstrumentPublished = (inst, l) => { if (inst.Name == "kahuna.kv.write.wake_lateness") l.EnableMeasurementEvents(inst); };
         listener.SetMeasurementEventCallback<double>((inst, val, tags, s) =>
         {
+            if (!clock.ReadByThisThread)
+                return;
+
             string? timer = null, deadline = null;
             foreach (KeyValuePair<string, object?> tag in tags)
             {
@@ -1416,7 +1443,7 @@ public sealed class TestPartitionWriteAggregator
         RecordingRouter router = new();
         exec.Gate(74);
 
-        using AggregatorHarness agg = Build(exec, new PartitionWriteAggregatorOptions
+        using AggregatorHarness agg = new(exec, new PartitionWriteAggregatorOptions
         {
             MaxBatchItems = 64,
             LingerMs = 0,
@@ -1424,7 +1451,7 @@ public sealed class TestPartitionWriteAggregator
             PreciseWake = true,
             MaxQueueDelayMs = 400,
             MaxQueuedItemsPerPartition = 1024
-        });
+        }, fence: null, clock);
 
         Assert.True(agg.TryEnqueue(Item(74, 1, sink: router))); // dispatched immediately, gated
         await WaitUntil(() => exec.Calls.Count == 1);

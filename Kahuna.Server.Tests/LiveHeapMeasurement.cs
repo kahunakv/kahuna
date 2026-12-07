@@ -9,10 +9,45 @@ namespace Kahuna.Server.Tests;
 /// the collection is exact for the moment the collection ended, so the difference between two of these reads is
 /// the difference in live objects and nothing else.</para>
 ///
-/// <para>The number is process-wide. A test that uses it must be in the collection that runs on its own.</para>
+/// <para>The number is process-wide. A test that uses it must be in the collection that runs on its own, and can
+/// still see a release that it did not cause (see <see cref="RepeatAsync"/>).</para>
 /// </summary>
 internal static class LiveHeapMeasurement
 {
+    private const int Attempts = 3;
+
+    /// <summary>
+    /// Runs <paramref name="measurement"/>, and runs it again when an assertion in it fails, up to three times in all.
+    ///
+    /// <para>The process can release memory between two reads that the measured code never held. The shared array pool
+    /// drops the arrays it caches in a full collection 30 to 75 seconds after their last use, so arrays of the tests
+    /// before this one go away in the middle of a measurement, megabytes at a time, and no read before it announces
+    /// them. Such a release is in one attempt. Memory that the measured code keeps or needs is in every attempt.</para>
+    /// </summary>
+    public static async Task RepeatAsync(Func<Task> measurement)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await measurement();
+                return;
+            }
+            catch (Xunit.Sdk.XunitException failure) when (attempt < Attempts)
+            {
+                TestContext.Current.TestOutputHelper?.WriteLine($"measurement {attempt} of {Attempts} failed: {failure.Message}");
+            }
+        }
+    }
+
+    /// <inheritdoc cref="RepeatAsync"/>
+    public static void Repeat(Action measurement) =>
+        RepeatAsync(() =>
+        {
+            measurement();
+            return Task.CompletedTask;
+        }).GetAwaiter().GetResult();
+
     /// <summary>Forces a full blocking collection, lets pending finalizers release what they hold, collects again
     /// and returns the bytes that survived.</summary>
     public static long Measure()

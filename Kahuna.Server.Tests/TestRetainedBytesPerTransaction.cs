@@ -373,8 +373,11 @@ public sealed class TestRetainedBytesPerTransaction : BaseCluster
     public async Task OneNode_FourHashRoutedKeys_KeepAtMost1250BytesForEachTransaction()
     {
         output.WriteLine("one node, four hash-routed keys of 10 characters, two-phase commit:");
-        StoreBytes bytes = await MeasureOnOneNode(4, HashRoutedKey);
-        Assert.InRange(bytes.Total, 1, 1_250);
+        await LiveHeapMeasurement.RepeatAsync(async () =>
+        {
+            StoreBytes bytes = await MeasureOnOneNode(4, HashRoutedKey);
+            Assert.InRange(bytes.Total, 1, 1_250);
+        });
     }
 
     [Fact]
@@ -382,8 +385,11 @@ public sealed class TestRetainedBytesPerTransaction : BaseCluster
     public async Task OneNode_TwoKeysOfOneKeySpace_KeepAtMost780BytesForEachTransaction()
     {
         output.WriteLine("one node, two keys of 30 characters in one key space, one-phase commit:");
-        StoreBytes bytes = await MeasureOnOneNode(2, KeySpaceKey);
-        Assert.InRange(bytes.Total, 1, 780);
+        await LiveHeapMeasurement.RepeatAsync(async () =>
+        {
+            StoreBytes bytes = await MeasureOnOneNode(2, KeySpaceKey);
+            Assert.InRange(bytes.Total, 1, 780);
+        });
     }
 
     [Fact]
