@@ -377,6 +377,14 @@ The linger, hold and queue-age wakes fire from one dedicated timer thread per no
 (`KeyValueWritePreciseWake`, default `true`). The thread uses a kernel timed wait, which returns within
 about a quarter of a millisecond of its deadline, so a 1 ms hold lasts about 1 ms.
 
+Windows binds a kernel timed wait to its timer tick, which is 15.6 ms by default. On Windows the thread
+therefore asks for a 1 ms timer resolution (`timeBeginPeriod`) when it starts, at the first wake, and
+releases it when the node stops. The request is for the whole process, and for the whole system before
+Windows 10 version 2004: the other timed waits of an application that embeds a node get finer too, and the
+machine can use a little more power. To keep the default resolution, set `KeyValueWritePreciseWake = false`
+and `KeyValueWriteLingerMs = 0`. With the precise wake off and a linger above 0, a write to an idle
+partition waits up to one tick.
+
 `KeyValueWritePreciseWake = false` arms each wake on the .NET timer queue (`Task.Delay`). The timer queue
 measures a delay with `Environment.TickCount64`. On Linux that clock is `CLOCK_MONOTONIC_COARSE`, which
 advances once per kernel tick: 4 ms on a kernel built with `CONFIG_HZ=250` (the Debian and Ubuntu

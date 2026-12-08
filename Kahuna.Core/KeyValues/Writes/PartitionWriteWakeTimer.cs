@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Nixie;
 
@@ -22,6 +23,11 @@ namespace Kahuna.Server.KeyValues.Writes;
 /// and a queue-age wake armed behind a round is simply overwritten by the hold wake that follows. The fire
 /// posts the lane's <c>TimerWake</c> control message carrying the wake id the lane armed, so a lane can tell a
 /// live wake from a superseded one.</para>
+///
+/// <para>Windows does bind a kernel timed wait to its timer tick, 15.6 ms by default, so a 1 ms linger would
+/// last a whole tick there. On Windows the thread asks for a 1 ms timer resolution for as long as it runs. The
+/// request is for the whole process (for the whole system before Windows 10 version 2004), so the other timed
+/// waits of the host process get finer too.</para>
 /// </summary>
 internal sealed class PartitionWriteWakeTimer : IDisposable
 {
@@ -30,6 +36,9 @@ internal sealed class PartitionWriteWakeTimer : IDisposable
     /// sleeps exactly that many and lands inside the overshoot, with no spin; a fractional remainder spins at
     /// most about half a millisecond plus the overshoot.</summary>
     private const double KernelWaitOvershootMs = 0.25;
+
+    /// <summary>The timer resolution the thread asks Windows for, in milliseconds.</summary>
+    private const uint WindowsTimerResolutionMs = 1;
 
     /// <summary>One partition's wake slot. Owned by the lane that armed it; the deadline and the armed id are
     /// read and written only under the timer's gate.</summary>
@@ -103,7 +112,7 @@ internal sealed class PartitionWriteWakeTimer : IDisposable
 
             if (thread is null)
             {
-                thread = new Thread(Run) { IsBackground = true, Name = "kv-write-wake-timer" };
+                thread = new Thread(RunWithFineTimerResolution) { IsBackground = true, Name = "kv-write-wake-timer" };
                 thread.Start();
             }
 
@@ -131,6 +140,44 @@ internal sealed class PartitionWriteWakeTimer : IDisposable
     }
 
     public void Dispose() => Stop();
+
+    /// <summary>The thread's entry point. The request and its release are on the one thread, so they stay paired
+    /// however the thread ends.</summary>
+    [UnsupportedOSPlatform("browser")]
+    private void RunWithFineTimerResolution()
+    {
+        bool requested = OperatingSystem.IsWindows() && TryRequestTimerResolution();
+
+        try
+        {
+            Run();
+        }
+        finally
+        {
+            if (requested)
+                _ = TimeEndPeriod(WindowsTimerResolutionMs);
+        }
+    }
+
+    /// <summary>False when Windows refuses the resolution or has no <c>winmm.dll</c>: the wakes still fire, but at
+    /// the next timer tick.</summary>
+    private static bool TryRequestTimerResolution()
+    {
+        try
+        {
+            return TimeBeginPeriod(WindowsTimerResolutionMs) == 0;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+    private static extern uint TimeBeginPeriod(uint periodMs);
+
+    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+    private static extern uint TimeEndPeriod(uint periodMs);
 
     [UnsupportedOSPlatform("browser")]
     private void Run()

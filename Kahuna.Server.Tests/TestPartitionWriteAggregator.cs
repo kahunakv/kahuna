@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Kahuna;
 using Kahuna.Server.Configuration;
@@ -1411,6 +1412,50 @@ public sealed class TestPartitionWriteAggregator
         await WaitUntil(() => { lock (preciseLateness) return preciseLateness.Count > 0; });
         lock (preciseLateness)
             Assert.All(preciseLateness, l => Assert.InRange(l, 0, 50)); // never early; late only by scheduling noise
+    }
+
+    [Fact]
+    public void Aggregator_PreciseWake_OnWindows_AOneMillisecondLingerDoesNotLastATimerTick()
+    {
+        // Windows rounds a timed wait up to its timer tick, 15.6 ms by default, so without a finer timer
+        // resolution every write to an idle partition waits a whole tick in place of the 1 ms linger.
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows binds a timed wait to a 15.6 ms timer tick.");
+
+        const int writes = 60;
+
+        RecordingExecutor exec = new();
+        RecordingRouter router = new();
+        using AggregatorHarness agg = Build(exec, new PartitionWriteAggregatorOptions
+        {
+            MaxBatchItems = 64,
+            LingerMs = 1,
+            MaxQueueDelayMs = 10_000,
+            MaxQueuedItemsPerPartition = 1024
+        });
+
+        // One write at a time, so each one opens an idle buffer that only its linger wake can flush. The wait for
+        // the completion never sleeps: a sleep here would be bound to the same tick that the test measures.
+        double[] elapsedMs = new double[writes];
+        for (int i = 0; i < writes; i++)
+        {
+            int id = i + 1;
+            long started = Stopwatch.GetTimestamp();
+            Assert.True(agg.TryEnqueue(Item(83, id, sink: router)));
+
+            SpinWait spin = new();
+            while (!router.Completed.ContainsKey(id))
+            {
+                Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5), "the linger wake did not flush the write");
+                spin.SpinOnce(sleep1Threshold: -1);
+            }
+
+            elapsedMs[i] = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        }
+
+        // The median leaves out the writes that scheduling noise delayed. The bound is half a default tick.
+        Array.Sort(elapsedMs);
+        double median = elapsedMs[writes / 2];
+        Assert.True(median < 7.8, $"median write took {median:F2} ms with a 1 ms linger");
     }
 
     [Fact]

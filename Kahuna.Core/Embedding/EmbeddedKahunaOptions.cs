@@ -472,8 +472,9 @@ public sealed class EmbeddedKahunaOptions
 
     /// <summary>Fires the aggregator's wakes from one dedicated timer thread instead of the timer queue. On
     /// Linux the timer queue fires a delay at the next kernel tick (4 ms on a 250 Hz kernel), so a 1 ms linger
-    /// or hold lasts up to one tick there. On by default; false returns the wakes to the timer queue. The
-    /// thread-free build always uses the timer queue.</summary>
+    /// or hold lasts up to one tick there. On Windows the thread asks for a 1 ms timer resolution for the host
+    /// process while it runs, because a timed wait there otherwise lasts up to a 15.6 ms tick. On by default;
+    /// false returns the wakes to the timer queue. The thread-free build always uses the timer queue.</summary>
     public bool KeyValueWritePreciseWake { get; set; } = true;
 
     /// <summary>Fill-or-time dispatch: a held or lingering partition buffer dispatches once it reaches the
