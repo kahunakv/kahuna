@@ -502,15 +502,13 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
 
             HLCTimestamp forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
 
-            (KeyValueResponseType type, string holdId, HLCTimestamp leaseExpiry) =
-                await leader.Kahuna.LocateAndAcquireSnapshotHold("branch-1", forkT, 60_000, ct);
+            (string holdId, HLCTimestamp leaseExpiry) = await leader.Kahuna.AcquireHold("branch-1", forkT, 60_000, ct);
 
-            Assert.Equal(KeyValueResponseType.Set, type);
             Assert.NotEmpty(holdId);
             Assert.NotEqual(HLCTimestamp.Zero, leaseExpiry);
 
             // The floor must equal the only held timestamp.
-            (_, HLCTimestamp floor, int live) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floor, int live) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(forkT, floor);
             Assert.Equal(1, live);
         }
@@ -538,17 +536,13 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             CancellationToken ct = TestContext.Current.CancellationToken;
 
             HLCTimestamp t1 = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
-            (KeyValueResponseType acquireType, string holdId, _) =
-                await leader.Kahuna.LocateAndAcquireSnapshotHold("agree-1", t1, 60_000, ct);
-            Assert.Equal(KeyValueResponseType.Set, acquireType);
+            (string holdId, _) = await leader.Kahuna.AcquireHold("agree-1", t1, 60_000, ct);
             Assert.NotEmpty(holdId);
 
             foreach (Node node in nodes)
             {
-                (KeyValueResponseType type, HLCTimestamp floor, int live) =
-                    await node.Kahuna.GetSnapshotFloor(ct);
+                (HLCTimestamp floor, int live) = await node.Kahuna.ReadFloor(ct);
 
-                Assert.Equal(KeyValueResponseType.Get, type);
                 Assert.Equal(t1, floor);
                 Assert.Equal(1, live);
             }
@@ -570,22 +564,22 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             CancellationToken ct = TestContext.Current.CancellationToken;
 
             HLCTimestamp t1 = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
-            (_, string holdId1, _) = await leader.Kahuna.LocateAndAcquireSnapshotHold("branch-1", t1, 60_000, ct);
+            (string holdId1, _) = await leader.Kahuna.AcquireHold("branch-1", t1, 60_000, ct);
 
             HLCTimestamp t2 = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
-            (_, string holdId2, _) = await leader.Kahuna.LocateAndAcquireSnapshotHold("branch-2", t2, 60_000, ct);
+            (string holdId2, _) = await leader.Kahuna.AcquireHold("branch-2", t2, 60_000, ct);
 
             // Floor = min(t1, t2) = t1.
-            (_, HLCTimestamp floor, int live) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floor, int live) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(t1, floor);
             Assert.Equal(2, live);
 
             // Release the lower hold.
-            KeyValueResponseType rel = await leader.Kahuna.LocateAndReleaseSnapshotHold(holdId1, ct);
+            KeyValueResponseType rel = await leader.Kahuna.ReleaseRegisteredHold(holdId1, ct);
             Assert.Equal(KeyValueResponseType.Deleted, rel);
 
             // Floor now rises to t2.
-            (_, HLCTimestamp floorAfter, int liveAfter) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floorAfter, int liveAfter) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(t2, floorAfter);
             Assert.Equal(1, liveAfter);
         }
@@ -607,13 +601,13 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
 
             HLCTimestamp forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
 
-            (_, string id1, _) = await leader.Kahuna.LocateAndAcquireSnapshotHold("same-client", forkT, 60_000, ct);
-            (_, string id2, _) = await leader.Kahuna.LocateAndAcquireSnapshotHold("same-client", forkT, 60_000, ct);
+            (string id1, _) = await leader.Kahuna.AcquireHold("same-client", forkT, 60_000, ct);
+            (string id2, _) = await leader.Kahuna.AcquireHold("same-client", forkT, 60_000, ct);
 
             Assert.Equal(id1, id2);
 
             // Still only one hold in the registry.
-            (_, _, int live) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (_, int live) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(1, live);
         }
         finally
@@ -633,7 +627,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             CancellationToken ct = TestContext.Current.CancellationToken;
 
             HLCTimestamp forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
-            await leader.Kahuna.LocateAndAcquireSnapshotHold("branch-1", forkT, 60_000, ct);
+            await leader.Kahuna.AcquireHold("branch-1", forkT, 60_000, ct);
 
             // Every node (leader + followers) must see the hold via OnReplicationReceived.
             foreach (Node node in nodes)
@@ -656,7 +650,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             CancellationToken ct = TestContext.Current.CancellationToken;
 
             HLCTimestamp forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
-            await leader.Kahuna.LocateAndAcquireSnapshotHold("branch-1", forkT, 60_000, ct);
+            await leader.Kahuna.AcquireHold("branch-1", forkT, 60_000, ct);
 
             // Wait for all nodes to converge.
             foreach (Node node in nodes)
@@ -691,7 +685,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             CancellationToken ct = TestContext.Current.CancellationToken;
 
             forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
-            await leader.Kahuna.LocateAndAcquireSnapshotHold("branch-1", forkT, 60_000, ct);
+            await leader.Kahuna.AcquireHold("branch-1", forkT, 60_000, ct);
 
             foreach (Node node in nodes)
                 await WaitUntil(node, s => s.Floor == forkT);
@@ -727,19 +721,19 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             CancellationToken ct = TestContext.Current.CancellationToken;
 
             HLCTimestamp forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
-            (_, string holdId, HLCTimestamp origExpiry) = await leader.Kahuna.LocateAndAcquireSnapshotHold("c1", forkT, 60_000, ct);
+            (string holdId, HLCTimestamp origExpiry) = await leader.Kahuna.AcquireHold("c1", forkT, 60_000, ct);
 
             // Renew extends the expiry.
-            (KeyValueResponseType renewType, HLCTimestamp newExpiry) = await leader.Kahuna.LocateAndRenewSnapshotHold(holdId, 120_000, ct);
+            (KeyValueResponseType renewType, HLCTimestamp newExpiry) = await leader.Kahuna.RenewHold(holdId, 120_000, ct);
             Assert.Equal(KeyValueResponseType.Set, renewType);
             Assert.True(newExpiry.CompareTo(origExpiry) > 0);
 
             // Release.
-            KeyValueResponseType relType = await leader.Kahuna.LocateAndReleaseSnapshotHold(holdId, ct);
+            KeyValueResponseType relType = await leader.Kahuna.ReleaseRegisteredHold(holdId, ct);
             Assert.Equal(KeyValueResponseType.Deleted, relType);
 
             // Renew on released hold returns DoesNotExist.
-            (KeyValueResponseType missType, _) = await leader.Kahuna.LocateAndRenewSnapshotHold(holdId, 60_000, ct);
+            (KeyValueResponseType missType, _) = await leader.Kahuna.RenewHold(holdId, 60_000, ct);
             Assert.Equal(KeyValueResponseType.DoesNotExist, missType);
         }
         finally
@@ -761,7 +755,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             HLCTimestamp forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
 
             // Acquire with a 1 ms lease — effectively expired immediately.
-            await leader.Kahuna.LocateAndAcquireSnapshotHold("c-shortlived", forkT, 1, ct);
+            await leader.Kahuna.AcquireHold("c-shortlived", forkT, 1, ct);
 
             // Advance HLC by at least 2 ms so the lease is definitely expired.
             await Task.Delay(10, ct);
@@ -771,7 +765,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             HLCTimestamp floor = leader.Kahuna.SnapshotFloorStore.GetEffectiveFloor(later);
             Assert.Equal(HLCTimestamp.Zero, floor);
 
-            (_, HLCTimestamp floorApi, int live) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floorApi, int live) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(HLCTimestamp.Zero, floorApi);
             Assert.Equal(0, live);
         }
@@ -791,7 +785,8 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             Node leader = await LeaderOf(RangeMapStore.MetaPartitionId, nodes);
             CancellationToken ct = TestContext.Current.CancellationToken;
 
-            KeyValueResponseType type = await leader.Kahuna.LocateAndReleaseSnapshotHold("no-such-hold", ct);
+            KeyValueResponseType type = await BaseCluster.RetryOnMustRetryAsync(
+                () => leader.Kahuna.LocateAndReleaseSnapshotHold("no-such-hold", ct), static answer => answer);
             Assert.Equal(KeyValueResponseType.DoesNotExist, type);
         }
         finally
@@ -823,32 +818,30 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             HLCTimestamp forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
 
             // Acquire through the follower — must be routed to the leader and succeed.
-            (KeyValueResponseType acquireType, string holdId, HLCTimestamp origExpiry) =
-                await follower.Kahuna.LocateAndAcquireSnapshotHold("r4-test", forkT, leaseMs: 60_000, ct);
-            Assert.Equal(KeyValueResponseType.Set, acquireType);
+            (string holdId, HLCTimestamp origExpiry) = await follower.Kahuna.AcquireHold("r4-test", forkT, leaseMs: 60_000, ct);
             Assert.NotEmpty(holdId);
             Assert.NotEqual(HLCTimestamp.Zero, origExpiry);
 
             // The floor should now be visible on the leader after replication.
             await WaitUntil(leader, state => state.Live >= 1);
-            (_, HLCTimestamp floor, int live) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floor, int live) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(forkT, floor);
             Assert.Equal(1, live);
 
             // Renew through the follower.
             (KeyValueResponseType renewType, HLCTimestamp newExpiry) =
-                await follower.Kahuna.LocateAndRenewSnapshotHold(holdId, leaseMs: 60_000, ct);
+                await follower.Kahuna.RenewHold(holdId, leaseMs: 60_000, ct);
             Assert.Equal(KeyValueResponseType.Set, renewType);
             Assert.NotEqual(HLCTimestamp.Zero, newExpiry);
 
             // Release through the follower.
             KeyValueResponseType releaseType =
-                await follower.Kahuna.LocateAndReleaseSnapshotHold(holdId, ct);
+                await follower.Kahuna.ReleaseRegisteredHold(holdId, ct);
             Assert.Equal(KeyValueResponseType.Deleted, releaseType);
 
             // Floor must drop back to zero once the only hold is released.
             await WaitUntil(leader, state => state.Live == 0);
-            (_, HLCTimestamp floorAfter, int liveAfter) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floorAfter, int liveAfter) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(HLCTimestamp.Zero, floorAfter);
             Assert.Equal(0, liveAfter);
         }
@@ -1093,7 +1086,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             Assert.Equal(HLCTimestamp.Zero, leaseExpiry);
 
             // No hold registered — floor stays at Zero.
-            (_, HLCTimestamp floor, int live) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floor, int live) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(HLCTimestamp.Zero, floor);
             Assert.Equal(0, live);
         }
@@ -1120,18 +1113,16 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             Node leader = await LeaderOf(RangeMapStore.MetaPartitionId, nodes);
             HLCTimestamp forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
 
-            (KeyValueResponseType acquireType, string holdId, _) =
-                await leader.Kahuna.LocateAndAcquireSnapshotHold("r6-renew", forkT, 60_000, ct);
-            Assert.Equal(KeyValueResponseType.Set, acquireType);
+            (string holdId, _) = await leader.Kahuna.AcquireHold("r6-renew", forkT, 60_000, ct);
 
             (KeyValueResponseType renewType, HLCTimestamp renewExpiry) =
-                await leader.Kahuna.LocateAndRenewSnapshotHold(holdId, leaseMs, ct);
+                await leader.Kahuna.RenewHold(holdId, leaseMs, ct);
 
             Assert.Equal(KeyValueResponseType.InvalidInput, renewType);
             Assert.Equal(HLCTimestamp.Zero, renewExpiry);
 
             // The existing hold was not removed — floor is still set.
-            (_, HLCTimestamp floor, int live) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floor, int live) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(forkT, floor);
             Assert.Equal(1, live);
         }

@@ -1059,7 +1059,7 @@ public abstract class BaseCluster : IAsyncLifetime
     /// test on a transient blip. The final result is returned so the caller asserts on it — a genuine
     /// non-retryable outcome (or a persistent MustRetry past the deadline) still surfaces normally.
     /// </summary>
-    protected static async Task<T> RetryOnMustRetryAsync<T>(
+    protected internal static async Task<T> RetryOnMustRetryAsync<T>(
         Func<Task<T>> operation, Func<T, KeyValueResponseType> statusSelector, int timeoutMs = 10_000)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -1075,7 +1075,7 @@ public abstract class BaseCluster : IAsyncLifetime
         return result;
     }
 
-    protected static readonly double TimingScale = GetTimingScale();
+    protected internal static readonly double TimingScale = GetTimingScale();
     private static double GetTimingScale()
     {
         string? val = Environment.GetEnvironmentVariable("KAHUNA_TEST_TIMING_SCALE");

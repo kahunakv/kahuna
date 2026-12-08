@@ -170,10 +170,8 @@ public sealed class TestSnapshotFloorLeaseExpiry : RaftTrackingTest
             HLCTimestamp forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
 
             // Acquire with a 1 ms lease — guaranteed to expire by the time we check.
-            (KeyValueResponseType type, string holdId, HLCTimestamp leaseExpiry) =
-                await leader.Kahuna.LocateAndAcquireSnapshotHold("crashing-branch", forkT, leaseMs: 1, ct);
+            (string holdId, HLCTimestamp leaseExpiry) = await leader.Kahuna.AcquireHold("crashing-branch", forkT, leaseMs: 1, ct);
 
-            Assert.Equal(KeyValueResponseType.Set, type);
             Assert.NotEmpty(holdId);
             Assert.NotEqual(HLCTimestamp.Zero, leaseExpiry);
 
@@ -181,11 +179,11 @@ public sealed class TestSnapshotFloorLeaseExpiry : RaftTrackingTest
             await Task.Delay((int)(50 * TimingScale), ct);
 
             // Manually trigger the purge (no periodic timer needed in tests).
-            int purged = await leader.Kahuna.PurgeExpiredSnapshotHoldsAsync(ct);
+            int purged = await SnapshotHoldClient.PurgeLapsedHold([.. nodes.Select(node => node.Kahuna)], holdId, ct);
             Assert.Equal(1, purged);
 
             // After the purge, the floor must drop to Zero.
-            (_, HLCTimestamp floorAfter, int liveAfter) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floorAfter, int liveAfter) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(HLCTimestamp.Zero, floorAfter);
             Assert.Equal(0, liveAfter);
         }
@@ -210,11 +208,11 @@ public sealed class TestSnapshotFloorLeaseExpiry : RaftTrackingTest
 
             HLCTimestamp t1 = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
             // Hold 1: 50 ms lease — expires before the 300 ms delay below.
-            await leader.Kahuna.LocateAndAcquireSnapshotHold("hold-short", t1, leaseMs: 50, ct);
+            await leader.Kahuna.AcquireHold("hold-short", t1, leaseMs: 50, ct);
 
             // Hold 2: long lease (must survive the purge).
             HLCTimestamp t2 = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
-            await leader.Kahuna.LocateAndAcquireSnapshotHold("hold-long", t2, leaseMs: 60_000, ct);
+            await leader.Kahuna.AcquireHold("hold-long", t2, leaseMs: 60_000, ct);
 
             // Wait long enough for the 50 ms hold-short lease to expire relative to HLC-now.
             await Task.Delay((int)(300 * TimingScale), ct);
@@ -224,7 +222,7 @@ public sealed class TestSnapshotFloorLeaseExpiry : RaftTrackingTest
             await leader.Kahuna.PurgeExpiredSnapshotHoldsAsync(ct);
 
             // After the purge: hold-long must still be live. The floor must be non-zero.
-            (_, HLCTimestamp floorAfter, int liveAfter) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floorAfter, int liveAfter) = await leader.Kahuna.ReadFloor(ct);
             Assert.NotEqual(HLCTimestamp.Zero, floorAfter);
             Assert.Equal(1, liveAfter);
         }
@@ -247,13 +245,13 @@ public sealed class TestSnapshotFloorLeaseExpiry : RaftTrackingTest
             CancellationToken ct = TestContext.Current.CancellationToken;
 
             HLCTimestamp forkT = leader.Raft.HybridLogicalClock.TrySendOrLocalEvent(leader.Raft.GetLocalNodeId());
-            await leader.Kahuna.LocateAndAcquireSnapshotHold("live-branch", forkT, leaseMs: 60_000, ct);
+            await leader.Kahuna.AcquireHold("live-branch", forkT, leaseMs: 60_000, ct);
 
             int purged = await leader.Kahuna.PurgeExpiredSnapshotHoldsAsync(ct);
             Assert.Equal(0, purged);
 
             // Hold still there.
-            (_, HLCTimestamp floor, int live) = await leader.Kahuna.GetSnapshotFloor(ct);
+            (HLCTimestamp floor, int live) = await leader.Kahuna.ReadFloor(ct);
             Assert.Equal(forkT, floor);
             Assert.Equal(1, live);
         }
