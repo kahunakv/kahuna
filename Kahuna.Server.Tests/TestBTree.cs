@@ -1067,6 +1067,10 @@ public class TestBTree
         Assert.Equal("k/0100", copied[0].Key);
         Assert.Equal("k/0610", copied[^1].Key);
 
+        List<(string Key, string Value)> single = [];
+        Assert.Equal(1, btree.CopyRangeTo("k/0100", true, null, false, 1, single));
+        Assert.Equal(1, single.Capacity);
+
         List<(string Key, string Value)> none = [];
         Assert.Equal(0, btree.CopyRangeTo("z", true, null, false, 10, none));
         Assert.Equal(0, none.Capacity);

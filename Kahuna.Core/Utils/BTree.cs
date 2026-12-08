@@ -366,7 +366,12 @@ public sealed class BTree<TKey, TValue> where TKey : IComparable<TKey>
         if (total == 0)
             return 0;
 
-        destination.EnsureCapacity(destination.Count + total);
+        // EnsureCapacity gives an empty list room for at least four rows, so a page of one to three would not be
+        // exact. A list that holds rows already keeps the usual growth.
+        if (destination.Count == 0 && destination.Capacity < total)
+            destination.Capacity = total;
+        else
+            destination.EnsureCapacity(destination.Count + total);
 
         cursor = first;
         from = firstIndex;

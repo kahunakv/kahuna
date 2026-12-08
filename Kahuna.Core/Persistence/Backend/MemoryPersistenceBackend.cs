@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Locks;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Utils;
 using Kommander.Time;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
@@ -16,23 +17,26 @@ namespace Kahuna.Server.Persistence.Backend;
 /// </summary>
 /// <remarks>
 /// This backend is used for tests and in-memory deployments. keyValues is backed by a
-/// SortedList so GetKeyValueByPrefix and GetKeyValueByRange can binary-search to the
-/// start position and iterate O(log N + k) instead of sorting the whole dictionary on
-/// every call.
+/// B-tree so GetKeyValueByPrefix and GetKeyValueByRange can descend to the start
+/// position and walk the leaves in O(log N + k) instead of sorting the whole dictionary
+/// on every call, and so a new key costs the same however many keys are stored.
 /// </remarks>
 internal sealed class MemoryPersistenceBackend : IPersistenceBackend, IDisposable
 {
     private readonly ConcurrentDictionary<string, LockRow> locks = new();
 
-    // SortedList gives array-backed ordered keys — binary-search for range start, then
-    // iterate forward. Not thread-safe; guarded by kvLock.
-    // Trade-offs vs. the old ConcurrentDictionary:
-    //   Inserts of new keys: O(N) array shift (was O(1)). Low write volume in tests makes
-    //     this acceptable; switch to BTree<string,...> if sustained writes become a concern.
-    //   Point reads (GetKeyValue): now take kvLock (were lock-free). In practice reads are
-    //     serialized through ReadScheduler.EnqueueTask anyway, so contention is bounded; in
-    //     a true in-memory production deployment this would be a read-scalability narrowing.
-    private readonly SortedList<string, ReadOnlyKeyValueEntry> keyValues = new(StringComparer.Ordinal);
+    /// <summary>
+    /// Node order of the tree: 64 keys per node keeps a million-key tree four levels deep, and bounds what one
+    /// insert moves to one node's arrays per level.
+    /// </summary>
+    private const int TreeOrder = 64;
+
+    // The current row of each key, in ordinal key order. Not thread-safe; guarded by kvLock.
+    // An insert must stay cheap at any size, because a flush batch holds kvLock for all of its rows and
+    // every point read waits for it, including the read a write makes of a key its actor does not hold.
+    // An array-backed sorted list shifts every later key for each new one: at 300,000 keys of 1 KB values
+    // a batch held the lock for 14 ms on average, and the lock was held 82% of the time.
+    private readonly BTree<string, ReadOnlyKeyValueEntry> keyValues = new(TreeOrder);
 
     private readonly Lock kvLock = new();
 
@@ -130,10 +134,10 @@ internal sealed class MemoryPersistenceBackend : IPersistenceBackend, IDisposabl
                         || (item.Revision == existing.Revision && itemModified > existing.LastModified);
 
                     if (advances)
-                        keyValues[item.Key] = Row(in item, itemModified);
+                        keyValues.Insert(item.Key, Row(in item, itemModified));
                 }
                 else
-                    keyValues.Add(item.Key, Row(in item, itemModified));
+                    keyValues.Insert(item.Key, Row(in item, itemModified));
 
                 // Record no-revision provenance: the earliest/latest HLC this key was written without
                 // retaining history. Used by the as-of checkpoint to fail closed when a cut's boundary
@@ -234,48 +238,45 @@ internal sealed class MemoryPersistenceBackend : IPersistenceBackend, IDisposabl
     /// <returns>Returns a list of tuples where each tuple contains a key and its associated <see cref="ReadOnlyKeyValueEntry"/>.</returns>
     public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByPrefix(string prefixKeyName)
     {
-        lock (kvLock)
-        {
-            IList<string> keys = keyValues.Keys;
-            int start = LowerBound(keys, prefixKeyName);
-
-            long window = Math.Min((long)keys.Count - start, KeyValueScanLimits.MaxPrefixScanResults);
-
-            return window <= 0 ? [] : CopyPrefixRun(keys, start, start + (int)window, prefixKeyName);
-        }
+        return CopyRun(
+            prefixKeyName, startInclusive: true,
+            GetPrefixUpperBound(prefixKeyName), endInclusive: false,
+            KeyValueScanLimits.MaxPrefixScanResults);
     }
 
     /// <summary>
-    /// The rows of the keys in <c>[start, stop)</c> that start with <paramref name="prefix"/>, in key order, in a list
-    /// sized to hold exactly them. <paramref name="start"/> must be at or after the first key that is not below the
-    /// prefix: from there the keys that carry the prefix are one unbroken run, since any other key at or above the
-    /// prefix sorts past every key that carries it, so the end of the run is a binary search and not a walk.
+    /// The first <paramref name="limit"/> rows between the two bounds, in key order, in a list that grows once, to
+    /// the number of rows it holds. A null <paramref name="end"/> reads to the last key.
     /// <para>
     /// The stored rows are handed out as they are. A row is immutable and is replaced, never changed, by a later
     /// write, so a reader that keeps one sees the version it read; a copy per row bought nothing and was the
     /// largest allocation of a scan page.
     /// </para>
-    /// Call with <see cref="kvLock"/> held.
     /// </summary>
-    private List<(string, ReadOnlyKeyValueEntry)> CopyPrefixRun(IList<string> keys, int start, int stop, string prefix)
+    private List<(string, ReadOnlyKeyValueEntry)> CopyRun(
+        string start, bool startInclusive, string? end, bool endInclusive, int limit)
     {
-        int lo = start, hi = stop;
-        while (lo < hi)
-        {
-            int mid = (lo + hi) >>> 1;
-            if (keys[mid].StartsWith(prefix, StringComparison.Ordinal))
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
+        List<(string, ReadOnlyKeyValueEntry)> items = [];
 
-        List<(string, ReadOnlyKeyValueEntry)> items = new(lo - start);
-        IList<ReadOnlyKeyValueEntry> values = keyValues.Values;
-
-        for (int i = start; i < lo; i++)
-            items.Add((keys[i], values[i]));
+        lock (kvLock)
+            keyValues.CopyRangeTo(start, startInclusive, end, endInclusive, limit, items);
 
         return items;
+    }
+
+    /// <summary>
+    /// Returns the smallest string that is strictly greater than every string with the given prefix.
+    /// Returns null when no such bound exists: an empty prefix, or one made only of char.MaxValue.
+    /// </summary>
+    private static string? GetPrefixUpperBound(string prefix)
+    {
+        for (int i = prefix.Length - 1; i >= 0; i--)
+        {
+            if (prefix[i] < char.MaxValue)
+                return string.Concat(prefix.AsSpan(0, i), ((char)(prefix[i] + 1)).ToString());
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -289,10 +290,9 @@ internal sealed class MemoryPersistenceBackend : IPersistenceBackend, IDisposabl
     }
 
     /// <summary>
-    /// Same page, ended at <paramref name="endKey"/>: the sorted key list is binary-searched for both ends of the
-    /// window, so a short bounded seek visits only the keys inside it. The tally is untouched: this backend keeps
-    /// no revision history on the head walk. The page is a list of exactly its rows, and the rows are the stored
-    /// ones (see <see cref="CopyPrefixRun"/>).
+    /// Same page, ended at <paramref name="endKey"/>: the tree is searched for both ends of the window, so a short
+    /// bounded seek visits only the leaves that hold it. The tally is untouched: this backend keeps no revision
+    /// history on the head walk. The rows are the stored ones (see <see cref="CopyRun"/>).
     /// </summary>
     public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByRange(
         string prefix, string? startKey, string? endKey, bool endInclusive, int limit, ref KeyValueScanTally tally)
@@ -300,32 +300,18 @@ internal sealed class MemoryPersistenceBackend : IPersistenceBackend, IDisposabl
         if (limit <= 0)
             return [];
 
-        lock (kvLock)
-        {
-            IList<string> keys = keyValues.Keys;
-            // Seek to the greater of prefix and startKey so a startKey that sorts before
-            // the prefix block doesn't land outside it and return an empty result.
-            string seekTarget = startKey is not null && string.CompareOrdinal(startKey, prefix) > 0
-                ? startKey : prefix;
-            int start = LowerBound(keys, seekTarget);
+        // Seek to the greater of prefix and startKey so a startKey that sorts before
+        // the prefix block doesn't land outside it and return an empty result.
+        string start = startKey is not null && string.CompareOrdinal(startKey, prefix) > 0
+            ? startKey : prefix;
 
-            // First index past the end bound: the first key >= endKey, plus one when the bound is
-            // inclusive and endKey itself is present. The prefix check below still ends the walk earlier
-            // when the bound lies past the prefix block.
-            int end = keys.Count;
-            if (endKey is not null)
-            {
-                end = LowerBound(keys, endKey);
-                if (endInclusive && end < keys.Count && string.CompareOrdinal(keys[end], endKey) == 0)
-                    end++;
-            }
+        // The page ends at the caller's bound or at the end of the prefix block, whichever comes first. The
+        // block's bound does not carry the prefix itself, so it is exclusive even when the caller's equals it.
+        string? prefixEnd = GetPrefixUpperBound(prefix);
+        if (prefixEnd is not null && (endKey is null || string.CompareOrdinal(endKey, prefixEnd) >= 0))
+            return CopyRun(start, startInclusive: true, prefixEnd, endInclusive: false, limit);
 
-            // The window is the keys between the two bounds, cut at the page size. The seek target is at or
-            // above the prefix, so the keys of the prefix inside the window are one run from its start.
-            long window = Math.Min((long)end - start, limit);
-
-            return window <= 0 ? [] : CopyPrefixRun(keys, start, start + (int)window, prefix);
-        }
+        return CopyRun(start, startInclusive: true, endKey, endInclusive, limit);
     }
 
     /// <summary>
@@ -334,27 +320,8 @@ internal sealed class MemoryPersistenceBackend : IPersistenceBackend, IDisposabl
     /// </summary>
     public KeyValueScanPage ScanKeyValues(string? cursor, int limit)
     {
-        List<(string, ReadOnlyKeyValueEntry)> items;
-
-        lock (kvLock)
-        {
-            IList<string> keys = keyValues.Keys;
-            IList<ReadOnlyKeyValueEntry> values = keyValues.Values;
-
-            int start = 0;
-            if (cursor is not null)
-            {
-                start = LowerBound(keys, cursor);
-                if (start < keys.Count && string.CompareOrdinal(keys[start], cursor) == 0)
-                    start++;
-            }
-
-            long window = Math.Min((long)keys.Count - start, limit);
-            items = new(window <= 0 ? 0 : (int)window);
-
-            for (int i = start; i < keys.Count && items.Count < limit; i++)
-                items.Add((keys[i], values[i]));
-        }
+        List<(string, ReadOnlyKeyValueEntry)> items = CopyRun(
+            cursor ?? "", startInclusive: cursor is null, end: null, endInclusive: false, limit);
 
         return new(items, items.Count == limit ? items[^1].Item1 : null);
     }
@@ -414,24 +381,6 @@ internal sealed class MemoryPersistenceBackend : IPersistenceBackend, IDisposabl
         return true;
     }
 
-    /// <summary>
-    /// Returns the index of the first key >= <paramref name="target"/> in the sorted key list,
-    /// or keys.Count if all keys are smaller.
-    /// </summary>
-    private static int LowerBound(IList<string> keys, string target)
-    {
-        int lo = 0, hi = keys.Count;
-        while (lo < hi)
-        {
-            int mid = (lo + hi) >>> 1;
-            if (string.CompareOrdinal(keys[mid], target) < 0)
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
-        return lo;
-    }
-
     public bool PruneKeyValueRevisions(
         IReadOnlyCollection<string>? keys,
         int retentionCount,
@@ -452,7 +401,7 @@ internal sealed class MemoryPersistenceBackend : IPersistenceBackend, IDisposabl
         lock (kvLock)
         {
             kvEntries = new(keyValues.Count);
-            foreach (KeyValuePair<string, ReadOnlyKeyValueEntry> kv in keyValues)
+            foreach (KeyValuePair<string, ReadOnlyKeyValueEntry> kv in keyValues.GetItems())
                 kvEntries.Add(ToCheckpointEntry(kv.Key, kv.Value));
         }
 
@@ -488,7 +437,7 @@ internal sealed class MemoryPersistenceBackend : IPersistenceBackend, IDisposabl
         lock (kvLock)
         {
             kvEntries = new(keyValues.Count);
-            foreach (KeyValuePair<string, ReadOnlyKeyValueEntry> kv in keyValues)
+            foreach (KeyValuePair<string, ReadOnlyKeyValueEntry> kv in keyValues.GetItems())
             {
                 // A refused key is left out before the boundary checks: its history is another node's to
                 // reconstruct, so an unreconstructable boundary here must not fail this image.
