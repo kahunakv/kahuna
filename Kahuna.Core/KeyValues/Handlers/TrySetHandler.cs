@@ -224,7 +224,7 @@ internal sealed class TrySetHandler : BaseHandler
         {
             if (entry.WriteIntent.TransactionId != message.TransactionId)
             {
-                if (KeyValueWriteIntentLease.IsLive(context, message.Key, entry.WriteIntent, currentTime))
+                if (KeyValueWriteIntentLease.IsLiveAgainstRequest(context, message.Key, message.Durability, entry.WriteIntent, currentTime))
                 {
                     // A holder whose transaction is already durably decided is not a live conflict: under deferred
                     // settlement its intent only survives until the resolution clears it, so the writer waits for

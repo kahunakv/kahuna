@@ -332,6 +332,9 @@ internal sealed partial class KeyValuesManager : IDisposable
     /// <summary>Test-only access to the operation registrar, for refusing a completion on demand.</summary>
     internal OperationRegistrar Registrar => operationRegistrar;
 
+    /// <summary>The checker of intents whose transaction may have ended. Test access.</summary>
+    internal OrphanedIntentChecker OrphanedIntents => runtime.OrphanedIntents;
+
     /// <summary>Test-only access to the routed scan operations, for overriding the per-page retry budget.</summary>
     internal RoutedScanOperations RoutedScans => routedScans;
 

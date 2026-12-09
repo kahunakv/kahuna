@@ -387,7 +387,7 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
 
         if (entry.WriteIntent is { } intent && intent.TransactionId != message.TransactionId)
         {
-            if (!KeyValueWriteIntentLease.IsLive(context, key, intent, currentTime))
+            if (!KeyValueWriteIntentLease.IsLiveAgainstRequest(context, key, message.Durability, intent, currentTime))
             {
                 entry.WriteIntent = null;
             }

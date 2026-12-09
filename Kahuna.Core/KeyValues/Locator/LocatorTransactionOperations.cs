@@ -775,6 +775,71 @@ internal sealed class LocatorTransactionOperations
         }
     }
 
+    /// <summary>The coordinator key of a session probe. A probed peer answers from its own session table and
+    /// routes nothing by the key, which only has to be present.</summary>
+    private const string SessionProbeCoordinatorKey = "session-probe";
+
+    /// <summary>
+    /// Says whether any node holds the session of <paramref name="transactionId"/>. A session lives on the node
+    /// that began its transaction and is never created again, so <see cref="SessionPresence.Absent"/> is final.
+    ///
+    /// <para>This node answers from its own table when it holds the session or is the only node. Otherwise it
+    /// sends each peer the release of an operation that no session has registered, as a probe that each peer
+    /// answers for itself (<see cref="ForwardedRequestScope.EnterTerminal"/>): the owner acknowledges it and
+    /// changes nothing, and a peer without the session answers <see cref="OperationRegistrar.SessionAbsent"/>.
+    /// A peer that gives neither answer, or none, can hold the session, and the result is then
+    /// <see cref="SessionPresence.Unknown"/>. A peer built before the no-session answer gives neither. A
+    /// standalone node has only its witnesses as peers and answers from its own table.</para>
+    /// </summary>
+    internal async Task<SessionPresence> LocateSessionAsync(HLCTimestamp transactionId, CancellationToken cancellationToken)
+    {
+        if (OwnsSession(transactionId))
+            return SessionPresence.Present;
+
+        if (!raft.Joined)
+            return SessionPresence.Absent;
+
+        using ForwardedRequestScope.Scope terminal = ForwardedRequestScope.EnterTerminal();
+
+        string local = raft.GetLocalEndpoint();
+        TransactionOperationId probeId = TransactionOperationId.NewRandom();
+        OperationCompletionPayload probe = new() { CachedType = KeyValueResponseType.MustRetry };
+
+        foreach (RaftNode peer in raft.GetNodes())
+        {
+            // The witnesses of a standalone node run no coordinator and never answer, so they hold no session.
+            if (peer.Endpoint == local || EmbeddedRaftCommunication.IsWitness(peer.Endpoint))
+                continue;
+
+            if (cancellationToken.IsCancellationRequested)
+                return SessionPresence.Unknown;
+
+            KeyValueResponseType outcome;
+
+            try
+            {
+                (outcome, _) = await interNodeCommunication
+                    .CompleteOperation(peer.Endpoint, SessionProbeCoordinatorKey, transactionId, probeId, probe, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                if (logger.IsEnabled(LogLevel.Debug))
+                    logger.LogSessionProbeFailed(peer.Endpoint, transactionId, ex.GetType().Name, ex.Message);
+
+                return SessionPresence.Unknown;
+            }
+
+            if (outcome == KeyValueResponseType.Set)
+                return SessionPresence.Present;
+
+            if (outcome != OperationRegistrar.SessionAbsent)
+                return SessionPresence.Unknown;
+        }
+
+        return SessionPresence.Absent;
+    }
+
     /// <summary>
     /// <see cref="ProbePeersForSessionAsync{T}"/> for a session registration call, counted as one forward of
     /// <paramref name="op"/> in this node's registration telemetry: it is remote traffic the routed exit did not

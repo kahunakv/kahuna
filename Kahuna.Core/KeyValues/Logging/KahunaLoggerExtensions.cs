@@ -217,6 +217,15 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "Session-owned write intent on {Key} outlived the {CeilingMs} ms liveness ceiling and was dropped; its owner TxId={TransactionId} never released it")]
     public static partial void LogSessionOwnedIntentCeilingExpiry(this ILogger<IKahuna> logger, string? key, HLCTimestamp transactionId, int ceilingMs);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Session-owned write intent on {Key} of TxId={TransactionId} was dropped {AgeMs} ms after it was planted: no node holds a session for the transaction, so no commit or rollback would have released it")]
+    public static partial void LogOrphanedIntentReleased(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, long ageMs);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Checking the session of TxId={TransactionId}, which holds {Key}, failed: {ExceptionType} {Reason}")]
+    public static partial void LogOrphanedIntentCheckFailed(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, string exceptionType, string reason);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Asking {Peer} whether it holds the session of TxId={TransactionId} failed: {ExceptionType} {Reason}; the peer counts as one that can hold it")]
+    public static partial void LogSessionProbeFailed(this ILogger<IKahuna> logger, string peer, HLCTimestamp transactionId, string exceptionType, string reason);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "Session-owned range lock over bucket {Bucket} outlived the {CeilingMs} ms liveness ceiling and was dropped; its owner TxId={TransactionId} never released it")]
     public static partial void LogSessionOwnedRangeLockCeilingExpiry(this ILogger<IKahuna> logger, string? bucket, HLCTimestamp transactionId, int ceilingMs);
 

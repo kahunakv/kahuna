@@ -583,6 +583,9 @@ message GrpcTryAcquireExclusiveLockRequest {
   uint64 OperationIdHigh = 8;
   uint64 OperationIdLow = 9;
   GrpcTransactionConflictPolicy ConflictPolicy = 10;
+  // Set by a node that forwards an acquire registered on the session of its transaction. The granting node then
+  // marks the lock as one whose owner has a session. A node that predates the field sends false.
+  bool SessionRegistered = 11;
 }
 
 // The leadership a lock was granted under: the partition whose leader holds the lock in its memory, the Raft
@@ -701,6 +704,8 @@ message GrpcTryAcquireManyExclusiveLocksRequest {
   string CoordinatorKey = 6;
   uint64 OperationIdHigh = 7;
   uint64 OperationIdLow = 8;
+  // As GrpcTryAcquireExclusiveLockRequest.SessionRegistered, for every item of the batch.
+  bool SessionRegistered = 9;
 }
 
 message GrpcTryAcquireManyExclusiveLocksResponse {

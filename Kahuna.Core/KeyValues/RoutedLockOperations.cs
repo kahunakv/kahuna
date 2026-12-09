@@ -147,6 +147,7 @@ internal sealed class RoutedLockOperations
         try
         {
             using (YieldingIntentPolicyScope.Enter(sessionPolicy))
+            using (SessionRegisteredScope.Enter())
             using (LockGrantScope.Begin(out grants))
                 (type, resultKey, resultDurability, holder, baseRevision) =
                     await locator.LocateAndTryAcquireExclusiveLock(transactionId, key, expiresMs, durability, cancellationToken);
@@ -344,6 +345,7 @@ internal sealed class RoutedLockOperations
         try
         {
             using (YieldingIntentPolicyScope.Enter(sessionPolicy))
+            using (SessionRegisteredScope.Enter())
             using (LockGrantScope.Begin(out grants))
                 responses =
                     await locator.LocateAndTryAcquireManyExclusiveLocks(transactionId, keys, cancellationToken);

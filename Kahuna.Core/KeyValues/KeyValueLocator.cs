@@ -221,6 +221,11 @@ internal sealed class KeyValueLocator
     internal Task<(KeyValueResponseType outcome, string? anchor)> ProbePeersForCompletionAsync(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload, CancellationToken cancellationToken) =>
         transactions.ProbePeersForCompletionAsync(coordinatorKey, transactionId, operationId, payload, cancellationToken);
 
+    /// <summary>Says whether any node holds the session of <paramref name="transactionId"/>; see
+    /// <see cref="LocatorTransactionOperations.LocateSessionAsync"/>.</summary>
+    internal Task<SessionPresence> LocateSessionAsync(HLCTimestamp transactionId, CancellationToken cancellationToken) =>
+        transactions.LocateSessionAsync(transactionId, cancellationToken);
+
     public ValueTask<(KeyValueResponseType outcome, string? anchor)> LocateAndCompleteOperation(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload, CancellationToken cancellationToken) =>
         transactions.LocateAndCompleteOperation(coordinatorKey, transactionId, operationId, payload, cancellationToken);
 

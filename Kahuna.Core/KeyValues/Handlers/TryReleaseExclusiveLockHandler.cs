@@ -23,6 +23,9 @@ internal sealed class TryReleaseExclusiveLockHandler : BaseHandler
         if (message.TransactionId == HLCTimestamp.Zero)
             return KeyValueStaticResponses.ErroredResponse;
 
+        if (message.OrphanedIntentPlantedAt != HLCTimestamp.Zero)
+            return ReleaseOrphanedIntent(message);
+
         // A yielding transaction releasing a key it already lost: the release succeeds and the loss record is
         // forgotten. Its intent is gone (a foreground writer holds the key now), so there is nothing to unlock.
         if (context.HasYieldedIntent(message.Key, message.TransactionId))
@@ -57,6 +60,35 @@ internal sealed class TryReleaseExclusiveLockHandler : BaseHandler
         
         if (entry.WriteIntent is not null && entry.WriteIntent.TransactionId != message.TransactionId)
             return KeyValueStaticResponses.AlreadyLockedResponse;
+
+        entry.WriteIntent = null;
+
+        return KeyValueStaticResponses.UnlockedResponse;
+    }
+
+    /// <summary>
+    /// Drops the intent of a transaction that no node holds a session for (<see cref="KeyValueOrphanedIntent"/>),
+    /// together with what the transaction staged under it. It drops only the intent its sender saw, the one
+    /// planted at <see cref="KeyValueRequest.OrphanedIntentPlantedAt"/>, and only while the rule still covers
+    /// it; the transaction cannot have planted another since, because it has no session to register a request
+    /// on. Reads the resident entry only: a lock lives in the memory of the leader that granted it. Answers
+    /// <see cref="KeyValueResponseType.DoesNotExist"/> when there is no such intent, and the wait when a
+    /// replication of the key is in flight.
+    /// </summary>
+    private KeyValueResponse ReleaseOrphanedIntent(KeyValueRequest message)
+    {
+        if (!context.Store.TryGetValue(message.Key, out KeyValueEntry? entry)
+            || entry.WriteIntent is not { } intent
+            || intent.TransactionId != message.TransactionId
+            || intent.AcquiredAt != message.OrphanedIntentPlantedAt
+            || !KeyValueOrphanedIntent.Covers(intent))
+            return KeyValueStaticResponses.DoesNotExistResponse;
+
+        if (entry.ReplicationIntent is not null)
+            return KeyValueStaticResponses.WaitingForReplicationResponse;
+
+        if (entry.MvccEntries is not null)
+            RemoveMvccEntry(entry, message.TransactionId);
 
         entry.WriteIntent = null;
 

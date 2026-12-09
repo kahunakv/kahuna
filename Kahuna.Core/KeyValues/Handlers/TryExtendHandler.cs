@@ -83,7 +83,7 @@ internal sealed class TryExtendHandler : BaseHandler
         {
             if (entry.WriteIntent.TransactionId != message.TransactionId)
             {
-                if (KeyValueWriteIntentLease.IsLive(context, message.Key, entry.WriteIntent, currentTime))
+                if (KeyValueWriteIntentLease.IsLiveAgainstRequest(context, message.Key, message.Durability, entry.WriteIntent, currentTime))
                 {
                     // A holder already durably decided only waits for its settlement to clear the intent (see
                     // TrySetHandler): a wait, not a lock conflict.
