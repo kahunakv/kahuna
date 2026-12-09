@@ -539,6 +539,26 @@ internal sealed class KeyValuesManagerBuilder
             }
         });
 
+        // The same check for a settlement that a restart replay applies. The repair waits for the end of the
+        // partition's replay (see DeferCommitRepairUntilRestored). The durable row is read here, on the replay
+        // thread, so that a flush that landed between the install and the settle defers nothing: only a value
+        // that is on this node nowhere is kept.
+        preparedIntentStore.AttachReplayedSettleObserver((partitionId, intent) =>
+        {
+            try
+            {
+                if (KeyValueReplicator.LocalMaterializationMissing(observedOverlay, intent)
+                    && !(persistenceBackend.GetKeyValue(intent.Key) is { } row && row.Revision >= intent.Revision))
+                    repairReplicator.DeferCommitRepairUntilRestored(partitionId, intent);
+            }
+            catch (Exception ex)
+            {
+                // A row that cannot be read proves nothing: the repair verifies again after the replay.
+                repairLogger.LogWarning(ex, "The durable row of key {Key} could not be read during the replay of partition #{PartitionId}; transaction {TransactionId} is verified after it", intent.Key, partitionId, intent.TransactionId);
+                repairReplicator.DeferCommitRepairUntilRestored(partitionId, intent);
+            }
+        });
+
         // Fence-wedge self-heal: a refusal streak at a frozen (validated base, committed head) pair means this
         // node's resident entry stopped converging with its own durable state — the single-shot coherence
         // notification for the head-advancing commit was dropped (typically by a live orphan write intent left
