@@ -1752,8 +1752,13 @@ public sealed class TestBackupService : IDisposable
         /// background writer's checkpoint cadence.</summary>
         public readonly List<int> CheckpointedPartitions = [];
 
+        /// <summary>Runs when a checkpoint of the partition is proposed, so a test can read the state the
+        /// checkpoint would have been published over.</summary>
+        public Action<int>? OnCheckpoint { get; set; }
+
         public Task<RaftReplicationResult> ReplicateCheckpoint(int partitionId, CancellationToken cancellationToken = default)
         {
+            OnCheckpoint?.Invoke(partitionId);
             CheckpointedPartitions.Add(partitionId);
             return Task.FromResult(new RaftReplicationResult(true, RaftOperationStatus.Success, HLCTimestamp.Zero, CheckpointedPartitions.Count));
         }

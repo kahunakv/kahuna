@@ -759,30 +759,57 @@ internal sealed class TransactionRecordStore
     /// <summary>Atomically rewrites this partition's on-disk snapshot with the records whose anchor currently
     /// routes to it. Returns true (durable) so the WAL checkpoint may discard the covered log tail; false on a
     /// write failure gates the checkpoint. A no-op (true) when persistence or the resolver is not configured.</summary>
-    public bool PersistSnapshot(int partitionId)
+    public bool PersistSnapshot(int partitionId) => PersistSnapshots([partitionId])[0];
+
+    /// <summary>
+    /// <see cref="PersistSnapshot"/> for several partitions with one walk of the store. Element <c>i</c> of the
+    /// result is the answer for partition <c>i</c>, and it is the answer the one-partition form gives: each
+    /// partition has its own file, stamp and failure. See
+    /// <see cref="CompletionReceiptStore.PersistSnapshots"/> for the cost of one walk for each partition.
+    /// </summary>
+    /// <param name="partitionIds">The partitions to capture, each one once.</param>
+    public bool[] PersistSnapshots(IReadOnlyList<int> partitionIds)
     {
+        bool[] durable = new bool[partitionIds.Count];
+
         if (snapshotDirectory is null || snapshotPrefix is null || resolveAnchorPartition is null)
-            return true;
+        {
+            Array.Fill(durable, true);
+            return durable;
+        }
 
-        // Unchanged since this partition's last durable write — no mutation routed here, no bulk sweep, and
-        // no routing change: the file already holds exactly this content, so the checkpoint may proceed
-        // without scanning or rewriting anything. All three stamps are captured before the scan and recorded
-        // only after a successful write, so a failed write, a mutation racing the scan, or a range-map swap
-        // racing the scan always leaves the partition due for a rewrite.
-        long observedVersion = Math.Max(
-            Interlocked.Read(ref allPartitionsVersion),
-            partitionVersion.TryGetValue(partitionId, out long dirtyTick) ? dirtyTick : 0);
-        long observedRouting = routingVersion?.Invoke() ?? 0;
+        List<(int Index, PersistedStamp Stamp)>? toWrite = null;
 
-        if (persistedVersion.TryGetValue(partitionId, out PersistedStamp last)
-            && last.Version == observedVersion && last.RoutingVersion == observedRouting)
-            return true;
+        for (int i = 0; i < partitionIds.Count; i++)
+        {
+            int partitionId = partitionIds[i];
 
-        string path = Path.Combine(snapshotDirectory, $"{snapshotPrefix}_p{partitionId}.snapshot");
+            // Unchanged since this partition's last durable write — no mutation routed here, no bulk sweep, and
+            // no routing change: the file already holds exactly this content, so the checkpoint may proceed
+            // without scanning or rewriting anything. All three stamps are captured before the scan and recorded
+            // only after a successful write, so a failed write, a mutation racing the scan, or a range-map swap
+            // racing the scan always leaves the partition due for a rewrite.
+            long observedVersion = Math.Max(
+                Interlocked.Read(ref allPartitionsVersion),
+                partitionVersion.TryGetValue(partitionId, out long dirtyTick) ? dirtyTick : 0);
+            long observedRouting = routingVersion?.Invoke() ?? 0;
+
+            if (persistedVersion.TryGetValue(partitionId, out PersistedStamp last)
+                && last.Version == observedVersion && last.RoutingVersion == observedRouting)
+            {
+                durable[i] = true;
+                continue;
+            }
+
+            (toWrite ??= []).Add((i, new PersistedStamp(observedVersion, observedRouting)));
+        }
+
+        if (toWrite is null)
+            return durable;
 
         try
         {
-            // Entries stream straight into the temp file through one reused entry message (participant
+            // Entries stream straight into the temp files through one reused entry message (participant
             // sub-messages included), producing the same bytes as serializing a whole
             // TransactionRecordSnapshotMessage: each entry is written length-delimited under the repeated
             // field's tag. Materializing one protobuf object per retained record plus one byte[] for the
@@ -797,44 +824,53 @@ internal sealed class TransactionRecordStore
             // the position this capture certifies, so a restart replays them on top of the file.
             lock (fileLock)
             {
-                string tmp = path + ".tmp";
+                using PartitionSnapshotFiles files = new(
+                    snapshotDirectory, snapshotPrefix, toWrite.ConvertAll(item => partitionIds[item.Index]), LogSnapshotFailure);
 
-                using (FileStream file = new(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024))
-                using (CodedOutputStream output = new(file))
+                TransactionRecordSnapshotEntry entry = new();
+                List<TransactionParticipantRefMessage> participantPool = [];
+
+                foreach (KeyValuePair<RecordKey, TransactionRecord> kv in records)
                 {
-                    TransactionRecordSnapshotEntry entry = new();
-                    List<TransactionParticipantRefMessage> participantPool = [];
+                    if (files.OpenCount == 0)
+                        break;
 
-                    foreach (KeyValuePair<RecordKey, TransactionRecord> kv in records)
-                    {
-                        TransactionRecord record = kv.Value;
+                    TransactionRecord record = kv.Value;
+                    int owner = resolveAnchorPartition(record.RecordAnchorKey).PartitionId;
 
-                        if (resolveAnchorPartition(record.RecordAnchorKey).PartitionId != partitionId)
-                            continue;
+                    if (!files.Accepts(owner))
+                        continue;
 
-                        // No entry of the log reached this record yet, so the position that this capture
-                        // certifies is below its initialization, and a restart replays that entry.
-                        if (Volatile.Read(ref projectedOnlyCount) > 0 && projectedOnly.ContainsKey(kv.Key))
-                            continue;
+                    // No entry of the log reached this record yet, so the position that this capture
+                    // certifies is below its initialization, and a restart replays that entry.
+                    if (Volatile.Read(ref projectedOnlyCount) > 0 && projectedOnly.ContainsKey(kv.Key))
+                        continue;
 
-                        FillSnapshotEntry(entry, participantPool, record);
-                        output.WriteTag(TransactionRecordSnapshotMessage.RecordsFieldNumber, WireFormat.WireType.LengthDelimited);
-                        output.WriteMessage(entry);
-                    }
+                    FillSnapshotEntry(entry, participantPool, record);
+                    files.Write(owner, TransactionRecordSnapshotMessage.RecordsFieldNumber, entry);
                 }
 
-                File.Move(tmp, path, overwrite: true);
+                foreach ((int index, _) in toWrite)
+                    durable[index] = files.Publish(partitionIds[index]);
             }
 
-            persistedVersion[partitionId] = new PersistedStamp(observedVersion, observedRouting);
-            return true;
+            foreach ((int index, PersistedStamp stamp) in toWrite)
+            {
+                if (durable[index])
+                    persistedVersion[partitionIds[index]] = stamp;
+            }
         }
         catch (Exception ex)
         {
-            logger?.LogError(ex, "Failed to persist transaction-record snapshot to {Path}", path);
-            return false;
+            // The walk itself failed (a key that does not route on this node), before any file was published.
+            LogSnapshotFailure(Path.Combine(snapshotDirectory, $"{snapshotPrefix}_p*.snapshot"), ex);
         }
+
+        return durable;
     }
+
+    private void LogSnapshotFailure(string path, Exception ex) =>
+        logger?.LogError(ex, "Failed to persist transaction-record snapshot to {Path}", path);
 
     private void LoadFromDisk()
     {

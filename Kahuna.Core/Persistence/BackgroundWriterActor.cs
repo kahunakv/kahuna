@@ -789,6 +789,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
             partitionDirtySince.Remove(partitionId);
             maxEnqueuedHlc.TryRemove(partitionId, out _);
             lastPersistedFloors.Remove(partitionId);
+            lastCheckpointCaptureTicks.Remove(partitionId);
             pitrHorizonFloors.Remove(partitionId);
             durabilityTracker?.Forget(partitionId);
 
@@ -850,6 +851,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         HashSet<int> unflushed = CollectPartitionsWithUnflushedWrites(duePartitions);
 
         HashSet<int> partitionsToRemove = [];
+        List<int> readyPartitions = [];
 
         foreach (int partitionId in duePartitions)
         {
@@ -864,25 +866,46 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
                 continue;
             }
 
-            // Capture this partition's receipts and decision records durably before its checkpoint advances the
+            readyPartitions.Add(partitionId);
+        }
+
+        foreach (int[] group in readyPartitions.Chunk(MaxPartitionsPerCapture))
+        {
+            // Capture the partitions' receipts and decision records durably before their checkpoints advance the
             // WAL retention floor: past the floor the receipt/decision-bearing log entries are compacted and can
-            // no longer be replayed. Every dirty key-value write of this partition has already flushed (guarded
-            // above), so the snapshots are consistent with the backend. If either cannot be made durable, skip this
+            // no longer be replayed. Every dirty key-value write of these partitions has already flushed (guarded
+            // above), so the snapshots are consistent with the backend. If either cannot be made durable, skip that
             // partition's checkpoint and retry next cycle rather than compacting away the only proof of a commit
-            // or decision.
-            if (!TryCaptureCheckpointSnapshots(partitionId))
+            // or decision. Entries applied after a capture are above the position it certifies, and the
+            // application-durability floor keeps them in the WAL until a later capture or flush covers them.
+            long captureTicks = Environment.TickCount64;
+            bool[] captured = TryCaptureCheckpointSnapshots(group);
+
+            // The captures raised the live floor, and compaction follows the live floor. The floor a restart reads
+            // is the persisted one, so it is written before the checkpoint that lets the log compact, not at
+            // the next tick.
+            await PersistAdvancedFloors();
+
+            for (int i = 0; i < group.Length; i++)
             {
-                logger.LogWarning("Skipping checkpoint of partition #{PartitionId}: snapshot capture not durable", partitionId);
-                continue;
-            }
+                int partitionId = group[i];
 
-            RaftReplicationResult result = await raft.ReplicateCheckpoint(partitionId);
+                if (!captured[i])
+                {
+                    logger.LogWarning("Skipping checkpoint of partition #{PartitionId}: snapshot capture not durable", partitionId);
+                    continue;
+                }
 
-            if (result.Success)
-            {
-                logger.LogSuccessfullyCheckpointedPartition(partitionId);
+                lastCheckpointCaptureTicks[partitionId] = captureTicks;
 
-                partitionsToRemove.Add(partitionId);
+                RaftReplicationResult result = await raft.ReplicateCheckpoint(partitionId);
+
+                if (result.Success)
+                {
+                    logger.LogSuccessfullyCheckpointedPartition(partitionId);
+
+                    partitionsToRemove.Add(partitionId);
+                }
             }
         }
 
@@ -954,18 +977,36 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
     /// a capture reads its store and writes a temporary file, so one that runs out of memory is counted and
     /// reported as not durable, and the next pass captures again. The process does not end for it.</para>
     /// </summary>
-    internal bool TryCaptureCheckpointSnapshots(int partitionId)
+    internal bool TryCaptureCheckpointSnapshots(int partitionId) => TryCaptureCheckpointSnapshots([partitionId])[0];
+
+    /// <summary>
+    /// <see cref="TryCaptureCheckpointSnapshots(int)"/> for several partitions: element <c>i</c> of the result is
+    /// the answer for partition <c>i</c>. The receipt store and the record store are walked once for all of them.
+    /// The order that matters within a partition is kept for each one: every ceiling is read before any snapshot,
+    /// and every intent snapshot is complete before the first record snapshot starts.
+    /// </summary>
+    /// <param name="partitionIds">The partitions to capture, each one once and at most
+    /// <see cref="MaxPartitionsPerCapture"/> of them.</param>
+    internal bool[] TryCaptureCheckpointSnapshots(int[] partitionIds)
     {
         // Capture each store's resolve ceiling before its snapshot: the snapshot covers every apply
         // completed so far, which includes everything at or below the ceiling, so a durable snapshot
         // certifies those WAL entries for the partition's application-durability floor.
-        long receiptCeiling = durabilityTracker?.GetHighestApplied(partitionId, DurabilityChannel.Receipts) ?? -1;
-        long recordCeiling = durabilityTracker?.GetHighestApplied(partitionId, DurabilityChannel.TransactionRecords) ?? -1;
-        long intentCeiling = durabilityTracker?.GetHighestApplied(partitionId, DurabilityChannel.PreparedIntents) ?? -1;
+        (long Receipts, long Records, long Intents)[] ceilings = new (long, long, long)[partitionIds.Length];
 
-        bool receipts = CaptureRecoverably(
-            partitionId, 0, "completion receipts",
-            static (actor, partition, _) => actor.completionReceiptStore?.PersistSnapshot(partition) ?? true);
+        for (int i = 0; i < partitionIds.Length; i++)
+        {
+            int partitionId = partitionIds[i];
+
+            ceilings[i] = (
+                durabilityTracker?.GetHighestApplied(partitionId, DurabilityChannel.Receipts) ?? -1,
+                durabilityTracker?.GetHighestApplied(partitionId, DurabilityChannel.TransactionRecords) ?? -1,
+                durabilityTracker?.GetHighestApplied(partitionId, DurabilityChannel.PreparedIntents) ?? -1);
+        }
+
+        bool[] receipts = CaptureRecoverably(
+            partitionIds, "completion receipts",
+            static (actor, partitions) => actor.completionReceiptStore?.PersistSnapshots(partitions));
 
         // Intents (with the partition's committed-head ledger) BEFORE records, and the order is load-bearing:
         // a bundled commit replayed after a restart is judged again against the intent set and ledger the
@@ -981,53 +1022,86 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         // channel lags on a slow disk), and the entries between the two must replay as history the reloaded
         // set already reflects — a prepare the live apply refused because a competitor held its key must not
         // install a phantom holder now that the competitor has settled (see PreparedIntentStore.PersistSnapshot).
-        bool intents = CaptureRecoverably(
-            partitionId, Math.Max(0, intentCeiling), "prepared intents",
-            static (actor, partition, ceiling) => actor.preparedIntentStore?.PersistSnapshot(partition, ceiling) ?? true);
-        bool records = CaptureRecoverably(
-            partitionId, 0, "transaction records",
-            static (actor, partition, _) => actor.transactionRecordStore?.PersistSnapshot(partition) ?? true);
+        bool[] intents = new bool[partitionIds.Length];
 
-        if (receipts)
-            durabilityTracker?.ResolveUpTo(partitionId, DurabilityChannel.Receipts, receiptCeiling);
-        if (records)
-            durabilityTracker?.ResolveUpTo(partitionId, DurabilityChannel.TransactionRecords, recordCeiling);
-        if (intents)
-            durabilityTracker?.ResolveUpTo(partitionId, DurabilityChannel.PreparedIntents, intentCeiling);
+        for (int i = 0; i < partitionIds.Length; i++)
+        {
+            long ceiling = Math.Max(0, ceilings[i].Intents);
 
-        return receipts && records && intents;
+            intents[i] = CaptureRecoverably(
+                [partitionIds[i]], "prepared intents",
+                (actor, partitions) => actor.preparedIntentStore is { } store ? [store.PersistSnapshot(partitions[0], ceiling)] : null)[0];
+        }
+
+        bool[] records = CaptureRecoverably(
+            partitionIds, "transaction records",
+            static (actor, partitions) => actor.transactionRecordStore?.PersistSnapshots(partitions));
+
+        bool[] durable = new bool[partitionIds.Length];
+
+        for (int i = 0; i < partitionIds.Length; i++)
+        {
+            int partitionId = partitionIds[i];
+
+            if (receipts[i])
+                durabilityTracker?.ResolveUpTo(partitionId, DurabilityChannel.Receipts, ceilings[i].Receipts);
+            if (records[i])
+                durabilityTracker?.ResolveUpTo(partitionId, DurabilityChannel.TransactionRecords, ceilings[i].Records);
+            if (intents[i])
+                durabilityTracker?.ResolveUpTo(partitionId, DurabilityChannel.PreparedIntents, ceilings[i].Intents);
+
+            durable[i] = receipts[i] && records[i] && intents[i];
+        }
+
+        return durable;
     }
 
     /// <summary>
-    /// Runs one store's checkpoint capture as recoverable work and returns whether the snapshot is durable. A
-    /// capture that ran out of memory is counted and logged, and answers false as any failed capture does. The
-    /// report runs as recoverable work too: at the heap limit the log line itself can fail to allocate.
+    /// Runs one store's checkpoint capture as recoverable work and returns, for each partition, whether its
+    /// snapshot is durable. A capture that ran out of memory is counted and logged, and answers false for every
+    /// partition it covered, as any failed capture does. The report runs as recoverable work too: at the heap
+    /// limit the log line itself can fail to allocate.
     /// </summary>
-    private bool CaptureRecoverably(int partitionId, long ceiling, string store, Func<BackgroundWriterActor, int, long, bool> capture)
+    /// <param name="capture">Captures the partitions, or returns null when the node has no such store, which
+    /// leaves nothing to make durable.</param>
+    private bool[] CaptureRecoverably(int[] partitionIds, string store, Func<BackgroundWriterActor, int[], bool[]?> capture)
     {
-        bool durable = Diagnostics.ProcessFaults.RunRecoverable(
-            (Actor: this, PartitionId: partitionId, Ceiling: ceiling, Capture: capture),
-            static state => state.Capture(state.Actor, state.PartitionId, state.Ceiling),
+        bool[] durable = new bool[partitionIds.Length];
+
+        Diagnostics.ProcessFaults.RunRecoverable(
+            (Actor: this, PartitionIds: partitionIds, Durable: durable, Capture: capture),
+            static state =>
+            {
+                if (state.Capture(state.Actor, state.PartitionIds) is { } answers)
+                    answers.CopyTo(state.Durable, 0);
+                else
+                    Array.Fill(state.Durable, true);
+
+                return true;
+            },
             out bool outOfMemory);
 
         if (!outOfMemory)
             return durable;
 
+        Array.Clear(durable);
+
         Diagnostics.ProcessFaults.RunRecoverable(
-            (Actor: this, PartitionId: partitionId, Store: store),
+            (Actor: this, PartitionIds: partitionIds, Store: store),
             static state =>
             {
-                PersistenceMetrics.CheckpointCaptureOutOfMemory.Add(1);
+                PersistenceMetrics.CheckpointCaptureOutOfMemory.Add(state.PartitionIds.Length);
 
-                state.Actor.logger.LogWarning(
-                    "Checkpoint capture of the {Store} of partition #{PartitionId} ran out of memory and was skipped; the next pass captures again. The node is at its managed heap limit: see kahuna.durable_tx.retained_state_heap_share",
-                    state.Store, state.PartitionId);
+                foreach (int partitionId in state.PartitionIds)
+                    state.Actor.logger.LogWarning(
+                        "Checkpoint capture of the {Store} of partition #{PartitionId} ran out of memory and was skipped; the next pass captures again. The node is at its managed heap limit: see kahuna.durable_tx.retained_state_heap_share",
+                        state.Store, partitionId);
 
                 return true;
             },
             out _);
 
-        return false;
+        return durable;
     }
 
     /// <summary>
@@ -1055,6 +1129,21 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
     private long lastSnapshotCaptureTicks = -1;
 
     /// <summary>
+    /// For each partition, when the checkpoint pass started its last durable capture
+    /// (<see cref="Environment.TickCount64"/>). That capture resolves the same snapshot channels as the capture of
+    /// <see cref="AdvanceDurabilityFloors"/>, so the periodic floor pass leaves out a partition that the checkpoint
+    /// pass captured within the last <see cref="KahunaConfiguration.CheckpointInterval"/>. Without this, a busy
+    /// leader rewrote every snapshot twice in each interval, a few seconds apart.
+    /// </summary>
+    private readonly Dictionary<int, long> lastCheckpointCaptureTicks = [];
+
+    /// <summary>
+    /// Partitions captured with one walk of the stores. A walk costs the same for one partition and for many, and
+    /// each partition of a capture holds an open file and its buffers, so the number is bounded.
+    /// </summary>
+    private const int MaxPartitionsPerCapture = 16;
+
+    /// <summary>
     /// Advances the application-durability floors after a flush cycle. Two steps:
     /// <para>
     /// <b>Snapshot-channel resolution.</b> Partitions whose floor is blocked on unresolved
@@ -1065,8 +1154,10 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
     /// Because each capture is a full-store snapshot rewrite whose cost scales with the retained
     /// record/receipt count, the periodic flush path
     /// (<paramref name="forceSnapshotCapture"/> = <c>false</c>) captures at most once per
-    /// <see cref="KahunaConfiguration.CheckpointInterval"/> rather than on every flush tick. The
-    /// floor merely lags by that bounded interval, which only widens restart replay by the same
+    /// <see cref="KahunaConfiguration.CheckpointInterval"/> rather than on every flush tick, and leaves out
+    /// a partition that the checkpoint pass captured within that interval. The
+    /// floor merely lags by a bounded time (one interval, or two for a partition whose checkpoints
+    /// stop right after one), which only widens restart replay by the same
     /// bounded amount — the exposure a checkpoint-cadence capture always had. An explicit flush
     /// (<paramref name="forceSnapshotCapture"/> = <c>true</c>: backup, node close) always
     /// captures, because its completion signal promises the durable state is as advanced as it can
@@ -1086,25 +1177,54 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
             return;
 
         long nowTicks = Environment.TickCount64;
+        long intervalMs = (long)configuration.CheckpointInterval.TotalMilliseconds;
         bool captureSnapshots = forceSnapshotCapture
             || lastSnapshotCaptureTicks < 0
-            || (nowTicks - lastSnapshotCaptureTicks) >= (long)configuration.CheckpointInterval.TotalMilliseconds;
+            || (nowTicks - lastSnapshotCaptureTicks) >= intervalMs;
 
         if (captureSnapshots)
         {
             lastSnapshotCaptureTicks = nowTicks;
 
+            List<int> toCapture = [];
+
             foreach (int partitionId in durabilityTracker.ObservedPartitions)
             {
-                if (!durabilityTracker.HasPendingSnapshotWork(partitionId))
+                if (!forceSnapshotCapture
+                    && lastCheckpointCaptureTicks.TryGetValue(partitionId, out long checkpointCaptureTicks)
+                    && (nowTicks - checkpointCaptureTicks) < intervalMs)
                     continue;
 
-                if (!TryCaptureCheckpointSnapshots(partitionId))
-                    logger.LogWarning(
-                        "Durability floor of partition #{PartitionId} is blocked on a store snapshot that could not be persisted; WAL retention cannot advance past it until a snapshot succeeds",
-                        partitionId);
+                if (durabilityTracker.HasPendingSnapshotWork(partitionId))
+                    toCapture.Add(partitionId);
+            }
+
+            foreach (int[] group in toCapture.Chunk(MaxPartitionsPerCapture))
+            {
+                bool[] captured = TryCaptureCheckpointSnapshots(group);
+
+                for (int i = 0; i < group.Length; i++)
+                {
+                    if (!captured[i])
+                        logger.LogWarning(
+                            "Durability floor of partition #{PartitionId} is blocked on a store snapshot that could not be persisted; WAL retention cannot advance past it until a snapshot succeeds",
+                            group[i]);
+                }
             }
         }
+
+        await PersistAdvancedFloors();
+    }
+
+    /// <summary>
+    /// Writes to the backend the floor of every partition whose watermark advanced past its last persisted floor
+    /// (see <b>Floor persistence</b> in <see cref="AdvanceDurabilityFloors"/>). A failed write is retried at the
+    /// next flush cycle, because the list is computed again from the tracker.
+    /// </summary>
+    private async ValueTask PersistAdvancedFloors()
+    {
+        if (durabilityTracker is null)
+            return;
 
         List<(int PartitionId, long Floor)>? floorsToPersist = null;
 

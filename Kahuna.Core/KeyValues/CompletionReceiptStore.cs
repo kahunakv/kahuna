@@ -637,36 +637,70 @@ internal sealed class CompletionReceiptStore
     /// or the resolver is not yet attached. An over-inclusive snapshot is safe: a stale receipt only ever answers
     /// <c>Committed</c> for a value that genuinely committed, and recovery forgets it when the decision reconciles.
     /// </summary>
-    public bool PersistSnapshot(int partitionId)
+    public bool PersistSnapshot(int partitionId) => PersistSnapshots([partitionId])[0];
+
+    /// <summary>
+    /// <see cref="PersistSnapshot"/> for several partitions with one walk of the store. Element <c>i</c> of the
+    /// result is the answer for partition <c>i</c>, and it is the answer the one-partition form gives: each
+    /// partition has its own file, stamp and failure.
+    ///
+    /// <para>A walk reads the receipts of every partition, whichever one it writes. With one walk for each
+    /// partition, a node with 8 partitions routed every receipt 8 times in each checkpoint round, on the turn of
+    /// the writer that flushes the store.</para>
+    /// </summary>
+    /// <param name="partitionIds">The partitions to capture, each one once.</param>
+    public bool[] PersistSnapshots(IReadOnlyList<int> partitionIds)
     {
+        bool[] durable = new bool[partitionIds.Count];
+
         if (snapshotDirectory is null || snapshotPrefix is null)
-            return true;
+        {
+            Array.Fill(durable, true);
+            return durable;
+        }
 
-        if (PersistSnapshotFault is not null && PersistSnapshotFault(partitionId))
-            return false;
+        Func<string, int>? resolver = keyToPartition;
+        List<(int Index, PersistedStamp Stamp)>? toWrite = null;
 
-        if (keyToPartition is null)
-            return true;
+        for (int i = 0; i < partitionIds.Count; i++)
+        {
+            int partitionId = partitionIds[i];
 
-        // Unchanged since this partition's last durable write — no mutation routed here, no bulk sweep, and
-        // no routing change: the file already holds exactly this content, so the checkpoint may proceed
-        // without scanning or rewriting anything. All three stamps are captured before the scan and recorded
-        // only after a successful write, so a faulted write, a mutation racing the scan, or a range-map swap
-        // racing the scan always leaves the partition due for a rewrite.
-        long observedVersion = Math.Max(
-            Interlocked.Read(ref allPartitionsVersion),
-            partitionVersion.TryGetValue(partitionId, out long dirtyTick) ? dirtyTick : 0);
-        long observedRouting = routingVersion?.Invoke() ?? 0;
+            if (PersistSnapshotFault is not null && PersistSnapshotFault(partitionId))
+                continue;
 
-        if (persistedVersion.TryGetValue(partitionId, out PersistedStamp last)
-            && last.Version == observedVersion && last.RoutingVersion == observedRouting)
-            return true;
+            if (resolver is null)
+            {
+                durable[i] = true;
+                continue;
+            }
 
-        string path = Path.Combine(snapshotDirectory, $"{snapshotPrefix}_p{partitionId}.snapshot");
+            // Unchanged since this partition's last durable write — no mutation routed here, no bulk sweep, and
+            // no routing change: the file already holds exactly this content, so the checkpoint may proceed
+            // without scanning or rewriting anything. All three stamps are captured before the scan and recorded
+            // only after a successful write, so a faulted write, a mutation racing the scan, or a range-map swap
+            // racing the scan always leaves the partition due for a rewrite.
+            long observedVersion = Math.Max(
+                Interlocked.Read(ref allPartitionsVersion),
+                partitionVersion.TryGetValue(partitionId, out long dirtyTick) ? dirtyTick : 0);
+            long observedRouting = routingVersion?.Invoke() ?? 0;
+
+            if (persistedVersion.TryGetValue(partitionId, out PersistedStamp last)
+                && last.Version == observedVersion && last.RoutingVersion == observedRouting)
+            {
+                durable[i] = true;
+                continue;
+            }
+
+            (toWrite ??= []).Add((i, new PersistedStamp(observedVersion, observedRouting)));
+        }
+
+        if (toWrite is null)
+            return durable;
 
         try
         {
-            // Entries stream straight into the temp file through one reused entry message, producing the same
+            // Entries stream straight into the temp files through one reused entry message, producing the same
             // bytes as serializing a whole GrpcImportCompletionReceiptsRequest whose routing/forget fields are
             // at their defaults: each entry is written length-delimited under the repeated field's tag.
             // Materializing one protobuf object per retained receipt plus one byte[] for the whole set made
@@ -674,38 +708,47 @@ internal sealed class CompletionReceiptStore
             // allocation profile whenever the retained set was large.
             lock (fileLock)
             {
-                string tmp = path + ".tmp";
+                using PartitionSnapshotFiles files = new(
+                    snapshotDirectory, snapshotPrefix, toWrite.ConvertAll(item => partitionIds[item.Index]), LogSnapshotFailure);
 
-                using (FileStream file = new(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024))
-                using (CodedOutputStream output = new(file))
+                GrpcCompletionReceiptEntry entry = new();
+
+                foreach (KeyValuePair<ReceiptKey, CompletionReceipt> receipt in receipts)
                 {
-                    GrpcCompletionReceiptEntry entry = new();
+                    if (files.OpenCount == 0)
+                        break;
 
-                    foreach (KeyValuePair<ReceiptKey, CompletionReceipt> receipt in receipts)
-                    {
-                        if (keyToPartition(receipt.Key.Key) != partitionId)
-                            continue;
+                    int owner = resolver!(receipt.Key.Key);
 
-                        FillSnapshotEntry(entry, new CompletionReceiptRecord(
-                            receipt.Key.TransactionId, receipt.Key.Key, receipt.Value.RecordAnchorKey, receipt.Value.Durability));
-                        output.WriteTag(GrpcImportCompletionReceiptsRequest.ReceiptsFieldNumber, WireFormat.WireType.LengthDelimited);
-                        output.WriteMessage(entry);
-                    }
+                    if (!files.Accepts(owner))
+                        continue;
+
+                    FillSnapshotEntry(entry, new CompletionReceiptRecord(
+                        receipt.Key.TransactionId, receipt.Key.Key, receipt.Value.RecordAnchorKey, receipt.Value.Durability));
+                    files.Write(owner, GrpcImportCompletionReceiptsRequest.ReceiptsFieldNumber, entry);
                 }
 
-                File.Move(tmp, path, overwrite: true);
+                foreach ((int index, _) in toWrite)
+                    durable[index] = files.Publish(partitionIds[index]);
             }
 
-            persistedVersion[partitionId] = new PersistedStamp(observedVersion, observedRouting);
-
-            return true;
+            foreach ((int index, PersistedStamp stamp) in toWrite)
+            {
+                if (durable[index])
+                    persistedVersion[partitionIds[index]] = stamp;
+            }
         }
         catch (Exception ex)
         {
-            logger?.LogError(ex, "Failed to persist completion-receipt snapshot to {Path}", path);
-            return false;
+            // The walk itself failed (a key that does not route on this node), before any file was published.
+            LogSnapshotFailure(Path.Combine(snapshotDirectory, $"{snapshotPrefix}_p*.snapshot"), ex);
         }
+
+        return durable;
     }
+
+    private void LogSnapshotFailure(string path, Exception ex) =>
+        logger?.LogError(ex, "Failed to persist completion-receipt snapshot to {Path}", path);
 
     // Sets every field of the reused snapshot entry, so the target may be a recycled message. A new proto
     // field must be set (or cleared) here too, or a recycled entry would leak the previous receipt's value.
