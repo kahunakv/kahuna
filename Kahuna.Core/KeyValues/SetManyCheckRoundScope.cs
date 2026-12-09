@@ -22,17 +22,26 @@ internal static class SetManyCheckRoundScope
 
     /// <summary>
     /// Enters a scope that marks the dispatch as a check round when <paramref name="checkOnly"/> is true, and as a
-    /// stage round otherwise. Returns a scope that restores the previous value when disposed by the same async flow.
+    /// stage round otherwise. Returns a scope that restores the previous value when disposed by the same async flow,
+    /// or one that changes nothing when the dispatch already is of that round.
     /// </summary>
     public static Scope Enter(bool checkOnly)
     {
         bool previous = current.Value;
+
+        if (previous == checkOnly)
+            return default;
+
         current.Value = checkOnly;
-        return new Scope(previous);
+        return new Scope(previous, true);
     }
 
-    public readonly struct Scope(bool previous) : IDisposable
+    public readonly struct Scope(bool previous, bool active) : IDisposable
     {
-        public void Dispose() => current.Value = previous;
+        public void Dispose()
+        {
+            if (active)
+                current.Value = previous;
+        }
     }
 }

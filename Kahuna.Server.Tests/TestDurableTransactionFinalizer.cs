@@ -3257,6 +3257,157 @@ public sealed class TestDurableTransactionFinalizer
         Assert.Equal(1, seam.Calls.Count(c => c.Partition == 5 && c.Type == ReplicationTypes.PreparedIntent));
     }
 
+    /// <summary>
+    /// A range moved part of a prepared group between the decision and its resolution. Each intent is resolved on
+    /// its current partition, once, wherever the moved ones sit in the group, and the resolver is asked once per
+    /// intent: a second answer could come from another map.
+    /// </summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("acct/1")]
+    [InlineData("acct/2")]
+    [InlineData("acct/3")]
+    [InlineData("acct/1,acct/3")]
+    [InlineData("acct/1,acct/2,acct/3")]
+    public async Task CommitResolution_PartlyMovedGroup_ResolvesEachIntentOnceOnItsCurrentPartition(string movedKeys)
+    {
+        string[] keys = ["acct/1", "acct/2", "acct/3"];
+        string[] moved = movedKeys.Split(',', StringSplitOptions.RemoveEmptyEntries);
+
+        Seam seam = new();
+        TransactionRecordStore records = new();
+        PreparedIntentStore intents = new();
+        seam.Records = records;
+        seam.Intents = intents;
+
+        ConcurrentQueue<string> resolved = new();
+        ConcurrentQueue<(int Partition, string Key)> applied = new();
+
+        DurableTransactionFinalizer finalizer = new(
+            records,
+            intents,
+            seam.Replicate,
+            applyCommitLocally: (partitionId, intent) =>
+            {
+                applied.Enqueue((partitionId, intent.Key));
+                return Task.FromResult(true);
+            },
+            resolveCurrentPartition: key =>
+            {
+                resolved.Enqueue(key);
+                return moved.Contains(key) ? 7 : 5;
+            });
+
+        DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(
+            Input(Ts(1000), 1, (5, keys[0]), (5, keys[1]), (5, keys[2])), Validate(true), opId: Ts(2000), CancellationToken.None);
+
+        Assert.Equal(DurableFinalizeResult.Committed, outcome.Result);
+        Assert.Equal(keys, resolved.Order());
+        Assert.Equal(
+            keys.Select(key => (moved.Contains(key) ? 7 : 5, key)),
+            applied.OrderBy(a => a.Key, StringComparer.Ordinal));
+        Assert.All(keys, key => Assert.Null(intents.Get(key)));
+    }
+
+    /// <summary>
+    /// The contract of the leader-local apply step, for a lone intent, a group that starts one apply per intent,
+    /// and a group above the concurrency bound: an intent with no durable effect is skipped, an apply that throws
+    /// or declines is one that did not confirm, the others are unaffected, and the gate bounds the applies and
+    /// gets every permit back.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(DurableTransactionFinalizer.MaxConcurrentLocalApplies)]
+    [InlineData(DurableTransactionFinalizer.MaxConcurrentLocalApplies + 1)]
+    [InlineData(DurableTransactionFinalizer.MaxConcurrentLocalApplies * 3)]
+    public async Task LocalApply_EveryGroupSize_ReportsEachIntentAndHonorsTheGate(int count)
+    {
+        const int permits = 4;
+
+        // Every assignment of the four behaviors to a position is covered by shifting them.
+        for (int shift = 0; shift < 4; shift++)
+        {
+            List<PreparedIntent> group = Enumerable.Range(0, count).Select(i => Intent(Ts(1000), 1, $"acct/{i}")).ToList();
+            int Behavior(int index) => (index + shift) % 4;
+
+            bool[] durable = Enumerable.Range(0, count).Select(i => Behavior(i) != 0).ToArray();
+            using SemaphoreSlim gate = new(permits);
+            ConcurrentQueue<string> called = new();
+            int running = 0;
+            int peak = 0;
+
+            bool[] applied = await DurableTransactionFinalizer.ApplyLocallyAsync(
+                5,
+                group,
+                durable,
+                async (partitionId, intent) =>
+                {
+                    Assert.Equal(5, partitionId);
+                    called.Enqueue(intent.Key);
+
+                    int now = Interlocked.Increment(ref running);
+                    int seen;
+                    while (now > (seen = Volatile.Read(ref peak)) && Interlocked.CompareExchange(ref peak, now, seen) != seen)
+                    {
+                    }
+
+                    try
+                    {
+                        await Task.Yield();
+
+                        return Behavior(int.Parse(intent.Key.AsSpan("acct/".Length))) switch
+                        {
+                            1 => true,
+                            2 => false,
+                            _ => throw new InvalidOperationException("apply failed")
+                        };
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref running);
+                    }
+                },
+                gate,
+                CancellationToken.None);
+
+            Assert.Equal(Enumerable.Range(0, count).Select(i => Behavior(i) == 1), applied);
+            Assert.Equal(
+                group.Where((_, i) => durable[i]).Select(i => i.Key).Order(StringComparer.Ordinal),
+                called.Order(StringComparer.Ordinal));
+            Assert.InRange(peak, 0, permits);
+            Assert.Equal(permits, gate.CurrentCount);
+        }
+    }
+
+    /// <summary>A cancellation while the applies wait at the gate, or an apply that throws before its first await,
+    /// reports them as not confirmed. It does not fault the resolution.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(DurableTransactionFinalizer.MaxConcurrentLocalApplies + 1)]
+    public async Task LocalApply_CancelledAtTheGateOrThrowingInline_IsNotConfirmed(int count)
+    {
+        List<PreparedIntent> group = Enumerable.Range(0, count).Select(i => Intent(Ts(1000), 1, $"acct/{i}")).ToList();
+        bool[] durable = Enumerable.Repeat(true, count).ToArray();
+
+        using SemaphoreSlim closed = new(0);
+        using CancellationTokenSource cancellation = new();
+
+        Task<bool[]> waiting = DurableTransactionFinalizer.ApplyLocallyAsync(
+            5, group, durable, (_, _) => Task.FromResult(true), closed, cancellation.Token);
+        Assert.False(waiting.IsCompleted);
+        await cancellation.CancelAsync();
+        Assert.All(await waiting, Assert.False);
+
+        using SemaphoreSlim open = new(1);
+        bool[] threw = await DurableTransactionFinalizer.ApplyLocallyAsync(
+            5, group, durable, (_, _) => throw new InvalidOperationException("inline"), open, CancellationToken.None);
+        Assert.All(threw, Assert.False);
+        Assert.Equal(1, open.CurrentCount);
+    }
+
     /// <summary>A participant that never acknowledges exhausts the retry budget: eight rounds, the loop counted
     /// as exhausted, the 72 ms backoff sum (less timer slack), and a retryable abort as before.</summary>
     [Fact]

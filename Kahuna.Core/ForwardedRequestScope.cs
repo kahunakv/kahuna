@@ -90,7 +90,7 @@ internal static class ForwardedRequestScope
 
         state.Value = new ForwardState(previous.ChainedHops + 1, previous.NestedHops + 1);
 
-        return new Scope(previous);
+        return new Scope(previous, true);
     }
 
     /// <summary>
@@ -116,7 +116,7 @@ internal static class ForwardedRequestScope
 
         state.Value = new ForwardState(chained, previous.NestedHops + 1);
 
-        return new Scope(previous);
+        return new Scope(previous, true);
     }
 
     /// <summary>
@@ -141,14 +141,18 @@ internal static class ForwardedRequestScope
     /// </exception>
     public static Scope EnterAtIf(bool forwarded, int arrivedAtHops)
     {
-        return forwarded ? EnterAt(arrivedAtHops) : new Scope(state.Value);
+        return forwarded ? EnterAt(arrivedAtHops) : default;
     }
 
     /// <summary>Restores the marker captured when <see cref="Enter"/> was entered; the value
-    /// captured by tasks spawned inside the scope is unaffected.</summary>
-    public readonly struct Scope(ForwardState previous) : IDisposable
+    /// captured by tasks spawned inside the scope is unaffected. A default scope changes nothing.</summary>
+    public readonly struct Scope(ForwardState previous, bool active) : IDisposable
     {
-        public void Dispose() => state.Value = previous;
+        public void Dispose()
+        {
+            if (active)
+                state.Value = previous;
+        }
     }
 
     /// <summary>
@@ -160,23 +164,35 @@ internal static class ForwardedRequestScope
     /// refusing to route them would wedge every cross-partition transaction whose commit arrived
     /// forwarded. Ping-pong stays impossible: each sub-operation starts a fresh chain, and that
     /// chain is budgeted like any other.
+    ///
+    /// <para>A flow with no chained hop gets a scope that changes nothing: the assignment would box the state and
+    /// copy the execution context to store the value that is already there. That is every durable step of a
+    /// transaction whose client reached this node directly.</para>
     /// </summary>
     public static SuppressScope Suppress()
     {
         ForwardState previous = state.Value;
+
+        if (previous.ChainedHops == 0)
+            return default;
 
         // The nesting depth is deliberately carried across the suppression: it bounds how deep one
         // serving flow may recurse in-process, which a new sub-operation adds to just as a chained
         // forward does.
         state.Value = previous with { ChainedHops = 0 };
 
-        return new SuppressScope(previous);
+        return new SuppressScope(previous, true);
     }
 
-    /// <summary>Restores the marker captured when <see cref="Suppress"/> was entered.</summary>
-    public readonly struct SuppressScope(ForwardState previous) : IDisposable
+    /// <summary>Restores the marker captured when <see cref="Suppress"/> was entered. A default scope changes
+    /// nothing.</summary>
+    public readonly struct SuppressScope(ForwardState previous, bool active) : IDisposable
     {
-        public void Dispose() => state.Value = previous;
+        public void Dispose()
+        {
+            if (active)
+                state.Value = previous;
+        }
     }
 
     /// <summary>

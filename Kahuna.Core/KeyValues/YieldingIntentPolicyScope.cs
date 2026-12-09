@@ -27,16 +27,28 @@ internal static class YieldingIntentPolicyScope
     /// <summary>
     /// Enters a scope whose planting requests record <paramref name="policy"/> on their intents. Returns a
     /// scope that restores the previous value when disposed by the same async flow.
+    ///
+    /// <para>A dispatch that already runs under <paramref name="policy"/> gets a scope that changes nothing. An
+    /// <see cref="AsyncLocal{T}"/> assignment boxes the value and copies the execution context also when the value
+    /// stays the same, and almost every request enters with the policy it already runs under.</para>
     /// </summary>
     public static Scope Enter(TransactionConflictPolicy policy)
     {
         TransactionConflictPolicy previous = current.Value;
+
+        if (previous == policy)
+            return default;
+
         current.Value = policy;
-        return new Scope(previous);
+        return new Scope(previous, true);
     }
 
-    public readonly struct Scope(TransactionConflictPolicy previous) : IDisposable
+    public readonly struct Scope(TransactionConflictPolicy previous, bool active) : IDisposable
     {
-        public void Dispose() => current.Value = previous;
+        public void Dispose()
+        {
+            if (active)
+                current.Value = previous;
+        }
     }
 }

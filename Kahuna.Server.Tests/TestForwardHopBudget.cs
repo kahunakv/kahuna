@@ -137,6 +137,43 @@ public sealed class TestForwardHopBudget
     }
 
     [Fact]
+    public void ScopesThatChangeNothing_LeaveTheMarkerAsItIsInsideAndAfter()
+    {
+        // No chained hop: there is nothing to suppress, and the nested entry still counts from zero.
+        using (ForwardedRequestScope.Suppress())
+        {
+            Assert.Equal(0, ForwardedRequestScope.ChainedHops);
+
+            using (ForwardedRequestScope.Enter())
+                Assert.Equal(1, ForwardedRequestScope.ChainedHops);
+
+            Assert.Equal(0, ForwardedRequestScope.ChainedHops);
+        }
+
+        using (ForwardedRequestScope.EnterAt(2))
+        {
+            // A request that did not arrive forwarded keeps the marker of the flow that serves it.
+            using (ForwardedRequestScope.EnterAtIf(false, 1))
+                Assert.Equal(2, ForwardedRequestScope.ChainedHops);
+
+            Assert.Equal(2, ForwardedRequestScope.ChainedHops);
+
+            // A suppression inside a suppression changes nothing, and its end does not end the outer one.
+            using (ForwardedRequestScope.Suppress())
+            {
+                using (ForwardedRequestScope.Suppress())
+                    Assert.Equal(0, ForwardedRequestScope.ChainedHops);
+
+                Assert.Equal(0, ForwardedRequestScope.ChainedHops);
+            }
+
+            Assert.Equal(2, ForwardedRequestScope.ChainedHops);
+        }
+
+        Assert.Equal(0, ForwardedRequestScope.ChainedHops);
+    }
+
+    [Fact]
     public void NestingPastTheCeiling_FailsTheOperationInsteadOfExhaustingTheStack()
     {
         // Suppression restarts the hop chain but not the nesting depth, so a loop that runs through

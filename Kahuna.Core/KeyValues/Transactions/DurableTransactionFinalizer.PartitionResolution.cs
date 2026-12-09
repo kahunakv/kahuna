@@ -29,19 +29,30 @@ internal sealed partial class DurableTransactionFinalizer
         {
             // One resolver call per intent: resolving again for a second pass could observe a map that
             // moved in between and drop or double-resolve an intent.
+            IReadOnlyList<PreparedIntent> intents = partition.Intents;
             List<PreparedIntent>? stayed = null;
             Dictionary<int, List<PreparedIntent>>? regrouped = null;
 
-            foreach (PreparedIntent intent in partition.Intents)
+            for (int i = 0; i < intents.Count; i++)
             {
+                PreparedIntent intent = intents[i];
                 int current = ResolveCurrentPartitionSafe(intent.Key, partition.PartitionId);
                 if (current == partition.PartitionId)
                 {
-                    (stayed ??= []).Add(intent);
+                    // Collected only once an intent moved: until then the group is the partition's own.
+                    stayed?.Add(intent);
                     continue;
                 }
 
-                regrouped ??= [];
+                if (regrouped is null)
+                {
+                    regrouped = [];
+                    stayed = new(intents.Count);
+
+                    for (int j = 0; j < i; j++)
+                        stayed.Add(intents[j]);
+                }
+
                 if (!regrouped.TryGetValue(current, out List<PreparedIntent>? moved))
                     regrouped[current] = moved = [];
                 moved.Add(intent);
@@ -313,7 +324,10 @@ internal sealed partial class DurableTransactionFinalizer
 
     /// <summary>Runs one leader-local apply per intent whose durable effect landed, under the node's shared
     /// bounded gate, and reports which applies confirmed. Shared with the recovery paths so helping and the
-    /// sweep cannot multiply their fan-out past the same bound the finalizer honors.</summary>
+    /// sweep cannot multiply their fan-out past the same bound the finalizer honors.
+    /// <para>A group within <see cref="MaxConcurrentLocalApplies"/> starts one apply per intent: the parallel loop
+    /// would give each of them a worker of its own. A larger group goes through the loop, which bounds how many
+    /// wait at the gate at once.</para></summary>
     internal static async Task<bool[]> ApplyLocallyAsync(
         int partitionId,
         IReadOnlyList<PreparedIntent> intents,
@@ -322,34 +336,85 @@ internal sealed partial class DurableTransactionFinalizer
         SemaphoreSlim gate,
         CancellationToken cancellationToken)
     {
-        bool[] applied = new bool[intents.Count];
+        int count = intents.Count;
+        bool[] applied = new bool[count];
 
-        await Parallel.ForEachAsync(
+        if (count == 1)
+        {
+            if (durableEffects[0])
+                applied[0] = await ApplyOneLocallyAsync(partitionId, intents[0], apply, gate, cancellationToken).ConfigureAwait(false);
+
+            return applied;
+        }
+
+        if (count <= MaxConcurrentLocalApplies)
+        {
+            Task<bool>?[] applies = new Task<bool>?[count];
+
+            for (int i = 0; i < count; i++)
+            {
+                if (durableEffects[i])
+                    applies[i] = ApplyOneLocallyAsync(partitionId, intents[i], apply, gate, cancellationToken);
+            }
+
+            // None of them faults (see ApplyOneLocallyAsync), so awaiting them in turn observes every one.
+            for (int i = 0; i < count; i++)
+            {
+                if (applies[i] is { } pending)
+                    applied[i] = await pending.ConfigureAwait(false);
+            }
+
+            return applied;
+        }
+
+        await ApplyManyLocallyAsync(partitionId, intents, durableEffects, applied, apply, gate, cancellationToken).ConfigureAwait(false);
+
+        return applied;
+    }
+
+    /// <summary>The parallel loop of <see cref="ApplyLocallyAsync"/>. A method of its own, so a group that does not
+    /// need the loop does not allocate its closure.</summary>
+    private static Task ApplyManyLocallyAsync(
+        int partitionId,
+        IReadOnlyList<PreparedIntent> intents,
+        IReadOnlyList<bool> durableEffects,
+        bool[] applied,
+        Func<int, PreparedIntent, Task<bool>> apply,
+        SemaphoreSlim gate,
+        CancellationToken cancellationToken) =>
+        Parallel.ForEachAsync(
             Enumerable.Range(0, intents.Count),
             new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrentLocalApplies },
             async (index, _) =>
             {
-                if (!durableEffects[index])
-                    return;
+                if (durableEffects[index])
+                    applied[index] = await ApplyOneLocallyAsync(partitionId, intents[index], apply, gate, cancellationToken).ConfigureAwait(false);
+            });
 
-                try
-                {
-                    await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    try
-                    {
-                        applied[index] = await apply(partitionId, intents[index]).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        gate.Release();
-                    }
-                }
-                catch
-                {
-                    applied[index] = false;
-                }
-            }).ConfigureAwait(false);
-
-        return applied;
+    /// <summary>One leader-local apply under the gate. Never faults: an apply that throws, or that is cancelled at
+    /// the gate, is one that did not confirm.</summary>
+    private static async Task<bool> ApplyOneLocallyAsync(
+        int partitionId,
+        PreparedIntent intent,
+        Func<int, PreparedIntent, Task<bool>> apply,
+        SemaphoreSlim gate,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await apply(partitionId, intent).ConfigureAwait(false);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

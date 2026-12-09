@@ -410,11 +410,7 @@ internal sealed class LocatorTransactionOperations
             if (!owner && raft.Joined && MayProbePeersForOwner)
             {
                 (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy)? served =
-                    await ProbePeersForRegistrationAsync(
-                        SessionRegistrationOp.Begin,
-                        peer => SendRegistration(peer, coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken),
-                        r => RegistrationProbeStatus(r.outcome, r.cachedType),
-                        cancellationToken);
+                    await ProbePeersForBeginAsync(coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken);
 
                 if (served is { } answer)
                     return answer;
@@ -450,6 +446,17 @@ internal sealed class LocatorTransactionOperations
             throw;
         }
     }
+
+    /// <summary>The peer probe of <see cref="LocateAndBeginOperation"/>. A method of its own because its callback
+    /// captures every argument of the registration, and a closure over the parameters of the caller would be
+    /// allocated for each operation of a transaction, also when this node owns the session.</summary>
+    private Task<(OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy)?> ProbePeersForBeginAsync(
+        string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationKind kind, byte[]? payloadDigest, int itemCount, CancellationToken cancellationToken) =>
+        ProbePeersForRegistrationAsync(
+            SessionRegistrationOp.Begin,
+            peer => SendRegistration(peer, coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken),
+            r => RegistrationProbeStatus(r.outcome, r.cachedType),
+            cancellationToken);
 
     /// <summary>
     /// Sends a registration to <paramref name="node"/>. A registration that gets no answer, or whose send throws,

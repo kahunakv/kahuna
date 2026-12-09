@@ -106,18 +106,25 @@ internal sealed class LocatorWriteIntentOperations
             return BuildManyWriteIntentRejection(keys, KeyValueResponseType.MustRetry);
 
         string localNode = raft.GetLocalEndpoint();
-        Dictionary<string, List<KeyValueConflictProbe>> probePlan = [];
-        List<(KeyValueResponseType type, string key, KeyValueDurability durability)> responses = new(keys.Count);
+
+        // The leader of every key so far, while one node leads them all. The plan by leader is built when a second
+        // leader, or a malformed key, shows that the request cannot be sent on as it is.
+        string? onlyLeader = null;
+        Dictionary<string, List<KeyValueConflictProbe>>? probePlan = null;
+        List<(KeyValueResponseType type, string key, KeyValueDurability durability)>? malformed = null;
 
         Dictionary<int, string> leaderByPartition = [];
 
-        foreach (KeyValueConflictProbe item in keys)
+        for (int i = 0; i < keys.Count; i++)
         {
+            KeyValueConflictProbe item = keys[i];
+
             // A malformed key is reported against that key alone; the rest of the set is still probed, so one
             // bad entry cannot quietly cancel the write-skew guard for every other read dependency.
             if (string.IsNullOrEmpty(item.Key))
             {
-                responses.Add((KeyValueResponseType.InvalidInput, item.Key, item.Durability));
+                probePlan ??= PlanOfOneLeader(onlyLeader, keys, i);
+                (malformed ??= new(keys.Count)).Add((KeyValueResponseType.InvalidInput, item.Key, item.Durability));
                 continue;
             }
 
@@ -126,11 +133,32 @@ internal sealed class LocatorWriteIntentOperations
             if (leader is null)
                 return BuildManyWriteIntentRejection(keys, KeyValueResponseType.MustRetry);
 
+            if (probePlan is null)
+            {
+                onlyLeader ??= leader;
+
+                if (string.Equals(onlyLeader, leader, StringComparison.Ordinal))
+                    continue;
+
+                probePlan = PlanOfOneLeader(onlyLeader, keys, i);
+            }
+
             if (probePlan.TryGetValue(leader, out List<KeyValueConflictProbe>? list))
                 list.Add(item);
             else
                 probePlan[leader] = [item];
         }
+
+        if (probePlan is null)
+        {
+            logger.LogCheckManyWriteIntentsRedirect(keys.Count, onlyLeader!);
+
+            return onlyLeader == localNode
+                ? await TryCheckManyWriteIntentsConfirmedLocally(transactionId, keys, cancellationToken)
+                : await interNodeCommunication.TryCheckManyWriteIntents(onlyLeader!, transactionId, keys, cancellationToken);
+        }
+
+        List<(KeyValueResponseType type, string key, KeyValueDurability durability)> responses = malformed ?? new(keys.Count);
 
         Lock lockSync = new();
         List<Task> tasks = new(probePlan.Count);
@@ -141,6 +169,18 @@ internal sealed class LocatorWriteIntentOperations
         await Task.WhenAll(tasks);
 
         return responses;
+    }
+
+    /// <summary>The plan of a probe whose first <paramref name="count"/> keys one node leads, or an empty plan when
+    /// no key was placed yet.</summary>
+    private static Dictionary<string, List<KeyValueConflictProbe>> PlanOfOneLeader(string? leader, List<KeyValueConflictProbe> keys, int count)
+    {
+        Dictionary<string, List<KeyValueConflictProbe>> plan = [];
+
+        if (leader is not null)
+            plan[leader] = keys.GetRange(0, count);
+
+        return plan;
     }
 
     /// <summary>

@@ -372,10 +372,14 @@ internal sealed partial class TransactionCoordinator
         List<KeyValueConflictProbe> probes = [];
         List<PreparedIntent> toProbe = [];
 
-        foreach (DurablePartitionPrepare partition in input.Partitions)
+        for (int p = 0; p < input.Partitions.Count; p++)
         {
-            foreach (PreparedIntent staged in partition.Intents)
+            IReadOnlyList<PreparedIntent> intents = input.Partitions[p].Intents;
+
+            for (int i = 0; i < intents.Count; i++)
             {
+                PreparedIntent staged = intents[i];
+
                 // Every revision-carrying write, blind ones included, must stage a revision above the committed
                 // head. A head already there is another transaction's commit of that revision: this writer staged
                 // under an exclusion lost to a leader change (its lock and intent lived in the deposed leader's
@@ -568,10 +572,12 @@ internal sealed partial class TransactionCoordinator
     {
         List<KeyValueConflictProbe> probes = new(input.Manifest.Count);
 
-        foreach (DurablePartitionPrepare partition in input.Partitions)
+        for (int p = 0; p < input.Partitions.Count; p++)
         {
-            foreach (PreparedIntent intent in partition.Intents)
-                probes.Add(new(intent.Key, KeyValueDurability.Persistent, KeyValueConflictChecks.OwnStagedIntent | KeyValueConflictChecks.CommitFloor));
+            IReadOnlyList<PreparedIntent> intents = input.Partitions[p].Intents;
+
+            for (int i = 0; i < intents.Count; i++)
+                probes.Add(new(intents[i].Key, KeyValueDurability.Persistent, KeyValueConflictChecks.OwnStagedIntent | KeyValueConflictChecks.CommitFloor));
         }
 
         if (probes.Count == 0)
