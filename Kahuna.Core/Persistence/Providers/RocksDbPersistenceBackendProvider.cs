@@ -27,7 +27,8 @@ internal sealed class RocksDbPersistenceBackendProvider : IPersistenceBackendPro
             context.Logger,
             context.Configuration.BackupCaptureThrottleBytesPerSec,
             context.Configuration.StorageCompactionRateBytesPerSec,
-            context.Configuration.StorageMaxBackgroundCompactions);
+            context.Configuration.StorageMaxBackgroundCompactions,
+            context.Configuration.RocksDbStepOverDeadRuns);
 
     public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger) => new RocksDbPersistenceBackend(directory, revision);
 

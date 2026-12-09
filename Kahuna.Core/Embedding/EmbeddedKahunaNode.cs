@@ -583,6 +583,7 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
             StoragePath = options.StoragePath,
             StorageRevision = string.IsNullOrWhiteSpace(options.StorageRevision) ? Guid.NewGuid().ToString() : options.StorageRevision,
             RocksDbDirectReads = options.RocksDbDirectReads,
+            RocksDbStepOverDeadRuns = options.RocksDbStepOverDeadRuns,
             RocksDbStatistics = options.RocksDbStatistics,
             StorageCompactionRateBytesPerSec = options.StorageCompactionRateBytesPerSec,
             StorageMaxBackgroundCompactions = options.StorageMaxBackgroundCompactions,

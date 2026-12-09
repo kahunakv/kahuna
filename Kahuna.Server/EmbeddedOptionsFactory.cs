@@ -102,6 +102,7 @@ public static class EmbeddedOptionsFactory
         StorageSharedCacheMb = opts.GetStorageSharedCacheMb(),
         StorageSharedMemtableBudgetMb = opts.GetStorageSharedMemtableBudgetMb(),
         RocksDbDirectReads = opts.GetRocksDbDirectReads(),
+        RocksDbStepOverDeadRuns = opts.GetRocksDbStepOverDeadRuns(),
         RocksDbStatistics = opts.RocksDbStatistics,
         StorageCompactionRateBytesPerSec = (long)opts.StorageCompactionRateMbps * 1_000_000,
         StorageMaxBackgroundCompactions = opts.StorageMaxBackgroundCompactions,

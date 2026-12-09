@@ -483,7 +483,13 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
         GetKeyValueByRange(prefix, startKey, null, false, limit, ref tally);
 
     public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByRange(
-        string prefix, string? startKey, string? endKey, bool endInclusive, int limit, ref KeyValueScanTally tally)
+        string prefix, string? startKey, string? endKey, bool endInclusive, int limit, ref KeyValueScanTally tally) =>
+        GetKeyValueByRange(prefix, startKey, endKey, endInclusive, limit, null, ref tally);
+
+    public bool StepsOverDeadRuns => inner.StepsOverDeadRuns;
+
+    public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByRange(
+        string prefix, string? startKey, string? endKey, bool endInclusive, int limit, SteppedDeadRuns? steppedOver, ref KeyValueScanTally tally)
     {
         // Mirror the inner seek: start at the greater of prefix and startKey, inclusive. The overlay selection
         // honors the same end bound as the inner page, so the merge never sees a queued head past it.
@@ -491,7 +497,7 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
 
         long removals = unflushedWrites.RemovalEpoch;
 
-        List<(string, ReadOnlyKeyValueEntry)> items = inner.GetKeyValueByRange(prefix, startKey, endKey, endInclusive, limit, ref tally);
+        List<(string, ReadOnlyKeyValueEntry)> items = inner.GetKeyValueByRange(prefix, startKey, endKey, endInclusive, limit, steppedOver, ref tally);
         List<KeyValuePair<string, UnflushedKeyValueWrite>> queued =
             CollectQueued(prefix, effectiveStart, endKey, endInclusive, limit, PageCeiling(items, limit));
 
@@ -502,11 +508,32 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
             // below, and a head pruned before this point is in the page that is read after it. The selection
             // taken first has no inner page to bound it; the page limit alone is an exact bound.
             List<KeyValuePair<string, UnflushedKeyValueWrite>> held = CollectQueued(prefix, effectiveStart, endKey, endInclusive, limit, null);
-            items = inner.GetKeyValueByRange(prefix, startKey, endKey, endInclusive, limit, ref tally);
+
+            // The second read replaces the first, and so do the runs it steps over.
+            steppedOver?.Reset(steppedOver.AsOf);
+
+            items = inner.GetKeyValueByRange(prefix, startKey, endKey, endInclusive, limit, steppedOver, ref tally);
             queued = UnionQueued(held, CollectQueued(prefix, effectiveStart, endKey, endInclusive, limit, PageCeiling(items, limit)));
         }
 
-        return MergeScan(items, queued, limit);
+        return MergeScan(items, queued, limit, steppedOver is { Count: > 0 } ? steppedOver : null);
+    }
+
+    /// <summary>
+    /// The row of a queued head that the inner page has no row for. The inner backend stepped over the
+    /// stored head of the key when <paramref name="steppedOver"/> covers it: that head is a delete record,
+    /// and it is read here so that the newer of the two wins, as it does when the page holds both.
+    /// </summary>
+    private (string, ReadOnlyKeyValueEntry) QueuedRowOverSteppedHead(
+        in KeyValuePair<string, UnflushedKeyValueWrite> queued, SteppedDeadRuns? steppedOver)
+    {
+        if (steppedOver is not null
+            && steppedOver.CoversKey(queued.Key)
+            && inner.GetKeyValue(queued.Key) is { } stored
+            && IsInnerNewer(stored, queued.Value))
+            return (queued.Key, stored);
+
+        return MaterializeRow(queued);
     }
 
     /// <summary><see cref="PageCeiling"/> for a page of the as-of prefix scan.</summary>
@@ -595,11 +622,16 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
     /// row. An inner page that is not strictly ascending (a contract violation) is normalised first
     /// rather than merged wrongly.
     /// </para>
+    /// <para>
+    /// <paramref name="steppedOver"/> names the delete records the inner page left out. A queued head
+    /// without a row in the page is compared with such a record when it covers the key.
+    /// </para>
     /// </summary>
-    private static List<(string, ReadOnlyKeyValueEntry)> MergeScan(
+    private List<(string, ReadOnlyKeyValueEntry)> MergeScan(
         List<(string, ReadOnlyKeyValueEntry)> diskItems,
         List<KeyValuePair<string, UnflushedKeyValueWrite>> queuedItems,
-        int limit)
+        int limit,
+        SteppedDeadRuns? steppedOver = null)
     {
         if (queuedItems.Count == 0)
             return diskItems;
@@ -631,7 +663,7 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
 
             if (i >= diskCount)
             {
-                result.Add(MaterializeRow(queuedItems[j++]));
+                result.Add(QueuedRowOverSteppedHead(queuedItems[j++], steppedOver));
                 continue;
             }
 
@@ -642,7 +674,7 @@ internal sealed class UnflushedOverlayPersistenceBackend : IPersistenceBackend, 
             }
             else if (cmp > 0)
             {
-                result.Add(MaterializeRow(queuedItems[j++]));
+                result.Add(QueuedRowOverSteppedHead(queuedItems[j++], steppedOver));
             }
             else
             {

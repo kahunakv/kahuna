@@ -314,13 +314,53 @@ probe. `kahuna.scan.passed_head_lookups_total` counts the lookups, and
 `kahuna.scan.passed_heads_found_total` counts the heads they found. A non-zero found rate means that
 the scanned ranges hold keys that are proper prefixes of other keys.
 
+**Deleted keys on RocksDB.** A deleted key keeps one row on disk, its delete record, because that row
+holds the revision that the next write of the key continues from. A range whose keys were deleted
+over time holds one such row for each of them. A paginated range scan on RocksDB steps over these
+rows: it reads the state of each row without a copy of the row, and it leaves the row out of its
+page. When a scan walks 64 or more delete records with no live key between them, the backend records
+that run in memory. A later scan that meets the run moves past it with one seek. The cost of a scan
+then follows the live keys of its range.
+
+- A write of a key inside a recorded run removes the run before the write reaches disk. The next scan
+  walks those rows again and records the runs on the two sides of the key.
+- A write that lands while a scan reads a page affects that page read only when the key is inside the
+  range of the scan. The page read then reads a recorded run that holds the key row by row, and it
+  records no run over the key. A write of a key outside the range changes nothing for the scan. A page
+  read keeps a maximum of 128 such keys; with more, it uses no recorded run and records none.
+- A latest scan reads the stored head of each key that has a prepared intent, when it stepped over
+  that head. An intent that arrives during the scan, on a key whose head the scan stepped over, makes
+  the page answer `MustRetry`. The next attempt reads the head.
+- A snapshot scan steps over a delete record only when the delete was committed at or before the
+  snapshot. A newer delete record stays in the page, because the key can have a version at the
+  snapshot.
+- The recorded runs are not stored. The first scan of a range after a restart walks its delete
+  records one time.
+- One page read steps over a maximum of 65,536 delete records one by one. After that it returns
+  delete records as rows, so the page fills and the scan continues with the next page.
+- The delete records stay on disk. Their removal needs a replicated operation, which is a different
+  change.
+
+The backend keeps a maximum of 1,024 runs and drops the one with the fewest rows when it has more.
+`--disable-rocksdb-dead-run-stepping` (`RocksDbStepOverDeadRuns = false` for an embedded node) turns
+this off, and every delete record is then a row of its page. The rows a scan returns are the same in
+the two modes.
+
+| Metric | Meaning |
+|---|---|
+| `kahuna.scan.dead_rows_stepped_total` | Delete records that scans stepped over one by one. A high rate on a range that returns few rows means that no scan recorded the range yet, or that writes keep removing its runs. |
+| `kahuna.scan.dead_run_seeks_total` | Seeks that moved a scan past a recorded run. |
+| `kahuna.scan.dead_runs_recorded_total` | Runs that scans recorded, new or joined with a run next to them. |
+| `kahuna.scan.dead_runs_dropped_total` | Recorded runs that a write of a key inside them removed. |
+| `kahuna.scan.dead_runs_refused_total` | Runs that a scan walked and did not record, because a write of a key inside them landed during the walk. |
+
 **What one scan cost.** Each page of a paginated range scan carries a `KeyValueScanObservation`
 (`KeyValueGetByRangeResult.Observation`) that tells you what the page cost the serving node:
 
 | Field | Meaning |
 |---|---|
 | `EntriesInspected` | Entries the walk touched, live or dead. Every page except the last also evaluates one key past its limit, and the next page evaluates that key again. |
-| `DeadEntriesSkipped` | Touched entries the page did not return: tombstones, expired entries, keys with no version at the read timestamp. |
+| `DeadEntriesSkipped` | Touched entries the page did not return: tombstones, expired entries, keys with no version at the read timestamp. On RocksDB this includes the delete records the scan stepped over one by one, and not the ones a seek moved it past. |
 | `RevisionRowsExamined` | Revision-history rows read on disk. On RocksDB every write stores a revision row next to its head, so a key written once costs one row. The memory and SQLite backends count one row per as-of lookup. |
 | `RevisionRunSeeks` | Seeks that jumped the rest of a key's revision rows (the same events as `kahuna.scan.revision_run_seeks_total`). |
 | `IntentsMerged` | Committed prepared intents applied to the page. |

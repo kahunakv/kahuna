@@ -1,8 +1,10 @@
 
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Persistence;
+using Kahuna.Server.Persistence.Backend;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 using Nixie;
@@ -138,6 +140,51 @@ internal sealed class RangeScanContinuation : ReadContinuation
 
     /// <summary>Items accumulated across all pages so far. Cleared only when the scan is resolved.</summary>
     private readonly List<(string, ReadOnlyKeyValueEntry)> accumulated;
+
+    // ── Delete records the backend steps over ────────────────────────────────
+    //
+    // A backend that steps over dead runs leaves the current row of a deleted key out of a page
+    // (see IPersistenceBackend.GetKeyValueByRange with a SteppedDeadRuns). Such a key reads as absent
+    // with or without the row, so the rows of the scan do not change. A snapshot read needs nothing
+    // more: it makes no decision from the head of a key it leaves out.
+    //
+    // A latest read compares the stored head of a key with two other versions of the key, and the
+    // page must hold the head for both:
+    //   - a prepared intent on the key, which a newer head replaces (HeadSupersedesIntent);
+    //   - a resident entry with a value, which a newer head replaces (the same-key branch of the merge).
+    // The page read looks up the heads of these keys and adds them to the page as rows
+    // (AddHeadsToKeep), so the merge decides them as it does on a page with every row.
+    //
+    // The page read knows the intents captured before it. An intent that reaches the intent store
+    // later, on a key whose head a page of this scan stepped over, is judged without that head. The
+    // final overlay finds such an intent and answers MustRetry (CollectPageIntents): the next attempt
+    // captures the intent before its page read.
+
+    /// <summary>
+    /// The runs of delete records the last page read stepped over, reused for every page of the scan. Null
+    /// until a page is read from a backend that steps over them. Written by the page read, read by the merge
+    /// of that page.
+    /// </summary>
+    private SteppedDeadRuns? steppedRuns;
+
+    /// <summary>
+    /// True from <see cref="CaptureIntentsAhead"/> to the merge of the next page. A latest read steps over
+    /// delete records only on a page read that follows a capture, because the captured intents name the
+    /// keys whose heads the page must hold.
+    /// </summary>
+    private bool intentsCapturedForNextPage;
+
+    /// <summary>
+    /// Resident keys whose stored head the page reads keep as rows: each had a value in memory and a place
+    /// inside a run the backend stepped over. Written on the actor thread between page reads.
+    /// </summary>
+    private HashSet<string>? residentHeadsToKeep;
+
+    /// <summary>
+    /// The runs of delete records that the latest pages of this scan stepped over, from every page. Null
+    /// until a page steps over one. Written and read on the actor thread.
+    /// </summary>
+    private SteppedDeadRuns? steppedInScan;
 
     /// <summary>What the scan cost so far, summed over every disk page and merge step (actor thread only).</summary>
     private KeyValueScanTally tally;
@@ -285,11 +332,177 @@ internal sealed class RangeScanContinuation : ReadContinuation
     /// Stage 2: reads the page at <see cref="diskCursor"/> up to the scan's end bound and snapshot-projects it. Reads
     /// only the immutable scan identity and the cursor fields the last merge left, so it may run on a scheduler
     /// thread while the actor is free, as long as no merge of this scan runs at the same time.
+    /// <para>
+    /// The page leaves out the delete records a backend steps over, for a snapshot read and for a latest read
+    /// that follows <see cref="CaptureIntentsAhead"/>. See "Delete records the backend steps over".
+    /// </para>
     /// </summary>
-    internal RangeDiskPage ReadPage(Persistence.Backend.IPersistenceBackend backend, Func<bool>? shouldAbort) =>
-        TryGetByRangeHandler.ReadDiskPage(
+    internal RangeDiskPage ReadPage(IPersistenceBackend backend, Func<bool>? shouldAbort)
+    {
+        SteppedDeadRuns? stepped = null;
+
+        if ((isSnapshotRead || intentsCapturedForNextPage) && backend.StepsOverDeadRuns)
+            stepped = steppedRuns ??= new();
+
+        RangeDiskPage page = TryGetByRangeHandler.ReadDiskPage(
             backend, prefix, diskCursor, cursorRowExcluded, endKey, endInclusive, limit,
-            isSnapshotRead, snapshotTs, currentTime, shouldAbort);
+            isSnapshotRead, snapshotTs, currentTime, shouldAbort, stepped);
+
+        if (!isSnapshotRead && page.SteppedOver is { } steppedOver)
+            AddHeadsToKeep(backend, page.Projected, page.RawHasMore, steppedOver);
+
+        return page;
+    }
+
+    /// <summary>
+    /// Adds to a latest page the stored head of each key the merge compares with another version of the key,
+    /// when the backend stepped over that head: the keys of the captured intents and
+    /// <see cref="residentHeadsToKeep"/>. Runs with the page read, off the actor thread; both sets are written
+    /// on the actor thread only between page reads.
+    /// <para>
+    /// A head is added only inside the bounds of the page: at or above the key the read started at, and, when
+    /// the page is full, below its last row. A key above the last row of a full page belongs to the next page.
+    /// </para>
+    /// </summary>
+    private void AddHeadsToKeep(
+        IPersistenceBackend backend, List<(string, ReadOnlyKeyValueEntry)> rows, bool pageIsFull, SteppedDeadRuns steppedOver)
+    {
+        List<string>? missing = null;
+
+        if (capturedIntents is not null)
+        {
+            foreach (string key in capturedIntents.Keys)
+            {
+                if (PageLacksHeadOf(rows, pageIsFull, steppedOver, key))
+                    (missing ??= []).Add(key);
+            }
+        }
+
+        if (residentHeadsToKeep is not null)
+        {
+            foreach (string key in residentHeadsToKeep)
+            {
+                if (PageLacksHeadOf(rows, pageIsFull, steppedOver, key))
+                    (missing ??= []).Add(key);
+            }
+        }
+
+        if (missing is not null)
+            AddStoredHeads(backend, rows, missing);
+    }
+
+    /// <summary>
+    /// True when the backend stepped over the place of <paramref name="key"/>, the key is inside the bounds
+    /// of the page, and the page has no row for it.
+    /// </summary>
+    private bool PageLacksHeadOf(
+        List<(string, ReadOnlyKeyValueEntry)> rows, bool pageIsFull, SteppedDeadRuns steppedOver, string key)
+    {
+        if (string.CompareOrdinal(key, diskCursor) < 0 || !steppedOver.CoversKey(key))
+            return false;
+
+        int low = 0, high = rows.Count - 1;
+
+        while (low <= high)
+        {
+            int mid = low + ((high - low) >> 1);
+            int cmp = string.CompareOrdinal(rows[mid].Item1, key);
+
+            if (cmp == 0)
+                return false;
+
+            if (cmp < 0)
+                low = mid + 1;
+            else
+                high = mid - 1;
+        }
+
+        return low < rows.Count || !pageIsFull;
+    }
+
+    /// <summary>
+    /// Reads the stored heads of <paramref name="keys"/> with one batched lookup and adds the ones the
+    /// backend holds to <paramref name="rows"/>, in key order, in one pass. <paramref name="rows"/> is in
+    /// key order and holds none of the keys. <paramref name="keys"/> can hold a key more than one time,
+    /// in any order; the method sorts it.
+    /// </summary>
+    internal static void AddStoredHeads(IPersistenceBackend backend, List<(string, ReadOnlyKeyValueEntry)> rows, List<string> keys)
+    {
+        keys.Sort(StringComparer.Ordinal);
+
+        int distinct = 0;
+
+        for (int i = 0; i < keys.Count; i++)
+        {
+            if (distinct == 0 || !string.Equals(keys[i], keys[distinct - 1], StringComparison.Ordinal))
+                keys[distinct++] = keys[i];
+        }
+
+        string[] lookups = new string[distinct];
+        keys.CopyTo(0, lookups, 0, distinct);
+
+        ReadOnlyKeyValueEntry?[] heads = backend.GetKeyValues(lookups);
+
+        int found = 0;
+
+        for (int i = 0; i < heads.Length; i++)
+        {
+            if (heads[i] is not null)
+                found++;
+        }
+
+        if (found == 0)
+            return;
+
+        // The rows move up from the last one, and each head goes into its place on the way: every row
+        // moves one time.
+        int read = rows.Count - 1;
+
+        CollectionsMarshal.SetCount(rows, rows.Count + found);
+        Span<(string, ReadOnlyKeyValueEntry)> page = CollectionsMarshal.AsSpan(rows);
+
+        int write = page.Length - 1;
+
+        for (int i = lookups.Length - 1; i >= 0; i--)
+        {
+            if (heads[i] is not { } head)
+                continue;
+
+            while (read >= 0 && string.CompareOrdinal(page[read].Item1, lookups[i]) > 0)
+                page[write--] = page[read--];
+
+            page[write--] = (lookups[i], head);
+        }
+    }
+
+    /// <summary>
+    /// Whether the merge must read the page again before it walks the resident entry at
+    /// <paramref name="from"/>: the entry has a value and the backend stepped over the place of its key, so a
+    /// stored delete record of the key can be newer than the entry. Marks that key, and every later key of
+    /// the resident batch in the same state, for <see cref="AddHeadsToKeep"/>. False when the page read
+    /// already looked the key up: it then has no stored head, or the page holds it.
+    /// </summary>
+    private bool MustKeepResidentHeads(SteppedDeadRuns steppedOver, int from)
+    {
+        (string key, KeyValueEntry resident) = memItems[from];
+
+        if (resident.State != KeyValueState.Set || !steppedOver.CoversKey(key))
+            return false;
+
+        if (residentHeadsToKeep is not null && residentHeadsToKeep.Contains(key))
+            return false;
+
+        residentHeadsToKeep ??= new(StringComparer.Ordinal);
+        residentHeadsToKeep.Add(key);
+
+        for (int i = from + 1; i < memItems.Count; i++)
+        {
+            if (memItems[i].Entry.State == KeyValueState.Set && steppedOver.CoversKey(memItems[i].Key))
+                residentHeadsToKeep.Add(memItems[i].Key);
+        }
+
+        return true;
+    }
 
     /// <summary>
     /// Merges <see cref="RangeScanPage"/> into the accumulated result (actor thread). Returns the page's
@@ -301,6 +514,17 @@ internal sealed class RangeScanContinuation : ReadContinuation
     {
         if (Faulted)
             return FaultResponse(context);
+
+        // The capture stands for the page that is merged now; a later page read needs its own.
+        intentsCapturedForNextPage = false;
+
+        // The delete records a latest page left out. Null for a snapshot read, which decides nothing from them.
+        SteppedDeadRuns? steppedOver = isSnapshotRead ? null : RangeScanPage?.SteppedOver;
+
+        // The final overlay asks which keys any page of the scan stepped over; the page object names the
+        // runs of one page only, and the next page read clears it.
+        if (steppedOver is { Count: > 0 } && context.PreparedIntentStore is not null)
+            (steppedInScan ??= new()).AddRunsOf(steppedOver);
 
         // The rows of this page the projection could answer for only from below their queued revisions, each with
         // the ceiling it was projected at (see TryGetByRangeHandler.ProjectSnapshotPage).
@@ -396,6 +620,16 @@ internal sealed class RangeScanContinuation : ReadContinuation
 
             if (cmp < 0)
             {
+                if (steppedOver is not null && MustKeepResidentHeads(steppedOver, memIdx))
+                {
+                    // Every key below this one is merged, from both sources. The next page starts at this key
+                    // and holds its stored head, so the merge decides the key with both versions in hand.
+                    diskCursor = memKey!;
+                    cursorRowExcluded = false;
+                    RangeScanPage = null;
+                    return null;
+                }
+
                 keyToProcess = memKey!;
                 entry = memItems[memIdx].Entry;
                 memIdx++;
@@ -582,7 +816,15 @@ internal sealed class RangeScanContinuation : ReadContinuation
             string? intentEnd = kvHasMore ? kvCeilingKey : memEnd;
             bool intentEndIncl = kvHasMore || memEndInclusive;
 
-            IReadOnlyList<PreparedIntent> ranged = CollectPageIntents(intentStore, intentEnd, intentEndIncl);
+            IReadOnlyList<PreparedIntent> ranged = CollectPageIntents(intentStore, intentEnd, intentEndIncl, out bool headNotRead);
+
+            // An intent reached the store after the page read that covers its key, and that read stepped
+            // over the stored head of the key. The head can be a newer delete record that replaced the
+            // intent, so the page cannot judge the intent. The next attempt captures the intent first.
+            if (headNotRead)
+                return new(KeyValueResponseType.MustRetry,
+                    new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, Observation));
+
             if (ranged.Count > 0)
             {
                 // A latest page judges an intent as a latest point read does: a committed intent is the head of its
@@ -706,6 +948,8 @@ internal sealed class RangeScanContinuation : ReadContinuation
     /// </summary>
     private void CaptureIntentsAhead(KeyValueContext context)
     {
+        intentsCapturedForNextPage = true;
+
         if (context.PreparedIntentStore is not { } intentStore)
             return;
 
@@ -726,11 +970,34 @@ internal sealed class RangeScanContinuation : ReadContinuation
     /// prepared since the last capture) folded into the captured set, which then stands filtered to the page's
     /// ceiling. A captured intent that settled meanwhile is still here — that is the point — and its decision is
     /// read from the transaction record when its own resolution is still pending.
+    /// <para>
+    /// <paramref name="headNotRead"/> is true when the live window holds an intent that no capture held, on a
+    /// key whose stored head a page of this scan stepped over and did not evaluate. A captured intent has its
+    /// head in the page (<see cref="AddHeadsToKeep"/>); this one does not.
+    /// </para>
     /// </summary>
-    private IReadOnlyList<PreparedIntent> CollectPageIntents(PreparedIntentStore intentStore, string? intentEnd, bool intentEndIncl)
+    private IReadOnlyList<PreparedIntent> CollectPageIntents(
+        PreparedIntentStore intentStore, string? intentEnd, bool intentEndIncl, out bool headNotRead)
     {
         IReadOnlyList<PreparedIntent> live =
             intentStore.SnapshotScanWindow(startKey ?? prefix, startInclusive || startKey is null, intentEnd, intentEndIncl);
+
+        headNotRead = false;
+
+        if (steppedInScan is not null)
+        {
+            foreach (PreparedIntent intent in live)
+            {
+                if (capturedIntents is not null && capturedIntents.ContainsKey(intent.Key))
+                    continue;
+
+                if (!steppedInScan.CoversKey(intent.Key) || (excludedHeads is not null && excludedHeads.ContainsKey(intent.Key)))
+                    continue;
+
+                headNotRead = true;
+                return live;
+            }
+        }
 
         if (capturedIntents is null)
             return live;

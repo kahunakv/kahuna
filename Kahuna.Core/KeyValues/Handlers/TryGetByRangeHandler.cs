@@ -277,6 +277,11 @@ internal sealed class TryGetByRangeHandler : BaseHandler
     /// key, or the previous page's sentinel): the seek is inclusive, so that row takes a slot, and without
     /// the extra row a cursor page carried exactly <c>limit</c> new rows and cost a second backend read.
     /// </para>
+    /// <para>
+    /// With a <paramref name="steppedOver"/>, the backend may leave delete records out of the page and
+    /// name them there (<see cref="IPersistenceBackend.GetKeyValueByRange(string, string?, string?, bool, int, SteppedDeadRuns?, ref KeyValueScanTally)"/>).
+    /// The page then carries it in <see cref="RangeDiskPage.SteppedOver"/>.
+    /// </para>
     /// Runs on a scheduler thread, or on the actor thread for a backend that serves reads from memory.
     /// </summary>
     internal static RangeDiskPage ReadDiskPage(
@@ -290,20 +295,26 @@ internal sealed class TryGetByRangeHandler : BaseHandler
         bool isSnapshotRead,
         HLCTimestamp snapshotTs,
         HLCTimestamp currentTime,
-        Func<bool>? shouldAbort)
+        Func<bool>? shouldAbort,
+        SteppedDeadRuns? steppedOver = null)
     {
         KeyValueScanTally tally = default;
 
         int pageSize = SaturatingPageSize(limit, cursorRowExcluded ? 1 : 0);
 
+        // A delete record at or before the snapshot is absent at the snapshot; a latest read has no such bound.
+        steppedOver?.Reset(isSnapshotRead ? snapshotTs : HLCTimestamp.Zero);
+
         List<(string, ReadOnlyKeyValueEntry)> rawPage =
-            backend.GetKeyValueByRange(prefix, diskCursor, endKey, endInclusive, pageSize, ref tally);
+            backend.GetKeyValueByRange(prefix, diskCursor, endKey, endInclusive, pageSize, steppedOver, ref tally);
 
         // The production backend is the unflushed-writes overlay; its index says which keys still have a
         // revision queued for the writer, which the as-of projection must not read around.
         UnflushedKeyValueWritesIndex? unflushed = (backend as UnflushedOverlayPersistenceBackend)?.UnflushedWrites;
 
-        return ProjectSnapshotPage(rawPage, pageSize, isSnapshotRead, snapshotTs, currentTime, backend, shouldAbort, tally, unflushed);
+        return ProjectSnapshotPage(
+            rawPage, pageSize, isSnapshotRead, snapshotTs, currentTime, backend, shouldAbort, tally, unflushed,
+            steppedOver is { Count: > 0 } ? steppedOver : null);
     }
 
     /// <summary>
@@ -356,14 +367,15 @@ internal sealed class TryGetByRangeHandler : BaseHandler
         IPersistenceBackend backend,
         Func<bool>? shouldAbort = null,
         KeyValueScanTally tally = default,
-        UnflushedKeyValueWritesIndex? unflushed = null)
+        UnflushedKeyValueWritesIndex? unflushed = null,
+        SteppedDeadRuns? steppedOver = null)
     {
         // Derive raw pagination facts before any projection filtering.
         bool rawHasMore = rawPage.Count >= pageSize;
         string? rawNextCursor = rawHasMore ? rawPage[^1].Item1 : null;
 
         if (!isSnapshotRead)
-            return new RangeDiskPage(rawPage, rawHasMore, rawNextCursor, tally);
+            return new RangeDiskPage(rawPage, rawHasMore, rawNextCursor, tally, steppedOver: steppedOver);
 
         // A row at or before the snapshot is its own projection, so a page with no row past the snapshot (every
         // page of a quiet key space) is its own projection too and is handed on as it is. The copy starts at the
@@ -446,7 +458,7 @@ internal sealed class TryGetByRangeHandler : BaseHandler
             // The backend's row is immutable, so it is the projection as it is.
             projected.Add((k, snap));
         }
-        return new RangeDiskPage(projected ?? rawPage, rawHasMore, rawNextCursor, tally, fencedKeys, fencedKeysWithoutRow);
+        return new RangeDiskPage(projected ?? rawPage, rawHasMore, rawNextCursor, tally, fencedKeys, fencedKeysWithoutRow, steppedOver);
     }
 
     /// <summary>

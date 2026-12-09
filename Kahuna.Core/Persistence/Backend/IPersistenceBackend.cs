@@ -299,6 +299,34 @@ public interface IPersistenceBackend
     }
 
     /// <summary>
+    /// True when this backend leaves delete records out of a range page that is read with a
+    /// <see cref="SteppedDeadRuns"/>. A caller that reads many pages creates its <see cref="SteppedDeadRuns"/>
+    /// only for such a backend. The default is false.
+    /// </summary>
+    public bool StepsOverDeadRuns => false;
+
+    /// <summary>
+    /// <see cref="GetKeyValueByRange(string, string?, string?, bool, int, ref KeyValueScanTally)"/> that may
+    /// leave delete records out of the page. With a non-null <paramref name="steppedOver"/>, a backend may
+    /// step over the current row of a deleted key instead of returning it, when the delete was committed
+    /// at or before <see cref="SteppedDeadRuns.AsOf"/> (any delete for a latest read). The page is then the
+    /// first <paramref name="limit"/> entries of the bounded range that the backend did not step over, and
+    /// a page shorter than <paramref name="limit"/> still means the range is exhausted. The backend records
+    /// each run of rows it stepped over in <paramref name="steppedOver"/>, which the caller reset before
+    /// the call.
+    /// <para>
+    /// A deleted key reads as absent with or without its delete record, so the rows a caller returns do not
+    /// change. A caller that holds another version of a key (a resident entry, a queued write) compares it
+    /// with the stored head of the key; it must read that head directly when
+    /// <see cref="SteppedDeadRuns.CoversKey"/> is true for the key and the page has no row for it.
+    /// </para>
+    /// The default steps over nothing and returns the same page as the overload without the parameter.
+    /// </summary>
+    public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByRange(
+        string prefix, string? startKey, string? endKey, bool endInclusive, int limit, SteppedDeadRuns? steppedOver, ref KeyValueScanTally tally) =>
+        GetKeyValueByRange(prefix, startKey, endKey, endInclusive, limit, ref tally);
+
+    /// <summary>
     /// Removes from an ordinal-ascending page every entry past the bound. Keeps a page whose last key is
     /// within the bound untouched, so the common case costs one comparison.
     /// </summary>

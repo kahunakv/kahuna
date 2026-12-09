@@ -269,6 +269,58 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
     /// </summary>
     private const int RevisionRunSeekThreshold = 8;
 
+    // ── Dead runs ───────────────────────────────────────────────────────────────────────────
+    //
+    // A deleted key keeps its current row, a delete record, because that row holds the revision the
+    // next write of the key continues from. A range whose keys were deleted over time therefore holds
+    // one row per key ever deleted there. An index over a column that moves forward (a status and a
+    // timestamp) collects such rows at the low end of the range that its queries read.
+    //
+    // A range page read that receives a SteppedDeadRuns steps over delete records: it walks them
+    // without a row object, and it seeks past a run of them that an earlier walk recorded in
+    // `deadRuns`. The page then holds the rows a caller can return, and the cost of a scan follows
+    // the live rows of its range.
+    //
+    // A dead run is a range of row keys in which every current row is a delete record. The revision
+    // rows of a deleted key that the prune did not remove yet are inside the run of its current row:
+    // a range walk takes the content of its page from current rows only.
+    //
+    // A run in the index is valid while no store wrote a key whose current row is inside it.
+    // StoreKeyValuesFenced is the only writer of key-value rows in an open store, and it removes the
+    // runs of its keys before it writes. The index is cleared when the engine is reopened.
+    //
+    // A walk reads through an iterator, which can be older than a recorded run or than a store. The
+    // walk registers with the index before it creates the iterator, and the index tells it which
+    // rows of its range a store wrote since then (see DeadRunIndex). The walk reads such a part of a
+    // recorded run row by row, and it does not record a run over it.
+
+    /// <summary>The bytes of <see cref="CurrentMarkerUtf8"/> as an array, for <see cref="SteppedDeadRuns"/>.</summary>
+    private static readonly byte[] CurrentMarkerBytes = CurrentMarkerUtf8.ToArray();
+
+    /// <summary>
+    /// The delete records one page read steps over one by one. Past it, the read returns delete records
+    /// as rows again, so the page fills and the read ends: one read never holds a scheduler worker for
+    /// the whole of a long unrecorded run. Those rows are still part of the run the read records. Seeks
+    /// past recorded runs do not count.
+    /// </summary>
+    private const int MaxDeadRowsSteppedPerRead = 65_536;
+
+    /// <summary>False when the store was opened with dead-run stepping off: every delete record is then a row of its page.</summary>
+    private readonly bool stepOverDeadRuns;
+
+    private readonly DeadRunIndex deadRuns = new(CurrentMarkerBytes);
+
+    public bool StepsOverDeadRuns => stepOverDeadRuns;
+
+    /// <summary>The dead runs recorded now, for tests.</summary>
+    internal int RecordedDeadRunsForTesting => deadRuns.Snapshot().Length;
+
+    /// <summary>
+    /// Runs on the thread of a range page read, after the read created its iterator and before it walks,
+    /// with the prefix of the read. A test uses it to order a store or another read against the iterator.
+    /// </summary>
+    internal Action<string>? AfterRangeIteratorCreatedForTesting { get; set; }
+
     // ── Revision-prune memo ─────────────────────────────────────────────────────────────────
     //
     // The targeted prune runs inside every flush cycle for every key that cycle flushed. Without
@@ -603,9 +655,14 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
     /// rate limiter that charges writes only; 0 = unlimited.
     /// </param>
     /// <param name="maxBackgroundCompactions">The most compactions that run at once; 0 = max(2, CPUs / 2).</param>
+    /// <param name="stepOverDeadRuns">
+    /// True lets a range page read step over delete records and seek past recorded runs of them. False
+    /// returns every delete record as a row of its page.
+    /// </param>
     public RocksDbPersistenceBackend(string path = ".", string dbRevision = "v1", RocksDbSharedResources? sharedResources = null, bool directReads = true, bool enableStatistics = false, ILogger? logger = null, long checkpointTrimBytesPerSec = 0,
-        long compactionBytesPerSec = 0, int maxBackgroundCompactions = 0)
+        long compactionBytesPerSec = 0, int maxBackgroundCompactions = 0, bool stepOverDeadRuns = true)
     {
+        this.stepOverDeadRuns = stepOverDeadRuns;
         this.checkpointTrimBytesPerSec = Math.Max(0, checkpointTrimBytesPerSec);
         this.compactionBytesPerSec = Math.Max(0, compactionBytesPerSec);
         this.maxBackgroundCompactions = Math.Max(0, maxBackgroundCompactions);
@@ -1106,6 +1163,7 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
                     ValidateDurabilityFloors();
                     ClearPruneMemos();
                     ResetSweepQuiescence();
+                    deadRuns.Clear();
                     storageUnavailable = false;
 
                     logger.LogWarning(
@@ -1719,6 +1777,23 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
 
     // Must run under the swap fence (EnterDbFence).
     private bool StoreKeyValuesFenced(List<PersistenceRequestItem> items)
+    {
+        // Before any row of the batch is written, and until the write returned: a recorded dead run
+        // that holds a key of the batch goes, and no range scan records a run from a view of the
+        // store that lacks the batch.
+        deadRuns.BeginStore(items);
+
+        try
+        {
+            return StoreKeyValueRowsFenced(items);
+        }
+        finally
+        {
+            deadRuns.EndStore(items);
+        }
+    }
+
+    private bool StoreKeyValueRowsFenced(List<PersistenceRequestItem> items)
     {
         using WriteBatch batch = new();
 
@@ -3499,7 +3574,7 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
         EnterDbFence();
         try
         {
-            return GetKeyValueByRangeFenced(prefix, startKey, null, false, limit, ref tally);
+            return GetKeyValueByRangeFenced(prefix, startKey, null, false, limit, null, ref tally);
         }
         catch (Exception ex) when (IsCorruption(ex))
         {
@@ -3516,12 +3591,21 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
     /// bound, so a short bounded seek steps neither the heads nor the revision rows beyond it.
     /// </summary>
     public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByRange(
-        string prefix, string? startKey, string? endKey, bool endInclusive, int limit, ref KeyValueScanTally tally)
+        string prefix, string? startKey, string? endKey, bool endInclusive, int limit, ref KeyValueScanTally tally) =>
+        GetKeyValueByRange(prefix, startKey, endKey, endInclusive, limit, null, ref tally);
+
+    /// <summary>
+    /// Same page, without the delete records that <paramref name="steppedOver"/> lets the walk step over:
+    /// the page is then the first <paramref name="limit"/> entries of the range that are not such records.
+    /// See "Dead runs".
+    /// </summary>
+    public List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByRange(
+        string prefix, string? startKey, string? endKey, bool endInclusive, int limit, SteppedDeadRuns? steppedOver, ref KeyValueScanTally tally)
     {
         EnterDbFence();
         try
         {
-            return GetKeyValueByRangeFenced(prefix, startKey, endKey, endInclusive, limit, ref tally);
+            return GetKeyValueByRangeFenced(prefix, startKey, endKey, endInclusive, limit, stepOverDeadRuns ? steppedOver : null, ref tally);
         }
         catch (Exception ex) when (IsCorruption(ex))
         {
@@ -3533,9 +3617,125 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
         }
     }
 
+    /// <summary>The dead run a range walk is inside. <see cref="First"/> is null when no run is open.</summary>
+    private struct DeadRunCursor
+    {
+        /// <summary>The row key of the first delete record of the run.</summary>
+        public byte[]? First;
+
+        /// <summary>The last row of the run when the run ends with a recorded run; null when the walk stepped to it.</summary>
+        public byte[]? LastOfRecordedRun;
+
+        /// <summary>
+        /// The last row of a recorded run that ends outside the range of the walk, when the run ends with
+        /// one. The page leaves the rows up to it out, and the walk records the run without them: the index
+        /// tells a walk about stores inside its range only.
+        /// </summary>
+        public byte[]? LastOutsideRange;
+
+        /// <summary>A pooled buffer with the last row the walk stepped over, <see cref="LastLength"/> bytes long.</summary>
+        public byte[]? LastStepped;
+
+        public int LastLength;
+
+        /// <summary>The delete records of the run: the ones the walk stepped over plus the rows of the recorded runs.</summary>
+        public long Rows;
+
+        /// <summary>The delete records of the run that the walk read itself, one by one.</summary>
+        public long SteppedRows;
+
+        /// <summary>The recorded runs the walk went past inside this run.</summary>
+        public int RecordedRuns;
+
+        /// <summary>The newest commit time of a delete record in the run.</summary>
+        public HLCTimestamp MaxModified;
+    }
+
+    private static void OpenDeadRun(ref DeadRunCursor run, ReadOnlySpan<byte> rawKey)
+    {
+        run.First = rawKey.ToArray();
+        run.LastOfRecordedRun = null;
+        run.LastOutsideRange = null;
+        run.Rows = 0;
+        run.SteppedRows = 0;
+        run.RecordedRuns = 0;
+        run.MaxModified = HLCTimestamp.Zero;
+    }
+
+    /// <summary>Adds the delete record at <paramref name="rawKey"/> to the run, and opens the run when none is open.</summary>
+    private static void StepOverDeadRow(ref DeadRunCursor run, ReadOnlySpan<byte> rawKey, HLCTimestamp modified)
+    {
+        if (run.First is null)
+            OpenDeadRun(ref run, rawKey);
+
+        if (run.LastStepped is null || run.LastStepped.Length < rawKey.Length)
+        {
+            if (run.LastStepped is not null)
+                ArrayPool<byte>.Shared.Return(run.LastStepped);
+
+            run.LastStepped = ArrayPool<byte>.Shared.Rent(rawKey.Length);
+        }
+
+        rawKey.CopyTo(run.LastStepped);
+        run.LastLength = rawKey.Length;
+        run.LastOfRecordedRun = null;
+        run.Rows++;
+        run.SteppedRows++;
+
+        if (modified.CompareTo(run.MaxModified) > 0)
+            run.MaxModified = modified;
+    }
+
+    /// <summary>
+    /// Adds the rest of a recorded run, from the delete record at <paramref name="rawKey"/> to the run's
+    /// last row, and opens the run when none is open. A recorded run that ends outside the range of the
+    /// walk (<paramref name="endsInRange"/> false) ends the walk; the run keeps its last row apart.
+    /// </summary>
+    private static void StepOverRecordedRun(ref DeadRunCursor run, ReadOnlySpan<byte> rawKey, DeadRunIndex.Run recorded, bool endsInRange)
+    {
+        if (run.First is null)
+            OpenDeadRun(ref run, rawKey);
+
+        if (!endsInRange)
+        {
+            run.LastOutsideRange = recorded.Last;
+            return;
+        }
+
+        run.LastOfRecordedRun = recorded.Last;
+        run.Rows += recorded.Rows;
+        run.RecordedRuns++;
+
+        if (recorded.MaxModified.CompareTo(run.MaxModified) > 0)
+            run.MaxModified = recorded.MaxModified;
+    }
+
+    /// <summary>
+    /// Ends the open run, if any: names it in <paramref name="steppedOver"/> for the caller of the page,
+    /// and records it for later scans when the walk learned more than one recorded run already says.
+    /// </summary>
+    private void CloseDeadRun(ref DeadRunCursor run, SteppedDeadRuns steppedOver, DeadRunIndex.Walk walk)
+    {
+        if (run.First is not { } first)
+            return;
+
+        // The last row inside the range of the walk. Null when the run is only the first part of a
+        // recorded run that ends outside the range.
+        byte[]? last = run.Rows == 0
+            ? null
+            : run.LastOfRecordedRun ?? (run.Rows == 1 ? first : run.LastStepped.AsSpan(0, run.LastLength).ToArray());
+
+        steppedOver.Add(first, run.LastOutsideRange ?? last!, CurrentMarkerBytes);
+
+        if (last is not null && (run.SteppedRows > 0 || run.RecordedRuns > 1))
+            deadRuns.Publish(walk, first, last, run.Rows, run.MaxModified);
+
+        run.First = null;
+    }
+
     // Must run under the swap fence (EnterDbFence).
     private List<(string, ReadOnlyKeyValueEntry)> GetKeyValueByRangeFenced(
-        string prefix, string? startKey, string? endKey, bool endInclusive, int limit, ref KeyValueScanTally tally)
+        string prefix, string? startKey, string? endKey, bool endInclusive, int limit, SteppedDeadRuns? steppedOver, ref KeyValueScanTally tally)
     {
         List<(string, ReadOnlyKeyValueEntry)> result = [];
 
@@ -3559,6 +3759,13 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
             ? stackalloc byte[KeyStackThreshold]
             : (rentedEnd = ArrayPool<byte>.Shared.Rent(endLen));
 
+        // The dead run the walk is inside, and the delete records it stepped over one by one.
+        DeadRunCursor deadRun = default;
+        long deadRowsStepped = 0;
+
+        // The registration of this walk with the dead run index. Null when the walk steps over nothing.
+        DeadRunIndex.Walk? deadRunWalk = null;
+
         try
         {
             prefixBytes = prefixBytes[..prefixLen];
@@ -3577,8 +3784,26 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
             if (endKey is not null)
                 Encoding.UTF8.GetBytes(endKey, endBytes);
 
+            // The walk registers before the iterator exists, so the index tells it about every store that
+            // the iterator can lack. See DeadRunIndex.
+            if (steppedOver is not null)
+                deadRunWalk = deadRuns.BeginWalk(seekBytes, prefixBytes, endBytes, endKey is not null, endInclusive);
+
             using Iterator iterator = db.NewIterator(readOptions: ScanReadOptions, cf: columnFamilyKeys);
             iterator.Seek(seekBytes);
+
+            AfterRangeIteratorCreatedForTesting?.Invoke(prefix);
+
+            DeadRunIndex.Run[] recordedRuns = deadRunWalk?.Runs ?? [];
+
+            // The recorded run the walk is at or before, or -1 until the walk meets its first delete record.
+            int recordedAt = -1;
+
+            // A recorded run this walk reads row by row, because a store wrote inside it after the walk
+            // registered.
+            DeadRunIndex.Run? recordedRunNotUsed = null;
+
+            HLCTimestamp deadAsOf = steppedOver?.AsOf ?? HLCTimestamp.Zero;
 
             // One parse shell serves every row of the scan; fields are copied out per row.
             RocksDbKeyValueMessage shell = new();
@@ -3608,6 +3833,9 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
 
                 if (!rawKey.EndsWith(CurrentMarkerUtf8))
                 {
+                    // An open dead run stays open over this row: a run ends at a current row that is not
+                    // an eligible delete record, and the rows of other kinds between two delete records
+                    // are inside it.
                     if (!rawKey.EndsWith(NoRevMarkerUtf8))
                         tally.RevisionRowsExamined++;
 
@@ -3627,6 +3855,74 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
                 }
 
                 nonCurrentRun = 0;
+
+                // The state of the row is read here, before the filters below and without a copy of its
+                // value, when the walk may step over it: a delete record is left out of the page whatever
+                // the filters say about its key.
+                if (steppedOver is not null)
+                {
+                    StoredKeyValueOrdering stored = DecodeKeyValueOrdering(iterator.GetValueSpan());
+
+                    HLCTimestamp modified = new(stored.LastModifiedNode, stored.LastModifiedPhysical, stored.LastModifiedCounter);
+
+                    // A delete record committed after the snapshot of an as-of read stays in the page:
+                    // the key can have a version at the snapshot.
+                    if (stored.State == (int)KeyValueState.Deleted
+                        && (deadAsOf == HLCTimestamp.Zero || modified.CompareTo(deadAsOf) <= 0))
+                    {
+                        if (recordedAt < 0)
+                            recordedAt = DeadRunIndex.FirstEndingAtOrAfter(recordedRuns, rawKey);
+                        else
+                        {
+                            while (recordedAt < recordedRuns.Length && rawKey.SequenceCompareTo(recordedRuns[recordedAt].Last) > 0)
+                                recordedAt++;
+                        }
+
+                        if (recordedAt < recordedRuns.Length
+                            && !ReferenceEquals(recordedRuns[recordedAt], recordedRunNotUsed)
+                            && rawKey.SequenceCompareTo(recordedRuns[recordedAt].First) >= 0
+                            && (deadAsOf == HLCTimestamp.Zero || recordedRuns[recordedAt].MaxModified.CompareTo(deadAsOf) <= 0))
+                        {
+                            DeadRunIndex.Run recorded = recordedRuns[recordedAt];
+
+                            if (deadRuns.MayUse(deadRunWalk!, rawKey, recorded.Last))
+                            {
+                                // The row is inside a recorded run, and the iterator shows what the run
+                                // says: every current row from here to the run's last row is a delete
+                                // record at or before the snapshot. The seek target is above the run's
+                                // last row, which is at or above this row, so the iterator moves forward.
+                                // rawKey is not read after the seek.
+                                StepOverRecordedRun(ref deadRun, rawKey, recorded, deadRunWalk!.InRange(recorded.Last));
+                                iterator.Seek(recorded.AfterLast);
+                                PersistenceBackendMetrics.RecordDeadRunSeek();
+                                recordedAt++;
+                                continue;
+                            }
+
+                            // A store wrote a row of the run after this walk registered, and the iterator
+                            // can show that row as it was before the store or after it. The walk reads the
+                            // run row by row.
+                            recordedRunNotUsed = recorded;
+                        }
+
+                        StepOverDeadRow(ref deadRun, rawKey, modified);
+
+                        if (deadRowsStepped < MaxDeadRowsSteppedPerRead)
+                        {
+                            deadRowsStepped++;
+                            tally.EntriesInspected++;
+                            tally.DeadEntriesSkipped++;
+                            iterator.Next();
+                            continue;
+                        }
+
+                        // Past the bound of one read, a delete record is a row of the page again, so the
+                        // page fills and the read ends. It stays in the run: the next read starts inside
+                        // the run this read records and seeks past it.
+                    }
+                    else
+                        CloseDeadRun(ref deadRun, steppedOver, deadRunWalk!);
+                }
 
                 ReadOnlySpan<byte> keyBytes = rawKey[..^CurrentMarkerUtf8.Length];
 
@@ -3662,6 +3958,9 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
                 iterator.Next();
             }
 
+            if (steppedOver is not null)
+                CloseDeadRun(ref deadRun, steppedOver, deadRunWalk!);
+
             bool reachedLimit = limit > 0 && result.Count >= limit;
 
             if (outOfKeyOrder)
@@ -3694,6 +3993,14 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
                 ArrayPool<byte>.Shared.Return(rentedSeek);
             if (rentedEnd is not null)
                 ArrayPool<byte>.Shared.Return(rentedEnd);
+            if (deadRun.LastStepped is not null)
+                ArrayPool<byte>.Shared.Return(deadRun.LastStepped);
+
+            if (deadRunWalk is not null)
+                deadRuns.EndWalk(deadRunWalk);
+
+            if (deadRowsStepped > 0)
+                PersistenceBackendMetrics.RecordDeadRowsStepped(deadRowsStepped);
         }
     }
 

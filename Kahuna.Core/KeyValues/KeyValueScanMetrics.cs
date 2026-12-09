@@ -86,6 +86,50 @@ internal static class KeyValueScanMetrics
             description: "Seeks that jumped a scan over the rest of a key's revision rows.");
 
     /// <summary>
+    /// Delete records a range scan stepped over one by one and left out of its page. The scan pays one
+    /// iterator step for each, and no row object. A high rate on a range that returns few rows means the
+    /// range holds many deleted keys that no scan recorded as a dead run yet.
+    /// </summary>
+    internal static readonly Counter<long> DeadRowsStepped =
+        Meter.CreateCounter<long>(
+            "kahuna.scan.dead_rows_stepped_total",
+            description: "Delete records a range scan stepped over without a row in its page.");
+
+    /// <summary>
+    /// Seeks that moved a range scan past a dead run recorded by an earlier scan. Each seek replaces the
+    /// walk of every delete record in the run.
+    /// </summary>
+    internal static readonly Counter<long> DeadRunSeeks =
+        Meter.CreateCounter<long>(
+            "kahuna.scan.dead_run_seeks_total",
+            description: "Seeks that moved a range scan past a recorded run of delete records.");
+
+    /// <summary>Dead runs that range scans recorded, new or grown by a merge with a run next to them.</summary>
+    internal static readonly Counter<long> DeadRunsRecorded =
+        Meter.CreateCounter<long>(
+            "kahuna.scan.dead_runs_recorded_total",
+            description: "Runs of delete records that range scans recorded for later scans.");
+
+    /// <summary>
+    /// Recorded dead runs that a store removed because it wrote a key inside them. The next scan of the
+    /// range walks those delete records again and records the run again.
+    /// </summary>
+    internal static readonly Counter<long> DeadRunsDropped =
+        Meter.CreateCounter<long>(
+            "kahuna.scan.dead_runs_dropped_total",
+            description: "Recorded runs of delete records removed by a store of a key inside them.");
+
+    /// <summary>
+    /// Dead runs that a range scan walked and did not record, because a store wrote a key inside the run
+    /// during the walk. A steady rate together with a high <see cref="DeadRowsStepped"/> rate means that
+    /// writes land inside the scanned range faster than a scan walks it.
+    /// </summary>
+    internal static readonly Counter<long> DeadRunsRefused =
+        Meter.CreateCounter<long>(
+            "kahuna.scan.dead_runs_refused_total",
+            description: "Runs of delete records a range scan did not record because a store wrote inside them during the walk.");
+
+    /// <summary>
     /// Heads a RocksDB scan read with a direct lookup after its walk stopped at the page limit or at the end
     /// bound. The walk meets a key's head at the bytes "key~CURRENT", so the head of a key that is a proper
     /// prefix of another key can sort after the point where the walk stopped. Each such page reads the heads

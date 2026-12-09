@@ -184,6 +184,14 @@ public sealed class KahunaConfiguration
     public bool RocksDbDirectReads { get; set; } = true;
 
     /// <summary>
+    /// When true (default), a range scan on the RocksDB backend steps over the delete records of deleted
+    /// keys and seeks past a run of them that an earlier scan recorded, so the cost of a scan follows the
+    /// live keys of its range. When false, every delete record is a row of its page, as on the other
+    /// backends. The rows a scan returns are the same. Only affects the "rocksdb" storage backend.
+    /// </summary>
+    public bool RocksDbStepOverDeadRuns { get; set; } = true;
+
+    /// <summary>
     /// When true, enables RocksDB statistics collection for the KV/locks backend and periodic dumps to
     /// its LOG file. Off by default because statistics add per-operation overhead; enable only for
     /// tuning or diagnosis. Only affects the "rocksdb" storage backend.

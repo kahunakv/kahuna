@@ -16,6 +16,33 @@ public static class PersistenceBackendMetrics
     public static void RecordRevisionRunSeek() => KeyValueScanMetrics.RevisionRunSeeks.Add(1);
 
     /// <summary>
+    /// Counts the delete records a range scan stepped over one by one, without a row in its page
+    /// (<c>kahuna.scan.dead_rows_stepped_total</c>).
+    /// </summary>
+    public static void RecordDeadRowsStepped(long rows) => KeyValueScanMetrics.DeadRowsStepped.Add(rows);
+
+    /// <summary>
+    /// Counts one seek that moved a range scan past a dead run it knew from an earlier scan
+    /// (<c>kahuna.scan.dead_run_seeks_total</c>).
+    /// </summary>
+    public static void RecordDeadRunSeek() => KeyValueScanMetrics.DeadRunSeeks.Add(1);
+
+    /// <summary>Counts one dead run a range scan recorded for later scans (<c>kahuna.scan.dead_runs_recorded_total</c>).</summary>
+    public static void RecordDeadRunPublished() => KeyValueScanMetrics.DeadRunsRecorded.Add(1);
+
+    /// <summary>
+    /// Counts the recorded dead runs a store removed because it wrote a key inside them
+    /// (<c>kahuna.scan.dead_runs_dropped_total</c>).
+    /// </summary>
+    public static void RecordDeadRunsDropped(int runs) => KeyValueScanMetrics.DeadRunsDropped.Add(runs);
+
+    /// <summary>
+    /// Counts one dead run a range scan walked and did not record, because a store wrote a key inside it
+    /// during the walk (<c>kahuna.scan.dead_runs_refused_total</c>).
+    /// </summary>
+    public static void RecordDeadRunRefused() => KeyValueScanMetrics.DeadRunsRefused.Add(1);
+
+    /// <summary>
     /// Counts one batch of direct head lookups after a scan walk: the candidate heads it read and the heads
     /// it found (<c>kahuna.scan.passed_head_lookups_total</c>, <c>kahuna.scan.passed_heads_found_total</c>).
     /// </summary>

@@ -113,6 +113,9 @@ public sealed class KahunaCommandLineOptions
     [Option("disable-rocksdb-direct-reads", Required = false, HelpText = "Disable direct-I/O reads (default: enabled) and use buffered reads backed by the OS page cache")]
     public bool DisableRocksDbDirectReads { get; set; }
 
+    [Option("disable-rocksdb-dead-run-stepping", Required = false, HelpText = "Return every delete record to range scans (default: range scans step over delete records and seek past runs of them)")]
+    public bool DisableRocksDbDeadRunStepping { get; set; }
+
     [Option("rocksdb-statistics", Required = false, HelpText = "Enable RocksDB statistics collection and periodic LOG dumps (adds per-operation overhead; for tuning/diagnosis). Default: disabled")]
     public bool RocksDbStatistics { get; set; }
 
@@ -1020,6 +1023,9 @@ public sealed class KahunaCommandLineOptions
 
     public bool GetRocksDbDirectReads() =>
         DisableRocksDbDirectReads ? false : true;
+
+    public bool GetRocksDbStepOverDeadRuns() =>
+        DisableRocksDbDeadRunStepping ? false : true;
 
     /// <summary>
     /// The shared memtable budget in MiB: <see cref="StorageSharedMemtableBudgetMb"/> when set, otherwise its

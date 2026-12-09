@@ -1,4 +1,5 @@
 
+using Kahuna.Server.Persistence.Backend;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Handlers;
@@ -60,13 +61,23 @@ internal sealed class RangeDiskPage
     /// </summary>
     internal readonly List<string>? HistoryFencedKeysWithoutRow;
 
+    /// <summary>
+    /// The delete records the backend left out of this page, as the runs of rows it stepped over
+    /// (<see cref="SteppedDeadRuns"/>). A key whose row is inside one of them reads as absent, so the page
+    /// needs no row for it. The merge still needs the stored head of such a key when it holds another
+    /// version of it. Null when the read stepped over nothing. The object belongs to the scan and is
+    /// reset for its next page read, so it is read only until that read starts.
+    /// </summary>
+    internal readonly SteppedDeadRuns? SteppedOver;
+
     internal RangeDiskPage(
         List<(string, ReadOnlyKeyValueEntry)> projected,
         bool rawHasMore,
         string? rawNextCursor,
         KeyValueScanTally tally = default,
         Dictionary<string, long>? historyFencedKeys = null,
-        List<string>? historyFencedKeysWithoutRow = null)
+        List<string>? historyFencedKeysWithoutRow = null,
+        SteppedDeadRuns? steppedOver = null)
     {
         Projected = projected;
         RawHasMore = rawHasMore;
@@ -74,5 +85,6 @@ internal sealed class RangeDiskPage
         Tally = tally;
         HistoryFencedKeys = historyFencedKeys;
         HistoryFencedKeysWithoutRow = historyFencedKeysWithoutRow;
+        SteppedOver = steppedOver;
     }
 }
