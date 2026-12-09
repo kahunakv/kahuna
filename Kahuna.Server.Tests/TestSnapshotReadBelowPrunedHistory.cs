@@ -250,9 +250,14 @@ public sealed class TestSnapshotReadBelowPrunedHistory : RaftTrackingTest
     {
         IPersistenceBackend backend = Open("rocksdb");
 
-        // Six revisions replaced long before the cutoff, then a head inside the window.
+        // Six revisions replaced long before the cutoff, then a head inside the window. The stamps are read from
+        // the clock once, so the checks below compare with the stored values and not with a later clock reading.
+        long[] stamps = new long[6];
         for (long revision = 0; revision <= 5; revision++)
-            Assert.True(backend.StoreKeyValues([Value("doc/a", revision, MinutesAgo(300 - revision * 10))]));
+        {
+            stamps[revision] = MinutesAgo(300 - revision * 10);
+            Assert.True(backend.StoreKeyValues([Value("doc/a", revision, stamps[revision])]));
+        }
         Assert.True(backend.StoreKeyValues([Value("doc/a", 6, MinutesAgo(5))]));
 
         // The budget stops the pass after two of the five deletable rows: the two oldest.
@@ -265,7 +270,7 @@ public sealed class TestSnapshotReadBelowPrunedHistory : RaftTrackingTest
 
         // The floor names the oldest survivor, so every read it admits finds the revision it sees.
         HLCTimestamp floor = backend.GetPrunedHistoryFloor();
-        Assert.Equal(At(MinutesAgo(280)).L / 1000, floor.L / 1000);
+        Assert.Equal(At(stamps[2]), floor);
 
         await WithActor(backend, async actorRef =>
         {
@@ -273,7 +278,7 @@ public sealed class TestSnapshotReadBelowPrunedHistory : RaftTrackingTest
             Assert.Equal(KeyValueResponseType.SnapshotTooOld, below.Type);
 
             // Between revisions 4 and 5: revision 4, which a newest-first delete would have removed.
-            KeyValueResponse between = await Ask(actorRef, Snapshot(KeyValueRequestType.TryGet, "doc/a", At(MinutesAgo(255))));
+            KeyValueResponse between = await Ask(actorRef, Snapshot(KeyValueRequestType.TryGet, "doc/a", At((stamps[4] + stamps[5]) / 2)));
             Assert.Equal(KeyValueResponseType.Get, between.Type);
             Assert.NotNull(between.Entry);
             Assert.Equal(4, between.Entry.Revision);
