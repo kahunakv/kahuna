@@ -569,16 +569,43 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
 
         (IRaft[] rafts, KahunaManager[] managers, _) = await AssembleOverridable();
 
+        ScenarioProgress progress = new();
         int disposedNode = -1;
+        bool ended = false;
 
         try
+        {
+            if (!await EndsWithin(Scenario(), ScenarioLimitMs, ct))
+                Assert.Fail($"The scenario did not end within {ScenarioLimitMs * TimingScale / 1000:0} s. It waited for {progress.Step}, and the scan loop was in {progress.LoopCall}.");
+
+            ended = true;
+        }
+        finally
+        {
+            List<Task> teardown = [];
+            for (int i = 0; i < rafts.Length; i++)
+            {
+                if (i != disposedNode)
+                    teardown.Add(LeaveCluster(rafts[i]));
+            }
+
+            // A failure of the scenario is the more useful message, so a teardown that does not end is reported only
+            // after a scenario that passed.
+            if (!await EndsWithin(Task.WhenAll(teardown), TeardownLimitMs, ct) && ended)
+                Assert.Fail($"The teardown of the nodes did not end within {TeardownLimitMs * TimingScale / 1000:0} s.");
+        }
+
+        async Task Scenario()
         {
             KeyValuePair<int, string>[] keys = FreshKeyPerPartition(managers[0], "dcn");
             Assert.True(keys.Length >= 2, "the fixture needs a data partition and a coordinator partition");
 
+            progress.Step = "the choice of a data leader and a coordinator leader";
             (_, string dataKey, int dataLeader, string coordinatorKey, int coordinatorLeader) = await PickDistinctLeaders(keys, rafts, ct);
 
             KahunaManager leader = managers[dataLeader];
+
+            progress.Step = "the seed write";
             await Seed(leader, dataKey, ct);
 
             using CancellationTokenSource loopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -603,6 +630,7 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
 
                     try
                     {
+                        progress.LoopCall = "the begin of a session";
                         (KeyValueResponseType beginType, TransactionHandle handle) = await leader.LocateAndStartTransaction(
                             new KeyValueTransactionOptions
                             {
@@ -614,12 +642,14 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
 
                         if (beginType != KeyValueResponseType.Set)
                         {
+                            progress.LoopCall = "a pause after a refused begin";
                             await Task.Delay(20, loopCts.Token);
                             continue;
                         }
 
                         open = handle;
 
+                        progress.LoopCall = "the range lock";
                         (KeyValueResponseType lockType, _) = await leader.LocateAndTryAcquireRangeLock(
                             handle.TransactionId, BucketOf(dataKey), dataKey, true, dataKey, true, LockExpiresMs, KeyValueDurability.Persistent, RangeLockMode.Shared, loopCts.Token,
                             coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom());
@@ -627,6 +657,7 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
                         if (lockType == KeyValueResponseType.Locked)
                             Interlocked.Increment(ref scans);
 
+                        progress.LoopCall = "the commit";
                         TransactionCommitAnswer answer = await leader.LocateAndCommitTransaction(handle, loopCts.Token);
 
                         if (answer.Type is KeyValueResponseType.Committed or KeyValueResponseType.Aborted)
@@ -642,25 +673,33 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
                         threw = true;
                     }
 
+                    progress.LoopCall = "the rollback of a session that did not end";
                     if (!open.IsEmpty && await RollBackAbandoned(leader, open, ct) == KeyValueResponseType.MustRetry)
                         Interlocked.Increment(ref unended);
 
                     if (threw)
                     {
+                        progress.LoopCall = "a pause after a call that threw";
                         try { await Task.Delay(20, loopCts.Token); } catch (OperationCanceledException) { return; }
                     }
                 }
+
+                progress.LoopCall = "no call, because it ended";
             }
 
             Task loop = ScanLoop();
 
+            progress.Step = "three scans of the loop";
             await WaitUntilAsync(() => Volatile.Read(ref scans) >= 3, timeoutMs: 20_000);
 
-            await LeaveCluster(rafts[coordinatorLeader]);
+            progress.Step = "the stop of the coordinator node";
             disposedNode = coordinatorLeader;
+            await LeaveCluster(rafts[coordinatorLeader]);
 
             await Task.Delay(2_000, ct);
             loopCts.Cancel();
+
+            progress.Step = "the end of the scan loop after its stop signal";
             await loop;
 
             Assert.True(Volatile.Read(ref scans) >= 3);
@@ -671,22 +710,64 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
                 $"{Volatile.Read(ref unended)} session(s) could be neither committed nor rolled back: the rollback still answered MustRetry after its budget");
 
             // Every scan's lock is gone from the data leader within seconds, not after the 60 s lease.
+            progress.Step = "the release of every lock on the data leader";
             await WaitUntilAsync(async () => (await leader.KeyValues.GetRangeLocksAsync(BucketOf(dataKey))).Count == 0, timeoutMs: 10_000);
 
+            progress.Step = "the exclusive lock of a writer";
             TransactionHandle writer = await StartPessimistic(leader, "", ct);
             Assert.Equal(KeyValueResponseType.Locked, await TryPointRangeLock(leader, writer, dataKey, RangeLockMode.Exclusive, ct));
+
+            progress.Step = "the rollback of the writer";
             await leader.LocateAndRollbackTransaction(writer, ct);
         }
-        finally
-        {
-            List<Task> teardown = [];
-            for (int i = 0; i < rafts.Length; i++)
-            {
-                if (i != disposedNode)
-                    teardown.Add(LeaveCluster(rafts[i]));
-            }
+    }
 
-            await Task.WhenAll(teardown);
+    /// <summary>
+    /// The longest <see cref="DisposedCoordinatorNode_LeavesNoLockBehind_OnTheDataLeader"/> may run before its
+    /// teardown, scaled by <c>KAHUNA_TEST_TIMING_SCALE</c>. The scenario ends in about 4 s. Its calls cross a node
+    /// that is stopped under them, and a call that never ends would stop the whole test run: the run aborts at the
+    /// hang timeout of the test runner, and the tests that did not start report nothing. The test fails instead
+    /// and names the step that did not end. The limit plus <see cref="TeardownLimitMs"/> stays below the 10 minute
+    /// hang timeout of CI at a timing scale of 3.
+    /// </summary>
+    private const int ScenarioLimitMs = 120_000;
+
+    /// <summary>The longest the teardown of the nodes may run, scaled by <c>KAHUNA_TEST_TIMING_SCALE</c>.</summary>
+    private const int TeardownLimitMs = 30_000;
+
+    /// <summary>
+    /// Waits for <paramref name="task"/> for at most <paramref name="limitMs"/> scaled, and answers whether it ended.
+    /// When the task ends with an exception, this method throws that exception.
+    /// </summary>
+    private static async Task<bool> EndsWithin(Task task, int limitMs, CancellationToken ct)
+    {
+        using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        if (await Task.WhenAny(task, Task.Delay(TimeSpan.FromMilliseconds(limitMs * TimingScale), limit.Token)) != task)
+            return false;
+
+        await limit.CancelAsync();
+        await task;
+        return true;
+    }
+
+    /// <summary>The step a scenario waits for, and the call its loop is in, for the message of a scenario that does not end.</summary>
+    private sealed class ScenarioProgress
+    {
+        private volatile string step = "the start";
+
+        private volatile string loopCall = "no call, because it did not start";
+
+        public string Step
+        {
+            get => step;
+            set => step = value;
+        }
+
+        public string LoopCall
+        {
+            get => loopCall;
+            set => loopCall = value;
         }
     }
 
