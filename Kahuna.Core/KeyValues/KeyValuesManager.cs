@@ -332,6 +332,9 @@ internal sealed partial class KeyValuesManager : IDisposable
     /// <summary>Test-only access to the operation registrar, for refusing a completion on demand.</summary>
     internal OperationRegistrar Registrar => operationRegistrar;
 
+    /// <summary>The checker of intents whose transaction may have ended. Test access.</summary>
+    internal OrphanedIntentChecker OrphanedIntents => runtime.OrphanedIntents;
+
     /// <summary>Test-only access to the routed scan operations, for overriding the per-page retry budget.</summary>
     internal RoutedScanOperations RoutedScans => routedScans;
 
@@ -638,7 +641,7 @@ internal sealed partial class KeyValuesManager : IDisposable
         raft.OnRestoreFinished += OnPartitionRestoreFinished;
     }
 
-    private void OnPartitionRestoreFinished(int partitionId)
+    internal void OnPartitionRestoreFinished(int partitionId)
     {
         // Before the partition takes new entries, and so before its first compaction: a partition with a history hold
         // is pinned whole now, and the reconcile narrows the pin off this thread.
@@ -674,6 +677,18 @@ internal sealed partial class KeyValuesManager : IDisposable
         {
             // Over-retention is safe; the release is a memory/snapshot-size concern, never a correctness one.
             logger.LogError(ex, "Failed to release settled prepared intents of partition #{PartitionId} after its restore", partitionId);
+        }
+
+        try
+        {
+            int repairs = replicator.ScheduleReplayedCommitRepairs(partitionId, key => locator.LocateRange(key).PartitionId);
+
+            if (repairs > 0)
+                logger.LogWarning("The restart replay of partition #{PartitionId} settled {Count} commit(s) whose value was not on this node at that point; verifying them now", partitionId, repairs);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to schedule the commit repairs of partition #{PartitionId} after its restore", partitionId);
         }
 
         GradeRestoredMaterializations(partitionId);

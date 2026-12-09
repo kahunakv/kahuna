@@ -61,6 +61,7 @@ public partial class GrpcInterNodeCommunication
             ExpiresMs = expiresMs,
             Durability = (GrpcKeyValueDurability)durability,
             ConflictPolicy = TransactionConflictPolicyWire.ToGrpc(YieldingIntentPolicyScope.Current),
+            SessionRegistered = SessionRegisteredScope.IsActive,
         };
 
         GrpcServerBatcherResponse response = await ForwardAsync(batcher.Enqueue(request).WaitAsync(cancellationToken), "TryAcquireExclusiveLock", node).ConfigureAwait(false);
@@ -143,7 +144,8 @@ public partial class GrpcInterNodeCommunication
             TransactionIdNode = transactionId.N,
             TransactionIdPhysical = transactionId.L,
             TransactionIdCounter = transactionId.C,
-            ConflictPolicy = TransactionConflictPolicyWire.ToGrpc(YieldingIntentPolicyScope.Current)
+            ConflictPolicy = TransactionConflictPolicyWire.ToGrpc(YieldingIntentPolicyScope.Current),
+            SessionRegistered = SessionRegisteredScope.IsActive
         };
 
         AddAcquireLockRequestItems(request.Items, xkeys);

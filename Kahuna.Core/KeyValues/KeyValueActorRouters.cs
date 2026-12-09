@@ -189,7 +189,8 @@ internal sealed class KeyValueActorRouters
                 ephemeralPreparedIntentStore,
                 ephemeralTransactionRecordStore,
                 runtime.LapsedRangeLocks,
-                ephemeralPublishedHeads[i]
+                ephemeralPublishedHeads[i],
+                runtime.OrphanedIntents
             ));
 
         return new KeyValueActorRing(ephemeralInstances, ephemeralPublishedHeads);
@@ -228,7 +229,8 @@ internal sealed class KeyValueActorRouters
                 preparedIntentStore,
                 transactionRecordStore,
                 runtime.LapsedRangeLocks,
-                persistentPublishedHeads[i]
+                persistentPublishedHeads[i],
+                runtime.OrphanedIntents
             ));
 
         return new KeyValueActorRing(persistentInstances, persistentPublishedHeads);

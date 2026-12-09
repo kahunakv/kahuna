@@ -1385,6 +1385,41 @@ internal static class DurableTransactionMetrics
             description: "Session-owned write intents and range locks dropped after outliving the liveness ceiling.");
 
     /// <summary>
+    /// Checks of the session of a transaction whose session-owned write intent, older than the check threshold,
+    /// stood in the way of a request of another transaction, by result: <c>released</c> (no node holds the session and the intent was dropped),
+    /// <c>session_present</c>, <c>unknown</c> (a node could not be asked), <c>intent_gone</c> (the intent was
+    /// released before the check ended) and <c>not_started</c> (the node ran the most checks it runs at once).
+    /// A <c>released</c> count marks a lock that nothing else would have released before the liveness ceiling.
+    /// </summary>
+    internal static readonly Counter<long> OrphanedIntentChecks =
+        Meter.CreateCounter<long>(
+            "kahuna.kv.orphaned_intent_checks",
+            description: "Checks of the session of a transaction that holds a contended session-owned write intent, by result.");
+
+    private static readonly KeyValuePair<string, object?> OrphanedIntentCheckReleased = new("result", "released");
+
+    private static readonly KeyValuePair<string, object?> OrphanedIntentCheckSessionPresent = new("result", "session_present");
+
+    private static readonly KeyValuePair<string, object?> OrphanedIntentCheckUnknown = new("result", "unknown");
+
+    private static readonly KeyValuePair<string, object?> OrphanedIntentCheckIntentGone = new("result", "intent_gone");
+
+    private static readonly KeyValuePair<string, object?> OrphanedIntentCheckNotStarted = new("result", "not_started");
+
+    /// <summary>Counts one ended check of <see cref="OrphanedIntentChecks"/>.</summary>
+    internal static void OrphanedIntentCheckEnded(OrphanedIntentCheckResult result)
+    {
+        OrphanedIntentChecks.Add(1, result switch
+        {
+            OrphanedIntentCheckResult.Released => OrphanedIntentCheckReleased,
+            OrphanedIntentCheckResult.SessionPresent => OrphanedIntentCheckSessionPresent,
+            OrphanedIntentCheckResult.IntentGone => OrphanedIntentCheckIntentGone,
+            OrphanedIntentCheckResult.NotStarted => OrphanedIntentCheckNotStarted,
+            _ => OrphanedIntentCheckUnknown
+        });
+    }
+
+    /// <summary>
     /// Point-key write intents a foreground writer took over from a yielding transaction, tagged by the
     /// operation that took them (lock, set, delete, extend). A firing marks maintenance work stepping aside for
     /// foreground work, exactly as the yield contract intends; a sustained rate against one owner marks a

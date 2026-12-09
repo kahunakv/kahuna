@@ -522,12 +522,14 @@ internal sealed partial class TransactionCoordinator
         if (manager.IsKeyQuiesced(input.RecordAnchorKey))
             return input.RecordAnchorKey;
 
-        foreach (DurablePartitionPrepare partition in input.Partitions)
+        for (int p = 0; p < input.Partitions.Count; p++)
         {
-            foreach (PreparedIntent intent in partition.Intents)
+            IReadOnlyList<PreparedIntent> intents = input.Partitions[p].Intents;
+
+            for (int i = 0; i < intents.Count; i++)
             {
-                if (manager.IsKeyQuiesced(intent.Key))
-                    return intent.Key;
+                if (manager.IsKeyQuiesced(intents[i].Key))
+                    return intents[i].Key;
             }
         }
 
@@ -694,12 +696,14 @@ internal sealed partial class TransactionCoordinator
 
         int txCount = 0;
         long txBytes = 0;
-        foreach (DurablePartitionPrepare partition in input.Partitions)
-            foreach (PreparedIntent intent in partition.Intents)
-            {
-                txCount++;
-                txBytes += intent.Value?.Length ?? 0;
-            }
+        for (int p = 0; p < input.Partitions.Count; p++)
+        {
+            IReadOnlyList<PreparedIntent> intents = input.Partitions[p].Intents;
+            txCount += intents.Count;
+
+            for (int i = 0; i < intents.Count; i++)
+                txBytes += intents[i].Value?.Length ?? 0;
+        }
 
         PreparedIntentStore store = manager.DurablePreparedIntentStore;
         if (maxCount > 0 && store.Count + txCount > maxCount)

@@ -105,6 +105,10 @@ internal sealed class KeyValueContext
     /// key-value actor of the node and read by the commit-time lock proof. A bare test context gets its own.</summary>
     public LapsedRangeLockRegistry LapsedRangeLocks { get; }
 
+    /// <summary>The node's checker of intents whose transaction may have ended. Null for an actor built
+    /// without one (tests, stand-alone spawns): its intents are then never checked.</summary>
+    internal OrphanedIntentChecker? OrphanedIntents { get; }
+
     public IPersistenceBackend PersistenceBackend  { get; }
 
     /// <summary>
@@ -243,7 +247,8 @@ internal sealed class KeyValueContext
         Transactions.PreparedIntentStore? preparedIntentStore = null,
         Transactions.TransactionRecordStore? transactionRecordStore = null,
         LapsedRangeLockRegistry? lapsedRangeLocks = null,
-        PublishedHeadTable? publishedHeads = null
+        PublishedHeadTable? publishedHeads = null,
+        OrphanedIntentChecker? orphanedIntents = null
     )
     {
         ActorContext = actorContext;
@@ -269,6 +274,7 @@ internal sealed class KeyValueContext
         PreparedIntentStore = preparedIntentStore;
         TransactionRecordStore = transactionRecordStore;
         LapsedRangeLocks = lapsedRangeLocks ?? new LapsedRangeLockRegistry();
+        OrphanedIntents = orphanedIntents;
     }
 
     /// <summary>

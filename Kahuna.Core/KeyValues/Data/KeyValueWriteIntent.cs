@@ -1,4 +1,5 @@
 
+using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
 using Kahuna.Server.KeyValues.Logging;
@@ -93,6 +94,83 @@ internal sealed class KeyValueWriteIntent
     /// mints afterwards is above it. Zero when no snapshot read passed over the intent.
     /// </summary>
     public HLCTimestamp CommitFloor { get; set; }
+
+    /// <summary>
+    /// True when a request registered on the session of the owning transaction planted or refreshed this intent,
+    /// so the transaction has a session on the node that began it for as long as it runs. Only such an intent is
+    /// checked against its session (<see cref="KeyValueOrphanedIntent"/>): a transaction that manages its own
+    /// commit has no session, and its locks answer to their lease alone. A request from a node that does not send
+    /// the mark leaves it false.
+    /// </summary>
+    public bool SessionRegistered { get; set; }
+
+    /// <summary>
+    /// The actor clock at the last refusal that asked for a check of the owner's session
+    /// (<see cref="KeyValueOrphanedIntent.TryClaimCheck"/>). Spaces the checks of one intent. Zero when none ran.
+    /// </summary>
+    public HLCTimestamp SessionCheckedAt { get; set; }
+}
+
+/// <summary>
+/// The rule that finds a point intent whose transaction has ended. A session-owned intent (no lease) is released
+/// by the commit or rollback of its transaction, which releases what the session recorded. An intent the session
+/// never recorded is released by nothing: a lock request that reached the partition leader after its sender
+/// stopped waiting for it, and after the transaction ended, plants one. It then refuses every other transaction
+/// until the partition changes leader or the session-owned ceiling passes.
+///
+/// <para>A session lives on the node that began its transaction, from before the first operation until the
+/// commit or rollback has released everything the session recorded. So when every node answers that it holds no
+/// session for the owner, nothing can release the intent and nothing can commit through it. The leader asks
+/// that question when the intent has held its key for <see cref="CheckAfterMs"/> and stands in the way of a
+/// request of another transaction (<see cref="KeyValueWriteIntentLease.IsLiveAgainstRequest"/>), and drops the
+/// intent on that answer. A node that cannot be asked can hold the session, and the intent then stays.</para>
+///
+/// <para>The rule leaves three kinds of intent to their own machinery: one with a lease, which ends by itself;
+/// a prepared one, which the decision of its transaction resolves; and one claimed by a commit probe, which the
+/// commit applies or rolls back.</para>
+/// </summary>
+internal static class KeyValueOrphanedIntent
+{
+    /// <summary>How long an intent must have held its key before a blocked request starts a check of its owner's session.
+    /// Shorter than any wait a caller gives a lock, and longer than the time a transaction holds a lock in the
+    /// common case, so a short transaction is never checked.</summary>
+    internal const int CheckAfterMs = 2_000;
+
+    /// <summary>The least time between two checks of one intent. A live owner is asked this often while another
+    /// transaction keeps asking for its key.</summary>
+    internal const int CheckIntervalMs = 5_000;
+
+    /// <summary>
+    /// Whether the rule covers <paramref name="intent"/>: planted for a session, with no lease, not prepared and
+    /// not claimed by a commit probe or a finalize.
+    /// </summary>
+    internal static bool Covers(KeyValueWriteIntent intent) =>
+        intent.SessionRegistered
+        && intent.Expires == HLCTimestamp.Zero
+        && intent.CommitTimestamp.IsNull()
+        && !intent.HeldForCommit
+        && !intent.Pinned;
+
+    /// <summary>
+    /// Called in the key's actor turn by a request that <paramref name="intent"/> refuses. Returns true when the
+    /// owner's session is due for a check, and stamps the intent so the next check waits
+    /// <paramref name="checkIntervalMs"/>. The caller reports the answer to its sender, which runs the check off
+    /// the actor.
+    /// </summary>
+    internal static bool TryClaimCheck(KeyValueWriteIntent intent, HLCTimestamp currentTime, int checkAfterMs = CheckAfterMs, int checkIntervalMs = CheckIntervalMs)
+    {
+        if (!Covers(intent) || intent.AcquiredAt == HLCTimestamp.Zero)
+            return false;
+
+        if ((currentTime - intent.AcquiredAt).TotalMilliseconds < checkAfterMs)
+            return false;
+
+        if (intent.SessionCheckedAt != HLCTimestamp.Zero && (currentTime - intent.SessionCheckedAt).TotalMilliseconds < checkIntervalMs)
+            return false;
+
+        intent.SessionCheckedAt = currentTime;
+        return true;
+    }
 }
 
 /// <summary>
@@ -268,6 +346,25 @@ internal static class KeyValueWriteIntentLease
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// <see cref="IsLive(KeyValueContext, string?, KeyValueWriteIntent, HLCTimestamp)"/> for an intent that
+    /// stands in the way of a request of another transaction: a lock, a write, a delete, a lease extension, a
+    /// range lock, a commit-time conflict check, or a read that waits for the holder. When the intent is live
+    /// and its owner's session is due for a check (<see cref="KeyValueOrphanedIntent.TryClaimCheck"/>), the
+    /// check starts off the actor (<see cref="OrphanedIntentChecker"/>). The request is answered as for any live
+    /// intent, and a later attempt finds the key free when the owner's transaction had ended.
+    /// </summary>
+    internal static bool IsLiveAgainstRequest(KeyValueContext context, string key, KeyValueDurability durability, KeyValueWriteIntent intent, HLCTimestamp currentTime)
+    {
+        if (!IsLive(context, key, intent, currentTime))
+            return false;
+
+        if (KeyValueOrphanedIntent.TryClaimCheck(intent, currentTime))
+            context.OrphanedIntents?.Start(key, durability, intent.TransactionId, intent.AcquiredAt);
+
+        return true;
     }
 
     /// <summary>

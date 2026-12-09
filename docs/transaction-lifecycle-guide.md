@@ -795,6 +795,62 @@ leader holds nothing of the transaction with or without the release.
 was sent, and `commit_applied` for a written key that needed none. A one-phase workload whose written keys
 stay under `sent` commits on nodes that do not lead those keys.
 
+### 6.10 Locks of an ended session
+
+A lock with no lease belongs to its session and ends with it: the commit or the rollback of the session
+releases it (§6.9). A lock request can be granted after that release has run. A node that forwards a lock
+request to the leader of the key stops waiting for the answer at its request deadline and answers `MustRetry`.
+The request stays in the connection, and when the link is cut it reaches the leader later, after the session
+has committed or rolled back. The leader grants it. No session remains to release the lock, so it holds the
+key until the partition changes leader or until the session liveness ceiling.
+
+The leader of the key removes such a lock. A lock request that a session registered carries a mark, and the
+intent it plants keeps the mark. The leader checks the session of the intent's owner when a marked intent
+stands in the way of a request of another transaction:
+
+| Request | Answer while the intent stands |
+|---|---|
+| A point lock, taken alone or with others | `AlreadyLocked` |
+| A write, a delete, a lease extension | `MustRetry` |
+| A range lock over the key | `AlreadyLocked` |
+| The conflict check of a commit | `Aborted` |
+| A transactional read that waits for the holder | The read waits |
+
+The check starts under these conditions:
+
+- The intent has no lease, is not prepared, is not claimed by a commit and is not pinned by a recovered
+  record.
+- The intent has held the key for at least 2 seconds.
+- The last check of this intent started at least 5 seconds ago.
+
+The check asks every node whether it holds a session for the owner. A node answers for itself and forwards the
+question to no other node. The answers decide the result:
+
+| Answers | Result |
+|---|---|
+| A node holds the session | The lock stays |
+| A node did not answer, or answered with an error | The lock stays. The next refusal after 5 seconds starts another check |
+| Every node answered that it holds no session | The leader removes the intent, if the key still holds the same intent |
+
+A session is removed from its node only when its transaction has a final outcome and its releases were
+acknowledged. A commit with no confirmed outcome keeps its session, so its locks stay. The removal compares
+the owner and the time the intent was planted, so a lock that the same transaction id took again is not
+removed by an older check.
+
+The check runs outside the request, which is answered at once as for any live intent. A later attempt finds
+the key free. A node runs at most 16 checks at a time. A standalone node answers from its own session table.
+
+The rule covers the intents of point locks taken one at a time or many at a time. These are left alone:
+
+- An intent without the mark: a lock taken by a script transaction or directly through the lock API, and a
+  lock request forwarded by a node that predates the mark.
+- A prefix lock and a range lock. Each has a lease.
+- A staged write that arrives after its session ended.
+
+`kahuna.kv.orphaned_intent_checks{result}` counts the checks: `released`, `session_present`, `unknown`
+(a node did not answer), `intent_gone` (the key no longer held the same intent) and `not_started` (the node
+was already running 16 checks). One warning line names the key, the owner and the age of each lock removed.
+
 ---
 
 ## 7. The partition write aggregator
@@ -1081,6 +1137,7 @@ The time of a commit call and its stages are in §6.8.
 | Durable stores | `Transactions/TransactionRecordStore.cs`, `PreparedIntentStore.cs` (+ their state machines) |
 | Deferred-window visibility | `Handlers/DurableReadVisibility.cs`, `PreparedIntentVisibility.cs`, `ForeignIntentWriteResolver.cs` |
 | Commit or rollback of a lost session | `Transactions/TransactionCoordinator.LostSession.cs` |
+| Locks of an ended session | `KeyValues/OrphanedIntentChecker.cs`, `KeyValues/Data/KeyValueWriteIntent.cs` (`KeyValueOrphanedIntent`), `KeyValues/SessionRegisteredScope.cs`, `Locator/LocatorTransactionOperations.cs` (`LocateSessionAsync`) |
 | Recovery | `Transactions/DurableTransactionRecovery.cs` |
 | Aggregator | `KeyValues/Writes/` (`PartitionWriteAggregator`, `DurableProposalSubmission`, `IPartitionBatchExecutor`) |
 | Replication | `Replication/` (`ReplicationTypes`, `ReplicationSerializer`, restorers) |

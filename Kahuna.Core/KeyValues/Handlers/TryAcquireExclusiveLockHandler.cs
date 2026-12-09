@@ -69,6 +69,7 @@ internal sealed class TryAcquireExclusiveLockHandler : BaseHandler
             if (entry.WriteIntent.TransactionId == message.TransactionId)
             {
                 entry.WriteIntent.Expires = KeyValueWriteIntentLease.FromRequest(currentTime, message.ExpiresMs, context.SessionOwnedIntentCeilingMs);
+                entry.WriteIntent.SessionRegistered |= message.SessionRegistered;
 
                 // The intent may have been planted by this transaction's own range lock, which stamps every
                 // covered key without materializing a decided-but-unsettled predecessor's committed value.
@@ -82,7 +83,7 @@ internal sealed class TryAcquireExclusiveLockHandler : BaseHandler
             }
 
             // Check if the lease is still active
-            if (KeyValueWriteIntentLease.IsLive(context, message.Key, entry.WriteIntent, currentTime))
+            if (KeyValueWriteIntentLease.IsLiveAgainstRequest(context, message.Key, message.Durability, entry.WriteIntent, currentTime))
             {
                 // A holder whose transaction is already durably decided is not a live conflict: its intent is
                 // only waiting for the resolution that clears it, which under deferred settlement runs in the
@@ -131,6 +132,7 @@ internal sealed class TryAcquireExclusiveLockHandler : BaseHandler
             Expires = KeyValueWriteIntentLease.FromRequest(currentTime, message.ExpiresMs, context.SessionOwnedIntentCeilingMs),
             AcquiredAt = currentTime,
             Yielding = message.ConflictPolicy == TransactionConflictPolicy.Yield,
+            SessionRegistered = message.SessionRegistered,
         };
         
         context.Logger.LogAssignedWriteIntent(message.Key, message.TransactionId);

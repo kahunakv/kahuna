@@ -190,7 +190,7 @@ internal sealed class TryGetHandler : BaseHandler
                          && KeyValueWriteIntentSafeTime.MustWait(entry, entry.WriteIntent, message.ReadTimestamp))
                     return KeyValueStaticResponses.WaitingForReplicationResponse;
                 else if (intentWaitDeadline != 0
-                         && MustParkBehindIntent(message.Key, message.TransactionId, message.IntentWait, message.ForeignDecisionHint, entry, currentTime, intentWaitDeadline))
+                         && MustParkBehindIntent(message.Key, message.TransactionId, message.IntentWait, message.ForeignDecisionHint, entry, currentTime, intentWaitDeadline, message.Durability))
                 {
                     parkEntry = entry;
                     return PointReadStep.Detached(PointReadDetach.IntentWait, -1);
@@ -450,7 +450,8 @@ internal sealed class TryGetHandler : BaseHandler
         Transactions.Data.ForeignDecisionHint hint,
         KeyValueEntry? entry,
         HLCTimestamp currentTime,
-        long deadline)
+        long deadline,
+        KeyValueDurability durability)
     {
         lastWaitExit = null;
 
@@ -461,7 +462,7 @@ internal sealed class TryGetHandler : BaseHandler
             return false;
 
         if (intent.Yielding
-            || !KeyValueWriteIntentLease.IsLive(context, key, intent, currentTime)
+            || !KeyValueWriteIntentLease.IsLiveAgainstRequest(context, key, durability, intent, currentTime)
             || IsAwaitingSettlement(key, intent.TransactionId, hint))
             return false;
 

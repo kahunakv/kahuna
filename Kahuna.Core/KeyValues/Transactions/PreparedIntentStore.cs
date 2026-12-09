@@ -1094,6 +1094,15 @@ internal sealed partial class PreparedIntentStore
     /// store.</summary>
     public void AttachCommittedSettleObserver(Action<PreparedIntent> observer) => onCommittedSettleApplied = observer;
 
+    // The same signal for a commit settlement that a restart replay applies, with the partition that replays.
+    private Action<int, PreparedIntent>? onCommittedSettleReplayed;
+
+    /// <summary>Wires the observer of the commit settlements a restart replay applies (manager construction). Apart
+    /// from the live hook because a replay moves a key's rows forward with no message to the key's actor: what the
+    /// live hook repairs at once, through the actor, has to wait here until the partition's replay is complete.
+    /// Runs on the replay thread outside the gate and must not re-enter the store.</summary>
+    public void AttachReplayedSettleObserver(Action<int, PreparedIntent> observer) => onCommittedSettleReplayed = observer;
+
     // The node's open key-value watches. A durable transaction's write is a watch event at exactly one point: the
     // live apply that takes its intent from pending to committed. Null publishes nothing.
     private Watch.KeyValueWatchBroker? watchBroker;
@@ -1767,7 +1776,13 @@ internal sealed partial class PreparedIntentStore
 
                 bool committedNow = command is ResolveIntentCommand { Commit: true }
                     && result.Outcome is TransactionApplyOutcome.Applied or TransactionApplyOutcome.IdempotentNoop;
+
+                // Only a removal that took effect. The state machine refuses the removal of an intent that another
+                // transaction left at the key, and that intent has its own settle still to come. A restart replay
+                // meets one: a snapshot that caught an intent between its resolve and its removal reloads it as
+                // committed, and the settles of the key's earlier transactions replay before its own.
                 bool removedCommitted = command is RemoveIntentCommand
+                    && result.Outcome == TransactionApplyOutcome.Applied
                     && existing.Resolution == PreparedIntentResolution.Committed;
 
                 if (committedNow || removedCommitted)
@@ -1923,7 +1938,12 @@ internal sealed partial class PreparedIntentStore
             SignalFenceWaiters();
 
         if (settledCommit is not null)
-            onCommittedSettleApplied?.Invoke(settledCommit);
+        {
+            if (replay)
+                onCommittedSettleReplayed?.Invoke(partitionId, settledCommit);
+            else
+                onCommittedSettleApplied?.Invoke(settledCommit);
+        }
 
         if (watchCommit is not null)
             PublishCommittedWrite(watchCommit, partitionId, logIndex);

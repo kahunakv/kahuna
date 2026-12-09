@@ -101,6 +101,7 @@ internal sealed class LocalLockOperations
         );
 
         request.ConflictPolicy = YieldingIntentPolicyScope.Current;
+        request.SessionRegistered = SessionRegisteredScope.IsActive;
 
         try
         {
@@ -272,6 +273,7 @@ internal sealed class LocalLockOperations
             );
 
             request.ConflictPolicy = YieldingIntentPolicyScope.Current;
+            request.SessionRegistered = SessionRegisteredScope.IsActive;
 
             try
             {

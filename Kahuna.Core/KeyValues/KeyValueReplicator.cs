@@ -556,6 +556,51 @@ internal sealed class KeyValueReplicator
         DriveCommitRepairDetached(partitionId, intent);
     }
 
+    // The commits whose value a restart replay found missing, per replaying partition, newest revision per key.
+    private readonly ConcurrentDictionary<int, ConcurrentDictionary<string, PreparedIntent>> replayedCommitRepairs = new();
+
+    /// <summary>
+    /// Keeps a commit that the restart replay of <paramref name="partitionId"/> settled with its value missing here,
+    /// for <see cref="ScheduleReplayedCommitRepairs"/> once the replay is complete. The repair applies the commit
+    /// through the key's actor, which then holds the key in memory, and the rows that the rest of the replay
+    /// installs send no message to the actor: a repair during the replay leaves the key readable at that revision
+    /// for as long as it stays resident, while its stored row is newer.
+    /// </summary>
+    public void DeferCommitRepairUntilRestored(int partitionId, PreparedIntent intent) =>
+        replayedCommitRepairs
+            .GetOrAdd(partitionId, static _ => new ConcurrentDictionary<string, PreparedIntent>(StringComparer.Ordinal))
+            .AddOrUpdate(intent.Key, intent, (_, existing) => existing.Revision > intent.Revision ? existing : intent);
+
+    /// <summary>
+    /// Schedules the repairs that the completed replay of <paramref name="partitionId"/> left, and returns how many
+    /// there were. Each one first verifies the durable state, so a commit that the replay installed or passed after
+    /// it was deferred ends there. <paramref name="ownerOf"/> gives the partition that a key routes to now; a key it
+    /// cannot route (the range map can still be behind when a data partition finishes its replay) is repaired under
+    /// the partition whose log settled it, because the deferred commit is the last copy of the value here.
+    /// </summary>
+    public int ScheduleReplayedCommitRepairs(int partitionId, Func<string, int> ownerOf)
+    {
+        if (!replayedCommitRepairs.TryRemove(partitionId, out ConcurrentDictionary<string, PreparedIntent>? deferred))
+            return 0;
+
+        foreach (PreparedIntent intent in deferred.Values)
+        {
+            int owner;
+            try
+            {
+                owner = ownerOf(intent.Key);
+            }
+            catch
+            {
+                owner = partitionId;
+            }
+
+            ScheduleDurableCommitRepair(owner, intent);
+        }
+
+        return deferred.Count;
+    }
+
     /// <summary>
     /// Re-drives a parked commit repair for <paramref name="key"/>, if one is armed — invoked by the fence's
     /// refusal-streak hook, so a repair that failed its initial drives keeps being retried for as long as the

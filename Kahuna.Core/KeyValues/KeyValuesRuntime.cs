@@ -31,6 +31,11 @@ namespace Kahuna.Server.KeyValues;
 /// </summary>
 internal sealed class KeyValuesRuntime
 {
+    internal KeyValuesRuntime()
+    {
+        OrphanedIntents = new(this);
+    }
+
     internal required ActorSystem ActorSystem { get; init; }
 
     /// <summary>Cancelled when the node begins to shut down (<see cref="KeyValuesManager.SignalShutdown"/>), before
@@ -127,6 +132,10 @@ internal sealed class KeyValuesRuntime
     /// <summary>The transactions whose range lock this node stopped honoring. Written by the key-value actors,
     /// read by the commit-time lock proof.</summary>
     internal LapsedRangeLockRegistry LapsedRangeLocks { get; } = new();
+
+    /// <summary>Checks the session of a transaction whose intent stands in the way of another transaction's
+    /// request, and drops the intent when no node holds the session. Started by the key-value actors.</summary>
+    internal OrphanedIntentChecker OrphanedIntents { get; }
 
     /// <summary>Routes a request to the Raft leader for the key's partition. Assigned in the second wiring
     /// pass because the locator itself takes the manager.</summary>

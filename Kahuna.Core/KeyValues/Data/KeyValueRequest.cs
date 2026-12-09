@@ -251,6 +251,22 @@ public sealed class KeyValueRequest : IConsistentHashable
     internal bool ReleaseOnlyIfHeld { get; set; }
 
     /// <summary>
+    /// True on a lock acquire that was registered on the session of its transaction, on the node that registered
+    /// it and on every node the acquire was forwarded to. The intent it plants records the mark
+    /// (<see cref="KeyValueWriteIntent.SessionRegistered"/>). Read from <see cref="SessionRegisteredScope"/> when
+    /// the request is built.
+    /// </summary>
+    internal bool SessionRegistered { get; set; }
+
+    /// <summary>
+    /// On a lock release: the plant time of the one intent the release may drop, for an intent whose transaction
+    /// no node holds a session for (<see cref="KeyValueOrphanedIntent"/>). The release then drops the intent of
+    /// <see cref="TransactionId"/> only when it is still the intent planted at that time and the rule still covers
+    /// it, and answers <see cref="KeyValueResponseType.DoesNotExist"/> otherwise. Zero on every other release.
+    /// </summary>
+    internal HLCTimestamp OrphanedIntentPlantedAt { get; set; }
+
+    /// <summary>
     /// Creates a type-only request (e.g. periodic cache collection).
     /// </summary>
     public KeyValueRequest(KeyValueRequestType type)
@@ -390,6 +406,8 @@ public sealed class KeyValueRequest : IConsistentHashable
         CheckOnly = false;
         ReturnToPoolOnReceive = false;
         ReleaseOnlyIfHeld = false;
+        SessionRegistered = false;
+        OrphanedIntentPlantedAt = HLCTimestamp.Zero;
     }
 
     public int GetHash()

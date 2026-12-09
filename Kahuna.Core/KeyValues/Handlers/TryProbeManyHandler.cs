@@ -73,7 +73,7 @@ internal sealed class TryProbeManyHandler : BaseHandler
             if (!context.Store.TryGetValue(keys[i], out KeyValueEntry? entry) || entry.WriteIntent is null)
                 continue;
 
-            if (getHandler.MustParkBehindIntent(keys[i], message.TransactionId, message.IntentWait, hints is null ? default : hints[i], entry, currentTime, deadline))
+            if (getHandler.MustParkBehindIntent(keys[i], message.TransactionId, message.IntentWait, hints is null ? default : hints[i], entry, currentTime, deadline, message.Durability))
                 return entry;
 
             // A key that took an exit (the deadline, wait-die, the bounds) does not wait, and no other key does: the

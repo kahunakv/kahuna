@@ -30,6 +30,42 @@ public sealed class TestYieldingTransactions
         loggerFactory = TestLogFactory.Create(outputHelper, quietKommander: true);
     }
 
+    /// <summary>
+    /// The ambient policy of nested dispatches: an entry with the policy already in force changes nothing, and the
+    /// end of such an entry does not end the one around it. The check-round marker of a batch follows the same rule.
+    /// </summary>
+    [Fact]
+    public void AmbientDispatchScopes_NestedWithTheSameOrAnotherValue_RestoreTheOuterOne()
+    {
+        TransactionConflictPolicy[] policies = [TransactionConflictPolicy.Normal, TransactionConflictPolicy.Yield];
+
+        foreach (TransactionConflictPolicy outer in policies)
+        {
+            foreach (TransactionConflictPolicy inner in policies)
+            {
+                using (YieldingIntentPolicyScope.Enter(outer))
+                {
+                    using (YieldingIntentPolicyScope.Enter(inner))
+                        Assert.Equal(inner, YieldingIntentPolicyScope.Current);
+
+                    Assert.Equal(outer, YieldingIntentPolicyScope.Current);
+                }
+
+                Assert.Equal(TransactionConflictPolicy.Normal, YieldingIntentPolicyScope.Current);
+
+                using (SetManyCheckRoundScope.Enter(outer == TransactionConflictPolicy.Yield))
+                {
+                    using (SetManyCheckRoundScope.Enter(inner == TransactionConflictPolicy.Yield))
+                        Assert.Equal(inner == TransactionConflictPolicy.Yield, SetManyCheckRoundScope.IsActive);
+
+                    Assert.Equal(outer == TransactionConflictPolicy.Yield, SetManyCheckRoundScope.IsActive);
+                }
+
+                Assert.False(SetManyCheckRoundScope.IsActive);
+            }
+        }
+    }
+
     private static async Task<EmbeddedKahunaNode> StartNode(ILoggerFactory loggerFactory, CancellationToken ct)
     {
         EmbeddedKahunaNode node = new(new EmbeddedKahunaOptions

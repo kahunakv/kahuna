@@ -58,6 +58,7 @@ internal sealed class KeyValueLockHandler
             };
         
         using YieldingIntentPolicyScope.Scope lockPolicyScope = YieldingIntentPolicyScope.Enter(TransactionConflictPolicyWire.FromGrpc(request.ConflictPolicy));
+        using SessionRegisteredScope.Scope lockSessionScope = SessionRegisteredScope.Enter(request.SessionRegistered);
         using LockGrantScope.Scope grantScope = LockGrantScope.Begin(out LockGrantCapture grants);
         (KeyValueResponseType type, _, _, HLCTimestamp holder, long baseRevision) = await keyValues.LocateAndTryAcquireExclusiveLockObserved(
             new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
@@ -130,6 +131,7 @@ internal sealed class KeyValueLockHandler
     internal async Task<GrpcTryAcquireManyExclusiveLocksResponse> TryAcquireManyExclusiveLocksCore(GrpcTryAcquireManyExclusiveLocksRequest request, ServerCallContext context)
     {
         using YieldingIntentPolicyScope.Scope manyLockPolicyScope = YieldingIntentPolicyScope.Enter(TransactionConflictPolicyWire.FromGrpc(request.ConflictPolicy));
+        using SessionRegisteredScope.Scope manyLockSessionScope = SessionRegisteredScope.Enter(request.SessionRegistered);
         using LockGrantScope.Scope grantScope = LockGrantScope.Begin(out LockGrantCapture grants);
         List<(KeyValueResponseType, string, KeyValueDurability, HLCTimestamp, long)> responses = await keyValues.LocateAndTryAcquireManyExclusiveLocksObserved(
             new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
