@@ -28,6 +28,14 @@ namespace Kahuna.Server.KeyValues.Writes;
 /// last a whole tick there. On Windows the thread asks for a 1 ms timer resolution for as long as it runs. The
 /// request is for the whole process (for the whole system before Windows 10 version 2004), so the other timed
 /// waits of the host process get finer too.</para>
+///
+/// <para>Windows 11 may also ignore that request: under its default power-throttling policy a process that shows
+/// no window stops getting the resolution it asked for a few seconds after it asked, and every wake returns to
+/// the 15.6 ms tick. A server runs without a window, so a 1 ms linger then costs about 15 ms per persistent
+/// write. While a wake thread runs, the process therefore opts out of the timer-resolution part of power
+/// throttling (<c>PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION</c>). The opt-out is process-wide and counted
+/// across the wake threads of the process: the first one saves the previous state and the last one to stop
+/// restores it. A host that has already set that policy itself keeps its own choice.</para>
 /// </summary>
 internal sealed class PartitionWriteWakeTimer : IDisposable
 {
@@ -146,7 +154,12 @@ internal sealed class PartitionWriteWakeTimer : IDisposable
     [UnsupportedOSPlatform("browser")]
     private void RunWithFineTimerResolution()
     {
-        bool requested = OperatingSystem.IsWindows() && TryRequestTimerResolution();
+        bool windows = OperatingSystem.IsWindows();
+
+        if (windows)
+            HoldTimerResolutionThrottlingOff();
+
+        bool requested = windows && TryRequestTimerResolution();
 
         try
         {
@@ -156,6 +169,9 @@ internal sealed class PartitionWriteWakeTimer : IDisposable
         {
             if (requested)
                 _ = TimeEndPeriod(WindowsTimerResolutionMs);
+
+            if (windows)
+                ReleaseTimerResolutionThrottling();
         }
     }
 
@@ -178,6 +194,139 @@ internal sealed class PartitionWriteWakeTimer : IDisposable
 
     [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
     private static extern uint TimeEndPeriod(uint periodMs);
+
+    // ── Timer-resolution power throttling (Windows 11) ─────────────────────────────────────────────────────────
+    //
+    // The policy is a property of the process, while a process can run several wake threads (several embedded
+    // nodes, or the test host). The wake threads hold it between them: the first saves the state the process had
+    // and opts out, and the last to stop puts that state back.
+
+    private const int ProcessPowerThrottling = 4;
+
+    private const uint ProcessPowerThrottlingCurrentVersion = 1;
+
+    private const uint ProcessPowerThrottlingIgnoreTimerResolution = 0x4;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessPowerThrottlingState
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    private static readonly object throttlingGate = new();
+
+    private static int throttlingHolders;
+
+    // Whether the first holder changed the policy, and what the process had before it did. Read and written only
+    // under throttlingGate.
+    private static bool throttlingChanged;
+
+    private static ProcessPowerThrottlingState throttlingBefore;
+
+    /// <summary>Asks Windows to honor the process's timer-resolution request while it shows no window. Every call
+    /// is paired with one <see cref="ReleaseTimerResolutionThrottling"/>. A Windows that does not know the policy
+    /// refuses it, and the wakes behave as before.</summary>
+    private static void HoldTimerResolutionThrottlingOff()
+    {
+        lock (throttlingGate)
+        {
+            if (throttlingHolders++ > 0)
+                return;
+
+            throttlingChanged = TryOptOutOfTimerResolutionThrottling(out throttlingBefore);
+        }
+    }
+
+    private static void ReleaseTimerResolutionThrottling()
+    {
+        lock (throttlingGate)
+        {
+            if (--throttlingHolders > 0 || !throttlingChanged)
+                return;
+
+            throttlingChanged = false;
+
+            try
+            {
+                ProcessPowerThrottlingState before = throttlingBefore;
+                _ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, ref before, (uint)Marshal.SizeOf<ProcessPowerThrottlingState>());
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+            {
+                // Nothing to restore with.
+            }
+        }
+    }
+
+    /// <summary>True when the policy was changed, with the state the process had before in
+    /// <paramref name="before"/>. False when the host has already set the timer-resolution policy itself, in either
+    /// direction, or when Windows refuses the call.</summary>
+    private static bool TryOptOutOfTimerResolutionThrottling(out ProcessPowerThrottlingState before)
+    {
+        before = new ProcessPowerThrottlingState { Version = ProcessPowerThrottlingCurrentVersion };
+
+        try
+        {
+            IntPtr process = GetCurrentProcess();
+            uint size = (uint)Marshal.SizeOf<ProcessPowerThrottlingState>();
+
+            if (!GetProcessInformation(process, ProcessPowerThrottling, ref before, size))
+                return false;
+
+            if ((before.ControlMask & ProcessPowerThrottlingIgnoreTimerResolution) != 0)
+                return false;
+
+            // Only the timer-resolution bit changes; any other policy the host chose, such as the execution-speed
+            // throttling of EcoQoS, stays as it was.
+            ProcessPowerThrottlingState optedOut = new()
+            {
+                Version = ProcessPowerThrottlingCurrentVersion,
+                ControlMask = before.ControlMask | ProcessPowerThrottlingIgnoreTimerResolution,
+                StateMask = before.StateMask & ~ProcessPowerThrottlingIgnoreTimerResolution
+            };
+
+            return SetProcessInformation(process, ProcessPowerThrottling, ref optedOut, size);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Reads the process's timer-resolution throttling policy from Windows: true when the process has
+    /// opted out, so Windows honors its timer-resolution request while it shows no window. Null when Windows does
+    /// not answer. Test and observability only.</summary>
+    internal static bool? ProcessHonorsTimerResolution()
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+
+        try
+        {
+            ProcessPowerThrottlingState current = new() { Version = ProcessPowerThrottlingCurrentVersion };
+
+            if (!GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, ref current, (uint)Marshal.SizeOf<ProcessPowerThrottlingState>()))
+                return null;
+
+            return (current.ControlMask & ProcessPowerThrottlingIgnoreTimerResolution) != 0
+                   && (current.StateMask & ProcessPowerThrottlingIgnoreTimerResolution) == 0;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessInformation(IntPtr process, int informationClass, ref ProcessPowerThrottlingState information, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessInformation(IntPtr process, int informationClass, ref ProcessPowerThrottlingState information, uint size);
 
     [UnsupportedOSPlatform("browser")]
     private void Run()

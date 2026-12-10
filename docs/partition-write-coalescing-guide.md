@@ -385,6 +385,16 @@ machine can use a little more power. To keep the default resolution, set `KeyVal
 and `KeyValueWriteLingerMs = 0`. With the precise wake off and a linger above 0, a write to an idle
 partition waits up to one tick.
 
+Windows 11 can ignore that request. Under its default power-throttling policy, a process that shows no
+window stops getting the resolution it asked for a few seconds after it asked, and every wake goes back
+to the 15.6 ms tick. A server shows no window, so without more the 1 ms linger costs about 15 ms on every
+persistent write: `kahuna.kv.write.wake_lateness` reads about 14 ms and `kahuna.kv.write.queue_age`
+about 15 ms. While the thread runs, the process therefore opts out of the timer-resolution part of power
+throttling (`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`), and the process gets its previous policy
+back when the last node in it stops. Only that part of the policy changes: execution-speed throttling
+(EcoQoS) stays as the host set it. A host that has already set the timer-resolution policy itself keeps its
+own choice.
+
 `KeyValueWritePreciseWake = false` arms each wake on the .NET timer queue (`Task.Delay`). The timer queue
 measures a delay with `Environment.TickCount64`. On Linux that clock is `CLOCK_MONOTONIC_COARSE`, which
 advances once per kernel tick: 4 ms on a kernel built with `CONFIG_HZ=250` (the Debian and Ubuntu

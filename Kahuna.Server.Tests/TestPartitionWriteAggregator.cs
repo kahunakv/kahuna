@@ -685,6 +685,33 @@ public sealed class TestPartitionWriteAggregator
         }
     }
 
+    // ── wake timer ──────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Windows 11 stops honoring the timer-resolution request of a process that shows no window a few seconds
+    /// after it asks, which put every 1 ms linger wake back on the 15.6 ms tick (about 15 ms on every persistent
+    /// write of a server). A running wake thread must keep the process opted out of that throttling. The test reads
+    /// the policy back from Windows rather than from the timer's own bookkeeping. It does not check the restore on
+    /// stop: other test classes run wake threads in the same process at the same time and share the policy.
+    /// </summary>
+    [Fact]
+    public async Task WakeTimer_OnWindows11_KeepsTheProcessTimerResolutionUnthrottled()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000), "Timer-resolution power throttling is a Windows 11 policy");
+
+        using PartitionWriteWakeTimer timer = new(TimeProvider.System);
+
+        // An hour away, so it never fires and never needs the lane it would post to.
+        PartitionWriteWakeTimer.Wake wake = new(null!, partitionId: 0);
+        timer.Arm(wake, TimeProvider.System.GetTimestamp() + TimeProvider.System.TimestampFrequency * 3600, wakeId: 1, flush: true);
+
+        // The opt-out is taken by the thread the first arm starts, so it lands shortly after Arm returns.
+        await WaitUntil(() => PartitionWriteWakeTimer.ProcessHonorsTimerResolution() == true);
+
+        Assert.True(timer.Started);
+        Assert.True(PartitionWriteWakeTimer.ProcessHonorsTimerResolution());
+    }
+
     // ── integration ─────────────────────────────────────────────────────────────
 
     [Fact]
