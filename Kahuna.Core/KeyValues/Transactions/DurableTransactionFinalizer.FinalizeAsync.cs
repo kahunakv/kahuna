@@ -73,6 +73,7 @@ internal sealed partial class DurableTransactionFinalizer
         Func<CancellationToken, Task>? afterPreValidationHook = TestAfterPreValidationHook;
         Func<CancellationToken, Task>? afterReadSetValidationHook = TestAfterReadSetValidationHook;
         Func<DurableFinalizeInput, CancellationToken, Task>? beforeCommitDecisionHook = TestBeforeCommitDecisionHook;
+        Func<DurableFinalizeInput, CancellationToken, Task>? afterStagedIntentClaimHook = TestAfterStagedIntentClaimHook;
 
         // ── Staged-base compare-and-set, before anything durable is proposed ──
         // Each frozen intent carries the committed base it was validated against; if that base moved — the
@@ -247,6 +248,9 @@ internal sealed partial class DurableTransactionFinalizer
 
             if (CommitFloorRefusal(input, claim.CommitFloor) is { } floorRefusal)
                 return floorRefusal;
+
+            if (afterStagedIntentClaimHook is not null)
+                await afterStagedIntentClaimHook(input, cancellationToken).ConfigureAwait(false);
         }
 
         // The first barrier alone is timed separately from the whole prepare stage, so the retry loop's share

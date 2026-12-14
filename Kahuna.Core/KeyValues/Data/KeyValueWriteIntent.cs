@@ -33,8 +33,9 @@ internal sealed class KeyValueWriteIntent
 
     /// <summary>
     /// The transaction's canonical record anchor (its first confirmed persistent modified key), supplied by
-    /// the coordinator at prepare. Null for a plain per-key lock or a transaction with no persistent write.
-    /// Participant-side metadata that a durable completion receipt is later keyed by.
+    /// the coordinator at prepare, or earlier by the commit probe that claims the intent (<see cref="HeldForCommit"/>).
+    /// Null for a plain per-key lock, a transaction with no persistent write, or a claim from a sender that does
+    /// not send the anchor. Participant-side metadata that a durable completion receipt is later keyed by.
     /// </summary>
     public string? RecordAnchorKey { get; set; }
 
@@ -125,9 +126,16 @@ internal sealed class KeyValueWriteIntent
 /// request of another transaction (<see cref="KeyValueWriteIntentLease.IsLiveAgainstRequest"/>), and drops the
 /// intent on that answer. A node that cannot be asked can hold the session, and the intent then stays.</para>
 ///
-/// <para>The rule leaves three kinds of intent to their own machinery: one with a lease, which ends by itself;
-/// a prepared one, which the decision of its transaction resolves; and one claimed by a commit probe, which the
-/// commit applies or rolls back.</para>
+/// <para>An intent claimed by the commit probe of an interactive session (<see cref="CoversClaimed"/>) has a
+/// second rule. A proposal of the finalize can still be in flight after its session is lost, so the absence of
+/// the session does not end the claim. The record at the anchor that the claim stored does: when no node holds
+/// the session, the leader reads the record, writes the abort that the lost-session path writes when no record
+/// exists, and drops the intent only on an abort. An abort record refuses a later initialization and a later
+/// commit of the transaction, so nothing can commit through the key after the drop.</para>
+///
+/// <para>The rules leave three kinds of intent to their own machinery: one with a lease, which ends by itself;
+/// a prepared one, which the decision of its transaction resolves; and one claimed by a commit probe that
+/// stored no anchor, which the commit applies or rolls back.</para>
 /// </summary>
 internal static class KeyValueOrphanedIntent
 {
@@ -140,16 +148,32 @@ internal static class KeyValueOrphanedIntent
     /// transaction keeps asking for its key.</summary>
     internal const int CheckIntervalMs = 5_000;
 
+    /// <summary>Whether one of the two rules covers <paramref name="intent"/>.</summary>
+    internal static bool Covers(KeyValueWriteIntent intent) => CoversSessionOwned(intent) || CoversClaimed(intent);
+
     /// <summary>
-    /// Whether the rule covers <paramref name="intent"/>: planted for a session, with no lease, not prepared and
-    /// not claimed by a commit probe or a finalize.
+    /// Whether the session rule covers <paramref name="intent"/>: planted for a session, with no lease, not
+    /// prepared and not claimed by a commit probe or a finalize. The intent is dropped when no node holds its
+    /// session.
     /// </summary>
-    internal static bool Covers(KeyValueWriteIntent intent) =>
+    internal static bool CoversSessionOwned(KeyValueWriteIntent intent) =>
         intent.SessionRegistered
         && intent.Expires == HLCTimestamp.Zero
         && intent.CommitTimestamp.IsNull()
         && !intent.HeldForCommit
         && !intent.Pinned;
+
+    /// <summary>
+    /// Whether the record rule covers <paramref name="intent"/>: claimed by the commit probe of its own
+    /// transaction, with the record anchor that the probe stored, and not prepared. The intent is dropped when
+    /// no node holds its session and the record at the anchor is an abort. Only the probe of an interactive
+    /// session stores an anchor. The rule does not cover a prepared intent, because the decision of its
+    /// transaction resolves it.
+    /// </summary>
+    internal static bool CoversClaimed(KeyValueWriteIntent intent) =>
+        intent.HeldForCommit
+        && !string.IsNullOrEmpty(intent.RecordAnchorKey)
+        && intent.CommitTimestamp.IsNull();
 
     /// <summary>
     /// Called in the key's actor turn by a request that <paramref name="intent"/> refuses. Returns true when the
@@ -361,8 +385,11 @@ internal static class KeyValueWriteIntentLease
         if (!IsLive(context, key, intent, currentTime))
             return false;
 
+        // The anchor tells the check which rule to apply. The two rules cover disjoint intents.
         if (KeyValueOrphanedIntent.TryClaimCheck(intent, currentTime))
-            context.OrphanedIntents?.Start(key, durability, intent.TransactionId, intent.AcquiredAt);
+            context.OrphanedIntents?.Start(
+                key, durability, intent.TransactionId, intent.AcquiredAt,
+                KeyValueOrphanedIntent.CoversClaimed(intent) ? intent.RecordAnchorKey : null);
 
         return true;
     }

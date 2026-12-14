@@ -1218,6 +1218,28 @@ internal static class DurableTransactionMetrics
     }
 
     /// <summary>
+    /// Sessions that the reaper ended because their last commit or rollback answered <c>MustRetry</c> with an
+    /// unresolved durable finalize and no commit or rollback arrived for the grace that follows
+    /// (<c>TransactionCoordinator.ReapAbandonedFinalizes</c>). A firing marks a caller that left a commit without
+    /// an outcome, with its claimed write intents on their keys.
+    /// </summary>
+    internal static readonly Counter<long> AbandonedFinalizeReaps =
+        Meter.CreateCounter<long>(
+            "kahuna.transactions.abandoned_finalize_reaps",
+            description: "Sessions ended because their caller left a MustRetry commit or rollback with an unresolved durable finalize.");
+
+    private static long abandonedFinalizeReaps;
+
+    /// <summary>Process-wide count behind <see cref="AbandonedFinalizeReaps"/>, readable for tests.</summary>
+    internal static long AbandonedFinalizeReapsCount => Interlocked.Read(ref abandonedFinalizeReaps);
+
+    internal static void AbandonedFinalizeReaped()
+    {
+        Interlocked.Increment(ref abandonedFinalizeReaps);
+        AbandonedFinalizeReaps.Add(1);
+    }
+
+    /// <summary>
     /// Registrations of operations that this node sent to a coordinator and that got no answer. Each can have left
     /// a pending record with no completer, and each starts a detached release of that record, which counts in
     /// <see cref="UnacknowledgedCompletions"/> from then on.
@@ -1406,6 +1428,10 @@ internal static class DurableTransactionMetrics
 
     private static readonly KeyValuePair<string, object?> OrphanedIntentCheckNotStarted = new("result", "not_started");
 
+    private static readonly KeyValuePair<string, object?> OrphanedIntentCheckReleasedAfterAbortRecord = new("result", "released_after_abort_record");
+
+    private static readonly KeyValuePair<string, object?> OrphanedIntentCheckLeftForRecord = new("result", "left_for_record");
+
     /// <summary>Counts one ended check of <see cref="OrphanedIntentChecks"/>.</summary>
     internal static void OrphanedIntentCheckEnded(OrphanedIntentCheckResult result)
     {
@@ -1415,6 +1441,8 @@ internal static class DurableTransactionMetrics
             OrphanedIntentCheckResult.SessionPresent => OrphanedIntentCheckSessionPresent,
             OrphanedIntentCheckResult.IntentGone => OrphanedIntentCheckIntentGone,
             OrphanedIntentCheckResult.NotStarted => OrphanedIntentCheckNotStarted,
+            OrphanedIntentCheckResult.ReleasedAfterAbortRecord => OrphanedIntentCheckReleasedAfterAbortRecord,
+            OrphanedIntentCheckResult.LeftForRecord => OrphanedIntentCheckLeftForRecord,
             _ => OrphanedIntentCheckUnknown
         });
     }

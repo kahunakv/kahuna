@@ -38,8 +38,9 @@ public sealed class TestOrphanedIntent
     };
 
     [Fact]
-    public void Covers_OnlyAnUnpreparedSessionRegisteredIntentWithNoLease()
+    public void SessionRule_CoversOnlyAnUnpreparedSessionRegisteredIntentWithNoLease()
     {
+        Assert.True(KeyValueOrphanedIntent.CoversSessionOwned(SessionOwned(1_000)));
         Assert.True(KeyValueOrphanedIntent.Covers(SessionOwned(1_000)));
 
         KeyValueWriteIntent unregistered = SessionOwned(1_000);
@@ -54,6 +55,7 @@ public sealed class TestOrphanedIntent
         prepared.CommitTimestamp = At(2_000);
         Assert.False(KeyValueOrphanedIntent.Covers(prepared));
 
+        // A claim with no anchor is covered by neither rule.
         KeyValueWriteIntent heldForCommit = SessionOwned(1_000);
         heldForCommit.HeldForCommit = true;
         Assert.False(KeyValueOrphanedIntent.Covers(heldForCommit));
@@ -61,6 +63,54 @@ public sealed class TestOrphanedIntent
         KeyValueWriteIntent pinned = SessionOwned(1_000);
         pinned.Pinned = true;
         Assert.False(KeyValueOrphanedIntent.Covers(pinned));
+    }
+
+    /// <summary>
+    /// The record rule covers a claimed intent that stored an anchor and is not prepared, with a lease or without
+    /// one, planted by a session lock or by a staged write. The session rule never covers it, so a release that
+    /// applies the session rule leaves it.
+    /// </summary>
+    [Fact]
+    public void RecordRule_CoversOnlyAnUnpreparedClaimedIntentWithAnAnchor()
+    {
+        KeyValueWriteIntent staged = new()
+        {
+            TransactionId = At(990),
+            AcquiredAt = At(1_000),
+            Expires = At(16_000),
+            HeldForCommit = true,
+            RecordAnchorKey = "acct/1"
+        };
+
+        Assert.True(KeyValueOrphanedIntent.CoversClaimed(staged));
+        Assert.False(KeyValueOrphanedIntent.CoversSessionOwned(staged));
+        Assert.True(KeyValueOrphanedIntent.Covers(staged));
+
+        KeyValueWriteIntent sessionLock = SessionOwned(1_000);
+        sessionLock.HeldForCommit = true;
+        sessionLock.RecordAnchorKey = "acct/1";
+        Assert.True(KeyValueOrphanedIntent.CoversClaimed(sessionLock));
+        Assert.False(KeyValueOrphanedIntent.CoversSessionOwned(sessionLock));
+
+        KeyValueWriteIntent unclaimed = SessionOwned(1_000);
+        unclaimed.RecordAnchorKey = "acct/1";
+        Assert.False(KeyValueOrphanedIntent.CoversClaimed(unclaimed));
+
+        KeyValueWriteIntent emptyAnchor = SessionOwned(1_000);
+        emptyAnchor.HeldForCommit = true;
+        emptyAnchor.RecordAnchorKey = "";
+        Assert.False(KeyValueOrphanedIntent.CoversClaimed(emptyAnchor));
+
+        KeyValueWriteIntent prepared = SessionOwned(1_000);
+        prepared.HeldForCommit = true;
+        prepared.RecordAnchorKey = "acct/1";
+        prepared.CommitTimestamp = At(2_000);
+        Assert.False(KeyValueOrphanedIntent.Covers(prepared));
+
+        // The checks of a claimed intent start and are spaced as those of the session rule.
+        Assert.False(KeyValueOrphanedIntent.TryClaimCheck(staged, At(1_000 + KeyValueOrphanedIntent.CheckAfterMs - 1)));
+        Assert.True(KeyValueOrphanedIntent.TryClaimCheck(staged, At(1_000 + KeyValueOrphanedIntent.CheckAfterMs)));
+        Assert.False(KeyValueOrphanedIntent.TryClaimCheck(staged, At(1_000 + KeyValueOrphanedIntent.CheckAfterMs + 1)));
     }
 
     [Fact]

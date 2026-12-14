@@ -74,6 +74,23 @@ internal sealed partial class TransactionCoordinator : IDisposable
     internal bool HasSession(HLCTimestamp transactionId) => sessions.ContainsKey(transactionId);
 
     /// <summary>
+    /// The record anchor that a commit probe of <paramref name="transactionId"/> stores on the intents it claims:
+    /// <paramref name="recordAnchorKey"/> for an interactive session on this node, and null for any other
+    /// transaction. With the anchor, the orphan check drops a claimed intent once no node holds the session and the
+    /// record is an abort (<see cref="KeyValueOrphanedIntent.CoversClaimed"/>). A script transaction has no entry in
+    /// the session table at any time, so that check would find it lost while its finalize runs. Its claims store no
+    /// anchor and keep the session ceiling.
+    /// </summary>
+    internal string? ClaimRecordAnchor(HLCTimestamp transactionId, string? recordAnchorKey) =>
+        recordAnchorKey is not null && sessions.ContainsKey(transactionId) ? recordAnchorKey : null;
+
+    /// <summary>
+    /// Removes the session of <paramref name="transactionId"/> from the table and releases nothing that it holds,
+    /// as the loss of the node's memory does. A call of the session that runs goes on with its context. Test access.
+    /// </summary>
+    internal void DropSessionForTests(HLCTimestamp transactionId) => FinalizeSession(transactionId);
+
+    /// <summary>
     /// Durable transactions in finalize on this node. Reserved before prepare, released when the attempt ends
     /// (decision installed or given up). Caps durable inflow at <c>DurableDecisionOutstandingMax</c>, so a burst
     /// gets <see cref="KeyValueResponseType.MustRetry"/> instead of unbounded prepared state. The cap keeps room in

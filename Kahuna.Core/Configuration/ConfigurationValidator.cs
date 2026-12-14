@@ -178,6 +178,10 @@ public static class ConfigurationValidator
                 $"StorageSharedMemtableBudgetBytes ({configuration.StorageSharedMemtableBudgetBytes}, --storage-shared-memtable-budget-mb) must be at most " +
                 $"StorageSharedCacheBytes ({configuration.StorageSharedCacheBytes}, --storage-shared-cache-mb): the memtables are charged into the cache.");
 
+        if (configuration.AbandonedFinalizeGraceMs < 0)
+            throw new KahunaServerException(
+                $"AbandonedFinalizeGraceMs ({configuration.AbandonedFinalizeGraceMs} ms, --abandoned-finalize-grace-ms) must not be negative (0 turns it off).");
+
         if (configuration.CommitAdmissionLagMs is < 0 or > 3_600_000)
             throw new KahunaServerException(
                 $"CommitAdmissionLagMs ({configuration.CommitAdmissionLagMs} ms) must be between 0 (off) and 3600000 ms.");

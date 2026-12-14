@@ -1,4 +1,6 @@
 
+using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
@@ -219,6 +221,12 @@ public static partial class KahunaLoggerExtensions
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Session-owned write intent on {Key} of TxId={TransactionId} was dropped {AgeMs} ms after it was planted: no node holds a session for the transaction, so no commit or rollback would have released it")]
     public static partial void LogOrphanedIntentReleased(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, long ageMs);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Claimed write intent on {Key} of TxId={TransactionId} was dropped {AgeMs} ms after it was planted: no node holds a session for the transaction, and its record at {Anchor} is an abort ({AbortClass})")]
+    internal static partial void LogClaimedIntentReleasedAfterAbortRecord(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, string anchor, TransactionAbortClass abortClass, long ageMs);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Claimed write intent on {Key} of TxId={TransactionId} stays: no node holds a session for the transaction, and its record at {Anchor} is {Record}")]
+    internal static partial void LogClaimedIntentLeftForRecord(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, string anchor, LostSessionRecordState record);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Checking the session of TxId={TransactionId}, which holds {Key}, failed: {ExceptionType} {Reason}")]
     public static partial void LogOrphanedIntentCheckFailed(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, string exceptionType, string reason);
@@ -502,6 +510,9 @@ public static partial class KahunaLoggerExtensions
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Transaction {TransactionId} has an abort record ({AbortClass}) at its anchor {Anchor} that this node did not write, and this node holds its session; the session ends and its locks and staged writes are released")]
     public static partial void LogSessionEndedByAnchorAbort(this ILogger<IKahuna> logger, HLCTimestamp transactionId, string anchor, string abortClass);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Transaction {TransactionId} answered MustRetry with its finalize unresolved, and no commit or rollback of it arrived for {GraceMs} ms; the session is reaped, its finalize is fenced at its anchor {Anchor}, and its locks and staged writes are released")]
+    public static partial void LogAbandonedFinalizeReaped(this ILogger<IKahuna> logger, HLCTimestamp transactionId, string? anchor, int graceMs);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Completion of transaction operation {OperationId} of transaction {TransactionId} was dropped by the detached retry after {Attempts} attempt(s) and {ElapsedMs} ms: no node holds the session of the transaction")]
     public static partial void LogCompletionRetryEndedBySessionGone(this ILogger<IKahuna> logger, TransactionOperationId operationId, HLCTimestamp transactionId, int attempts, long elapsedMs);

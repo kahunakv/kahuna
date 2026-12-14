@@ -754,6 +754,7 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
             CommittedHeadLedgerMaxEntries = options.CommittedHeadLedgerMaxEntries,
             OnePhaseApplyTimeValidation = options.OnePhaseApplyTimeValidation,
             LostSessionPresumedAbort = options.LostSessionPresumedAbort,
+            AbandonedFinalizeGraceMs = options.AbandonedFinalizeGraceMs,
             CommitAdmissionLagMs = options.CommitAdmissionLagMs,
             HistoryHoldMaxLeaseMs = options.HistoryHoldMaxLeaseMs,
             HistoryHoldMaxPerHolder = options.HistoryHoldMaxPerHolder,

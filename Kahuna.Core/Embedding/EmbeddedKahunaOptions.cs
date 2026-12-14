@@ -1199,6 +1199,13 @@ public sealed class EmbeddedKahunaOptions
     public bool LostSessionPresumedAbort { get; set; } = true;
 
     /// <summary>
+    /// Milliseconds after which the reaper ends a session whose last commit or rollback answered <c>MustRetry</c>
+    /// and left a durable finalize unresolved, when no commit or rollback of the session arrived since. Default
+    /// 15000; 0 turns it off. See <see cref="Server.Configuration.KahunaConfiguration.AbandonedFinalizeGraceMs"/>.
+    /// </summary>
+    public int AbandonedFinalizeGraceMs { get; set; } = 15_000;
+
+    /// <summary>
     /// Milliseconds a new commit's timestamp may trail the time of the log entry that carries it. Positive turns
     /// on the commit admission window that lets watches send progress watermarks; zero (the default) turns it
     /// off. Turn it on only when every node in the group runs a version that reads the bound, with the same value

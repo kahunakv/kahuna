@@ -77,6 +77,7 @@ internal sealed class TryCheckWriteIntentHandler : BaseHandler
                     KeyValueRequestType.TryCheckWriteIntent, message.TransactionId, HLCTimestamp.Zero, probe.Key, null, null,
                     probe.BaseRevision, KeyValueFlags.None, 0, HLCTimestamp.Zero, probe.Durability, 0, 0, default);
                 view.ConflictChecks = probe.Checks;
+                view.RecordAnchorKey = probe.RecordAnchorKey;
                 view.ForeignDecisionHint = hints is null ? default : hints[i];
 
                 try
@@ -240,6 +241,11 @@ internal sealed class TryCheckWriteIntentHandler : BaseHandler
     /// floor is answered in <paramref name="commitFloor"/>, and the caller mints the commit timestamp above it.
     /// Because the claim precedes every proposal that carries the frozen commit timestamp, no floor can rise
     /// above that timestamp after the caller checked it.</para>
+    ///
+    /// <para>The claim stores the record anchor of the transaction on the intent when the probe carries one
+    /// (<see cref="KeyValueRequest.RecordAnchorKey"/>). A claimed intent ignores its lease, so after a lost session
+    /// only the record at the anchor can show that the transaction will not commit. A probe without an anchor keeps
+    /// the anchor that the intent has.</para>
     /// </summary>
     private bool OwnStagedIntentHeld(KeyValueRequest message, HLCTimestamp currentTime, out HLCTimestamp commitFloor)
     {
@@ -258,6 +264,9 @@ internal sealed class TryCheckWriteIntentHandler : BaseHandler
 
         stagedUnder.HeldForCommit = true;
         commitFloor = stagedUnder.CommitFloor;
+
+        if (message.RecordAnchorKey is not null)
+            stagedUnder.RecordAnchorKey = message.RecordAnchorKey;
 
         return true;
     }

@@ -234,6 +234,7 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
         [
             (mix.NodeFaults && HasBudget ? 3 : 0, (int)KahunaActionKind.Crash),
             (mix.NodeFaults && HasBudget ? 2 : 0, (int)KahunaActionKind.CrashCoordinator),
+            (mix.NodeFaults && HasBudget ? 1 : 0, (int)KahunaActionKind.CrashAfterClaim),
             (mix.NodeFaults && HasBudget ? 2 : 0, (int)KahunaActionKind.Pause),
             (mix.NodeFaults && HasBudget ? 2 : 0, (int)KahunaActionKind.Isolate),
             (mix.NodeFaults && HasBudget ? 2 : 0, (int)KahunaActionKind.BlockLink),
@@ -261,6 +262,7 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
         {
             case KahunaActionKind.Crash:
             case KahunaActionKind.CrashCoordinator:
+            case KahunaActionKind.CrashAfterClaim:
             case KahunaActionKind.Pause:
             case KahunaActionKind.Isolate:
             case KahunaActionKind.DiskFull:
@@ -268,7 +270,7 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
                     ScenarioAction<KahunaActionKind> action = new(index, kind, target);
                     KahunaActionKind repair = kind switch
                     {
-                        KahunaActionKind.Crash or KahunaActionKind.CrashCoordinator => KahunaActionKind.Restart,
+                        KahunaActionKind.Crash or KahunaActionKind.CrashCoordinator or KahunaActionKind.CrashAfterClaim => KahunaActionKind.Restart,
                         KahunaActionKind.Pause => KahunaActionKind.Resume,
                         KahunaActionKind.Isolate => KahunaActionKind.Heal,
                         _ => KahunaActionKind.DiskFree,

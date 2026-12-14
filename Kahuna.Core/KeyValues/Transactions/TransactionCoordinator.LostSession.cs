@@ -54,6 +54,37 @@ internal static class LostSessionReasons
     public const string AbortNotRecorded = "The session was lost and no record exists at the anchor; the abort could not be recorded";
 }
 
+/// <summary>
+/// The state of the record at the anchor of a transaction that no node holds a session for, after
+/// <see cref="TransactionCoordinator.ConcludeLostSessionRecord"/>.
+/// </summary>
+internal enum LostSessionRecordState
+{
+    /// <summary>The record could not be read, or an abort was not accepted. A later check asks again.</summary>
+    Unknown,
+
+    /// <summary>No record exists, and this node may not write the abort
+    /// (<see cref="Configuration.KahunaConfiguration.LostSessionPresumedAbort"/> is off).</summary>
+    NoRecord,
+
+    /// <summary>No record exists, and the transaction is too old for the absence to prove that it did not commit.</summary>
+    OutsideAbsenceWindow,
+
+    /// <summary>The record is undecided: inside its decision deadline, or past it with an abort that lost to a
+    /// commit in the log.</summary>
+    Undecided,
+
+    /// <summary>The record is a commit.</summary>
+    Committed,
+
+    /// <summary>The record is an abort of any class. It refuses a later initialization and a later commit.</summary>
+    Aborted
+}
+
+/// <summary>What <see cref="TransactionCoordinator.ConcludeLostSessionRecord"/> found at the anchor. The abort class
+/// is set for <see cref="LostSessionRecordState.Aborted"/> only.</summary>
+internal readonly record struct LostSessionRecord(LostSessionRecordState State, TransactionAbortClass AbortClass = TransactionAbortClass.None);
+
 // The answer of a commit or a rollback whose session is gone: from the record at the anchor, or from an abort
 // that this node writes there when the record cannot exist any more.
 internal sealed partial class TransactionCoordinator
@@ -174,10 +205,7 @@ internal sealed partial class TransactionCoordinator
         // generation, so a range that splits, merges or moves during the search refuses it.
         DurableKeyRoute route = manager.LocateDurablePartition(anchorKey);
 
-        // Zero: retention by age is off, no record is removed, and absence proves "never recorded" at any age.
-        long absenceWindowMs = Math.Max(0, (long)manager.DurableMaintenance.EffectiveMinimumRetention.TotalMilliseconds);
-
-        if (absenceWindowMs > 0 && now.L - transactionId.L >= absenceWindowMs)
+        if (OutsideAbsenceWindow(transactionId, now, out long absenceWindowMs))
         {
             DurableTransactionMetrics.LostSessionAbortSkipped(LostSessionAbortSkip.OutsideWindow);
             return LostSessionAnswer.Unresolved(LostSessionReasons.OutsideAbsenceWindow);
@@ -191,6 +219,35 @@ internal sealed partial class TransactionCoordinator
             return LostSessionAnswer.Unresolved(LostSessionReasons.PeerHoldsSession);
         }
 
+        TransactionRecord? after = await ProposeAbortFromAbsence(transactionId, anchorKey, route, now, absenceWindowMs).ConfigureAwait(false);
+
+        if (after is null)
+            return LostSessionAnswer.Unresolved(LostSessionReasons.AbortNotRecorded);
+
+        return AnswerFromRecord(after);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="transactionId"/> is too old at <paramref name="now"/> for the absence of its record
+    /// to prove that it did not commit: retention can have removed a commit record. Gives the absence window.
+    /// </summary>
+    private bool OutsideAbsenceWindow(HLCTimestamp transactionId, HLCTimestamp now, out long absenceWindowMs)
+    {
+        // Zero: retention by age is off, no record is removed, and absence proves "never recorded" at any age.
+        absenceWindowMs = Math.Max(0, (long)manager.DurableMaintenance.EffectiveMinimumRetention.TotalMilliseconds);
+
+        return absenceWindowMs > 0 && now.L - transactionId.L >= absenceWindowMs;
+    }
+
+    /// <summary>
+    /// Proposes the abort that applies only when the log holds no record of <paramref name="transactionId"/>
+    /// (<see cref="PresumeAbortFromAbsence"/>), and returns the record that the anchor leader holds after it. Null
+    /// when the proposal was not accepted. The caller tested the absence window at <paramref name="now"/> and
+    /// proved that no node holds the session.
+    /// </summary>
+    private async Task<TransactionRecord?> ProposeAbortFromAbsence(
+        HLCTimestamp transactionId, string anchorKey, DurableKeyRoute route, HLCTimestamp now, long absenceWindowMs)
+    {
         // The node does not know the manifest: the hash is zero and is not compared. The decision deadline of
         // the tombstone is the time until which retention must keep it.
         AbortTransactionCommand abort = new(
@@ -205,13 +262,7 @@ internal sealed partial class TransactionCoordinator
 
         TransactionRecord? after = await ProposeAbortAtAnchor(abort, anchorKey, route).ConfigureAwait(false);
 
-        if (after is null)
-        {
-            DurableTransactionMetrics.LostSessionAbortProposed(LostSessionAbortCause.NoRecord, null);
-            return LostSessionAnswer.Unresolved(LostSessionReasons.AbortNotRecorded);
-        }
-
-        DurableTransactionMetrics.LostSessionAbortProposed(LostSessionAbortCause.NoRecord, after.Decision);
+        DurableTransactionMetrics.LostSessionAbortProposed(LostSessionAbortCause.NoRecord, after?.Decision);
 
         if (after is { Decision: TransactionDecision.Abort, AbortClass: TransactionAbortClass.SessionLost })
         {
@@ -220,7 +271,7 @@ internal sealed partial class TransactionCoordinator
                 transactionId, anchorKey);
         }
 
-        return AnswerFromRecord(after);
+        return after;
     }
 
     /// <summary>
@@ -228,6 +279,20 @@ internal sealed partial class TransactionCoordinator
     /// from the record that the log holds after the proposal. A commit that was first in the log wins.
     /// </summary>
     private async Task<LostSessionAnswer> AbortPastDeadline(TransactionRecord record, string anchorKey, HLCTimestamp now)
+    {
+        TransactionRecord? after = await ProposeAbortPastDeadline(record, anchorKey, now).ConfigureAwait(false);
+
+        if (after is null or { Decision: TransactionDecision.Undecided })
+            return LostSessionAnswer.Unresolved(LostSessionReasons.UndecidedPastDeadline);
+
+        return AnswerFromRecord(after);
+    }
+
+    /// <summary>
+    /// Proposes the abort of an undecided record whose decision deadline passed, with the identity of the record,
+    /// and returns the record that the anchor leader holds after it. Null when the proposal was not accepted.
+    /// </summary>
+    private async Task<TransactionRecord?> ProposeAbortPastDeadline(TransactionRecord record, string anchorKey, HLCTimestamp now)
     {
         AbortTransactionCommand abort = new(
             record.TransactionId, record.Epoch, record.ManifestHash, TransactionAbortClass.PresumedAbort,
@@ -241,10 +306,80 @@ internal sealed partial class TransactionCoordinator
 
         DurableTransactionMetrics.LostSessionAbortProposed(LostSessionAbortCause.DeadlinePassed, after?.Decision);
 
-        if (after is null or { Decision: TransactionDecision.Undecided })
-            return LostSessionAnswer.Unresolved(LostSessionReasons.UndecidedPastDeadline);
+        return after;
+    }
 
-        return AnswerFromRecord(after);
+    /// <summary>
+    /// The record at <paramref name="anchorKey"/> of a transaction that no node holds a session for, for the
+    /// check of an intent that the transaction claimed for its commit (<see cref="KeyValueOrphanedIntent.CoversClaimed"/>).
+    /// With <see cref="Configuration.KahunaConfiguration.LostSessionPresumedAbort"/> on, it ends the two states that
+    /// have no record-backed outcome, as <see cref="ResolveLostSession"/> does:
+    /// <list type="bullet">
+    /// <item>No record inside the absence window. It proposes the abort that applies only on absence.</item>
+    /// <item>An undecided record past its decision deadline. It proposes the abort that recovery proposes.</item>
+    /// </list>
+    /// A finalize that reached the log first wins over either abort, and the answer is the record after it.
+    ///
+    /// <para>The caller proved the absence of the session with a search in which a node that does not answer
+    /// keeps the result unknown. So no peer check runs here.</para>
+    /// </summary>
+    internal async Task<LostSessionRecord> ConcludeLostSessionRecord(HLCTimestamp transactionId, string anchorKey)
+    {
+        bool mayConclude = configuration.LostSessionPresumedAbort;
+
+        try
+        {
+            // The range of the anchor before the record is read. An abort is fenced at this generation, so a range
+            // that changes after the read refuses it.
+            DurableKeyRoute route = manager.LocateDurablePartition(anchorKey);
+
+            TransactionRecord? record = await manager
+                .LookupDurableRecordRouted(transactionId, DurableFinalizeEpoch, anchorKey, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            if (record is null)
+            {
+                if (!mayConclude)
+                    return new(LostSessionRecordState.NoRecord);
+
+                HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+                if (OutsideAbsenceWindow(transactionId, now, out long absenceWindowMs))
+                {
+                    DurableTransactionMetrics.LostSessionAbortSkipped(LostSessionAbortSkip.OutsideWindow);
+                    return new(LostSessionRecordState.OutsideAbsenceWindow);
+                }
+
+                record = await ProposeAbortFromAbsence(transactionId, anchorKey, route, now, absenceWindowMs).ConfigureAwait(false);
+
+                if (record is null)
+                    return new(LostSessionRecordState.Unknown);
+            }
+            else if (mayConclude && record.Decision == TransactionDecision.Undecided)
+            {
+                HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+                if (now > record.DecisionDeadline)
+                {
+                    record = await ProposeAbortPastDeadline(record, anchorKey, now).ConfigureAwait(false);
+
+                    if (record is null)
+                        return new(LostSessionRecordState.Unknown);
+                }
+            }
+
+            return record.Decision switch
+            {
+                TransactionDecision.Commit => new(LostSessionRecordState.Committed),
+                TransactionDecision.Abort => new(LostSessionRecordState.Aborted, record.AbortClass),
+                _ => new(LostSessionRecordState.Undecided)
+            };
+        }
+        catch (PartitionNotHostedException)
+        {
+            // The anchor leader cannot be resolved now, so the record is not known.
+            return new(LostSessionRecordState.Unknown);
+        }
     }
 
     /// <summary>

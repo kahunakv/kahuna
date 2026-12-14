@@ -1214,6 +1214,18 @@ public sealed class KahunaConfiguration
     public bool LostSessionPresumedAbort { get; set; } = true;
 
     /// <summary>
+    /// Milliseconds after which the reaper ends a session whose last commit or rollback answered <c>MustRetry</c>
+    /// and left a durable finalize unresolved, when no commit or rollback of the session arrived since. Such a
+    /// session keeps its working set for a retry, and its write intents that the commit claimed ignore their
+    /// lease: they refuse every other writer of their keys and make snapshot reads of them wait. The reap fences
+    /// the finalize through the record at its anchor (an abort, or the commit that won the record) and releases
+    /// the working set, and a later commit or rollback gets the retained outcome. The pass that looks for such
+    /// sessions runs every 5 seconds. Default 15000. <c>0</c> turns this off, and the timeout reaper then ends
+    /// such a session. Keep it above the longest pause of a client between two retries of a commit.
+    /// </summary>
+    public int AbandonedFinalizeGraceMs { get; set; } = 15_000;
+
+    /// <summary>
     /// Milliseconds a new commit's timestamp may trail the time of the log entry that carries it (the lag bound
     /// of the commit admission window). When positive, every prepare and every write made outside a transaction
     /// carries this bound in its log entry, and each replica admits the entry only if its commit timestamp falls

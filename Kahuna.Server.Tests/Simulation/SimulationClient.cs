@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using Kahuna.Server.KeyValues;
@@ -47,6 +48,13 @@ internal sealed class SimulationClient
     private readonly Lock gate = new();
 
     private readonly List<Task> outstanding = [];
+
+    /// <summary>
+    /// The record anchor that a transactional write answered, by transaction, until the commit or the rollback of the
+    /// transaction takes it. A client keeps the anchor on its handle, so a commit or a rollback that it sends again
+    /// after the node of the session is lost can reach the record.
+    /// </summary>
+    private readonly ConcurrentDictionary<HLCTimestamp, string> recordAnchors = new();
 
     private long sequence;
 
@@ -788,6 +796,9 @@ internal sealed class SimulationClient
             proceed = false;
         }
 
+        if (recordAnchors.TryRemove(handle.TransactionId, out string? recordAnchorKey))
+            handle = handle with { RecordAnchorKey = recordAnchorKey };
+
         if (!proceed)
         {
             await RollbackQuietlyAsync(kahuna, handle).ConfigureAwait(false);
@@ -1013,6 +1024,9 @@ internal sealed class SimulationClient
         KeyValueWriteAnswer answer = await kahuna.LocateAndTrySetKeyValue(
             handle.TransactionId, key, Encode(value), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct, 0,
             handle.CoordinatorKey, TransactionOperationId.NewRandom()).ConfigureAwait(false);
+
+        if (answer.RecordAnchorKey is { } recordAnchorKey)
+            recordAnchors.TryAdd(handle.TransactionId, recordAnchorKey);
 
         if (answer.Type == KeyValueResponseType.Set)
             return true;

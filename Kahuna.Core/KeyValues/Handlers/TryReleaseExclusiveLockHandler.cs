@@ -69,11 +69,16 @@ internal sealed class TryReleaseExclusiveLockHandler : BaseHandler
     /// <summary>
     /// Drops the intent of a transaction that no node holds a session for (<see cref="KeyValueOrphanedIntent"/>),
     /// together with what the transaction staged under it. It drops only the intent its sender saw, the one
-    /// planted at <see cref="KeyValueRequest.OrphanedIntentPlantedAt"/>, and only while the rule still covers
-    /// it; the transaction cannot have planted another since, because it has no session to register a request
-    /// on. Reads the resident entry only: a lock lives in the memory of the leader that granted it. Answers
-    /// <see cref="KeyValueResponseType.DoesNotExist"/> when there is no such intent, and the wait when a
-    /// replication of the key is in flight.
+    /// planted at <see cref="KeyValueRequest.OrphanedIntentPlantedAt"/>, and only while the rule that the sender
+    /// applied still covers it. The transaction has no session to register a new request on, so it cannot have
+    /// planted another intent since. Reads the resident entry only: a lock lives in the memory of the leader that
+    /// granted it. Answers <see cref="KeyValueResponseType.DoesNotExist"/> when there is no such intent, and the
+    /// wait when a replication of the key is in flight.
+    ///
+    /// <para>A sender that read an abort record names the anchor of that record
+    /// (<see cref="KeyValueRequest.OrphanedIntentRecordAnchorKey"/>), and only a claimed intent with that anchor is
+    /// dropped. A sender that names no anchor drops only an intent of the session rule, so an intent that a late
+    /// claim marked after the check started stays.</para>
     /// </summary>
     private KeyValueResponse ReleaseOrphanedIntent(KeyValueRequest message)
     {
@@ -81,7 +86,7 @@ internal sealed class TryReleaseExclusiveLockHandler : BaseHandler
             || entry.WriteIntent is not { } intent
             || intent.TransactionId != message.TransactionId
             || intent.AcquiredAt != message.OrphanedIntentPlantedAt
-            || !KeyValueOrphanedIntent.Covers(intent))
+            || !CoveredByTheRuleOfTheCheck(intent, message.OrphanedIntentRecordAnchorKey))
             return KeyValueStaticResponses.DoesNotExistResponse;
 
         if (entry.ReplicationIntent is not null)
@@ -94,4 +99,9 @@ internal sealed class TryReleaseExclusiveLockHandler : BaseHandler
 
         return KeyValueStaticResponses.UnlockedResponse;
     }
+
+    private static bool CoveredByTheRuleOfTheCheck(KeyValueWriteIntent intent, string? recordAnchorKey) =>
+        recordAnchorKey is null
+            ? KeyValueOrphanedIntent.CoversSessionOwned(intent)
+            : KeyValueOrphanedIntent.CoversClaimed(intent) && string.Equals(intent.RecordAnchorKey, recordAnchorKey, StringComparison.Ordinal);
 }

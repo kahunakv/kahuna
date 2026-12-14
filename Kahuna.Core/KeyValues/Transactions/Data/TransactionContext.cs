@@ -532,6 +532,11 @@ internal class TransactionContext
 
     private int anchorRecordCheckDelayMs;
 
+    /// <summary>The tick at which the last commit or rollback of this session answered a non-terminal outcome and
+    /// left <see cref="UnresolvedDurableFinalize"/> set. Zero when the last finalize did not end that way, and while
+    /// a commit or rollback owns the slot. Read by <see cref="TryEnterReapOfAbandonedFinalize"/>.</summary>
+    private long abandonedFinalizeSinceTicks;
+
     /// <summary>Caller must hold <see cref="registryLock"/>. Notes that the caller of the session is at work, so
     /// the next read of the record at the anchor waits for the session to be idle again.</summary>
     private void NoteOperationActivityLocked()
@@ -1170,6 +1175,9 @@ internal class TransactionContext
             attempt = activeFinalize = new FinalizeAttempt();
             if (lifecycle == SessionLifecycle.AcceptingOperations)
                 lifecycle = SessionLifecycle.Finalizing;
+
+            // The caller is back, so the grace of an abandoned finalize starts over when this attempt ends.
+            abandonedFinalizeSinceTicks = 0;
             return FinalizeAdmission.Owner;
         }
     }
@@ -1230,10 +1238,45 @@ internal class TransactionContext
         lock (registryLock)
         {
             if (!outcome.IsTerminal && ReferenceEquals(activeFinalize, attempt))
+            {
                 activeFinalize = null;
+
+                // A commit or a rollback that leaves an unresolved durable finalize keeps the working set for a retry
+                // of its caller. The time of its answer starts the grace after which the reaper ends the session
+                // (TryEnterReapOfAbandonedFinalize). A reap that publishes MustRetry leaves the session Reaping, and
+                // the timeout reaper resumes it.
+                abandonedFinalizeSinceTicks = lifecycle == SessionLifecycle.Finalizing && UnresolvedDurableFinalize is not null
+                    ? Math.Max(1, clock.TickCount64)
+                    : 0;
+            }
         }
 
         attempt.Publish(outcome);
+    }
+
+    /// <summary>
+    /// Claims the finalize slot for the reaper when the last commit or rollback of this session answered a
+    /// non-terminal outcome, left <see cref="UnresolvedDurableFinalize"/> set, and no commit or rollback arrived for
+    /// <paramref name="graceMs"/> since. The session is then closed to operations (<see cref="SessionLifecycle.Finalizing"/>)
+    /// and its working set is held for a retry that its caller did not send. Claiming moves the session to
+    /// <see cref="SessionLifecycle.Reaping"/>, as <see cref="TryEnterReap"/> does. Returns null in every other case,
+    /// and while a finalize owns the slot. The test and the claim are one step under the session lock, so a commit
+    /// that arrives in between keeps the session.
+    /// </summary>
+    internal FinalizeAttempt? TryEnterReapOfAbandonedFinalize(long nowTicks, int graceMs)
+    {
+        lock (registryLock)
+        {
+            if (abandonedFinalizeSinceTicks == 0 || nowTicks - abandonedFinalizeSinceTicks < graceMs)
+                return null;
+
+            if (activeFinalize is not null || lifecycle != SessionLifecycle.Finalizing || UnresolvedDurableFinalize is null)
+                return null;
+
+            abandonedFinalizeSinceTicks = 0;
+            lifecycle = SessionLifecycle.Reaping;
+            return activeFinalize = new FinalizeAttempt();
+        }
     }
 
     /// <summary>

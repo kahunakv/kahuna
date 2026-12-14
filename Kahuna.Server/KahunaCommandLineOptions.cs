@@ -987,6 +987,9 @@ public sealed class KahunaCommandLineOptions
     [Option("lost-session-presumed-abort", Required = false, HelpText = "Let a commit or a rollback that finds no session, no record at the anchor of the handle and no peer that holds the session write an abort record at the anchor, so the call answers Aborted (SessionLost) or RolledBack and not MustRetry without end: true or false (default true). The abort is written only for a transaction younger than the record retention window. Set it to false on every node during a rolling upgrade from a build that does not know the option, and remove it after the last node of that build is gone.")]
     public bool? LostSessionPresumedAbort { get; set; }
 
+    [Option("abandoned-finalize-grace-ms", Required = false, HelpText = "Milliseconds after which the reaper ends a session whose last commit or rollback answered MustRetry and left a durable finalize unresolved, when no commit or rollback of the session arrived since. The reap fences the finalize through the record at its anchor and releases the locks and staged writes of the session; a later commit or rollback gets the outcome. Keep it above the longest pause of a client between two retries of a commit. 0 turns it off, and the timeout reaper then ends such a session. Default 15000.", Default = 15_000)]
+    public int AbandonedFinalizeGraceMs { get; set; } = 15_000;
+
     // Nullable for the same reason as --durable-materialize-on-resolve.
     [Option("durable-merge-adjacent-settles", Required = false, HelpText = "Put the settles of decided durable transactions that are adjacent in one batch of the write scheduler into one log entry, with the commands of each settle in queue order: true or false (default false). It needs no upgrade order, and off is always safe.")]
     public bool? DurableMergeAdjacentSettles { get; set; }

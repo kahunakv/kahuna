@@ -92,6 +92,36 @@ public sealed class TestSimulationPlans
         Assert.Contains(result.Journal, line => line.Contains("snapshot hold through node 0", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// Nodes 1 and 2 lead the two data partitions. Node 1 is armed to crash after the claim of the next two-phase
+    /// transaction that it finalizes. The crashed transaction leaves claimed intents, which ignore their lease, on the
+    /// keys of node 2, and no node holds its session. Without a release the claims last to the session ceiling (330 s),
+    /// and the final reads fail. The orphan check of a claimed key writes the abort of the lost session at the record
+    /// anchor and drops the claims, so the final reads succeed.
+    /// </summary>
+    [Fact]
+    public async Task CrashAfterClaimPlan_CrashesTheCoordinatorAfterItsClaim_AndEveryCheckPasses()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        PlanFile<KahunaActionKind> plan = PlanCorpus.Read<KahunaActionKind>(Path.Combine(CorpusDirectory, "coordinator-crash-after-the-claim.plan.txt"));
+        KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, null, deadline.Token);
+        Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+        foreach (string line in result.Journal.Where(line => line.Contains("crash", StringComparison.Ordinal)
+            || line.Contains("restart", StringComparison.Ordinal)
+            || line.Contains("bank read", StringComparison.Ordinal)))
+            output.WriteLine(line);
+
+        Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error}");
+        Assert.Contains(result.Journal, line => line.Contains("claimed and not prepared", StringComparison.Ordinal));
+        Assert.Contains(result.Journal, line => line.Contains("after its coordinator crash", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task BankWithTheSameWrongBalanceOnEveryReplica_FailsTheBankCheck_WithoutABankReadAction()
     {

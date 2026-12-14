@@ -551,6 +551,14 @@ internal sealed partial class DurableTransactionFinalizer : IDisposable
     internal Func<DurableFinalizeInput, CancellationToken, Task>? TestBeforeCommitDecisionHook;
 
     /// <summary>
+    /// Test-only hook, awaited after the participants answered the claim of the staged intents of a two-phase
+    /// finalize and before its first prepare is proposed. The written keys then carry claimed intents that ignore
+    /// their lease, and nothing durable exists. It gets the frozen input, so a test can stop one transaction in that
+    /// state, for example to crash its coordinator there. Read once per finalize; null (zero-cost) in production.
+    /// </summary>
+    internal Func<DurableFinalizeInput, CancellationToken, Task>? TestAfterStagedIntentClaimHook;
+
+    /// <summary>
     /// Test-only interleaving hook, awaited on the deferred-settlement task after the decision was reported to
     /// the caller and before the resolution (materialize, local apply, settle) starts. Lets a test hold the
     /// decision→settlement window open — every written key still carries its write intent while the outcome is

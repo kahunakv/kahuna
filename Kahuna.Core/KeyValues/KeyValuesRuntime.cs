@@ -153,6 +153,10 @@ internal sealed class KeyValuesRuntime
     /// </summary>
     internal Func<HLCTimestamp, Task>? BeforeSetManyStageRoundForTesting { get; set; }
 
+    /// <summary>The node's transaction coordinator. The orphan check reads the record of a lost session through it.
+    /// Assigned in the second wiring pass.</summary>
+    internal TransactionCoordinator Coordinator { get; set; } = null!;
+
     /// <summary>The ephemeral/persistent actor rings. Assigned immediately after construction.</summary>
     internal KeyValueActorRouters Routers { get; set; } = null!;
 

@@ -248,6 +248,10 @@ internal sealed partial class TransactionCoordinator
         // post-prepare barrier, while durable intents freeze the hottest keys, for an answer apply already gives.
         if (context.ModifiedKeys is not null)
         {
+            // The anchor goes on the claimed intent, so that the leader of the key can read the record if the
+            // session is lost. Only an interactive session sends it (see ClaimRecordAnchor).
+            string? claimAnchor = ClaimRecordAnchor(context.TransactionId, context.RecordAnchorKey);
+
             foreach ((string key, KeyValueDurability durability) in context.ModifiedKeys)
             {
                 if (string.IsNullOrEmpty(key))
@@ -255,7 +259,11 @@ internal sealed partial class TransactionCoordinator
 
                 // The floor comes with the claim: a snapshot read served over the staged write before the claim
                 // left the highest timestamp it answered at, and the commit is minted above it.
-                probeKeys.Add(new(key, durability, KeyValueConflictChecks.ForeignRangeLock | KeyValueConflictChecks.OwnStagedIntent | KeyValueConflictChecks.CommitFloor));
+                probeKeys.Add(new(
+                    key,
+                    durability,
+                    KeyValueConflictChecks.ForeignRangeLock | KeyValueConflictChecks.OwnStagedIntent | KeyValueConflictChecks.CommitFloor,
+                    RecordAnchorKey: claimAnchor));
             }
         }
 
@@ -290,7 +298,7 @@ internal sealed partial class TransactionCoordinator
             byKey[(key, durability)] = type;
         }
 
-        foreach ((string key, KeyValueDurability durability, KeyValueConflictChecks checks, _) in probeKeys)
+        foreach ((string key, KeyValueDurability durability, KeyValueConflictChecks checks, _, _) in probeKeys)
         {
             // Tell the set by the question asked, not by list position: only read keys ask about write intents.
             bool isReadKey = checks == KeyValueConflictChecks.WriteIntent;

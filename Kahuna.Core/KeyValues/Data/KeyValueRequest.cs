@@ -133,7 +133,8 @@ public sealed class KeyValueRequest : IConsistentHashable
 
     /// <summary>
     /// Transaction record anchor carried on a prepare request so the participant leader can stamp it into
-    /// the write intent (and, later, the durable completion receipt). Null for non-prepare requests and
+    /// the write intent (and, later, the durable completion receipt). A conflict probe that claims the caller's
+    /// own staged intent carries it too, and the claim stores it on the intent. Null for other requests and
     /// for transactions with no confirmed persistent write.
     /// </summary>
     public string? RecordAnchorKey { get; internal set; }
@@ -265,6 +266,14 @@ public sealed class KeyValueRequest : IConsistentHashable
     /// it, and answers <see cref="KeyValueResponseType.DoesNotExist"/> otherwise. Zero on every other release.
     /// </summary>
     internal HLCTimestamp OrphanedIntentPlantedAt { get; set; }
+
+    /// <summary>
+    /// On the release of <see cref="OrphanedIntentPlantedAt"/>: the record anchor of a claimed intent whose record
+    /// the check found to be an abort (<see cref="KeyValueOrphanedIntent.CoversClaimed"/>). The release then drops
+    /// only a claimed intent that stored this anchor. Null when the check applied the session rule
+    /// (<see cref="KeyValueOrphanedIntent.CoversSessionOwned"/>), and on every other release.
+    /// </summary>
+    internal string? OrphanedIntentRecordAnchorKey { get; set; }
 
     /// <summary>
     /// Creates a type-only request (e.g. periodic cache collection).
@@ -408,6 +417,7 @@ public sealed class KeyValueRequest : IConsistentHashable
         ReleaseOnlyIfHeld = false;
         SessionRegistered = false;
         OrphanedIntentPlantedAt = HLCTimestamp.Zero;
+        OrphanedIntentRecordAnchorKey = null;
     }
 
     public int GetHash()

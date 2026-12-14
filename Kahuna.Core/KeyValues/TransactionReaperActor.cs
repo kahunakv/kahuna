@@ -7,8 +7,9 @@ namespace Kahuna.Server.KeyValues;
 
 /// <summary>
 /// Periodic coordinator maintenance. A second, shorter timer ends the sessions whose transaction another node
-/// aborted at its record anchor (<see cref="TransactionCoordinator.EndSessionsAbortedAtTheirAnchor"/>); both
-/// run on this actor, one at a time. The sweep: on each tick it renews the range locks of live sessions so
+/// aborted at its record anchor (<see cref="TransactionCoordinator.EndSessionsAbortedAtTheirAnchor"/>), and the
+/// sessions whose caller left a <c>MustRetry</c> commit or rollback with an unresolved finalize
+/// (<see cref="TransactionCoordinator.ReapAbandonedFinalizes"/>); both timers run on this actor, one at a time. The sweep: on each tick it renews the range locks of live sessions so
 /// they outlive their original acquire TTL without a client heartbeat, then reclaims interactive sessions
 /// that were started but never committed or rolled back (client crash, timeout, dropped connection).
 /// Without this sweep abandoned sessions — and any locks they hold — leak for the process lifetime, and a
@@ -63,6 +64,15 @@ internal sealed class TransactionReaperActor : IActor<TransactionReaperRequest>
             catch (Exception ex)
             {
                 logger.LogError(ex, "Failed to end the sessions that were aborted at their anchor");
+            }
+
+            try
+            {
+                await coordinator.ReapAbandonedFinalizes();
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to reap the sessions whose caller left an unresolved finalize");
             }
 
             return;

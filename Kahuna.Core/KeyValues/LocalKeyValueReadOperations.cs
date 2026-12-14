@@ -790,7 +790,7 @@ internal sealed class LocalKeyValueReadOperations
 
         async Task<List<(KeyValueResponseType, string, KeyValueDurability)>> CheckOne(HLCTimestamp txId, KeyValueConflictProbe probe)
         {
-            KeyValueResponseType type = await TryCheckWriteIntentValue(txId, probe.Key, probe.Durability, probe.Checks, probe.BaseRevision);
+            KeyValueResponseType type = await TryCheckWriteIntentValue(txId, probe);
 
             return [(type, probe.Key, probe.Durability)];
         }
@@ -839,7 +839,7 @@ internal sealed class LocalKeyValueReadOperations
                     {
                         First = i,
                         Count = 1,
-                        Alone = TryCheckWriteIntentValue(transactionId, probe.Key, probe.Durability, probe.Checks, probe.BaseRevision)
+                        Alone = TryCheckWriteIntentValue(transactionId, probe)
                     };
                     continue;
                 }
@@ -1002,6 +1002,7 @@ internal sealed class LocalKeyValueReadOperations
         );
 
         request.ConflictChecks = probe.Checks;
+        request.RecordAnchorKey = probe.RecordAnchorKey;
         request.ForeignDecisionHint = hint;
 
         return request;
@@ -1079,14 +1080,23 @@ internal sealed class LocalKeyValueReadOperations
     /// under an unbroken leadership it answers Unlocked when this node stopped honoring a range lock of the
     /// transaction (<see cref="LapsedRangeLockRegistry"/>).
     /// </summary>
-    public async Task<KeyValueResponseType> TryCheckWriteIntentValue(
+    public Task<KeyValueResponseType> TryCheckWriteIntentValue(
         HLCTimestamp transactionId,
         string key,
         KeyValueDurability durability,
         KeyValueConflictChecks checks = KeyValueConflictChecks.WriteIntent,
         long baseRevision = -1
-    )
+    ) =>
+        TryCheckWriteIntentValue(transactionId, new KeyValueConflictProbe(key, durability, checks, baseRevision));
+
+    /// <summary>
+    /// Checks one probe alone, as <see cref="TryCheckWriteIntentValue(HLCTimestamp, string, KeyValueDurability, KeyValueConflictChecks, long)"/>
+    /// does, and keeps every field of the probe, the record anchor of a claim included.
+    /// </summary>
+    private async Task<KeyValueResponseType> TryCheckWriteIntentValue(HLCTimestamp transactionId, KeyValueConflictProbe probe)
     {
+        (string key, KeyValueDurability durability, KeyValueConflictChecks checks, long baseRevision, _) = probe;
+
         if (IsGatedKey(key))
         {
             logger.LogCommitProbeGated(transactionId, key);
@@ -1110,7 +1120,7 @@ internal sealed class LocalKeyValueReadOperations
             return leadership;
         }
 
-        KeyValueRequest request = RentWriteIntentProbe(transactionId, new(key, durability, checks, baseRevision), default);
+        KeyValueRequest request = RentWriteIntentProbe(transactionId, probe, default);
 
         try
         {

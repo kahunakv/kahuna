@@ -692,6 +692,48 @@ public partial class GrpcInterNodeCommunication
     }
 
     /// <summary>
+    /// The wire request of a grouped conflict probe. The probes of one request belong to one transaction, so the
+    /// request carries the record anchor once: the anchor of the probes that claim the own staged intent.
+    /// <c>KeyValueReadHandler.DecodeTryCheckManyWriteIntents</c> gives it back to those probes.
+    /// </summary>
+    internal static GrpcTryCheckManyWriteIntentsRequest EncodeTryCheckManyWriteIntents(HLCTimestamp transactionId, List<KeyValueConflictProbe> keys)
+    {
+        GrpcTryCheckManyWriteIntentsRequest request = new()
+        {
+            TransactionIdNode = transactionId.N,
+            TransactionIdPhysical = transactionId.L,
+            TransactionIdCounter = transactionId.C
+        };
+
+        string? recordAnchorKey = null;
+
+        foreach (KeyValueConflictProbe probe in keys)
+        {
+            request.Items.Add(new GrpcTryCheckManyWriteIntentsRequestItem
+            {
+                Key = probe.Key,
+                Durability = (GrpcKeyValueDurability)probe.Durability,
+                Checks = (uint)probe.Checks,
+                BaseRevision = probe.BaseRevision
+            });
+
+            if (probe.RecordAnchorKey is not null)
+            {
+                System.Diagnostics.Debug.Assert(
+                    recordAnchorKey is null || string.Equals(recordAnchorKey, probe.RecordAnchorKey, StringComparison.Ordinal),
+                    "the probes of one request carry one record anchor");
+
+                recordAnchorKey ??= probe.RecordAnchorKey;
+            }
+        }
+
+        if (recordAnchorKey is not null)
+            request.RecordAnchorKey = recordAnchorKey;
+
+        return request;
+    }
+
+    /// <summary>
     /// Probes every key of one owning node for concurrent write intents in a single call, so validating a read
     /// set costs one round trip per node rather than one per key.
     /// </summary>
@@ -702,21 +744,7 @@ public partial class GrpcInterNodeCommunication
         CancellationToken cancellationToken
     )
     {
-        GrpcTryCheckManyWriteIntentsRequest request = new()
-        {
-            TransactionIdNode = transactionId.N,
-            TransactionIdPhysical = transactionId.L,
-            TransactionIdCounter = transactionId.C
-        };
-
-        foreach (KeyValueConflictProbe probe in keys)
-            request.Items.Add(new GrpcTryCheckManyWriteIntentsRequestItem
-            {
-                Key = probe.Key,
-                Durability = (GrpcKeyValueDurability)probe.Durability,
-                Checks = (uint)probe.Checks,
-                BaseRevision = probe.BaseRevision
-            });
+        GrpcTryCheckManyWriteIntentsRequest request = EncodeTryCheckManyWriteIntents(transactionId, keys);
 
         GrpcServerBatcher batcher = GetSharedBatcher(node);
 

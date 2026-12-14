@@ -127,6 +127,13 @@ internal enum KahunaActionKind
     /// node. <see cref="Restart"/> repairs it.
     /// </summary>
     CrashCoordinator,
+
+    /// <summary>
+    /// Crashes the target after the claim of the staged intents of the next two-phase transaction that it finalizes:
+    /// the written keys carry claimed intents, which ignore their lease, and nothing durable exists. The step after
+    /// the transaction reaches the claim crashes the node. <see cref="Restart"/> repairs it.
+    /// </summary>
+    CrashAfterClaim,
 }
 
 /// <summary>How the plan machinery reads <see cref="KahunaActionKind"/>: which actions open a fault and which repair one.</summary>
@@ -147,7 +154,7 @@ internal sealed class KahunaPlanVocabulary : ScenarioVocabulary<KahunaActionKind
 
     public override string? FaultKeyOf(ScenarioAction<KahunaActionKind> action) => action.Kind switch
     {
-        KahunaActionKind.Crash or KahunaActionKind.CrashCoordinator => "down:" + action.Target,
+        KahunaActionKind.Crash or KahunaActionKind.CrashCoordinator or KahunaActionKind.CrashAfterClaim => "down:" + action.Target,
         KahunaActionKind.Pause => "pause:" + action.Target,
         KahunaActionKind.Isolate => "isolate:" + action.Target,
         KahunaActionKind.BlockLink => $"link:{action.Target}>{action.Secondary}",

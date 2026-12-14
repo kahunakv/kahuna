@@ -220,6 +220,7 @@ public static class EmbeddedOptionsFactory
         DurableMaterializeOnResolve = opts.DurableMaterializeOnResolve ?? KahunaConfiguration.DefaultDurableMaterializeOnResolve,
         OnePhaseApplyTimeValidation = opts.OnePhaseApplyTimeValidation ?? false,
         LostSessionPresumedAbort = opts.LostSessionPresumedAbort ?? true,
+        AbandonedFinalizeGraceMs = opts.AbandonedFinalizeGraceMs,
         DurableMergeAdjacentSettles = opts.DurableMergeAdjacentSettles ?? false,
         DurableOnePhaseBundleEntry = opts.DurableOnePhaseBundleEntry ?? false,
         FailFastOnOutOfMemory = opts.FailFastOnOutOfMemory ?? true,

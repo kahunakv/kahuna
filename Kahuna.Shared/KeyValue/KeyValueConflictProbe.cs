@@ -13,8 +13,13 @@ namespace Kahuna.Shared.KeyValue;
 /// <c>-1</c> when the validated base was "key does not exist". For
 /// <see cref="KeyValueConflictChecks.LeaderTerm"/>: the Raft term the key's partition must still be led under.
 /// Ignored by every other check.</param>
+/// <param name="RecordAnchorKey">For <see cref="KeyValueConflictChecks.OwnStagedIntent"/>: the record anchor of the
+/// probing transaction, the key whose partition holds its transaction record. The key's leader stores it on the intent
+/// that the probe claims, so that a later check can read the record of a claimed intent whose session was lost. Null
+/// when the transaction has no anchor or the sender does not send one. Ignored by every other check.</param>
 public readonly record struct KeyValueConflictProbe(
     string Key,
     KeyValueDurability Durability,
     KeyValueConflictChecks Checks,
-    long BaseRevision = -1);
+    long BaseRevision = -1,
+    string? RecordAnchorKey = null);

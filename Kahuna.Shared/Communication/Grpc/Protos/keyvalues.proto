@@ -631,6 +631,10 @@ message GrpcTryCheckManyWriteIntentsRequest {
   int64 TransactionIdPhysical = 2;
   uint32 TransactionIdCounter = 3;
   repeated GrpcTryCheckManyWriteIntentsRequestItem Items = 4;
+  // The record anchor of the transaction, for the items that ask about the own staged intent (32): the leader
+  // stores it on each intent that the probe claims. One request carries the probes of one transaction, so
+  // they share one anchor. Absent when the transaction has no anchor, or from a sender that does not send it.
+  optional string RecordAnchorKey = 5;
 }
 
 message GrpcTryCheckManyWriteIntentsRequestItem {

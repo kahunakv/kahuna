@@ -508,6 +508,31 @@ internal sealed class KeyValueReadHandler
     }
 
     /// <summary>
+    /// The probes of a grouped conflict probe request. The request carries the record anchor once, and it belongs
+    /// to the probes that claim the own staged intent (<see cref="KeyValueConflictChecks.OwnStagedIntent"/>). A
+    /// request from a sender that does not send the anchor gives no anchor.
+    /// </summary>
+    internal static List<KeyValueConflictProbe> DecodeTryCheckManyWriteIntents(GrpcTryCheckManyWriteIntentsRequest request)
+    {
+        List<KeyValueConflictProbe> keys = new(request.Items.Count);
+        string? recordAnchorKey = request.HasRecordAnchorKey ? request.RecordAnchorKey : null;
+
+        foreach (GrpcTryCheckManyWriteIntentsRequestItem item in request.Items)
+        {
+            KeyValueConflictChecks checks = (KeyValueConflictChecks)item.Checks;
+
+            keys.Add(new(
+                item.Key,
+                (KeyValueDurability)item.Durability,
+                checks,
+                item.BaseRevision,
+                (checks & KeyValueConflictChecks.OwnStagedIntent) != 0 ? recordAnchorKey : null));
+        }
+
+        return keys;
+    }
+
+    /// <summary>
     /// Probes a group of keys the sender believes this node leads for concurrent write intents. The sender
     /// already grouped the keys by owning node, so this serves them locally rather than routing each one again,
     /// after confirming this node's leadership of the keys' partitions. Keys of a partition this node turns out
@@ -517,10 +542,7 @@ internal sealed class KeyValueReadHandler
     /// </summary>
     internal async Task<GrpcTryCheckManyWriteIntentsResponse> TryCheckManyWriteIntentsCore(GrpcTryCheckManyWriteIntentsRequest request, ServerCallContext context)
     {
-        List<KeyValueConflictProbe> keys = new(request.Items.Count);
-
-        foreach (GrpcTryCheckManyWriteIntentsRequestItem item in request.Items)
-            keys.Add(new(item.Key, (KeyValueDurability)item.Durability, (KeyValueConflictChecks)item.Checks, item.BaseRevision));
+        List<KeyValueConflictProbe> keys = DecodeTryCheckManyWriteIntents(request);
 
         using LockGrantScope.Scope grantScope = LockGrantScope.Begin(out LockGrantCapture grants);
 

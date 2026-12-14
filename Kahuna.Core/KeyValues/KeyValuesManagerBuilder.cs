@@ -375,6 +375,7 @@ internal sealed class KeyValuesManagerBuilder
             configuration.Clock.TimeProvider);
 
         txCoordinator = new(manager, configuration, raft, logger, sessionOrderer, runtime.Shutdown.Token);
+        runtime.Coordinator = txCoordinator;
         scriptExecutor = new(manager, configuration, raft, logger, txCoordinator, scriptOrderer);
 
         // Resident-state gauges for the durable-2PC stores + the admission counter, on an instance-owned meter

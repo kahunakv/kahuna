@@ -566,18 +566,24 @@ internal sealed partial class TransactionCoordinator
     /// read pushes it afterwards. A lost one names the key; post-prepare validation then refuses the commit and
     /// attributes the loss (a lost lock over a lost staging) with its usual counters. An answer that proved
     /// nothing (leadership unconfirmed, a gated key, no answer) is unknown. The post-prepare probe asks again and
-    /// finds the intents already claimed.
+    /// finds the intents already claimed. The probe of an interactive session carries the record anchor, which the
+    /// key's leader stores on the claimed intent (<see cref="ClaimRecordAnchor"/>).
     /// </summary>
     private async Task<StagedIntentClaim> ClaimStagedIntentsAsync(DurableFinalizeInput input, CancellationToken cancellationToken)
     {
         List<KeyValueConflictProbe> probes = new(input.Manifest.Count);
+        string? claimAnchor = ClaimRecordAnchor(input.TransactionId, input.RecordAnchorKey);
 
         for (int p = 0; p < input.Partitions.Count; p++)
         {
             IReadOnlyList<PreparedIntent> intents = input.Partitions[p].Intents;
 
             for (int i = 0; i < intents.Count; i++)
-                probes.Add(new(intents[i].Key, KeyValueDurability.Persistent, KeyValueConflictChecks.OwnStagedIntent | KeyValueConflictChecks.CommitFloor));
+                probes.Add(new(
+                    intents[i].Key,
+                    KeyValueDurability.Persistent,
+                    KeyValueConflictChecks.OwnStagedIntent | KeyValueConflictChecks.CommitFloor,
+                    RecordAnchorKey: claimAnchor));
         }
 
         if (probes.Count == 0)

@@ -203,6 +203,48 @@ internal sealed partial class TransactionCoordinator
         }
     }
 
+    // ---- sessions whose caller left an unresolved finalize ----
+
+    /// <summary>
+    /// Reaps the sessions whose last commit or rollback answered <c>MustRetry</c> with an unresolved durable
+    /// finalize, when no commit or rollback of the session arrived for
+    /// <see cref="KahunaConfiguration.AbandonedFinalizeGraceMs"/>
+    /// (<see cref="TransactionContext.TryEnterReapOfAbandonedFinalize"/>). Such a session keeps its working set for
+    /// a retry. The write intents that its commit claimed ignore their lease, so without this pass they refuse
+    /// every other writer of their keys until <see cref="ReapAbandonedSessions"/> reaches the session: after the
+    /// transaction timeout and the reap grace, at its next sweep.
+    ///
+    /// <para>The reap is <see cref="ReapSession"/>. It fences the finalize through the record at the anchor (an
+    /// abort, or the commit that won), answers <c>Committed</c> when a stalled commit won, and releases the working
+    /// set. A reap whose fence is not accepted leaves the session <see cref="SessionLifecycle.Reaping"/>, and
+    /// <see cref="ReapAbandonedSessions"/> resumes it. Runs on the reaper's actor with
+    /// <see cref="EndSessionsAbortedAtTheirAnchor"/>. Returns the number of sessions it reaped.</para>
+    /// </summary>
+    public async Task<int> ReapAbandonedFinalizes()
+    {
+        int graceMs = configuration.AbandonedFinalizeGraceMs;
+        if (graceMs <= 0 || sessions.IsEmpty)
+            return 0;
+
+        long nowTicks = configuration.Clock.TickCount64;
+        int reaped = 0;
+
+        foreach (KeyValuePair<HLCTimestamp, TransactionContext> pair in sessions)
+        {
+            FinalizeAttempt? attempt = pair.Value.TryEnterReapOfAbandonedFinalize(nowTicks, graceMs);
+            if (attempt is null)
+                continue;
+
+            DurableTransactionMetrics.AbandonedFinalizeReaped();
+            logger.LogAbandonedFinalizeReaped(pair.Key, pair.Value.UnresolvedDurableFinalize?.RecordAnchorKey, graceMs);
+
+            await ReapSession(pair.Key, pair.Value, attempt, raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId())).ConfigureAwait(false);
+            reaped++;
+        }
+
+        return reaped;
+    }
+
     // ---- sessions whose transaction another node aborted ----
 
     /// <summary>A session is asked about only after this long with no operation, and this is the pause between
