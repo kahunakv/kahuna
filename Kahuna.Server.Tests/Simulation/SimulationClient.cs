@@ -1,0 +1,1023 @@
+using System.Globalization;
+using System.Text;
+using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.Tests.Simulation.History;
+using Kahuna.Shared.KeyValue;
+using Kahuna.Shared.Locks;
+using Kahuna.Shared.Sequences;
+using Kommander.Time;
+
+namespace Kahuna.Server.Tests.Simulation;
+
+/// <summary>
+/// The clients of a simulation run. Each operation goes through one node, runs while the harness steps, and adds one
+/// entry to the history of its workload. The checkers in <c>Simulation/History</c> read the histories.
+/// <para>
+/// <b>Outcomes.</b> An operation that fails before it asks for a commit took no effect (<see cref="OpOutcome.Fail"/>).
+/// A commit that answers <c>Committed</c> took effect (<see cref="OpOutcome.Ok"/>), and one that answers
+/// <c>Aborted</c> did not. After every other answer of a commit, and after an exception during a commit, the client
+/// does what a client session does: it sends the commit again with the same handle (<see cref="CommitRetries"/>
+/// times), and then rolls the transaction back, with the same retries. A rollback that answers <c>RolledBack</c> fenced the commit with a
+/// durable abort, so the transaction did not take effect. Any other end leaves the outcome
+/// <see cref="OpOutcome.Unknown"/>.
+/// </para>
+/// <para>
+/// <b>Order.</b> <see cref="Invoke"/> and <see cref="Complete"/> positions come from one counter that every client
+/// shares, so the order of two operations that did not overlap is their real order. The lock history uses
+/// simulated milliseconds instead, because the checker compares them with lease lengths.
+/// </para>
+/// </summary>
+internal sealed class SimulationClient
+{
+    /// <summary>The time a client gives an operation, in simulated milliseconds.</summary>
+    public const int OperationTimeoutMilliseconds = 10_000;
+
+    /// <summary>
+    /// The commits a client sends again after a commit that has no terminal outcome, before it rolls back. The
+    /// rollback is also sent again this many times while it answers MustRetry.
+    /// </summary>
+    public const int CommitRetries = 4;
+
+    /// <summary>The wait before the first commit retry, in simulated milliseconds. It doubles for each retry.</summary>
+    public const int CommitRetryDelayMilliseconds = 100;
+
+    private readonly KahunaSimulationCluster cluster;
+
+    private readonly Lock gate = new();
+
+    private readonly List<Task> outstanding = [];
+
+    private long sequence;
+
+    private int nextId;
+
+    private int nextValue;
+
+    private HLCTimestamp latestSnapshotCommit = HLCTimestamp.Zero;
+
+    /// <summary>Operations that <see cref="Start"/> started and that did not run yet.</summary>
+    private int queuedStarts;
+
+    public SimulationClient(KahunaSimulationCluster cluster)
+    {
+        this.cluster = cluster;
+        cluster.TrackQueuedWork(() => Volatile.Read(ref queuedStarts));
+    }
+
+    /// <summary>
+    /// Runs the body of each operation that <see cref="Start"/> starts. The default queues it to the thread pool. A
+    /// test gives one that starts the body late.
+    /// </summary>
+    internal Func<Func<Task>, Task> StartQueue { get; set; } = static body => Task.Run(body);
+
+    public List<RegisterOp> Registers { get; } = [];
+
+    public List<AppendTxn> Appends { get; } = [];
+
+    public List<BankRead> BankReads { get; } = [];
+
+    public List<BankTransfer> Transfers { get; } = [];
+
+    public List<LockOp> Locks { get; } = [];
+
+    public List<SequenceOp> Sequences { get; } = [];
+
+    public List<SnapshotWrite> SnapshotWrites { get; } = [];
+
+    public List<SnapshotRead> SnapshotReads { get; } = [];
+
+    /// <summary>The accounts of the bank workload, after <see cref="SetUpBankAsync"/>.</summary>
+    public IReadOnlyList<string> Accounts { get; private set; } = [];
+
+    /// <summary>The total of the accounts, after <see cref="SetUpBankAsync"/>.</summary>
+    public long BankTotal { get; private set; }
+
+    /// <summary>The keys that the snapshot workload writes together.</summary>
+    public IReadOnlyList<string> SnapshotKeys { get; } = ["snapa/v", "snapb/v", "snapc/v"];
+
+    /// <summary>The operations that have not finished.</summary>
+    public int OutstandingCount
+    {
+        get
+        {
+            lock (gate)
+                return outstanding.Count(task => !task.IsCompleted);
+        }
+    }
+
+    /// <summary>An operation that runs this long or longer, in simulated milliseconds, is written to the journal.</summary>
+    public const long SlowOperationMilliseconds = 5_000;
+
+    /// <summary>
+    /// What the operations that <see cref="Start"/> starts from now on are for, such as the plan action that started
+    /// them. The journal names it for a slow operation. Set by the plan thread only.
+    /// </summary>
+    public string? Label { get; set; }
+
+    /// <summary>Starts an operation in the background and keeps it until <see cref="DrainAsync"/>.</summary>
+    public void Start(Func<Task> operation)
+    {
+        string? label = Label;
+        long started = cluster.Clock.LogicalMilliseconds;
+
+        // A settle does not end until the body runs, so a step cannot crash a node in front of an operation
+        // that the plan already started.
+        Interlocked.Increment(ref queuedStarts);
+
+        Task task = StartQueue(async () =>
+        {
+            Interlocked.Decrement(ref queuedStarts);
+
+            try
+            {
+                await operation().ConfigureAwait(false);
+            }
+            finally
+            {
+                long elapsed = cluster.Clock.LogicalMilliseconds - started;
+
+                if (elapsed >= SlowOperationMilliseconds)
+                    cluster.Record($"slow operation: {label ?? "unlabeled"} took {elapsed} ms");
+            }
+        });
+
+        lock (gate)
+            outstanding.Add(task);
+    }
+
+    /// <summary>Drives the run until every started operation finished.</summary>
+    public async Task DrainAsync(CancellationToken cancellationToken)
+    {
+        Task[] tasks;
+
+        lock (gate)
+            tasks = outstanding.ToArray();
+
+        await cluster.DriveAsync(Task.WhenAll(tasks), cancellationToken).ConfigureAwait(false);
+    }
+
+    private long Tick() => Interlocked.Increment(ref sequence);
+
+    private int NextId() => Interlocked.Increment(ref nextId);
+
+    /// <summary>A value that no other operation of this client writes.</summary>
+    public int NextValue() => Interlocked.Increment(ref nextValue);
+
+    private IKahuna? Through(int nodeIndex)
+    {
+        KahunaSimulationNode node = cluster.GetNode(nodeIndex);
+        return node.IsRunning ? node.Node!.Kahuna : null;
+    }
+
+    private CancellationTokenSource Timeout(int nodeIndex) =>
+        cluster.GetNode(nodeIndex).Clock.CreateCancellationTokenSource(OperationTimeoutMilliseconds);
+
+    private static byte[] Encode(string value) => Encoding.UTF8.GetBytes(value);
+
+    private static string? Decode(ReadOnlyKeyValueEntry? entry) => entry?.Value is { } bytes ? Encoding.UTF8.GetString(bytes) : null;
+
+    /// <summary>Writes <paramref name="value"/> to a register key in one transaction.</summary>
+    public async Task RegisterWriteAsync(int nodeIndex, string key, string value)
+    {
+        int id = NextId();
+        long invoke = Tick();
+        OpOutcome outcome = await CommitWritesAsync(nodeIndex, [(key, value)], KeyValueTransactionLocking.Pessimistic).ConfigureAwait(false);
+        long complete = outcome == OpOutcome.Unknown ? long.MaxValue : Tick();
+
+        lock (gate)
+            Registers.Add(new RegisterOp(id, nodeIndex, key, RegisterOpKind.Write, value, invoke, complete, outcome));
+    }
+
+    /// <summary>Reads a register key outside a transaction. True when the read answered.</summary>
+    public async Task<bool> RegisterReadAsync(int nodeIndex, string key)
+    {
+        int id = NextId();
+        long invoke = Tick();
+        OpOutcome outcome = OpOutcome.Unknown;
+        string? value = null;
+
+        IKahuna? kahuna = Through(nodeIndex);
+
+        if (kahuna is not null)
+        {
+            using CancellationTokenSource timeout = Timeout(nodeIndex);
+
+            try
+            {
+                (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(
+                    HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, timeout.Token).ConfigureAwait(false);
+
+                if (type == KeyValueResponseType.Get)
+                {
+                    outcome = OpOutcome.Ok;
+                    value = Decode(entry);
+                }
+                else if (type == KeyValueResponseType.DoesNotExist)
+                {
+                    outcome = OpOutcome.Ok;
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+            {
+                // A read that did not answer saw nothing the checker can use.
+            }
+        }
+
+        long complete = Tick();
+
+        lock (gate)
+            Registers.Add(new RegisterOp(id, nodeIndex, key, RegisterOpKind.Read, value, invoke, complete, outcome));
+
+        return outcome == OpOutcome.Ok;
+    }
+
+    /// <summary>
+    /// Reads a list key outside a transaction, as the final read of the list-append history: it must hold every append
+    /// that committed. A read that does not answer adds nothing. True when the read answered.
+    /// </summary>
+    public async Task<bool> FinalListReadAsync(int nodeIndex, string key)
+    {
+        int id = NextId();
+        long invoke = Tick();
+        IKahuna? kahuna = Through(nodeIndex);
+
+        if (kahuna is null)
+            return false;
+
+        using CancellationTokenSource timeout = Timeout(nodeIndex);
+        string? text;
+
+        try
+        {
+            (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(
+                HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, timeout.Token).ConfigureAwait(false);
+
+            if (type == KeyValueResponseType.Get)
+                text = Decode(entry);
+            else if (type == KeyValueResponseType.DoesNotExist)
+                text = null;
+            else
+                return false;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+        {
+            return false;
+        }
+
+        long complete = Tick();
+
+        lock (gate)
+            Appends.Add(new AppendTxn(id, nodeIndex, [new AppendMop(false, key, Read: ParseList(text))], invoke, complete, OpOutcome.Ok, Final: true));
+
+        return true;
+    }
+
+    /// <summary>
+    /// One list-append transaction: reads <paramref name="readKey"/>, then appends a new value to
+    /// <paramref name="appendKey"/> by a read and a write of its list.
+    /// </summary>
+    public async Task AppendAsync(int nodeIndex, string readKey, string appendKey)
+    {
+        int id = NextId();
+        int value = NextValue();
+        long invoke = Tick();
+        List<AppendMop> mops = [];
+
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "append", KeyValueTransactionLocking.Optimistic, async (kahuna, handle, ct) =>
+        {
+            if (!string.Equals(readKey, appendKey, StringComparison.Ordinal))
+            {
+                (bool readOk, string? readText) = await TransactionalReadAsync(kahuna, handle, readKey, ct).ConfigureAwait(false);
+                if (!readOk)
+                    return false;
+
+                mops.Add(new AppendMop(false, readKey, Read: ParseList(readText)));
+            }
+
+            (bool ok, string? current) = await TransactionalReadAsync(kahuna, handle, appendKey, ct).ConfigureAwait(false);
+            if (!ok)
+                return false;
+
+            List<int> list = ParseList(current);
+            mops.Add(new AppendMop(false, appendKey, Read: list.ToArray()));
+
+            list.Add(value);
+            mops.Add(AppendMop.Append(appendKey, value));
+
+            return await TransactionalWriteAsync(kahuna, handle, appendKey, string.Join(',', list), ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+
+        long complete = outcome == OpOutcome.Unknown ? long.MaxValue : Tick();
+
+        lock (gate)
+            Appends.Add(new AppendTxn(id, nodeIndex, mops, invoke, complete, outcome));
+    }
+
+    private static List<int> ParseList(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return [];
+
+        string[] parts = text.Split(',');
+        List<int> list = new(parts.Length);
+
+        foreach (string part in parts)
+            list.Add(int.Parse(part, NumberStyles.Integer, CultureInfo.InvariantCulture));
+
+        return list;
+    }
+
+    /// <summary>Writes the starting balance of every account in one transaction, and drives the run until it commits.</summary>
+    public async Task SetUpBankAsync(int accounts, long balance, CancellationToken cancellationToken)
+    {
+        List<(string, string)> writes = new(accounts);
+        List<string> names = new(accounts);
+
+        for (int i = 0; i < accounts; i++)
+        {
+            string name = $"bank{i}/v";
+            names.Add(name);
+            writes.Add((name, balance.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            OpOutcome outcome = await cluster.DriveAsync(
+                CommitWritesAsync(0, writes, KeyValueTransactionLocking.Pessimistic), cancellationToken).ConfigureAwait(false);
+
+            if (outcome == OpOutcome.Ok)
+            {
+                Accounts = names;
+                BankTotal = accounts * balance;
+                return;
+            }
+
+            await cluster.StepAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        throw new InvalidOperationException("The starting balances did not commit in 20 attempts.");
+    }
+
+    /// <summary>
+    /// Moves <paramref name="amount"/> from one account to another, if the source holds it, and records the transfer
+    /// with its outcome. A transfer that finds too little in the source rolls back and fails.
+    /// </summary>
+    public async Task TransferAsync(int nodeIndex, int from, int to, long amount)
+    {
+        if (from == to)
+            return;
+
+        int id = NextId();
+        long invoke = Tick();
+
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "transfer", KeyValueTransactionLocking.Optimistic, async (kahuna, handle, ct) =>
+        {
+            (bool fromOk, string? fromText) = await TransactionalReadAsync(kahuna, handle, Accounts[from], ct).ConfigureAwait(false);
+            (bool toOk, string? toText) = await TransactionalReadAsync(kahuna, handle, Accounts[to], ct).ConfigureAwait(false);
+
+            if (!fromOk || !toOk)
+                return false;
+
+            long fromBalance = long.Parse(fromText ?? "0", CultureInfo.InvariantCulture);
+            long toBalance = long.Parse(toText ?? "0", CultureInfo.InvariantCulture);
+
+            if (fromBalance < amount)
+                return false;
+
+            return await TransactionalWriteAsync(kahuna, handle, Accounts[from], (fromBalance - amount).ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false)
+                   && await TransactionalWriteAsync(kahuna, handle, Accounts[to], (toBalance + amount).ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+
+        long complete = outcome == OpOutcome.Unknown ? long.MaxValue : Tick();
+
+        lock (gate)
+            Transfers.Add(new BankTransfer(id, nodeIndex, Accounts[from], Accounts[to], amount, invoke, complete, outcome));
+    }
+
+    /// <summary>
+    /// Reads every account in one transaction. The read counts only when the transaction commits. True when it
+    /// committed.
+    /// </summary>
+    public async Task<bool> BankReadAsync(int nodeIndex)
+    {
+        int id = NextId();
+        Dictionary<string, long> balances = new(StringComparer.Ordinal);
+
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "bank read", KeyValueTransactionLocking.Optimistic, async (kahuna, handle, ct) =>
+        {
+            foreach (string account in Accounts)
+            {
+                (bool ok, string? text) = await TransactionalReadAsync(kahuna, handle, account, ct).ConfigureAwait(false);
+                if (!ok)
+                    return false;
+
+                balances[account] = long.Parse(text ?? "0", CultureInfo.InvariantCulture);
+            }
+
+            return true;
+        }).ConfigureAwait(false);
+
+        lock (gate)
+            BankReads.Add(new BankRead(id, balances, outcome));
+
+        return outcome == OpOutcome.Ok;
+    }
+
+    /// <summary>
+    /// Writes <paramref name="value"/> to <paramref name="key"/> in one transaction, outside every workload. A test
+    /// uses it to put the cluster in a state that a checker must reject.
+    /// </summary>
+    public Task<OpOutcome> OverwriteAsync(int nodeIndex, string key, string value) =>
+        CommitWritesAsync(nodeIndex, [(key, value)], KeyValueTransactionLocking.Pessimistic);
+
+    /// <summary>Writes one new value to every snapshot key in one transaction.</summary>
+    public async Task SnapshotWriteAsync(int nodeIndex)
+    {
+        int id = NextId();
+        string value = NextValue().ToString(CultureInfo.InvariantCulture);
+        Dictionary<string, string?> writes = new(StringComparer.Ordinal);
+
+        foreach (string key in SnapshotKeys)
+            writes[key] = value;
+
+        HLCTimestamp commit = default;
+
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "snapshot write", KeyValueTransactionLocking.Pessimistic, async (kahuna, handle, ct) =>
+        {
+            foreach (string key in SnapshotKeys)
+            {
+                if (!await TransactionalWriteAsync(kahuna, handle, key, value, ct).ConfigureAwait(false))
+                    return false;
+            }
+
+            return true;
+        }, answer => commit = answer.CommitTimestamp).ConfigureAwait(false);
+
+        lock (gate)
+        {
+            SnapshotWrites.Add(new SnapshotWrite(id, CommitOrder(commit), writes, outcome));
+
+            if (outcome == OpOutcome.Ok && commit > latestSnapshotCommit)
+                latestSnapshotCommit = commit;
+        }
+    }
+
+    /// <summary>The commit order of an HLC commit timestamp as one number: physical milliseconds, then the counter.</summary>
+    private static long CommitOrder(HLCTimestamp commit) => (commit.L << 20) | (commit.C & 0xFFFFF);
+
+    /// <summary>Reads every snapshot key in one read-only transaction. The read counts only when it commits.</summary>
+    public async Task SnapshotReadAsync(int nodeIndex)
+    {
+        int id = NextId();
+        Dictionary<string, string?> values = new(StringComparer.Ordinal);
+
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "snapshot read", KeyValueTransactionLocking.Optimistic, async (kahuna, handle, ct) =>
+        {
+            foreach (string key in SnapshotKeys)
+            {
+                (bool ok, string? text) = await TransactionalReadAsync(kahuna, handle, key, ct).ConfigureAwait(false);
+                if (!ok)
+                    return false;
+
+                values[key] = text;
+            }
+
+            return true;
+        }).ConfigureAwait(false);
+
+        lock (gate)
+            SnapshotReads.Add(new SnapshotRead(id, values, outcome));
+    }
+
+    /// <summary>
+    /// Reads every snapshot key outside a transaction, at the commit timestamp of the latest snapshot write that
+    /// committed. Two reads at one timestamp must agree. Does nothing before the first snapshot write commits.
+    /// </summary>
+    public async Task PinnedSnapshotReadAsync(int nodeIndex)
+    {
+        HLCTimestamp pin;
+
+        lock (gate)
+            pin = latestSnapshotCommit;
+
+        IKahuna? kahuna = Through(nodeIndex);
+
+        if (pin == HLCTimestamp.Zero || kahuna is null)
+            return;
+
+        int id = NextId();
+        Dictionary<string, string?> values = new(StringComparer.Ordinal);
+        OpOutcome outcome = OpOutcome.Ok;
+
+        using CancellationTokenSource timeout = Timeout(nodeIndex);
+
+        try
+        {
+            foreach (string key in SnapshotKeys)
+            {
+                (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(
+                    HLCTimestamp.Zero, key, -1, pin, KeyValueDurability.Persistent, timeout.Token).ConfigureAwait(false);
+
+                if (type == KeyValueResponseType.Get)
+                    values[key] = Decode(entry);
+                else if (type == KeyValueResponseType.DoesNotExist)
+                    values[key] = null;
+                else
+                    outcome = OpOutcome.Unknown;
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+        {
+            outcome = OpOutcome.Unknown;
+        }
+
+        lock (gate)
+            SnapshotReads.Add(new SnapshotRead(id, values, outcome, CommitOrder(pin)));
+    }
+
+    /// <summary>Asks for a lock. <see cref="LockOp.Invoke"/> and <see cref="LockOp.Complete"/> are simulated milliseconds.</summary>
+    public async Task AcquireLockAsync(int nodeIndex, string resource, string owner, int leaseMilliseconds)
+    {
+        int id = NextId();
+        long invokeOrder = Tick();
+        long invoke = cluster.Clock.LogicalMilliseconds;
+        OpOutcome outcome = OpOutcome.Unknown;
+        long token = 0;
+
+        IKahuna? kahuna = Through(nodeIndex);
+
+        if (kahuna is null)
+        {
+            outcome = OpOutcome.Fail;
+        }
+        else
+        {
+            using CancellationTokenSource timeout = Timeout(nodeIndex);
+
+            try
+            {
+                (LockResponseType type, long fencingToken) = await kahuna.LocateAndTryLock(
+                    resource, Encode(owner), leaseMilliseconds, LockDurability.Persistent, timeout.Token).ConfigureAwait(false);
+
+                outcome = type switch
+                {
+                    LockResponseType.Locked => OpOutcome.Ok,
+                    LockResponseType.Busy or LockResponseType.InvalidInput or LockResponseType.Aborted => OpOutcome.Fail,
+                    _ => OpOutcome.Unknown,
+                };
+
+                token = fencingToken;
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+            {
+                // The lock could be held or not.
+            }
+        }
+
+        long complete = cluster.Clock.LogicalMilliseconds;
+        long completeOrder = Tick();
+
+        lock (gate)
+            Locks.Add(new LockOp(id, resource, owner, LockOpKind.Acquire, invoke, complete, outcome, leaseMilliseconds, token, invokeOrder, completeOrder));
+    }
+
+    /// <summary>Releases a lock.</summary>
+    public async Task ReleaseLockAsync(int nodeIndex, string resource, string owner)
+    {
+        int id = NextId();
+        long invokeOrder = Tick();
+        long invoke = cluster.Clock.LogicalMilliseconds;
+        OpOutcome outcome = OpOutcome.Unknown;
+
+        IKahuna? kahuna = Through(nodeIndex);
+
+        if (kahuna is not null)
+        {
+            using CancellationTokenSource timeout = Timeout(nodeIndex);
+
+            try
+            {
+                LockResponseType type = await kahuna.LocateAndTryUnlock(resource, Encode(owner), LockDurability.Persistent, timeout.Token).ConfigureAwait(false);
+                outcome = type == LockResponseType.Unlocked ? OpOutcome.Ok : OpOutcome.Unknown;
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+            {
+                // The release could have taken effect or not.
+            }
+        }
+
+        long complete = cluster.Clock.LogicalMilliseconds;
+        long completeOrder = Tick();
+
+        lock (gate)
+            Locks.Add(new LockOp(id, resource, owner, LockOpKind.Release, invoke, complete, outcome, InvokeOrder: invokeOrder, CompleteOrder: completeOrder));
+    }
+
+    /// <summary>Creates a sequence, and drives the run until the create answers.</summary>
+    public async Task CreateSequenceAsync(string name, CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            (SequenceResponseType type, _) = await cluster.DriveAsync(
+                cluster.GetNode(0).Node!.Kahuna.LocateAndCreateSequence(name, 1, 1, null, null, SequenceDurability.Persistent, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+
+            if (type is SequenceResponseType.Success or SequenceResponseType.AlreadyExists)
+                return;
+
+            await cluster.StepAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        throw new InvalidOperationException($"Sequence '{name}' was not created in 20 attempts.");
+    }
+
+    /// <summary>Takes the next value of a sequence.</summary>
+    public async Task NextSequenceValueAsync(int nodeIndex, string name)
+    {
+        int id = NextId();
+        long invoke = Tick();
+        OpOutcome outcome = OpOutcome.Unknown;
+        SequenceAllocation allocation = default;
+
+        IKahuna? kahuna = Through(nodeIndex);
+
+        if (kahuna is null)
+        {
+            outcome = OpOutcome.Fail;
+        }
+        else
+        {
+            using CancellationTokenSource timeout = Timeout(nodeIndex);
+
+            try
+            {
+                (SequenceResponseType type, allocation) = await kahuna.LocateAndNextSequenceValue(
+                    name, null, SequenceDurability.Persistent, timeout.Token).ConfigureAwait(false);
+
+                if (type == SequenceResponseType.Success)
+                    outcome = OpOutcome.Ok;
+                else if (type is SequenceResponseType.NotFound or SequenceResponseType.InvalidInput or SequenceResponseType.MaxValueExceeded)
+                {
+                    outcome = OpOutcome.Fail;
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+            {
+                // The value could have been taken or not.
+            }
+        }
+
+        long complete = Tick();
+
+        lock (gate)
+            Sequences.Add(Allocated(id, nodeIndex, name, invoke, complete, outcome, requested: 1, allocation));
+    }
+
+    /// <summary>Reserves <paramref name="count"/> values of a sequence.</summary>
+    public async Task ReserveSequenceRangeAsync(int nodeIndex, string name, int count)
+    {
+        int id = NextId();
+        long invoke = Tick();
+        OpOutcome outcome = OpOutcome.Unknown;
+        SequenceAllocation allocation = default;
+
+        IKahuna? kahuna = Through(nodeIndex);
+
+        if (kahuna is null)
+        {
+            outcome = OpOutcome.Fail;
+        }
+        else
+        {
+            using CancellationTokenSource timeout = Timeout(nodeIndex);
+
+            try
+            {
+                (SequenceResponseType type, allocation) = await kahuna.LocateAndReserveSequenceRange(
+                    name, count, null, SequenceDurability.Persistent, timeout.Token).ConfigureAwait(false);
+
+                if (type == SequenceResponseType.Success)
+                    outcome = OpOutcome.Ok;
+                else if (type is SequenceResponseType.NotFound or SequenceResponseType.InvalidInput or SequenceResponseType.MaxValueExceeded)
+                    outcome = OpOutcome.Fail;
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+            {
+                // The range could have been taken or not.
+            }
+        }
+
+        long complete = Tick();
+
+        lock (gate)
+            Sequences.Add(Allocated(id, nodeIndex, name, invoke, complete, outcome, count, allocation));
+    }
+
+    /// <summary>One sequence call with its request and, when it succeeded, the whole allocation the server answered.</summary>
+    private static SequenceOp Allocated(int id, int nodeIndex, string name, long invoke, long complete, OpOutcome outcome, int requested, SequenceAllocation allocation) =>
+        outcome == OpOutcome.Ok
+            ? new SequenceOp(id, nodeIndex, name, allocation.Start, invoke, complete, outcome, allocation.Count, requested, allocation.End)
+            : new SequenceOp(id, nodeIndex, name, 0, invoke, complete, outcome, Requested: requested);
+
+    /// <summary>Writes every pair in one transaction.</summary>
+    private Task<OpOutcome> CommitWritesAsync(int nodeIndex, IReadOnlyList<(string Key, string Value)> writes, KeyValueTransactionLocking locking) =>
+        InTransactionAsync(nodeIndex, "write", locking, async (kahuna, handle, ct) =>
+        {
+            foreach ((string key, string value) in writes)
+            {
+                if (!await TransactionalWriteAsync(kahuna, handle, key, value, ct).ConfigureAwait(false))
+                    return false;
+            }
+
+            return true;
+        });
+
+    /// <summary>
+    /// Runs <paramref name="body"/> in one transaction through a node, then commits when the body returns true and
+    /// rolls back when it returns false. See the class summary for the outcomes. A transaction that does not commit
+    /// writes the stage and the answer to the journal, under the name <paramref name="operation"/>.
+    /// </summary>
+    private async Task<OpOutcome> InTransactionAsync(
+        int nodeIndex,
+        string operation,
+        KeyValueTransactionLocking locking,
+        Func<IKahuna, TransactionHandle, CancellationToken, Task<bool>> body,
+        Action<TransactionCommitAnswer>? onCommitted = null)
+    {
+        IKahuna? kahuna = Through(nodeIndex);
+
+        if (kahuna is null)
+            return OpOutcome.Fail;
+
+        using CancellationTokenSource timeout = Timeout(nodeIndex);
+        CancellationToken ct = timeout.Token;
+        TransactionHandle handle;
+
+        try
+        {
+            (KeyValueResponseType started, handle) = await kahuna.LocateAndStartTransaction(
+                new KeyValueTransactionOptions { Locking = locking, Timeout = 5_000 }, ct).ConfigureAwait(false);
+
+            if (started != KeyValueResponseType.Set)
+            {
+                cluster.Record($"{operation} through node {nodeIndex}: start answered {started}");
+                return OpOutcome.Fail;
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+        {
+            cluster.Record($"{operation} through node {nodeIndex}: start threw {ex.GetType().Name}");
+            return OpOutcome.Fail;
+        }
+
+        string name = $"{operation} {handle.TransactionId} through node {nodeIndex}";
+        bool proceed;
+
+        try
+        {
+            proceed = await body(kahuna, handle, ct).ConfigureAwait(false);
+
+            // The read or the write that the server refused wrote its answer to the journal.
+            if (!proceed)
+                cluster.Record($"{name}: rolled back after a refused call");
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+        {
+            cluster.Record($"{name}: a call threw {ex.GetType().Name}");
+            proceed = false;
+        }
+
+        if (!proceed)
+        {
+            await RollbackQuietlyAsync(kahuna, handle).ConfigureAwait(false);
+            return OpOutcome.Fail;
+        }
+
+        if (await CommitOnceAsync(kahuna, handle, name, "commit", onCommitted, ct).ConfigureAwait(false) is { } outcome)
+            return outcome;
+
+        // The commit has no terminal outcome yet. A client session keeps the transaction open after such an answer:
+        // its caller retries the commit with the same handle, and the disposal of the session rolls it back. A
+        // client that sends nothing more leaves the claimed intents of the commit on its keys until the session
+        // reaper ends the session.
+        for (int attempt = 0; attempt < CommitRetries; attempt++)
+        {
+            using CancellationTokenSource retryTimeout = Timeout(nodeIndex);
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(CommitRetryDelayMilliseconds << attempt), cluster.GetNode(nodeIndex).Clock.TimeProvider, retryTimeout.Token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            if (await CommitOnceAsync(kahuna, handle, name, "commit retry", onCommitted, retryTimeout.Token).ConfigureAwait(false) is { } retried)
+                return retried;
+        }
+
+        // The rollback answers RolledBack only after it fenced the commit with a durable abort, so the transaction
+        // did not commit. A rollback that answers Committed carries no commit timestamp, so that outcome stays
+        // unknown, as every other answer does. The rollback is sent again while it answers MustRetry, as often as
+        // the commit.
+        for (int attempt = 0; attempt <= CommitRetries; attempt++)
+        {
+            using CancellationTokenSource rollbackTimeout = Timeout(nodeIndex);
+            KeyValueResponseType rolledBack;
+
+            try
+            {
+                if (attempt > 0)
+                    await Task.Delay(TimeSpan.FromMilliseconds(CommitRetryDelayMilliseconds << (attempt - 1)), cluster.GetNode(nodeIndex).Clock.TimeProvider, rollbackTimeout.Token)
+                        .ConfigureAwait(false);
+
+                rolledBack = await kahuna.LocateAndRollbackTransaction(handle, rollbackTimeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+            {
+                cluster.Record($"{name}: rollback after the commit threw {ex.GetType().Name}");
+                return OpOutcome.Unknown;
+            }
+
+            cluster.Record($"{name}: rollback after the commit answered {rolledBack}");
+
+            if (rolledBack != KeyValueResponseType.MustRetry)
+                return rolledBack == KeyValueResponseType.RolledBack ? OpOutcome.Fail : OpOutcome.Unknown;
+        }
+
+        return OpOutcome.Unknown;
+    }
+
+    /// <summary>
+    /// Sends one commit of <paramref name="handle"/>. Returns <see cref="OpOutcome.Ok"/> for <c>Committed</c> and
+    /// <see cref="OpOutcome.Fail"/> for <c>Aborted</c>, and null for every other answer and for an exception: the
+    /// transaction then has no terminal outcome yet.
+    /// </summary>
+    private async Task<OpOutcome?> CommitOnceAsync(
+        IKahuna kahuna, TransactionHandle handle, string name, string stage, Action<TransactionCommitAnswer>? onCommitted, CancellationToken ct)
+    {
+        try
+        {
+            TransactionCommitAnswer answer = await kahuna.LocateAndCommitTransaction(handle, ct).ConfigureAwait(false);
+
+            switch (answer.Type)
+            {
+                case KeyValueResponseType.Committed:
+                    onCommitted?.Invoke(answer);
+                    return OpOutcome.Ok;
+
+                case KeyValueResponseType.Aborted:
+                    cluster.Record($"{name}: {stage} answered Aborted ({answer.Refusal}: {answer.Reason})");
+                    return OpOutcome.Fail;
+
+                default:
+                    cluster.Record($"{name}: {stage} answered {answer.Type} ({answer.Refusal}: {answer.Reason})");
+                    return null;
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+        {
+            cluster.Record($"{name}: {stage} threw {ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    private async Task RollbackQuietlyAsync(IKahuna kahuna, TransactionHandle handle)
+    {
+        try
+        {
+            using CancellationTokenSource timeout = cluster.GetNode(0).Clock.CreateCancellationTokenSource(OperationTimeoutMilliseconds);
+            await kahuna.LocateAndRollbackTransaction(handle, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+        {
+            // The transaction expires on its own.
+        }
+    }
+
+    private async Task<(bool Ok, string? Value)> TransactionalReadAsync(IKahuna kahuna, TransactionHandle handle, string key, CancellationToken ct)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(
+            handle.TransactionId, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct, handle.CoordinatorKey,
+            TransactionOperationId.NewRandom()).ConfigureAwait(false);
+
+        switch (type)
+        {
+            case KeyValueResponseType.Get:
+                return (true, Decode(entry));
+
+            case KeyValueResponseType.DoesNotExist:
+                return (true, null);
+
+            default:
+                cluster.Record($"read of {key} in {handle.TransactionId} answered {type}");
+                return (false, null);
+        }
+    }
+
+    /// <summary>
+    /// Asks the leader of <paramref name="partitionId"/> to hand its leadership to the node <paramref name="nodeIndex"/>,
+    /// and writes the answer to the journal. Nothing happens when that node leads already or no node leads.
+    /// </summary>
+    public async Task TransferLeaderAsync(int nodeIndex, int partitionId)
+    {
+        KahunaSimulationNode target = cluster.GetNode(nodeIndex);
+        int leader = await cluster.GetLeaderIndexAsync(partitionId).ConfigureAwait(false);
+
+        if (leader < 0 || leader == nodeIndex || !target.IsRunning)
+        {
+            cluster.Record($"transfer leader of partition {partitionId} to node {nodeIndex}: skipped, leader {leader}");
+            return;
+        }
+
+        KahunaSimulationNode from = cluster.GetNode(leader);
+        string answer;
+
+        using CancellationTokenSource timeout = Timeout(leader);
+
+        try
+        {
+            answer = (await from.Raft!.TransferLeadershipAsync(partitionId, target.Endpoint, timeout.Token).ConfigureAwait(false)).ToString();
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or InvalidOperationException or Kommander.RaftException)
+        {
+            answer = ex.GetType().Name;
+        }
+
+        cluster.Record($"transfer leader of partition {partitionId} from node {leader} to node {nodeIndex}: {answer}");
+    }
+
+    /// <summary>
+    /// Takes a snapshot hold through the node <paramref name="nodeIndex"/> at the commit time of the latest snapshot
+    /// write, or at the wall time of the node before the first one. Answers the hold id, or null when the node refused.
+    /// </summary>
+    public async Task<string?> AcquireSnapshotHoldAsync(int nodeIndex, int leaseMilliseconds)
+    {
+        KahunaSimulationNode node = cluster.GetNode(nodeIndex);
+        IKahuna? kahuna = Through(nodeIndex);
+
+        if (kahuna is null)
+            return null;
+
+        HLCTimestamp pin;
+
+        lock (gate)
+            pin = latestSnapshotCommit;
+
+        if (pin == HLCTimestamp.Zero)
+            pin = new HLCTimestamp(0, node.Clock.UnixTimeMilliseconds, 0);
+
+        using CancellationTokenSource timeout = Timeout(nodeIndex);
+        string holder = "sim-holder-" + NextId().ToString(CultureInfo.InvariantCulture);
+
+        try
+        {
+            (KeyValueResponseType type, string holdId, _) = await kahuna.LocateAndAcquireSnapshotHold(holder, pin, leaseMilliseconds, timeout.Token).ConfigureAwait(false);
+            cluster.Record($"snapshot hold through node {nodeIndex} at {pin}: {type} {holdId}");
+            return type == KeyValueResponseType.Set ? holdId : null;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+        {
+            cluster.Record($"snapshot hold through node {nodeIndex}: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    /// <summary>Releases the hold that <paramref name="hold"/> took, through the node <paramref name="nodeIndex"/>.</summary>
+    public async Task ReleaseSnapshotHoldAsync(int nodeIndex, Task<string?> hold)
+    {
+        string? holdId = await hold.ConfigureAwait(false);
+        IKahuna? kahuna = Through(nodeIndex);
+
+        if (holdId is null || kahuna is null)
+            return;
+
+        using CancellationTokenSource timeout = Timeout(nodeIndex);
+
+        try
+        {
+            KeyValueResponseType type = await kahuna.LocateAndReleaseSnapshotHold(holdId, timeout.Token).ConfigureAwait(false);
+            cluster.Record($"release snapshot hold {holdId} through node {nodeIndex}: {type}");
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
+        {
+            cluster.Record($"release snapshot hold {holdId} through node {nodeIndex}: {ex.GetType().Name}");
+        }
+    }
+
+    private async Task<bool> TransactionalWriteAsync(IKahuna kahuna, TransactionHandle handle, string key, string value, CancellationToken ct)
+    {
+        KeyValueWriteAnswer answer = await kahuna.LocateAndTrySetKeyValue(
+            handle.TransactionId, key, Encode(value), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct, 0,
+            handle.CoordinatorKey, TransactionOperationId.NewRandom()).ConfigureAwait(false);
+
+        if (answer.Type == KeyValueResponseType.Set)
+            return true;
+
+        cluster.Record($"write of {key} in {handle.TransactionId} answered {answer.Type}");
+        return false;
+    }
+}
