@@ -231,6 +231,114 @@ public sealed class TestClaimedIntentOrphanCheck
         Assert.Null(await ValueAt(node, key, HLCTimestamp.Zero, ct));
     }
 
+    /// <summary>The snapshot reads that wait for a foreign intent whose commit can land at or below their timestamp.</summary>
+    public enum SnapshotRead
+    {
+        Point,
+        Exists,
+        Bucket,
+        Range
+    }
+
+    /// <summary>One snapshot read of <paramref name="key"/> at <paramref name="readTimestamp"/>, with no transaction. Gives
+    /// the answer and the values it read.</summary>
+    private static async Task<(KeyValueResponseType Type, string Values)> SnapshotReadOf(
+        EmbeddedKahunaNode node, SnapshotRead read, string key, HLCTimestamp readTimestamp, CancellationToken ct)
+    {
+        static string Values(List<(string, ReadOnlyKeyValueEntry)> items) =>
+            string.Join(",", items.Select(static item => item.Item2.Value is { } value ? Encoding.UTF8.GetString(value) : "-"));
+
+        switch (read)
+        {
+            case SnapshotRead.Point:
+            {
+                (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await node.Kahuna.LocateAndTryGetValue(
+                    HLCTimestamp.Zero, key, -1, readTimestamp, KeyValueDurability.Persistent, ct);
+                return (type, entry?.Value is { } value ? Encoding.UTF8.GetString(value) : "");
+            }
+
+            case SnapshotRead.Exists:
+            {
+                (KeyValueResponseType type, _) = await node.Kahuna.LocateAndTryExistsValue(
+                    HLCTimestamp.Zero, key, -1, readTimestamp, KeyValueDurability.Persistent, ct);
+                return (type, "");
+            }
+
+            case SnapshotRead.Bucket:
+            {
+                KeyValueGetByBucketResult result = await node.Kahuna.LocateAndGetByBucket(
+                    HLCTimestamp.Zero, key[..key.LastIndexOf('/')], readTimestamp, KeyValueDurability.Persistent, ct);
+                return (result.Type, Values(result.Items));
+            }
+
+            default:
+            {
+                KeyValueGetByRangeResult result = await node.Kahuna.LocateAndGetByRange(
+                    HLCTimestamp.Zero, key[..(key.LastIndexOf('/') + 1)], null, true, null, false, 10, readTimestamp,
+                    KeyValueDurability.Persistent, ct);
+                return (result.Type, Values(result.Items));
+            }
+        }
+    }
+
+    /// <summary>
+    /// A snapshot read at or above the staged write of a claimed intent waits for the intent: the claim fixed the
+    /// commit, so the read cannot push it above itself. The wait starts the orphan check of the owner, as a refused
+    /// request does. No node holds the session and no record exists at the anchor, so the check writes the abort and
+    /// drops the claim, and the read gets the committed value under it. No other request reaches the key.
+    /// </summary>
+    [Theory]
+    [InlineData(SnapshotRead.Point)]
+    [InlineData(SnapshotRead.Exists)]
+    [InlineData(SnapshotRead.Bucket)]
+    [InlineData(SnapshotRead.Range)]
+    public async Task SnapshotReadThatWaitsForTheClaim_StartsTheCheck_AndGetsTheValueUnderIt(SnapshotRead read)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        await using EmbeddedKahunaNode node = await StartNode(ct);
+        string key = NewKey("snapshot-" + read);
+
+        (KeyValueResponseType seeded, _, _) = await node.Kahuna.LocateAndTrySetKeyValue(
+            HLCTimestamp.Zero, key, "before"u8.ToArray(), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct);
+        Assert.Equal(KeyValueResponseType.Set, seeded);
+
+        await PlantClaimOfALostSession(node, key, key, ct);
+        HLCTimestamp readTimestamp = Now(node);
+
+        Stopwatch clock = Stopwatch.StartNew();
+        (KeyValueResponseType type, string values) answer;
+
+        // A read that is still waiting when its own deadline passes answers MustRetry; it is asked again until the
+        // check window ends.
+        do
+        {
+            answer = await SnapshotReadOf(node, read, key, readTimestamp, ct);
+        }
+        while (answer.type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication
+               && clock.ElapsedMilliseconds < CheckWindowMs);
+
+        Assert.True(clock.ElapsedMilliseconds < CheckWindowMs, $"the read waited {clock.ElapsedMilliseconds} ms and answered {answer.type}");
+
+        switch (read)
+        {
+            case SnapshotRead.Point:
+                Assert.Equal((KeyValueResponseType.Get, "before"), answer);
+                break;
+
+            case SnapshotRead.Exists:
+                Assert.Equal(KeyValueResponseType.Exists, answer.type);
+                break;
+
+            default:
+                Assert.Equal((KeyValueResponseType.Get, "before"), answer);
+                break;
+        }
+
+        Assert.Equal(1, Checker(node).Ended(OrphanedIntentCheckResult.ReleasedAfterAbortRecord));
+        Assert.Null(IntentOf(node, key));
+    }
+
     /// <summary>
     /// The client sends the commit of the lost session again, and the answer is the abort that the lost-session path
     /// writes at the anchor. The check then reads that record and drops the claim.

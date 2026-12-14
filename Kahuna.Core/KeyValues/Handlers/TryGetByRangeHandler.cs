@@ -612,7 +612,10 @@ internal sealed class TryGetByRangeHandler : BaseHandler
                 // which is normalised to "now" and never null here — see the persistent merge.
                 else if (snapshotRead
                          && KeyValueWriteIntentSafeTime.MustWait(entry, entry.WriteIntent, readTimestamp))
+                {
+                    KeyValueWriteIntentLease.StartOrphanCheckIfDue(context, key, durability, entry.WriteIntent, currentTime);
                     return KeyValueStaticResponses.WaitingForReplicationResponse;
+                }
                 // live write intent from another tx: fall through to committed state
             }
         }

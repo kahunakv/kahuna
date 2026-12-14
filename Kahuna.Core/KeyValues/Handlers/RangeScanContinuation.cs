@@ -1168,7 +1168,10 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 entry.WriteIntent = null;
             else if (isSnapshotRead
                      && KeyValueWriteIntentSafeTime.MustWait(entry, entry.WriteIntent, snapshotTs))
+            {
+                KeyValueWriteIntentLease.StartOrphanCheckIfDue(context, key, durability, entry.WriteIntent, currentTime);
                 return KeyValueResponseType.WaitingForReplication;
+            }
         }
 
         // Transactional MVCC: read-your-own-writes and OCC snapshot tracking. A statement read takes only a

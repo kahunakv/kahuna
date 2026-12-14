@@ -152,7 +152,7 @@ internal sealed class BucketScanContinuation : ReadContinuation
                     resident.Revision >= diskEntry.Revision)
                 {
                     result = EvaluateEntry(
-                        context, currentTime, transactionId, readTimestamp, key, resident, SnapshotProjections, HistoryFencedKeys);
+                        context, currentTime, transactionId, readTimestamp, key, KeyValueDurability.Persistent, resident, SnapshotProjections, HistoryFencedKeys);
                 }
                 else if (string.Equals(KeyValueKeySpace.OfKey(key), scanKeySpace, StringComparison.Ordinal))
                 {
@@ -162,7 +162,7 @@ internal sealed class BucketScanContinuation : ReadContinuation
                     context.InsertStoreEntry(key, entry);
 
                     result = EvaluateEntry(
-                        context, currentTime, transactionId, readTimestamp, key, entry, SnapshotProjections, HistoryFencedKeys);
+                        context, currentTime, transactionId, readTimestamp, key, KeyValueDurability.Persistent, entry, SnapshotProjections, HistoryFencedKeys);
                 }
                 else
                 {
@@ -332,6 +332,7 @@ internal sealed class BucketScanContinuation : ReadContinuation
         HLCTimestamp transactionId,
         HLCTimestamp readTimestamp,
         string key,
+        KeyValueDurability durability,
         KeyValueEntry entry,
         Dictionary<string, ReadOnlyKeyValueEntry>? diskProjections = null,
         Dictionary<string, long>? fencedKeys = null)
@@ -349,7 +350,10 @@ internal sealed class BucketScanContinuation : ReadContinuation
                 entry.WriteIntent = null;
             else if (!readTimestamp.IsNull()
                      && KeyValueWriteIntentSafeTime.MustWait(entry, entry.WriteIntent, readTimestamp))
+            {
+                KeyValueWriteIntentLease.StartOrphanCheckIfDue(context, key, durability, entry.WriteIntent, currentTime);
                 return KeyValueStaticResponses.WaitingForReplicationResponse;
+            }
         }
 
         if (transactionId != HLCTimestamp.Zero && readTimestamp.IsNull())

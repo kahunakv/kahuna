@@ -1407,16 +1407,20 @@ internal static class DurableTransactionMetrics
             description: "Session-owned write intents and range locks dropped after outliving the liveness ceiling.");
 
     /// <summary>
-    /// Checks of the session of a transaction whose session-owned write intent, older than the check threshold,
-    /// stood in the way of a request of another transaction, by result: <c>released</c> (no node holds the session and the intent was dropped),
-    /// <c>session_present</c>, <c>unknown</c> (a node could not be asked), <c>intent_gone</c> (the intent was
+    /// Checks of the session of a transaction whose session-owned or claimed write intent, older than the check
+    /// threshold, stood in the way of a request of another transaction, by result: <c>released</c> (no node holds
+    /// the session and the intent was dropped), <c>session_present</c>, <c>unknown</c> (a node could not be asked,
+    /// or the record at the anchor of a claimed intent could not be read), <c>intent_gone</c> (the intent was
     /// released before the check ended) and <c>not_started</c> (the node ran the most checks it runs at once).
-    /// A <c>released</c> count marks a lock that nothing else would have released before the liveness ceiling.
+    /// A claimed intent ends with <c>released_after_abort_record</c> (the record at its anchor is an abort and the
+    /// intent was dropped) or <c>left_for_record</c> (the record is a commit, is undecided, or cannot prove an
+    /// abort). A <c>released</c> or <c>released_after_abort_record</c> count marks an intent that nothing else
+    /// would have released before the liveness ceiling.
     /// </summary>
     internal static readonly Counter<long> OrphanedIntentChecks =
         Meter.CreateCounter<long>(
             "kahuna.kv.orphaned_intent_checks",
-            description: "Checks of the session of a transaction that holds a contended session-owned write intent, by result.");
+            description: "Checks of the session of a transaction that holds a contended session-owned or claimed write intent, by result.");
 
     private static readonly KeyValuePair<string, object?> OrphanedIntentCheckReleased = new("result", "released");
 

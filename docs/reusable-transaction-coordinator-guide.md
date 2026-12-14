@@ -823,6 +823,35 @@ session is removed.
 The same actor also ends, on a shorter timer, the sessions whose transaction another node aborted at its
 record anchor (section 8, "A session that survives its abort"). It does not wait for the session timeout.
 
+The shorter timer (every 5 seconds) also reaps a session whose caller left a commit or a rollback without an
+outcome:
+
+- A commit or a rollback that answers `MustRetry` and keeps an unresolved durable finalize
+  (`UnresolvedDurableFinalize`) records the time of that answer on the node clock. A new commit or rollback
+  of the session clears the time.
+- When no commit or rollback of the session arrives for `AbandonedFinalizeGraceMs` (15 seconds by default),
+  the timer reaps the session through the same path as the timeout reaper (`ReapSession`). The reap fences
+  the unresolved finalize through the record: it writes an abort when no record exists, and it answers
+  `Committed` when a stalled commit won.
+- A later commit or rollback of the caller gets the retained outcome, or the answer from the record
+  (section 8, "Resolving a commit after the session is gone").
+
+Without this reap, the commit keeps the write intents that it claimed (`HeldForCommit`) until the timeout
+reaper runs: the transaction timeout, plus 15 seconds, at the next sweep of `CollectionInterval`. A claimed
+intent ignores its lease, so its key stays blocked for that time. The grace is longer than the resend
+interval of the known clients: Kahuna.Client sends a `MustRetry` commit again within about 50 ms, and CamusDB
+pauses at most 5 seconds between attempts. A commit refused before its finalize is marked unresolved, such as
+a refusal for a quiesced range, records no time, and the lease of its staged intents bounds it.
+`kahuna.transactions.abandoned_finalize_reaps` counts the reaps, and a warning line names the transaction,
+its anchor and the grace. `AbandonedFinalizeGraceMs = 0` turns the reap off, and the timeout reaper then ends
+such a session.
+
+When the node of the session is lost after the claim, no session remains to reap. The orphan check on the
+leader of each claimed key then reads the record at the anchor, writes the abort of a lost session when no
+record exists, and drops the claim only on an abort record. The rules are in the transaction lifecycle guide,
+[§6.6.1](transaction-lifecycle-guide.md#661-commit-or-rollback-of-a-lost-session), *Claimed intents of a lost
+session*.
+
 When the deadline passes, the reaper claims the same finalize slot as explicit finalization:
 
 - A session with no unresolved operation is rolled back from its confirmed working set.
@@ -880,6 +909,7 @@ takes ownership of the lock set, so the transition into finalization does not it
 | `DurableRecordRetentionHeapPressure` | 0.85 | Managed-heap load above which every terminal record older than the floor is reclaimed at once and the receipt backstop runs at the floor: the last-resort valve for budgets sized wrong for the node's heap. A non-positive value disables it. |
 | `DurableRetainedStateHeapShare` | 0.4 | Share of the managed heap limit above which the node warns that its retained transaction state (resident records, completion receipts, and the committed-head ledger with its settled identities) is too large for its heap. The node checks it a few seconds after start and on each maintenance tick, and reports the ratio on `kahuna.durable_tx.retained_state_heap_share`. It changes no retention. A non-positive value disables the warning. |
 | `DurableRecordRetentionFloor` | 90 seconds | Age below which no terminal record is reclaimed early, whatever the budgets say. It is the retention horizon prepared-intent recovery reasons with whenever a budget is enabled, so it is raised (with a warning) to at least `DurableDecisionDeadlineCeilingMs` + 2 × `DurableMaintenanceInterval`. At a steady commit rate a node retains at least rate × floor records, so size the floor for the heap. |
+| `AbandonedFinalizeGraceMs` | 15 seconds | Time after a `MustRetry` commit or rollback with an unresolved durable finalize, with no new commit or rollback, after which the 5-second reaper pass reaps the session (`--abandoned-finalize-grace-ms`). 0 turns the reap off, and a negative value is refused. |
 | `LostSessionPresumedAbort` | on | Lets a commit or a rollback with no session end the transaction through its record: an abort record when the anchor holds no record and no node holds the session, and an abort of an undecided record past its decision deadline. See *Presumed abort of a lost session*. Keep it off during a rolling upgrade from a build that does not have the setting. |
 | `DurableMaintenanceInterval` | 5 seconds | Tick interval of prepared-intent recovery and the record retention sweep. Clamped to `CollectionInterval`; a non-positive value uses it. |
 | `CollectionInterval` | 60 seconds | Tick interval for the transaction reaper and the completion-receipt age backstop; the ceiling of `DurableMaintenanceInterval`. |

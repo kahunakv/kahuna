@@ -663,6 +663,51 @@ An undecided record past its decision deadline gets the abort that recovery prop
 (`AbortPastDeadline`, class `PresumedAbort`, with the identity of the record). A commit that is first in the
 log wins, and the answer comes from the record after the proposal.
 
+**Claimed intents of a lost session.** The commit claims the write intents of its staged writes before it
+proposes anything: the two-phase finalize in a claim probe before its first proposal
+(`ClaimStagedIntentsAsync`), and the one-phase finalize in its validation probe. The leader of each key marks
+the intent `HeldForCommit` (`TryCheckWriteIntentHandler.OwnStagedIntentHeld`). A claimed intent ignores the
+staged write lease (`StagedWriteIntentLeaseMs`), so a snapshot read waits for the staged write until the
+commit applies. The working-set release of the session (§6.9) ends the claim.
+
+The session can be lost after the claim and before the prepare, for example when its node crashes. The
+claim on a key of another node then has no release from the session. A proposal of the lost finalize can
+still be in flight, so the absence of the session alone does not end the claim. The record at the anchor
+ends it:
+
+- Each probe that can claim (`KeyValueConflictChecks.OwnStagedIntent`) carries the record anchor of the
+  transaction, and the leader of the key stores it on the intent (`KeyValueWriteIntent.RecordAnchorKey`). A
+  grouped probe carries the anchor once, for its probes that claim.
+- The orphan check of §6.10 covers a claimed intent that has an anchor and is not prepared
+  (`KeyValueOrphanedIntent.CoversClaimed`). It starts on the same conditions as for a lock: the intent stands
+  in the way of a request of another transaction, has held its key for 2 seconds, and was not checked in
+  the last 5 seconds. A snapshot read at or above the staged write is such a request: the claim fixes the
+  commit, so the read cannot push the commit above its timestamp, and it waits.
+- When every node answers that it holds no session, the leader of the key asks for the record at the anchor
+  (`TransactionCoordinator.ConcludeLostSessionRecord`). With `LostSessionPresumedAbort` on, this step writes
+  the same aborts as a commit of a lost session: the abort on absence inside the absence window, and the
+  abort of an undecided record past its decision deadline. A finalize that is first in the log wins over
+  either abort.
+- The leader drops the intent, together with the staged write of the transaction on the key, only when the
+  record is an abort of any class. The release names the anchor, and the actor drops the intent only when
+  the rule still covers it.
+
+| Record at the anchor | Result |
+|---|---|
+| An abort of any class, also one that this step wrote | The intent is dropped. An abort record refuses a later initialization and a later commit, so nothing commits through the key after the drop |
+| A commit | The intent stays. The commit applies the key |
+| Undecided | The intent stays. A later check asks again |
+| No record, outside the absence window | The intent stays. The absence does not prove that the transaction did not commit, and the session-owned ceiling ends the intent |
+| No record, with `LostSessionPresumedAbort` off | The intent stays, as above |
+| No answer from the anchor, or an abort that was not accepted | The intent stays. A later check asks again |
+
+A claim from a probe of a node that does not send the anchor has no anchor, and the session-owned ceiling ends
+it, as before. The record step asks only when every node answered that it holds no session. A node that does
+not answer stops it, as in §6.10, so a live session keeps its claims.
+
+A crash that comes before the claim leaves an unclaimed staged intent on the key of the other node. Its lease
+(`StagedWriteIntentLeaseMs`, 15 seconds by default) releases it.
+
 ### 6.7 Record-less intents past the retention horizon
 
 Past `TransactionOutcomeRetentionTtl` an absent canonical record no longer means "never initialized": a
@@ -815,11 +860,13 @@ stands in the way of a request of another transaction:
 | A range lock over the key | `AlreadyLocked` |
 | The conflict check of a commit | `Aborted` |
 | A transactional read that waits for the holder | The read waits |
+| A snapshot read that must wait for the commit of the holder | `WaitingForReplication`; the read asks again until its deadline |
 
 The check starts under these conditions:
 
 - The intent has no lease, is not prepared, is not claimed by a commit and is not pinned by a recovered
-  record.
+  record. A claimed intent that has a record anchor has a second rule, which also reads the record at the
+  anchor (§6.6.1, *Claimed intents of a lost session*).
 - The intent has held the key for at least 2 seconds.
 - The last check of this intent started at least 5 seconds ago.
 
@@ -848,8 +895,12 @@ The rule covers the intents of point locks taken one at a time or many at a time
 - A staged write that arrives after its session ended.
 
 `kahuna.kv.orphaned_intent_checks{result}` counts the checks: `released`, `session_present`, `unknown`
-(a node did not answer), `intent_gone` (the key no longer held the same intent) and `not_started` (the node
-was already running 16 checks). One warning line names the key, the owner and the age of each lock removed.
+(a node did not answer, or the record at the anchor could not be read), `intent_gone` (the key no longer held
+the same intent) and `not_started` (the node was already running 16 checks). Two results are for claimed
+intents only: `released_after_abort_record` (the record at the anchor is an abort, and the intent was dropped)
+and `left_for_record` (the record is a commit, is undecided, or cannot prove an abort). One warning line names
+the key, the owner and the age of each lock removed. For a claimed intent, the warning line also names the
+anchor and the class of the abort, and an information line names the record state of an intent that stays.
 
 ---
 

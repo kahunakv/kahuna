@@ -1030,7 +1030,8 @@ internal abstract class BaseHandler
     /// can still land at or below the snapshot; answering now and serving that commit on the next ask breaks
     /// repeatable snapshot reads. This is the same safe-time rule the ordinary path applies, including the push of
     /// a commit that can still be moved above the snapshot; only the reader's own intent and the overlay intent's
-    /// transaction (already decided) are exempt. An expired intent is cleared, as the ordinary path does.
+    /// transaction (already decided) are exempt. An expired intent is cleared, and a wait starts the orphan check
+    /// of the owner when it is due, as the ordinary path does.
     /// </summary>
     protected bool SnapshotMustWaitBehindOverlay(KeyValueRequest message, KeyValueEntry? entry, PreparedIntent overlayIntent, HLCTimestamp currentTime)
     {
@@ -1046,7 +1047,11 @@ internal abstract class BaseHandler
             return false;
         }
 
-        return KeyValueWriteIntentSafeTime.MustWait(entry, writeIntent, message.ReadTimestamp);
+        if (!KeyValueWriteIntentSafeTime.MustWait(entry, writeIntent, message.ReadTimestamp))
+            return false;
+
+        KeyValueWriteIntentLease.StartOrphanCheckIfDue(context, message.Key, message.Durability, writeIntent, currentTime);
+        return true;
     }
 
     /// <summary>

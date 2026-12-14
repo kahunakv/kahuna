@@ -189,7 +189,10 @@ internal sealed class TryGetHandler : BaseHandler
                     entry.WriteIntent = null;
                 else if (!message.ReadTimestamp.IsNull()
                          && KeyValueWriteIntentSafeTime.MustWait(entry, entry.WriteIntent, message.ReadTimestamp))
+                {
+                    KeyValueWriteIntentLease.StartOrphanCheckIfDue(context, message.Key, message.Durability, entry.WriteIntent, currentTime);
                     return KeyValueStaticResponses.WaitingForReplicationResponse;
+                }
                 else if (intentWaitDeadline != 0
                          && MustParkBehindIntent(message.Key, message.TransactionId, message.IntentWait, message.ForeignDecisionHint, entry, currentTime, intentWaitDeadline, message.Durability))
                 {

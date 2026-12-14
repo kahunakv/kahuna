@@ -138,7 +138,10 @@ internal sealed class TryExistsHandler : BaseHandler
                     entry.WriteIntent = null;
                 else if (!message.ReadTimestamp.IsNull()
                          && KeyValueWriteIntentSafeTime.MustWait(entry, entry.WriteIntent, message.ReadTimestamp))
+                {
+                    KeyValueWriteIntentLease.StartOrphanCheckIfDue(context, message.Key, message.Durability, entry.WriteIntent, currentTime);
                     return KeyValueStaticResponses.WaitingForReplicationResponse;
+                }
             }
         }
 

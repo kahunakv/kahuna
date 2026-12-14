@@ -49,7 +49,7 @@ internal sealed class TryGetByBucketHandler : BaseHandler
             inspected++;
 
             KeyValueResponse? result = BucketScanContinuation.EvaluateEntry(
-                context, currentTime, message.TransactionId, message.ReadTimestamp, key, entry);
+                context, currentTime, message.TransactionId, message.ReadTimestamp, key, message.Durability, entry);
 
             if (result is null || result.Type == KeyValueResponseType.DoesNotExist)
             {
@@ -110,7 +110,7 @@ internal sealed class TryGetByBucketHandler : BaseHandler
                 continue;
 
             KeyValueResponse? result = BucketScanContinuation.EvaluateEntry(
-                context, currentTime, message.TransactionId, message.ReadTimestamp, key, entry);
+                context, currentTime, message.TransactionId, message.ReadTimestamp, key, message.Durability, entry);
 
             if (result is null || result.Type == KeyValueResponseType.DoesNotExist)
                 continue;

@@ -375,23 +375,34 @@ internal static class KeyValueWriteIntentLease
     /// <summary>
     /// <see cref="IsLive(KeyValueContext, string?, KeyValueWriteIntent, HLCTimestamp)"/> for an intent that
     /// stands in the way of a request of another transaction: a lock, a write, a delete, a lease extension, a
-    /// range lock, a commit-time conflict check, or a read that waits for the holder. When the intent is live
-    /// and its owner's session is due for a check (<see cref="KeyValueOrphanedIntent.TryClaimCheck"/>), the
-    /// check starts off the actor (<see cref="OrphanedIntentChecker"/>). The request is answered as for any live
-    /// intent, and a later attempt finds the key free when the owner's transaction had ended.
+    /// range lock, a commit-time conflict check, or a read that parks behind the holder. When the intent is live,
+    /// <see cref="StartOrphanCheckIfDue"/> runs. The request is answered as for any live intent, and a later
+    /// attempt finds the key free when the owner's transaction had ended.
     /// </summary>
     internal static bool IsLiveAgainstRequest(KeyValueContext context, string key, KeyValueDurability durability, KeyValueWriteIntent intent, HLCTimestamp currentTime)
     {
         if (!IsLive(context, key, intent, currentTime))
             return false;
 
+        StartOrphanCheckIfDue(context, key, durability, intent, currentTime);
+        return true;
+    }
+
+    /// <summary>
+    /// Starts the check of the owner's session off the actor (<see cref="OrphanedIntentChecker"/>) for a live intent
+    /// that stands in the way of a request of another transaction, when the intent is due for a check
+    /// (<see cref="KeyValueOrphanedIntent.TryClaimCheck"/>). A snapshot read that must wait for the intent
+    /// (<see cref="KeyValueWriteIntentSafeTime.MustWait"/>) calls it directly, because a claimed intent of a lost
+    /// session makes such a read wait until the session ceiling and nothing else ends it. A read that does not
+    /// wait starts no check. Runs in the turn of the key's actor.
+    /// </summary>
+    internal static void StartOrphanCheckIfDue(KeyValueContext context, string key, KeyValueDurability durability, KeyValueWriteIntent intent, HLCTimestamp currentTime)
+    {
         // The anchor tells the check which rule to apply. The two rules cover disjoint intents.
         if (KeyValueOrphanedIntent.TryClaimCheck(intent, currentTime))
             context.OrphanedIntents?.Start(
                 key, durability, intent.TransactionId, intent.AcquiredAt,
                 KeyValueOrphanedIntent.CoversClaimed(intent) ? intent.RecordAnchorKey : null);
-
-        return true;
     }
 
     /// <summary>
