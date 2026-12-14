@@ -835,8 +835,8 @@ public sealed class TestMaterializeOnResolve : BaseCluster, IDisposable
 
     /// <summary>
     /// A crash between the decision and the settle: the commit is durable, the values exist only in the pending
-    /// intents, and no materialization record exists to replay. After a cold restart the recovery sweep settles
-    /// the intents with a materializing settle and the committed values are served.
+    /// intents, and no materialization record exists to replay. After a cold restart the new leader or the recovery
+    /// sweep settles the intents with a materializing settle and the committed values are served.
     /// </summary>
     [Fact]
     public async Task CrashBeforeTheSettle_RecoverySettlesAndInstallsTheValues()
@@ -885,7 +885,12 @@ public sealed class TestMaterializeOnResolve : BaseCluster, IDisposable
             await restarted.WaitForLeaderForKeyAsync("crash/row-1", ct);
 
             KahunaManager manager = (KahunaManager)restarted.Kahuna;
-            Assert.Equal(2, manager.DurablePreparedIntentStore.Count);
+
+            // Both intents replay as pending. The restarted node can settle them before this check: a new leader
+            // settles the decided intents it inherits when their recovery deadline has not passed, and one settle
+            // carries both keys. The materializing settles read from the log below prove which values were installed.
+            int replayedIntents = manager.DurablePreparedIntentStore.Count;
+            Assert.True(replayedIntents is 0 or 2, $"expected both intents pending or both settled, found {replayedIntents} pending");
 
             long deadline = Environment.TickCount64 + 30_000;
             while (manager.DurablePreparedIntentStore.Count != 0)

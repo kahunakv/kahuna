@@ -101,6 +101,9 @@ public sealed class TestDeferredSettlementCrashRecovery
 
         try
         {
+            HLCTimestamp committedTx;
+            long committedEpoch;
+
             // ── Step 1: commit a durable transaction, then crash after the decision is durable but before the
             // committed value materializes (materialization is failed by the executor decorator). ──
             {
@@ -129,12 +132,17 @@ public sealed class TestDeferredSettlementCrashRecovery
                 // was blocked, so nothing settled).
                 Assert.True(kahuna.DurableTransactionRecordStore.Count > 0, "decision record must be durable before the crash");
                 Assert.True(kahuna.DurablePreparedIntentStore.Count > 0, "committed intents must still be pending (unmaterialized) before the crash");
+
+                PreparedIntent pending = kahuna.DurablePreparedIntentStore.Get("crash/k1")!;
+                committedTx = pending.TransactionId;
+                committedEpoch = pending.Epoch;
             }
 
             // ── Step 2: reconstruct the node on the SAME persistent WAL. Recovery must replay the durable decision
             // and its pending intent and finish settlement — no acknowledged commit lost. ──
             {
-                // No decorator: materialization is allowed to succeed this time (the recovery sweep performs it).
+                // No decorator: materialization is allowed to succeed this time (the new leader or the recovery sweep
+                // performs it).
                 EmbeddedKahunaOptions options = PersistentOptions(storagePath, walPath, decorator: null, TimeSpan.FromMinutes(10));
 
                 await using EmbeddedKahunaNode node = new(options, loggerFactory);
@@ -143,15 +151,19 @@ public sealed class TestDeferredSettlementCrashRecovery
 
                 KahunaManager kahuna = (KahunaManager)node.Kahuna;
 
-                // The durable committed-but-unmaterialized state survived the restart: the decision replayed from the
-                // WAL and the intents are pending again (recovery has not run — the collection interval is long, and
-                // an intent is only due for recovery once its recovery deadline passes).
-                Assert.True(kahuna.DurableTransactionRecordStore.Count > 0, "decision record must survive the restart");
-                Assert.True(kahuna.DurablePreparedIntentStore.Count > 0, "pending intents must replay from the WAL");
+                // The durable committed-but-unmaterialized state survived the restart: the commit decision replayed
+                // from the WAL. The intents replay as pending, and the restarted node can settle them before this
+                // check: a new leader settles the decided intents it inherits when their recovery deadline has not
+                // passed. The values read at the end can only come from a settle of the replayed intents.
+                Assert.Equal(TransactionDecision.Commit, kahuna.DurableTransactionRecordStore.Get(committedTx, committedEpoch)?.Decision);
 
-                // Drive the recovery sweep until it finishes settlement. An intent becomes eligible only once its
-                // recovery deadline (frozen at commit) passes, so the sweep is a no-op until then; loop until the
-                // committed values materialize and the intents settle (drain to zero).
+                PreparedIntent? replayed = kahuna.DurablePreparedIntentStore.Get("crash/k1");
+                if (replayed is not null)
+                    Assert.Equal(committedTx, replayed.TransactionId);
+
+                // Drive the recovery sweep until it finishes settlement. An intent that the new leader did not settle
+                // becomes eligible only once its recovery deadline (frozen at commit) passes, so the sweep is a no-op
+                // until then; loop until the committed values materialize and the intents settle (drain to zero).
                 await WaitUntil(async () =>
                 {
                     await kahuna.KeyValues.RecoverPreparedIntents(ct);

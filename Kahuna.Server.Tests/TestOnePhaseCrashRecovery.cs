@@ -106,6 +106,7 @@ public sealed class TestOnePhaseCrashRecovery
         try
         {
             HLCTimestamp committedTx;
+            long committedEpoch;
 
             // ── Step 1: commit through the one-phase bundle, then crash before the values materialize. ──
             {
@@ -131,6 +132,7 @@ public sealed class TestOnePhaseCrashRecovery
 
                 PreparedIntent pending = kahuna.DurablePreparedIntentStore.Get("op/k1")!;
                 committedTx = pending.TransactionId;
+                committedEpoch = pending.Epoch;
                 Assert.Equal(TransactionDecision.Commit, kahuna.DurableTransactionRecordStore.Get(committedTx, pending.Epoch)!.Decision);
             }
 
@@ -143,11 +145,15 @@ public sealed class TestOnePhaseCrashRecovery
                 KahunaManager kahuna = (KahunaManager)node.Kahuna;
 
                 // The replayed bundle judged the same way it did live: the record is Commit, never Undecided or a
-                // fresh rejection, and the intents are pending again.
-                Assert.True(kahuna.DurablePreparedIntentStore.Count > 0, "pending intents must replay from the WAL");
-                PreparedIntent replayed = kahuna.DurablePreparedIntentStore.Get("op/k1")!;
-                Assert.Equal(committedTx, replayed.TransactionId);
-                Assert.Equal(TransactionDecision.Commit, kahuna.DurableTransactionRecordStore.Get(committedTx, replayed.Epoch)!.Decision);
+                // fresh rejection.
+                Assert.Equal(TransactionDecision.Commit, kahuna.DurableTransactionRecordStore.Get(committedTx, committedEpoch)!.Decision);
+
+                // The intents replay as pending. The restarted node can settle them before this check: a new leader
+                // settles the decided intents it inherits when their recovery deadline has not passed. The values
+                // read at the end can only come from a settle of the replayed intents.
+                PreparedIntent? replayed = kahuna.DurablePreparedIntentStore.Get("op/k1");
+                if (replayed is not null)
+                    Assert.Equal(committedTx, replayed.TransactionId);
 
                 await WaitUntil(async () =>
                 {
