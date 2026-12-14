@@ -115,7 +115,7 @@ internal sealed class KeyValuesRuntime
     /// <summary>The node's open key-value watches. Published to by the replicator and the prepared-intent store
     /// on the apply path, and ended by the dispatcher and the state transfers when a partition loses
     /// continuity.</summary>
-    internal KeyValueWatchBroker WatchBroker => watchBroker ??= new(Configuration.WatchMaxPerNode, Configuration.WatchMaxBufferedBytes, Configuration.WatchMaxBufferedBytesPerNode);
+    internal KeyValueWatchBroker WatchBroker => watchBroker ??= new(Configuration.Clock, Configuration.WatchMaxPerNode, Configuration.WatchMaxBufferedBytes, Configuration.WatchMaxBufferedBytesPerNode);
 
     // Created on first use, which is the manager builder's single-threaded construction (it needs the configuration,
     // which an initializer cannot read).
@@ -129,9 +129,14 @@ internal sealed class KeyValuesRuntime
     /// the unbounded commit ceiling.</summary>
     internal PartitionHistoryBounds? HistoryBounds { get; set; }
 
+    private LapsedRangeLockRegistry? lapsedRangeLocks;
+
     /// <summary>The transactions whose range lock this node stopped honoring. Written by the key-value actors,
-    /// read by the commit-time lock proof.</summary>
-    internal LapsedRangeLockRegistry LapsedRangeLocks { get; } = new();
+    /// read by the commit-time lock proof. Built on first use, because it needs the clock of
+    /// <see cref="Configuration"/>; every caller gets the same instance.</summary>
+    internal LapsedRangeLockRegistry LapsedRangeLocks =>
+        Volatile.Read(ref lapsedRangeLocks)
+        ?? LazyInitializer.EnsureInitialized(ref lapsedRangeLocks, () => new LapsedRangeLockRegistry(Configuration.Clock));
 
     /// <summary>Checks the session of a transaction whose intent stands in the way of another transaction's
     /// request, and drops the intent when no node holds the session. Started by the key-value actors.</summary>

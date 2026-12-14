@@ -15,6 +15,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -148,7 +149,7 @@ public sealed class TestPitrRestore : IDisposable
         string artifacts = ArtifactsDir("all_entries");
 
         // Full backup at T=300 (all committed).
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         // No incremental needed — all entries are in the checkpoint.
         // Open checkpoint as the restore base.
@@ -179,12 +180,12 @@ public sealed class TestPitrRestore : IDisposable
         BackupCatalog catalog = NewCatalog("stop_at_t");
         string artifacts = ArtifactsDir("stop_at_t");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         // Add entries after full backup.
         wal.Write([(1, [KvLog(3, 300, "c", "v3", 1), KvLog(4, 400, "d", "v4", 1)])]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         // Restore to T=300: c included, d excluded.
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
@@ -214,10 +215,10 @@ public sealed class TestPitrRestore : IDisposable
         BackupCatalog catalog = NewCatalog("idempotent");
         string artifacts = ArtifactsDir("idempotent");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [KvLog(3, 300, "c", "v3", 1)])]);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
         IReadOnlyList<BackupManifest> chain = await catalog.ResolveAndValidateAsync(inc.BackupId, TestContext.Current.CancellationToken);
@@ -242,7 +243,7 @@ public sealed class TestPitrRestore : IDisposable
 
         BackupCatalog catalog = NewCatalog("window_reject");
         string artifacts = ArtifactsDir("window_reject");
-        BackupManifest full = BackupManifest.CreateFull([]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, []);
         await catalog.PutAsync(full, TestContext.Current.CancellationToken);
 
         MemoryPersistenceBackend backend = new();
@@ -260,7 +261,7 @@ public sealed class TestPitrRestore : IDisposable
         TimeSpan window = TimeSpan.FromHours(1);
         HLCTimestamp future = T((long)((now + TimeSpan.FromMinutes(1) - DateTime.UnixEpoch).TotalMilliseconds));
 
-        BackupManifest full = BackupManifest.CreateFull([]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, []);
         BackupCatalog catalog = NewCatalog("window_future");
         await catalog.PutAsync(full, TestContext.Current.CancellationToken);
         string artifacts = ArtifactsDir("window_future");
@@ -286,13 +287,13 @@ public sealed class TestPitrRestore : IDisposable
         BackupCatalog catalog = NewCatalog("inc_chain");
         string artifacts = ArtifactsDir("inc_chain");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [KvLog(3, 300, "k3", "v3", 1), KvLog(4, 400, "k4", "v4", 1)])]);
-        BackupManifest inc1 = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc1 = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [KvLog(5, 500, "k5", "v5", 1), KvLog(6, 600, "k6", "v6", 1)])]);
-        BackupManifest inc2 = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], inc1.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc2 = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], inc1.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
         MemoryPersistenceBackend restored = MemoryPersistenceBackend.OpenCheckpoint(checkpointPath);
@@ -320,10 +321,10 @@ public sealed class TestPitrRestore : IDisposable
         BackupCatalog catalog = NewCatalog("delete");
         string artifacts = ArtifactsDir("delete");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [KvLog(2, 300, "k1", "", 2, KeyValueRequestType.TryDelete)])]);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
         MemoryPersistenceBackend restored = MemoryPersistenceBackend.OpenCheckpoint(checkpointPath);
@@ -351,10 +352,10 @@ public sealed class TestPitrRestore : IDisposable
         BackupCatalog catalog = NewCatalog("stats");
         string artifacts = ArtifactsDir("stats");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [KvLog(2, 200, "y", "2", 1), KvLog(3, 300, "z", "3", 1)])]);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
         MemoryPersistenceBackend restored = MemoryPersistenceBackend.OpenCheckpoint(checkpointPath);
@@ -388,12 +389,12 @@ public sealed class TestPitrRestore : IDisposable
         BackupCatalog catalog = NewCatalog("multipart_max");
         string artifacts = ArtifactsDir("multipart_max");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1), Part(2)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1), Part(2)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [KvLog(3, 600, "p1c", "v5", 1)])]);
         wal.Write([(2, [KvLog(3, 250, "p2c", "v6", 1)])]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1), Part(2)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1), Part(2)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
         MemoryPersistenceBackend restored = MemoryPersistenceBackend.OpenCheckpoint(checkpointPath);
@@ -436,14 +437,14 @@ public sealed class TestPitrRestore : IDisposable
         // RunFullAsync calls it (after reading M, before CreateCheckpoint).
         Task Flush() { FlushWalToBackend(wal, 1, fullBackend); return Task.CompletedTask; }
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, Flush, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, Flush, ct: TestContext.Current.CancellationToken);
 
         // Full manifest should record ToIndex = 3 (last committed entry).
         Assert.Equal(3L, full.PartitionRanges[0].ToIndex);
 
         // Add entries 4–5 after the Full backup.
         wal.Write([(1, [KvLog(4, 400, "k4", "v4", 1), KvLog(5, 500, "k5", "v5", 1)])]);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         // Restore: open the Full checkpoint, then replay the incremental segment.
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
@@ -473,9 +474,9 @@ public sealed class TestPitrRestore : IDisposable
         BackupCatalog catalog = NewCatalog("jsonl_fmt");
         string artifacts = ArtifactsDir("jsonl_fmt");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
         wal.Write([(1, [KvLog(2, 200, "b", "v2", 1), KvLog(3, 300, "c", "v3", 1)])]);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         string seg = Path.Combine(artifacts, inc.BackupId.ToString("N"), "partition_1.wal");
         string[] lines = File.ReadAllLines(seg);
@@ -493,9 +494,9 @@ public sealed class TestPitrRestore : IDisposable
         BackupCatalog catalog = NewCatalog("legacy_arr");
         string artifacts = ArtifactsDir("legacy_arr");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
         wal.Write([(1, [KvLog(2, 200, "b", "v2", 1), KvLog(3, 300, "c", "v3", 1)])]);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         // Rewrite the JSON-Lines segment as one legacy JSON array (what pre-streaming backups produced),
         // and re-point the manifest's checksum/size at it so integrity passes. Restore must still read it.

@@ -5,6 +5,7 @@ using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -67,7 +68,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             raftLogger
         );
         // storagePath = null disables the durable snapshot (fine for unit tests).
-        SnapshotFloorStore store = new(raft, null, null, kahunaLogger);
+        SnapshotFloorStore store = new(NodeClock.System, raft, null, null, kahunaLogger);
         return (raft, store);
     }
 
@@ -992,7 +993,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             HLCTimestamp farExpiry = new(1, now.L + 600_000, 0);
 
             // First store instance persists the registry to disk through the apply path.
-            SnapshotFloorStore writer = new(raft, dir, "vtest", kahunaLogger);
+            SnapshotFloorStore writer = new(NodeClock.System, raft, dir, "vtest", kahunaLogger);
             InjectHolds(writer,
             [
                 new SnapshotHold("h1", "c1", t1, farExpiry),
@@ -1002,7 +1003,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
 
             // Second instance simulates the restarted node: registry comes from disk, and no
             // restore or replicate delivery happens before the first read.
-            SnapshotFloorStore restarted = new(raft, dir, "vtest", kahunaLogger);
+            SnapshotFloorStore restarted = new(NodeClock.System, raft, dir, "vtest", kahunaLogger);
             try
             {
                 (HLCTimestamp floor, int live) = restarted.GetEffectiveFloorAndCount(now);
@@ -1039,11 +1040,11 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
             HLCTimestamp t1 = new(1, 1000, 0);
             HLCTimestamp farExpiry = new(1, now.L + 600_000, 0);
 
-            SnapshotFloorStore writer = new(raft, dir, "vtest", kahunaLogger);
+            SnapshotFloorStore writer = new(NodeClock.System, raft, dir, "vtest", kahunaLogger);
             InjectHolds(writer, [new SnapshotHold("h1", "c1", t1, farExpiry)]);
             writer.Dispose();
 
-            SnapshotFloorStore restarted = new(raft, dir, "vtest", kahunaLogger);
+            SnapshotFloorStore restarted = new(NodeClock.System, raft, dir, "vtest", kahunaLogger);
             try
             {
                 (HLCTimestamp pruneFloor, long token) = restarted.BeginPrune();
@@ -1223,7 +1224,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
     public async Task Acquire_NeverOverwritesAHoldAppliedWhileItWasInFlight()
     {
         ProposeOutcomeStubRaft raft = new();
-        using SnapshotFloorStore store = new(raft, null, null, kahunaLogger);
+        using SnapshotFloorStore store = new(NodeClock.System, raft, null, null, kahunaLogger);
 
         // The acquire's own entry applies, and then another node's acquire applies after it.
         raft.BeforeProposeReturn = data =>
@@ -1248,7 +1249,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
     public async Task Renew_NeverResurrectsAHoldRemovedWhileItWasInFlight()
     {
         ProposeOutcomeStubRaft raft = new();
-        using SnapshotFloorStore store = new(raft, null, null, kahunaLogger);
+        using SnapshotFloorStore store = new(NodeClock.System, raft, null, null, kahunaLogger);
 
         Assert.True(InjectHolds(store,
         [
@@ -1276,7 +1277,7 @@ public sealed class TestSnapshotFloorStore : RaftTrackingTest
     {
         // The entry commits, but this node's apply never reaches it: no local prune is proven to honor the hold.
         ProposeOutcomeStubRaft raft = new();
-        using SnapshotFloorStore store = new(raft, null, null, kahunaLogger);
+        using SnapshotFloorStore store = new(NodeClock.System, raft, null, null, kahunaLogger);
 
         (KeyValueResponseType type, _, _) = await store.AcquireAsync("first", new(1, 10_000, 0), 30_000, CancellationToken.None);
 

@@ -12,7 +12,7 @@ public sealed class ScriptCacheEntry
     public NodeAst Ast { get; }
 
     /// <summary>
-    /// Absolute expiry expressed as <see cref="Environment.TickCount64"/> milliseconds.
+    /// Absolute expiry expressed as <see cref="Kahuna.Server.Time.ProcessClock.TickCount64"/> milliseconds.
     /// Using a monotonic source avoids clock-adjustment surprises.
     /// </summary>
     public long ExpiresAt { get; set; }

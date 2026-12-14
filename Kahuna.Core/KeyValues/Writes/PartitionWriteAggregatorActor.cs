@@ -1,7 +1,7 @@
-using System.Diagnostics;
 using Nixie;
 using Kommander;
 using Kommander.Data;
+using Kommander.Diagnostics;
 using Kahuna.Server.Replication;
 
 namespace Kahuna.Server.KeyValues.Writes;
@@ -143,7 +143,7 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
         // its flush deadline and its items are released no later than their queue-age deadline — even while
         // the pipeline is full (the at-capacity case schedules an age-only wake).
         if (result.OpenedBuffer)
-            state.Cycle.OnBufferOpened(Stopwatch.GetTimestamp());
+            state.Cycle.OnBufferOpened(timeProvider.GetTimestamp());
 
         // Fill-or-time: a buffer that would otherwise wait for its hold or linger wake dispatches now once it
         // is as large as the batches that wake has been producing. Like a full batch, it overrides the hold.
@@ -155,7 +155,7 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
         }
 
         if (result.ShouldFlushNow || fillReached || (result.OpenedBuffer && options.LingerMs <= 0 && state.HasDispatchCapacity && state.HoldElapsed(NowMs())))
-            Dispatch(item.PartitionId, state, Stopwatch.GetTimestamp(), PartitionWriteDispatchTrigger.Submit);
+            Dispatch(item.PartitionId, state, timeProvider.GetTimestamp(), PartitionWriteDispatchTrigger.Submit);
         else
             ScheduleWake(item.PartitionId, state);
     }
@@ -165,7 +165,7 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
         if (!states.TryGetValue(partitionId, out PartitionWriteState? state))
             return;
 
-        long turnStarted = Stopwatch.GetTimestamp();
+        long turnStarted = timeProvider.GetTimestamp();
 
         // A wake superseded by an earlier deadline still arrives (its timer is never cancelled) and is
         // processed like any other — the work below is idempotent — but must not clear the marker of the
@@ -190,7 +190,7 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
 
     private void OnBatchComplete(PartitionWriteMessage message)
     {
-        long turnStarted = Stopwatch.GetTimestamp();
+        long turnStarted = timeProvider.GetTimestamp();
         PartitionWriteState state = GetState(message.PartitionId);
         state.OnBatchComplete();
         admission.DecInFlight();
@@ -241,13 +241,13 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
         // items remain bounded by their queue-age deadline via the wake below.
         if (!stopping)
         {
-            long turnEnded = Stopwatch.GetTimestamp();
+            long turnEnded = timeProvider.GetTimestamp();
             long holdEnds = 0;
 
             if (options.PostCompletionHoldMs > 0)
             {
                 state.ArmDispatchHold(NowMs(), options.PostCompletionHoldMs);
-                holdEnds = turnEnded + options.PostCompletionHoldMs * Stopwatch.Frequency / 1000;
+                holdEnds = turnEnded + options.PostCompletionHoldMs * timeProvider.TimestampFrequency / 1000;
             }
 
             state.Cycle.OnCompletion(message.DispatchedTimestamp, message.SentTimestamp, turnStarted, turnEnded, holdEnds, state.PendingCount > 0);
@@ -262,7 +262,7 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
         // One timestamp read per completed batch: the mailbox wait plus this whole completion turn (ordered
         // apply/complete of every submission, then the re-dispatch above), measured from the Raft return the
         // detached batch stamped on the message.
-        PartitionWriteAggregatorMetrics.BatchCompleted(Stopwatch.GetElapsedTime(message.SentTimestamp).TotalMilliseconds);
+        PartitionWriteAggregatorMetrics.BatchCompleted(timeProvider.GetElapsedTime(message.SentTimestamp).TotalMilliseconds);
     }
 
     private void OnStop()
@@ -416,7 +416,7 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
 
             // The dispatch stamp doubles as the Raft round trip's start and as the batch's identity in the
             // cycle trace. A top-up dispatch in the same turn closes no cycle: no batch completed since the first.
-            long dispatched = Stopwatch.GetTimestamp();
+            long dispatched = timeProvider.GetTimestamp();
             if (state.Cycle.TryClose(dispatched, turnStarted, trigger, wakeFired, out PartitionWriteCycleStages stages))
                 PartitionWriteAggregatorMetrics.CycleClosed(stages);
 
@@ -460,24 +460,28 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
     /// as priority control — every failure converted into a normal completion.</summary>
     private async Task RunBatch(int partitionId, IReadOnlyList<IProposalSubmission> batch, RaftProposalEntry[] entries, long start, UndeliveredKeys.Batch? undelivered)
     {
-        // start is a high-resolution Stopwatch stamp. Environment.TickCount64 is a coarse clock (a jiffy — 4 ms
-        // on a typical Linux kernel — and integer milliseconds at best), and with the post-completion hold
-        // shortening each round to a few milliseconds most rounds read as 0 or 1 ms: the raft_duration histogram
-        // under-read the round by 4-5x under sustained load (0.73 ms sampled against ~3.4 ms implied by the batch
-        // rate).
+        // start is a high-resolution timestamp of the lane's TimeProvider. A millisecond tick count is a coarse
+        // clock (a jiffy — 4 ms on a typical Linux kernel — and integer milliseconds at best), and with the
+        // post-completion hold shortening each round to a few milliseconds most rounds read as 0 or 1 ms: the
+        // raft_duration histogram under-read the round by 4-5x under sustained load (0.73 ms sampled against
+        // ~3.4 ms implied by the batch rate).
 
         RaftBatchReplicationResult? result = null;
         bool threw = false;
 
-        // Link the per-batch execution deadline to the node shutdown signal. Building the linked source can race a
-        // concurrent abrupt disposal of the shutdown source; treat that (and an already-signalled shutdown) as a
-        // cancelled round trip so every submission releases retryably instead of throwing on the detached path.
+        // Link the per-batch execution deadline to the node shutdown signal. The deadline runs on the lane's
+        // TimeProvider, so the source is built with it and the shutdown signal cancels it through a registration.
+        // Registering can race a concurrent abrupt disposal of the shutdown source; treat that (and an
+        // already-signalled shutdown) as a cancelled round trip so every submission releases retryably instead of
+        // throwing on the detached path.
         CancellationTokenSource? cts = null;
+        CancellationTokenRegistration shutdownRegistration = default;
         try
         {
-            cts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
-            if (options.BatchExecutionTimeoutMs > 0)
-                cts.CancelAfter(options.BatchExecutionTimeoutMs);
+            cts = options.BatchExecutionTimeoutMs > 0
+                ? new CancellationTokenSource(TimeSpan.FromMilliseconds(options.BatchExecutionTimeoutMs), timeProvider)
+                : new CancellationTokenSource();
+            shutdownRegistration = shutdownToken.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), cts);
 
             result = await executor.ReplicateAsync(partitionId, entries, cts.Token);
         }
@@ -496,6 +500,8 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
         }
         finally
         {
+            // Unregister before the dispose, so a late shutdown signal never cancels a disposed source.
+            shutdownRegistration.Dispose();
             cts?.Dispose();
         }
 
@@ -510,8 +516,8 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
 
         // One batch-level effectiveness sample: committed if every submission committed; transient if any failure
         // was retryable. (A mixed batch is rare — only per-entry fencing produces it — and records as a failure.)
-        long returned = Stopwatch.GetTimestamp();
-        PartitionWriteAggregatorMetrics.BatchSettled(anyCommitted && !anyFailed, anyTransient, Stopwatch.GetElapsedTime(start, returned).TotalMilliseconds);
+        long returned = timeProvider.GetTimestamp();
+        PartitionWriteAggregatorMetrics.BatchSettled(anyCommitted && !anyFailed, anyTransient, timeProvider.GetElapsedTime(start, returned).TotalMilliseconds);
 
         self.Send(PartitionWriteMessage.BatchComplete(partitionId, outcomes, start, returned));
 
@@ -627,7 +633,7 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
         // A deadline already reached posts the wake directly; its lateness is not a timer's and is not recorded.
         if (delayMs <= 0)
         {
-            self.Send(PartitionWriteMessage.TimerWake(partitionId, Stopwatch.GetTimestamp(), wakeId));
+            self.Send(PartitionWriteMessage.TimerWake(partitionId, timeProvider.GetTimestamp(), wakeId));
             return;
         }
 
@@ -644,7 +650,10 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
     {
         try
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), timeProvider);
+            // One tick of a timer on the lane's TimeProvider: a delay on that clock.
+            using (PeriodicTimer delay = new(TimeSpan.FromMilliseconds(delayMs), timeProvider))
+                await delay.WaitForNextTickAsync();
+
             PartitionWriteAggregatorMetrics.WakeFired((timeProvider.GetTimestamp() - due) / (double)stampsPerMs, precise: false, flush);
         }
         catch
@@ -652,13 +661,16 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
             // ignore
         }
 
-        self.Send(PartitionWriteMessage.TimerWake(partitionId, Stopwatch.GetTimestamp(), wakeId));
+        self.Send(PartitionWriteMessage.TimerWake(partitionId, timeProvider.GetTimestamp(), wakeId));
     }
 
     private PartitionWriteState GetState(int partitionId)
     {
         if (!states.TryGetValue(partitionId, out PartitionWriteState? state))
+        {
             states[partitionId] = state = new PartitionWriteState(options.MaxInFlightBatchesPerPartition);
+            state.Cycle.TimestampFrequency = timeProvider.TimestampFrequency;
+        }
 
         return state;
     }
@@ -680,8 +692,8 @@ internal sealed class PartitionWriteAggregatorActor : IActor<PartitionWriteMessa
     /// suppressed count into the next line, so a cluster-wide outage does not emit a warning per batch.</summary>
     private void LogFailureRateLimited(int partitionId, int count, RaftOperationStatus status)
     {
-        long now = Environment.TickCount64;
-        if (now - lastFailureLogTicks < FailureLogIntervalMs)
+        long now = ValueStopwatch.GetTimestamp();
+        if (ValueStopwatch.GetElapsedTime(lastFailureLogTicks, now).TotalMilliseconds < FailureLogIntervalMs)
         {
             suppressedFailures++;
             return;

@@ -1,5 +1,6 @@
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
+
+using Kommander.Diagnostics;
 
 using Kahuna.Shared.KeyValue;
 
@@ -44,9 +45,9 @@ internal sealed class CommitCallTimeline
     internal CommitCallPath Path { get; set; }
 
     /// <summary>Ends the current stage and moves the call to <paramref name="stage"/>.</summary>
-    internal void Enter(CommitCallStage stage) => Enter(stage, Stopwatch.GetTimestamp());
+    internal void Enter(CommitCallStage stage) => Enter(stage, ValueStopwatch.GetTimestamp());
 
-    /// <summary>As <see cref="Enter(CommitCallStage)"/>, at a <see cref="Stopwatch"/> reading the caller took.</summary>
+    /// <summary>As <see cref="Enter(CommitCallStage)"/>, at a <see cref="ValueStopwatch.GetTimestamp"/> reading the caller took.</summary>
     internal void Enter(CommitCallStage stage, long now)
     {
         Charge(now);
@@ -56,9 +57,9 @@ internal sealed class CommitCallTimeline
     }
 
     /// <summary>Ends the current stage and records the call. The timeline is not used after this.</summary>
-    internal void Complete(KeyValueResponseType answer) => Complete(answer, Stopwatch.GetTimestamp());
+    internal void Complete(KeyValueResponseType answer) => Complete(answer, ValueStopwatch.GetTimestamp());
 
-    /// <summary>As <see cref="Complete(KeyValueResponseType)"/>, at a <see cref="Stopwatch"/> reading the caller took.</summary>
+    /// <summary>As <see cref="Complete(KeyValueResponseType)"/>, at a <see cref="ValueStopwatch.GetTimestamp"/> reading the caller took.</summary>
     internal void Complete(KeyValueResponseType answer, long now)
     {
         Charge(now);

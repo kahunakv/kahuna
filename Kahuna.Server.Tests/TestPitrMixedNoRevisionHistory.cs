@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -45,8 +46,8 @@ public sealed class TestPitrMixedNoRevisionHistory : IDisposable
         IPersistenceBackend backend = storage switch
         {
             "memory"  => new MemoryPersistenceBackend(),
-            "sqlite"  => new SqlitePersistenceBackend(baseDir, "v1"),
-            "rocksdb" => new RocksDbPersistenceBackend(baseDir, "v1"),
+            "sqlite"  => new SqlitePersistenceBackend(NodeClock.System, baseDir, "v1"),
+            "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, baseDir, "v1"),
             _ => throw new ArgumentException(storage)
         };
 
@@ -68,8 +69,8 @@ public sealed class TestPitrMixedNoRevisionHistory : IDisposable
             IPersistenceBackend reopened = storage switch
             {
                 "memory"  => MemoryPersistenceBackend.OpenCheckpoint(cpDir),
-                "sqlite"  => new SqlitePersistenceBackend(cpDir, "v1"),
-                "rocksdb" => new RocksDbPersistenceBackend(baseDir, "cp"),
+                "sqlite"  => new SqlitePersistenceBackend(NodeClock.System, cpDir, "v1"),
+                "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, baseDir, "cp"),
                 _ => throw new ArgumentException(storage)
             };
             try

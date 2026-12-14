@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.Time;
 using Nixie;
 
 namespace Kahuna.Server.KeyValues;
@@ -27,6 +27,8 @@ internal sealed class PreparedIntentRecoveryActor : IActor<PreparedIntentRecover
     private readonly KeyValuesManager manager;
     private readonly ILogger<IKahuna> logger;
 
+    private readonly NodeClock clock;
+
     private readonly TimeSpan receiptBackstopInterval;
 
     private long lastReceiptBackstopTicks;
@@ -52,12 +54,13 @@ internal sealed class PreparedIntentRecoveryActor : IActor<PreparedIntentRecover
         this.manager = manager;
         this.logger = logger;
 
+        clock = configuration.Clock;
         receiptBackstopInterval = configuration.CollectionInterval;
-        lastReceiptBackstopTicks = Stopwatch.GetTimestamp();
+        lastReceiptBackstopTicks = clock.GetTimestamp();
 
         TimeSpan tick = DurableMaintenanceService.MaintenanceTick(configuration);
 
-        context.ActorSystem.StartPeriodicTimer(
+        NodeTicker.For(context.ActorSystem).StartPeriodic(
             context.Self,
             "recover-prepared-intents",
             new(),
@@ -101,9 +104,9 @@ internal sealed class PreparedIntentRecoveryActor : IActor<PreparedIntentRecover
         // replay re-created for transactions whose record was already reclaimed, which nothing else would remove.
         // Once per collection interval, or immediately (at the floor) when the sweep just saw heap pressure.
         bool heapPressure = manager.DurableHeapPressureObserved;
-        long now = Stopwatch.GetTimestamp();
+        long now = clock.GetTimestamp();
 
-        if (!heapPressure && Stopwatch.GetElapsedTime(lastReceiptBackstopTicks, now) < receiptBackstopInterval)
+        if (!heapPressure && clock.GetElapsedTime(lastReceiptBackstopTicks, now) < receiptBackstopInterval)
             return;
 
         lastReceiptBackstopTicks = now;
@@ -153,7 +156,7 @@ internal sealed class PreparedIntentRecoveryActor : IActor<PreparedIntentRecover
             return;
 
         inheritedRetryScheduled = true;
-        context.ActorSystem.ScheduleOnce(context.Self, new PreparedIntentRecoveryRequest { InheritedOnly = true, IsRetry = true }, inheritedRetryDelay);
+        NodeTicker.For(context.ActorSystem).ScheduleOnce(context.Self, "recover-inherited-prepared-intents", new PreparedIntentRecoveryRequest { InheritedOnly = true, IsRetry = true }, inheritedRetryDelay);
 
         inheritedRetryDelay = inheritedRetryDelay * 2 < InheritedRetryMaxDelay ? inheritedRetryDelay * 2 : InheritedRetryMaxDelay;
     }

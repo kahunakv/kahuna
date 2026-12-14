@@ -6,6 +6,7 @@ using Kommander.Time;
 using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues;
@@ -64,6 +65,8 @@ internal sealed class RoutedScanOperations
 
     // Aliases matching the field names the moved bodies use, so those bodies stay byte-for-byte as they were.
     private IRaft raft => runtime.Raft;
+
+    private NodeClock clock => runtime.Configuration.Clock;
 
     private ILogger<IKahuna> logger => runtime.Logger;
 
@@ -674,7 +677,7 @@ internal sealed class RoutedScanOperations
         // scan that simply never returns: reconciliation and aggregate reads then hang in silence.
         // The budget turns that hang into a loud, retryable failure. It resets on every page that
         // makes progress, so a long scan over a healthy range never trips it.
-        long pageRetryDeadline  = Environment.TickCount64 + ScanPageRetryBudgetMs;
+        long pageRetryDeadline  = clock.TickCount64 + ScanPageRetryBudgetMs;
         // Each streamed page registers as its own coordinator operation (distinct bounds → distinct digest),
         // so it needs a distinct, deterministic operationId derived from the caller's base id and the page
         // number. An empty coordinatorKey means "legacy raw paging" and never registers.
@@ -718,7 +721,7 @@ internal sealed class RoutedScanOperations
                 // acceptable: MustRetry/WaitingForReplication means the leader wasn't ready yet,
                 // so there is no meaningful earlier snapshot to preserve.  Pages 1+ always carry
                 // the snapshotTs latched from the first successful page-0 cursor.
-                if (Environment.TickCount64 >= pageRetryDeadline)
+                if (clock.TickCount64 >= pageRetryDeadline)
                 {
                     // The page has answered transient for the whole budget: this is no longer
                     // settlement lag but a page that cannot serve — most often a key inside it
@@ -744,12 +747,12 @@ internal sealed class RoutedScanOperations
                 }
 
                 Transactions.DurableTransactionMetrics.AddKvRetryWait("LocateAndScanRange_3201");
-                await Task.Delay(ReadWaitBackoff.Next(ref backoffMs, pageRetryDeadline), ct);
+                await clock.Delay(ReadWaitBackoff.Next(clock, ref backoffMs, pageRetryDeadline), ct);
                 continue;
             }
 
             backoffMs = 1;
-            pageRetryDeadline = Environment.TickCount64 + ScanPageRetryBudgetMs;
+            pageRetryDeadline = clock.TickCount64 + ScanPageRetryBudgetMs;
 
             if (page.Type != KeyValueResponseType.Get)
             {

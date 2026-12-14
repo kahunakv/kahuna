@@ -7,6 +7,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.KeyValues.Watch;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Data;
@@ -49,7 +50,7 @@ public sealed class TestKeyValueWatchReplay
 
     private static KeyValueWatchReplayer Replayer(IWAL wal, long live, PartitionHistoryBounds? bounds = null) => new(
         new TestBackupService.StubRaft(wal, []), _ => live,
-        bounds ?? new PartitionHistoryBounds(null, null, NullLogger<IKahuna>.Instance), true, NullLogger<IKahuna>.Instance);
+        bounds ?? new PartitionHistoryBounds(NodeClock.System, null, null, NullLogger<IKahuna>.Instance), true, NullLogger<IKahuna>.Instance);
 
     private static async Task WaitReplay(KeyValueWatch watch)
     {
@@ -88,7 +89,7 @@ public sealed class TestKeyValueWatchReplay
         RaftLog prepare = Log(1, new PrepareIntentCommand(intent));
         RaftLog resolve = Log(2, new ResolveIntentCommand(intent.TransactionId, 1, intent.Key, true));
 
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         PreparedIntentStore store = new();
         store.AttachWatchBroker(broker);
 
@@ -110,7 +111,7 @@ public sealed class TestKeyValueWatchReplay
         PreparedIntent holder = Intent("p|a", transaction: 9_000);
         PreparedIntent other = Intent("p|a", transaction: 9_100);
 
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         await using KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForKey("p|a"), false, 100, [1], replayPartitions: [1]);
 
         InMemoryWAL wal = Wal(
@@ -138,7 +139,7 @@ public sealed class TestKeyValueWatchReplay
         RaftLog settleA = Log(2, new ResolveIntentCommand(a.TransactionId, 1, a.Key, true));
         RaftLog settleB = Log(3, new ResolveIntentCommand(b.TransactionId, 1, b.Key, true));
 
-        KeyValueWatchBroker broker = new() { TracksTransactionEnds = true };
+        KeyValueWatchBroker broker = new(NodeClock.System) { TracksTransactionEnds = true };
         PreparedIntentStore store = new();
         store.ConfigureCommitAdmission(true);
         store.AttachWatchBroker(broker);
@@ -175,7 +176,7 @@ public sealed class TestKeyValueWatchReplay
         RaftLog later = new() { Id = 3, Type = RaftLogType.Committed, Time = T(16_000) };
 
         // The live apply feeds the ceiling, as the manager wires it.
-        PartitionHistoryBounds bounds = new(null, null, NullLogger<IKahuna>.Instance);
+        PartitionHistoryBounds bounds = new(NodeClock.System, null, null, NullLogger<IKahuna>.Instance);
         PreparedIntentStore store = new();
         store.AttachCommitObserver(bounds.ObserveCommit);
         store.ApplyDeltaAckPrepares(1, prepare);
@@ -183,7 +184,7 @@ public sealed class TestKeyValueWatchReplay
         Assert.Equal(T(20_000), bounds.UnboundedCeiling(1));
 
         InMemoryWAL wal = Wal(prepare, resolve, later);
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
 
         await using KeyValueWatch below = broker.Register(KeyValueWatchScope.ForPrefix("p|"), false, 100, [1], replayPartitions: [1]);
         _ = Replayer(wal, 3, bounds).Start(below, 1, T(15_000));
@@ -200,7 +201,7 @@ public sealed class TestKeyValueWatchReplay
     [Fact]
     public void UnboundedCeiling_CountsOnlyCommitsThatLeadTheirEntryByTheBound()
     {
-        PartitionHistoryBounds bounds = new(null, null, NullLogger<IKahuna>.Instance);
+        PartitionHistoryBounds bounds = new(NodeClock.System, null, null, NullLogger<IKahuna>.Instance);
 
         bounds.ObserveCommit(1, T(1_000), T(5_999), 0);
         bounds.ObserveCommit(1, T(1_000), T(9_000), 1_000);
@@ -217,7 +218,7 @@ public sealed class TestKeyValueWatchReplay
     public void HistoryBounds_RecordThrowsWhenItCannotPersist()
     {
         string absent = Path.Combine(Path.GetTempPath(), "absent-watch-" + Guid.NewGuid().ToString("N"));
-        PartitionHistoryBounds bounds = new(absent, "test", NullLogger<IKahuna>.Instance);
+        PartitionHistoryBounds bounds = new(NodeClock.System, absent, "test", NullLogger<IKahuna>.Instance);
 
         Assert.ThrowsAny<IOException>(() => bounds.Record(1, 100));
 
@@ -231,19 +232,19 @@ public sealed class TestKeyValueWatchReplay
         string dir = Directory.CreateTempSubdirectory("watch-bounds-").FullName;
         try
         {
-            PartitionHistoryBounds first = new(dir, "r", NullLogger<IKahuna>.Instance);
+            PartitionHistoryBounds first = new(NodeClock.System, dir, "r", NullLogger<IKahuna>.Instance);
             first.RecordInstall(1, 50, T(7_000));
             first.ObserveCommit(2, T(1_000), T(9_000), 0);
             first.Flush();
 
-            PartitionHistoryBounds reloaded = new(dir, "r", NullLogger<IKahuna>.Instance);
+            PartitionHistoryBounds reloaded = new(NodeClock.System, dir, "r", NullLogger<IKahuna>.Instance);
             Assert.Equal(50, reloaded.InstallBoundary(1));
             Assert.Equal(T(7_000), reloaded.UnboundedCeiling(1));
             Assert.Equal(T(9_000), reloaded.UnboundedCeiling(2));
 
             // A file an earlier build wrote ("<partition> <boundary>") still loads.
             File.WriteAllText(Path.Combine(dir, "installboundaries_old.txt"), "3 40\n");
-            Assert.Equal(40, new PartitionHistoryBounds(dir, "old", NullLogger<IKahuna>.Instance).InstallBoundary(3));
+            Assert.Equal(40, new PartitionHistoryBounds(NodeClock.System, dir, "old", NullLogger<IKahuna>.Instance).InstallBoundary(3));
         }
         finally
         {
@@ -259,14 +260,14 @@ public sealed class TestKeyValueWatchReplay
         {
             File.WriteAllText(Path.Combine(dir, "installboundaries_r.txt"), "1 30\nnot a line\n");
 
-            PartitionHistoryBounds bounds = new(dir, "r", NullLogger<IKahuna>.Instance);
+            PartitionHistoryBounds bounds = new(NodeClock.System, dir, "r", NullLogger<IKahuna>.Instance);
             bounds.AttachLogEnd(partitionId => partitionId * 1_000);
 
             Assert.Equal(1_000, bounds.InstallBoundary(1));
             Assert.Equal(2_000, bounds.InstallBoundary(2));
 
             // The fence is kept: a restart before a partition is asked about still fences it.
-            PartitionHistoryBounds restarted = new(dir, "r", NullLogger<IKahuna>.Instance);
+            PartitionHistoryBounds restarted = new(NodeClock.System, dir, "r", NullLogger<IKahuna>.Instance);
             restarted.AttachLogEnd(_ => 5_000);
             Assert.Equal(2_000, restarted.InstallBoundary(2));
             Assert.Equal(5_000, restarted.InstallBoundary(3));
@@ -296,7 +297,7 @@ public sealed class TestKeyValueWatchReplay
 
         wal.CompactLogsOlderThan(1, pinned, 100);
 
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         await using KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForPrefix("p|"), false, 100, [1], replayPartitions: [1]);
         _ = Replayer(wal, 4).Start(watch, 1, T(10_000));
         await WaitReplay(watch);
@@ -307,7 +308,7 @@ public sealed class TestKeyValueWatchReplay
     public async Task HistoryHold_AProposalNeverOverwritesAnEntryAppliedMeanwhile()
     {
         ProposeOutcomeStubRaft raft = new();
-        using HistoryHoldStore store = new(raft, null, null, NullLogger<IKahuna>.Instance, new(60_000, 100, 100));
+        using HistoryHoldStore store = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance, new(60_000, 100, 100));
 
         // While the acquire is in flight its own entry applies, and then another node's acquire applies after it.
         raft.BeforeProposeReturn = data =>
@@ -341,7 +342,7 @@ public sealed class TestKeyValueWatchReplay
     [Fact]
     public async Task DirectWrite_WaitsBehindAPendingIntent_UntilItCommits()
     {
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         await using KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForKey("p|a"), false, 100, [1]);
 
         watch.Deliver(DirectWrite("p|a", 2, 11_000), 5, holdKey: "p|a");
@@ -358,7 +359,7 @@ public sealed class TestKeyValueWatchReplay
     public async Task DirectWrite_WaitsBehindAPendingIntent_UntilTheStoreReleasesIt()
     {
         PreparedIntent intent = Intent("p|a");
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         PreparedIntentStore store = new();
         store.AttachWatchBroker(broker);
         store.ApplyDeltaAckPrepares(1, Log(1, new PrepareIntentCommand(intent)));
@@ -394,7 +395,7 @@ public sealed class TestKeyValueWatchReplay
             })
         };
 
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         await using KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForKey("p|a"), false, 100, [1], replayPartitions: [1]);
 
         _ = Replayer(Wal(prepare, write), 2).Start(watch, 1, T(9_999));
@@ -425,7 +426,7 @@ public sealed class TestKeyValueWatchReplay
         slow.Inner = inner;
         slow.DelayMs = 5;
 
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForKey("nothing|matches"), false, 100, [1], replayPartitions: [1]);
 
         Task replay = Replayer(wal, 100_000).Start(watch, 1, T(10_000));
@@ -445,7 +446,7 @@ public sealed class TestKeyValueWatchReplay
     {
         KeyValueWatchReplayer replayer = new(
             new TestBackupService.StubRaft(new InMemoryWAL(NullLogger<IRaft>.Instance), []), _ => 0,
-            new PartitionHistoryBounds(null, null, NullLogger<IKahuna>.Instance), true, NullLogger<IKahuna>.Instance, maxConcurrentReplays: 3);
+            new PartitionHistoryBounds(NodeClock.System, null, null, NullLogger<IKahuna>.Instance), true, NullLogger<IKahuna>.Instance, maxConcurrentReplays: 3);
 
         Assert.True(replayer.TryReserveSlots(2));
         Assert.False(replayer.TryReserveSlots(2));
@@ -458,7 +459,7 @@ public sealed class TestKeyValueWatchReplay
     [Fact]
     public async Task Broker_RefusesARegistrationBeyondTheNodeLimit()
     {
-        KeyValueWatchBroker broker = new(maxWatches: 2);
+        KeyValueWatchBroker broker = new(NodeClock.System, maxWatches: 2);
 
         KeyValueWatch? first = broker.TryRegister(KeyValueWatchScope.ForKey("a"), false, 10, [1]);
         KeyValueWatch? second = broker.TryRegister(KeyValueWatchScope.ForKey("b"), false, 10, [1, 2]);
@@ -473,7 +474,7 @@ public sealed class TestKeyValueWatchReplay
     [Fact]
     public async Task Watch_PastItsByteBudget_EndsWithAnOverflow()
     {
-        KeyValueWatchBroker broker = new(maxBufferedBytes: 1_000);
+        KeyValueWatchBroker broker = new(NodeClock.System, maxBufferedBytes: 1_000);
         await using KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForPrefix("p|"), false, 1_000, [1]);
 
         byte[] value = new byte[400];

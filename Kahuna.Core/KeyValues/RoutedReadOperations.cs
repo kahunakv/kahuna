@@ -1,6 +1,5 @@
-using System.Diagnostics;
-
 using Kommander;
+using Kommander.Diagnostics;
 using Kommander.Time;
 
 using Kahuna.Server.KeyValues.Logging;
@@ -28,12 +27,13 @@ internal sealed class RoutedReadOperations
 
     private readonly OperationRegistrar registrar;
 
-    private readonly TransactionReadFloors readFloors = new();
+    private readonly TransactionReadFloors readFloors;
 
     internal RoutedReadOperations(KeyValuesRuntime runtime, OperationRegistrar registrar)
     {
         this.runtime = runtime;
         this.registrar = registrar;
+        readFloors = new(runtime.Configuration.Clock);
     }
 
     /// <summary>Drops the read floor of a transaction this node committed or rolled back.</summary>
@@ -132,14 +132,14 @@ internal sealed class RoutedReadOperations
     private ValueTask<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> TryGetValueDirect(
         HLCTimestamp transactionId, string key, long revision, HLCTimestamp readTimestamp, KeyValueDurability durability, KeyValueReadMode readMode, KeyValueIntentWait intentWait, CancellationToken cancellationToken)
     {
-        long start = Stopwatch.GetTimestamp();
+        long start = ValueStopwatch.GetTimestamp();
         ValueTask<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> read = locator.LocateAndTryGetValue(transactionId, key, revision, readTimestamp, durability, cancellationToken, readMode, intentWait);
 
         if (!read.IsCompletedSuccessfully)
             return AwaitDirectRead(read, start);
 
         (KeyValueResponseType, ReadOnlyKeyValueEntry?) result = read.Result;
-        KeyValueReadMetrics.RecordTotal(start, Stopwatch.GetTimestamp(), registered: false);
+        KeyValueReadMetrics.RecordTotal(start, ValueStopwatch.GetTimestamp(), registered: false);
         return new(result);
     }
 
@@ -147,7 +147,7 @@ internal sealed class RoutedReadOperations
         ValueTask<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> read, long start)
     {
         (KeyValueResponseType, ReadOnlyKeyValueEntry?) result = await read;
-        KeyValueReadMetrics.RecordTotal(start, Stopwatch.GetTimestamp(), registered: false);
+        KeyValueReadMetrics.RecordTotal(start, ValueStopwatch.GetTimestamp(), registered: false);
         return result;
     }
 
@@ -176,12 +176,12 @@ internal sealed class RoutedReadOperations
         // The wait is not part of the digest: it changes when the read is answered, not what it reads.
         byte[] digest = OperationDigest.ForRead(kind, key, revision, readTimestamp, durability, readMode);
 
-        long start = Stopwatch.GetTimestamp();
+        long start = ValueStopwatch.GetTimestamp();
 
         (OperationRegistrationOutcome outcome, _, _, _, _, _) =
             await LocateAndBeginOperation(coordinatorKey, transactionId, operationId, kind, digest, cancellationToken);
 
-        KeyValueReadMetrics.RecordRegister(start, Stopwatch.GetTimestamp());
+        KeyValueReadMetrics.RecordRegister(start, ValueStopwatch.GetTimestamp());
 
         // Pending means an earlier attempt read but its completion did not land: re-drive it from the retry
         // cache, then re-read below as under an already-completed id.
@@ -267,9 +267,9 @@ internal sealed class RoutedReadOperations
 
         // Owns the shell from here: recycled on an acknowledged fold, retained in the retry cache otherwise.
         // A completion that did not land must not hand the value back over a still-pending record.
-        long completeStart = Stopwatch.GetTimestamp();
+        long completeStart = ValueStopwatch.GetTimestamp();
         bool completed = await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, type, payload);
-        long end = Stopwatch.GetTimestamp();
+        long end = ValueStopwatch.GetTimestamp();
 
         if (kind == OperationKind.Get)
         {

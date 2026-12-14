@@ -1,6 +1,7 @@
 
 using Kahuna.Server.Persistence.Backend;
 using Microsoft.Extensions.Logging;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Persistence.Providers;
 
@@ -30,6 +31,13 @@ public interface IPersistenceBackendProvider
     /// checkpoint, laid out as <see cref="DataDirectory"/> says, under the storage <paramref name="revision"/>.
     /// </summary>
     IPersistenceBackend OpenAt(string directory, string revision, ILogger logger);
+
+    /// <summary>
+    /// Opens a backend as <see cref="OpenAt(string, string, ILogger)"/> does, on <paramref name="clock"/>, the clock
+    /// of the node that opens it. The default ignores the clock. A provider whose backend reads time overrides it.
+    /// </summary>
+    IPersistenceBackend OpenAt(string directory, string revision, ILogger logger, NodeClock clock) =>
+        OpenAt(directory, revision, logger);
 
     /// <summary>
     /// The directory that holds the store's files when the storage path is <paramref name="storageRoot"/>:

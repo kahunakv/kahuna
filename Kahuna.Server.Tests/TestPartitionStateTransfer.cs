@@ -15,6 +15,7 @@ using Kahuna.Server.Replication.Protos;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -236,8 +237,8 @@ public sealed class TestPartitionStateTransfer : IDisposable
         Directory.CreateDirectory(pagedPath);
         Directory.CreateDirectory(directPath);
 
-        using RocksDbPersistenceBackend paged = new(pagedPath, "v1");
-        using RocksDbPersistenceBackend direct = new(directPath, "v1");
+        using RocksDbPersistenceBackend paged = new(NodeClock.System, pagedPath, "v1");
+        using RocksDbPersistenceBackend direct = new(NodeClock.System, directPath, "v1");
 
         List<string> ownedKeys = new(keys);
         for (int i = 0; i < keys; i++)

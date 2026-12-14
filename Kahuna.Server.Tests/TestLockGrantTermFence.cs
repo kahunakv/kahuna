@@ -3,6 +3,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Replication;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander.Data;
 using Kommander.Time;
 
@@ -21,7 +22,7 @@ public sealed class TestLockGrantTermFence
     private static HLCTimestamp Ts(long l) => new(0, l, 0);
 
     private static TransactionContext NewContext() =>
-        new() { CoordinatorKey = "c", TransactionId = new HLCTimestamp(1, 100, 0) };
+        new(NodeClock.System) { CoordinatorKey = "c", TransactionId = new HLCTimestamp(1, 100, 0) };
 
     // ── capture ────────────────────────────────────────────────────────────────
 

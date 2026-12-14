@@ -35,7 +35,7 @@ public sealed class TestPitrCatalog : IDisposable
     public async Task StorageTarget_PutAndGet_Roundtrip()
     {
         BackupCatalog cat = NewCatalog();
-        BackupManifest m = BackupManifest.CreateFull([Range(1, 1, 10)]);
+        BackupManifest m = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10)]);
         await cat.PutAsync(m, TestContext.Current.CancellationToken);
 
         BackupManifest? got = await cat.GetAsync(m.BackupId, TestContext.Current.CancellationToken);
@@ -58,8 +58,8 @@ public sealed class TestPitrCatalog : IDisposable
     public async Task StorageTarget_List_ReturnsAllManifests()
     {
         BackupCatalog cat = NewCatalog();
-        BackupManifest full = BackupManifest.CreateFull([Range(1, 1, 5)]);
-        BackupManifest inc = BackupManifest.CreateIncremental(full.BackupId, [Range(1, 6, 10)]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 5)]);
+        BackupManifest inc = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, [Range(1, 6, 10)]);
         await cat.PutAsync(full, TestContext.Current.CancellationToken);
         await cat.PutAsync(inc, TestContext.Current.CancellationToken);
 
@@ -74,7 +74,7 @@ public sealed class TestPitrCatalog : IDisposable
         HLCTimestamp fromHlc = new(1, 999_000, 7);
         HLCTimestamp toHlc = new(1, 1_000_000, 3);
         PartitionBackupRange r = PartitionBackupRange.Create(1, 1, fromHlc, 50, toHlc);
-        BackupManifest m = BackupManifest.CreateFull([r]);
+        BackupManifest m = BackupManifest.CreateFull(DateTime.UtcNow, [r]);
         await cat.PutAsync(m, TestContext.Current.CancellationToken);
 
         BackupManifest? got = await cat.GetAsync(m.BackupId, TestContext.Current.CancellationToken);
@@ -89,7 +89,7 @@ public sealed class TestPitrCatalog : IDisposable
     public async Task ResolveChain_FullOnly_ReturnsSingleEntry()
     {
         BackupCatalog cat = NewCatalog();
-        BackupManifest full = BackupManifest.CreateFull([Range(1, 1, 10)]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10)]);
         await cat.PutAsync(full, TestContext.Current.CancellationToken);
 
         IReadOnlyList<BackupManifest> chain = await cat.ResolveChainAsync(full.BackupId, TestContext.Current.CancellationToken);
@@ -101,9 +101,9 @@ public sealed class TestPitrCatalog : IDisposable
     public async Task ResolveChain_FullIncInc_ReturnsChronologicalOrder()
     {
         BackupCatalog cat = NewCatalog();
-        BackupManifest full = BackupManifest.CreateFull([Range(1, 1, 10)]);
-        BackupManifest inc1 = BackupManifest.CreateIncremental(full.BackupId, [Range(1, 11, 20)]);
-        BackupManifest inc2 = BackupManifest.CreateIncremental(inc1.BackupId, [Range(1, 21, 30)]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10)]);
+        BackupManifest inc1 = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, [Range(1, 11, 20)]);
+        BackupManifest inc2 = BackupManifest.CreateIncremental(DateTime.UtcNow, inc1.BackupId, [Range(1, 21, 30)]);
         await cat.PutAsync(full, TestContext.Current.CancellationToken);
         await cat.PutAsync(inc1, TestContext.Current.CancellationToken);
         await cat.PutAsync(inc2, TestContext.Current.CancellationToken);
@@ -121,7 +121,7 @@ public sealed class TestPitrCatalog : IDisposable
     {
         BackupCatalog cat = NewCatalog();
         // Store only the incremental — its parent is absent from the catalog.
-        BackupManifest inc = BackupManifest.CreateIncremental(Guid.NewGuid(), [Range(1, 11, 20)]);
+        BackupManifest inc = BackupManifest.CreateIncremental(DateTime.UtcNow, Guid.NewGuid(), [Range(1, 11, 20)]);
         await cat.PutAsync(inc, TestContext.Current.CancellationToken);
 
         BackupChainException ex = await Assert.ThrowsAsync<BackupChainException>(async () => await cat.ResolveChainAsync(inc.BackupId, TestContext.Current.CancellationToken));
@@ -133,7 +133,7 @@ public sealed class TestPitrCatalog : IDisposable
     {
         BackupCatalog cat = NewCatalog();
         // A manifest that points to itself as its own parent.
-        BackupManifest m = BackupManifest.CreateFull([Range(1, 1, 10)]);
+        BackupManifest m = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10)]);
         m.ParentBackupId = m.BackupId;
         await cat.PutAsync(m, TestContext.Current.CancellationToken);
 
@@ -146,8 +146,8 @@ public sealed class TestPitrCatalog : IDisposable
     {
         BackupCatalog cat = NewCatalog();
         // A → B → A
-        BackupManifest a = BackupManifest.CreateFull([Range(1, 1, 10)]);
-        BackupManifest b = BackupManifest.CreateIncremental(a.BackupId, [Range(1, 11, 20)]);
+        BackupManifest a = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10)]);
+        BackupManifest b = BackupManifest.CreateIncremental(DateTime.UtcNow, a.BackupId, [Range(1, 11, 20)]);
         a.ParentBackupId = b.BackupId; // close the cycle
         await cat.PutAsync(a, TestContext.Current.CancellationToken);
         await cat.PutAsync(b, TestContext.Current.CancellationToken);
@@ -169,7 +169,7 @@ public sealed class TestPitrCatalog : IDisposable
     [Fact]
     public void Validate_ChainStartsWithIncremental_Throws()
     {
-        BackupManifest inc = BackupManifest.CreateIncremental(Guid.NewGuid(), [Range(1, 1, 10)]);
+        BackupManifest inc = BackupManifest.CreateIncremental(DateTime.UtcNow, Guid.NewGuid(), [Range(1, 1, 10)]);
         BackupChainException ex = Assert.Throws<BackupChainException>(() =>
             BackupCatalog.Validate([inc]));
         Assert.Contains("Full", ex.Message);
@@ -178,9 +178,9 @@ public sealed class TestPitrCatalog : IDisposable
     [Fact]
     public void Validate_ContiguousChain_Passes()
     {
-        BackupManifest full = BackupManifest.CreateFull([Range(1, 1, 10)]);
-        BackupManifest inc1 = BackupManifest.CreateIncremental(full.BackupId, [Range(1, 11, 20)]);
-        BackupManifest inc2 = BackupManifest.CreateIncremental(inc1.BackupId, [Range(1, 21, 30)]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10)]);
+        BackupManifest inc1 = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, [Range(1, 11, 20)]);
+        BackupManifest inc2 = BackupManifest.CreateIncremental(DateTime.UtcNow, inc1.BackupId, [Range(1, 21, 30)]);
 
         // Should not throw.
         BackupCatalog.Validate([full, inc1, inc2]);
@@ -189,9 +189,9 @@ public sealed class TestPitrCatalog : IDisposable
     [Fact]
     public void Validate_IndexGap_Throws()
     {
-        BackupManifest full = BackupManifest.CreateFull([Range(1, 1, 10)]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10)]);
         // Gap: inc1 covers 12–20 but full only goes to 10 → FromIndex should be 11.
-        BackupManifest inc1 = BackupManifest.CreateIncremental(full.BackupId, [Range(1, 12, 20)]);
+        BackupManifest inc1 = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, [Range(1, 12, 20)]);
 
         BackupChainException ex = Assert.Throws<BackupChainException>(() =>
             BackupCatalog.Validate([full, inc1]));
@@ -202,9 +202,9 @@ public sealed class TestPitrCatalog : IDisposable
     [Fact]
     public void Validate_BrokenParentLink_Throws()
     {
-        BackupManifest full = BackupManifest.CreateFull([Range(1, 1, 10)]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10)]);
         // inc1 declares a different parent than full.BackupId.
-        BackupManifest inc1 = BackupManifest.CreateIncremental(Guid.NewGuid(), [Range(1, 11, 20)]);
+        BackupManifest inc1 = BackupManifest.CreateIncremental(DateTime.UtcNow, Guid.NewGuid(), [Range(1, 11, 20)]);
 
         BackupChainException ex = Assert.Throws<BackupChainException>(() =>
             BackupCatalog.Validate([full, inc1]));
@@ -214,8 +214,8 @@ public sealed class TestPitrCatalog : IDisposable
     [Fact]
     public void Validate_SecondEntryIsFullNotIncremental_Throws()
     {
-        BackupManifest full1 = BackupManifest.CreateFull([Range(1, 1, 10)]);
-        BackupManifest full2 = BackupManifest.CreateFull([Range(1, 11, 20)]);
+        BackupManifest full1 = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10)]);
+        BackupManifest full2 = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 11, 20)]);
 
         BackupChainException ex = Assert.Throws<BackupChainException>(() =>
             BackupCatalog.Validate([full1, full2]));
@@ -226,9 +226,9 @@ public sealed class TestPitrCatalog : IDisposable
     public async Task ResolveAndValidate_ContiguousChain_Passes()
     {
         BackupCatalog cat = NewCatalog();
-        BackupManifest full = BackupManifest.CreateFull([Range(1, 1, 10)]);
-        BackupManifest inc1 = BackupManifest.CreateIncremental(full.BackupId, [Range(1, 11, 20)]);
-        BackupManifest inc2 = BackupManifest.CreateIncremental(inc1.BackupId, [Range(1, 21, 30)]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10)]);
+        BackupManifest inc1 = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, [Range(1, 11, 20)]);
+        BackupManifest inc2 = BackupManifest.CreateIncremental(DateTime.UtcNow, inc1.BackupId, [Range(1, 21, 30)]);
         await cat.PutAsync(full, TestContext.Current.CancellationToken);
         await cat.PutAsync(inc1, TestContext.Current.CancellationToken);
         await cat.PutAsync(inc2, TestContext.Current.CancellationToken);
@@ -243,8 +243,8 @@ public sealed class TestPitrCatalog : IDisposable
     public void Validate_MultiplePartitions_AllMustBeContiguous()
     {
         // Two partitions: P1 is fine, P2 has a gap.
-        BackupManifest full = BackupManifest.CreateFull([Range(1, 1, 10), Range(2, 1, 5)]);
-        BackupManifest inc = BackupManifest.CreateIncremental(full.BackupId,
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, 1, 10), Range(2, 1, 5)]);
+        BackupManifest inc = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId,
         [
             Range(1, 11, 20), // contiguous
             Range(2, 8, 15)   // gap: should be 6
@@ -257,10 +257,10 @@ public sealed class TestPitrCatalog : IDisposable
 
     // ── owner / topology identity ──────────────────────────────────────────────────
 
-    private static BackupManifest FullWithRange(long from, long to) => BackupManifest.CreateFull([Range(1, from, to)]);
+    private static BackupManifest FullWithRange(long from, long to) => BackupManifest.CreateFull(DateTime.UtcNow, [Range(1, from, to)]);
 
     private static BackupManifest IncWithRange(Guid parent, long from, long to) =>
-        BackupManifest.CreateIncremental(parent, [Range(1, from, to)]);
+        BackupManifest.CreateIncremental(DateTime.UtcNow, parent, [Range(1, from, to)]);
 
     [Fact]
     public async Task Manifest_Identity_RoundtripViaStorageTarget()

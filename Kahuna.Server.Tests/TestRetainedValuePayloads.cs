@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -225,7 +226,7 @@ public sealed class TestRetainedValuePayloads : RaftTrackingTest
             raft,
             raft.ReadScheduler,
             new KeySpaceRegistry(),
-            new RangeMapStore(raft, null, null, logger),
+            new RangeMapStore(NodeClock.System, raft, null, null, logger),
             Configuration(pinned),
             logger);
 
@@ -283,7 +284,7 @@ public sealed class TestRetainedValuePayloads : RaftTrackingTest
                     raft,
                     raft.ReadScheduler,
                     new KeySpaceRegistry(),
-                    new RangeMapStore(raft, null, null, logger),
+                    new RangeMapStore(NodeClock.System, raft, null, null, logger),
                     config,
                     logger);
 
@@ -305,6 +306,7 @@ public sealed class TestRetainedValuePayloads : RaftTrackingTest
                 new Persistence.UnflushedKeyValueWritesIndex(),
                 new KeyValues.Transactions.PreparedIntentStore(),
                 raft,
+                NodeClock.System,
                 enabled: true);
 
             return rig;

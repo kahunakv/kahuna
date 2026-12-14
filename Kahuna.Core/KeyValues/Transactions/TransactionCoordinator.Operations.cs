@@ -14,6 +14,7 @@ using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Communication.Grpc;
 using TransactionHandle = Kahuna.Shared.KeyValue.TransactionHandle;
 using Kahuna.Server.KeyValues.Handlers;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
@@ -110,7 +111,7 @@ internal sealed partial class TransactionCoordinator
     {
         // The caller owns the finalize slot, which closed the session to new operations on install
         // (Accepting→Finalizing). Only wait for in-flight ones; a retry after a timeout rejoins this drain.
-        using CancellationTokenSource cts = new(context.Timeout <= 0 ? configuration.DefaultTransactionTimeout : context.Timeout);
+        using CancellationTokenSource cts = configuration.Clock.CreateCancellationTokenSource(context.Timeout <= 0 ? configuration.DefaultTransactionTimeout : context.Timeout);
         try
         {
             await DrainPendingOperations(context, phase, cts.Token);
@@ -167,7 +168,7 @@ internal sealed partial class TransactionCoordinator
         try
         {
             using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            cts.CancelAfter(context.Timeout <= 0 ? configuration.DefaultTransactionTimeout : context.Timeout);
+            configuration.Clock.CancelAfter(cts, context.Timeout <= 0 ? configuration.DefaultTransactionTimeout : context.Timeout);
 
             try
             {
@@ -225,16 +226,17 @@ internal sealed partial class TransactionCoordinator
 
         if (!drained.IsCompleted)
         {
-            long started = Environment.TickCount64;
+            NodeClock clock = configuration.Clock;
+            long started = clock.TickCount64;
 
             try
             {
-                await drained.WaitAsync(TimeSpan.FromMilliseconds(SlowDrainReportMs), CancellationToken.None).ConfigureAwait(false);
+                await clock.WaitAsync(drained, TimeSpan.FromMilliseconds(SlowDrainReportMs), CancellationToken.None).ConfigureAwait(false);
                 return;
             }
             catch (TimeoutException)
             {
-                ReportSlowDrain(context, phase, Environment.TickCount64 - started);
+                ReportSlowDrain(context, phase, clock.TickCount64 - started);
             }
         }
 
@@ -245,7 +247,7 @@ internal sealed partial class TransactionCoordinator
     {
         DurableTransactionMetrics.CountSlowFinalizeDrain(phase);
 
-        long now = Environment.TickCount64;
+        long now = configuration.Clock.TickCount64;
         long next = Volatile.Read(ref nextSlowDrainLogTicks);
 
         if (now < next || Interlocked.CompareExchange(ref nextSlowDrainLogTicks, now + SlowDrainLogIntervalMs, next) != next)

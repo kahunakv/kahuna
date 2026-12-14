@@ -1,5 +1,5 @@
 using System.Buffers;
-using System.Diagnostics;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Persistence.Pitr;
 
@@ -31,15 +31,27 @@ public sealed class LocalDirectoryArtifactStore : IBackupArtifactStore
 
     private readonly LiveCheckpointStaging? _liveStaging;
 
-    public LocalDirectoryArtifactStore(string root) : this(root, liveStaging: null)
+    /// <summary>The node clock: throttled copies pace on it.</summary>
+    private readonly NodeClock _clock;
+
+    /// <param name="root">The backup directory. Throttled copies pace on the system clock.</param>
+    public LocalDirectoryArtifactStore(string root) : this(root, NodeClock.System, liveStaging: null)
     {
     }
 
     /// <param name="root">The backup directory.</param>
+    /// <param name="clock">The clock of the node that uses the store.</param>
+    public LocalDirectoryArtifactStore(string root, NodeClock clock) : this(root, clock, liveStaging: null)
+    {
+    }
+
+    /// <param name="root">The backup directory.</param>
+    /// <param name="clock">The clock of the node that uses the store.</param>
     /// <param name="liveStaging">Where a checkpoint of the live store is staged when the backup directory is
     /// not on the store's filesystem; null always checkpoints in place.</param>
-    internal LocalDirectoryArtifactStore(string root, LiveCheckpointStaging? liveStaging)
+    internal LocalDirectoryArtifactStore(string root, NodeClock clock, LiveCheckpointStaging? liveStaging)
     {
+        _clock = clock;
         _liveStaging = liveStaging;
         // Refuse an unsafe root before creating or touching anything. This check belongs here, not in a
         // caller: creating the directory tightens its mode to 0700, so a component that created the root
@@ -223,7 +235,7 @@ public sealed class LocalDirectoryArtifactStore : IBackupArtifactStore
 
         BackupFilePermissions.CreateDirectory(BackupPath(backupId));
         return Task.FromResult<IBackupCheckpointStagingArea>(new CopiedStagingArea(
-            _liveStaging!, stagingDirectory, Path.Combine(BackupPath(backupId), CheckpointDirectoryName)));
+            _liveStaging!, stagingDirectory, Path.Combine(BackupPath(backupId), CheckpointDirectoryName), _clock));
     }
 
     public async Task MaterializeAsync(
@@ -241,7 +253,7 @@ public sealed class LocalDirectoryArtifactStore : IBackupArtifactStore
             throw new BackupArtifactException(
                 $"Backup {backupId:N}: artifacts under '{relativePrefix}' are missing.");
 
-        await CopyDirectoryAsync(source, destinationDirectory, throttleBytesPerSec, flushToDisk: false, ct).ConfigureAwait(false);
+        await CopyDirectoryAsync(source, destinationDirectory, throttleBytesPerSec, flushToDisk: false, _clock, ct).ConfigureAwait(false);
     }
 
     internal const string CheckpointDirectoryName = "checkpoint";
@@ -335,7 +347,7 @@ public sealed class LocalDirectoryArtifactStore : IBackupArtifactStore
     }
 
     private static async Task CopyDirectoryAsync(
-        string source, string destination, long throttleBytesPerSec, bool flushToDisk, CancellationToken ct)
+        string source, string destination, long throttleBytesPerSec, bool flushToDisk, NodeClock clock, CancellationToken ct)
     {
         Directory.CreateDirectory(destination);
 
@@ -348,7 +360,7 @@ public sealed class LocalDirectoryArtifactStore : IBackupArtifactStore
                 throw new BackupArtifactException($"Backup artifact contains a symlink/reparse point: '{file}'.");
 
             await CopyFileAsync(file, Path.Combine(destination, Path.GetFileName(file)),
-                throttleBytesPerSec, flushToDisk, ct).ConfigureAwait(false);
+                throttleBytesPerSec, flushToDisk, clock, ct).ConfigureAwait(false);
         }
 
         foreach (string subDir in Directory.GetDirectories(source))
@@ -357,12 +369,12 @@ public sealed class LocalDirectoryArtifactStore : IBackupArtifactStore
                 throw new BackupArtifactException($"Backup artifact contains a symlinked directory: '{subDir}'.");
 
             await CopyDirectoryAsync(subDir, Path.Combine(destination, Path.GetFileName(subDir)),
-                throttleBytesPerSec, flushToDisk, ct).ConfigureAwait(false);
+                throttleBytesPerSec, flushToDisk, clock, ct).ConfigureAwait(false);
         }
     }
 
     private static async Task CopyFileAsync(
-        string source, string destination, long throttleBytesPerSec, bool flushToDisk, CancellationToken ct)
+        string source, string destination, long throttleBytesPerSec, bool flushToDisk, NodeClock clock, CancellationToken ct)
     {
         await using FileStream src = new(
             source, FileMode.Open, FileAccess.Read, FileShare.Read, CopyBufferSize, useAsync: true);
@@ -372,28 +384,28 @@ public sealed class LocalDirectoryArtifactStore : IBackupArtifactStore
         if (throttleBytesPerSec <= 0)
             await src.CopyToAsync(dst, CopyBufferSize, ct).ConfigureAwait(false);
         else
-            await CopyThrottledAsync(src, dst, throttleBytesPerSec, ct).ConfigureAwait(false);
+            await CopyThrottledAsync(src, dst, throttleBytesPerSec, clock, ct).ConfigureAwait(false);
 
         if (flushToDisk)
             dst.Flush(flushToDisk: true);
     }
 
-    private static async Task CopyThrottledAsync(FileStream src, FileStream dst, long throttleBytesPerSec, CancellationToken ct)
+    private static async Task CopyThrottledAsync(FileStream src, FileStream dst, long throttleBytesPerSec, NodeClock clock, CancellationToken ct)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(CopyBufferSize);
         try
         {
             long copied = 0;
-            long start = Stopwatch.GetTimestamp();
+            long start = clock.GetTimestamp();
             int n;
             while ((n = await src.ReadAsync(buffer.AsMemory(0, CopyBufferSize), ct).ConfigureAwait(false)) > 0)
             {
                 await dst.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
                 copied += n;
-                double elapsed = Stopwatch.GetElapsedTime(start).TotalSeconds;
+                double elapsed = clock.GetElapsedTime(start).TotalSeconds;
                 double target = (double)copied / throttleBytesPerSec;
                 if (target - elapsed > 0.001)
-                    await Task.Delay(TimeSpan.FromSeconds(target - elapsed), ct).ConfigureAwait(false);
+                    await clock.Delay(TimeSpan.FromSeconds(target - elapsed), ct).ConfigureAwait(false);
             }
         }
         finally
@@ -418,7 +430,7 @@ public sealed class LocalDirectoryArtifactStore : IBackupArtifactStore
     /// and renames it into place, so the final path never holds a partial tree. Disposal deletes the staged
     /// tree whatever the outcome.
     /// </summary>
-    private sealed class CopiedStagingArea(LiveCheckpointStaging staging, string stagingDirectory, string destination)
+    private sealed class CopiedStagingArea(LiveCheckpointStaging staging, string stagingDirectory, string destination, NodeClock clock)
         : IBackupCheckpointStagingArea
     {
         public string LocalPath { get; } = Path.Combine(stagingDirectory, CheckpointDirectoryName);
@@ -428,7 +440,7 @@ public sealed class LocalDirectoryArtifactStore : IBackupArtifactStore
             string temp = destination + ".tmp_" + Guid.NewGuid().ToString("N")[..8];
             try
             {
-                await CopyDirectoryAsync(LocalPath, temp, staging.CopyThrottleBytesPerSec, flushToDisk: true, ct)
+                await CopyDirectoryAsync(LocalPath, temp, staging.CopyThrottleBytesPerSec, flushToDisk: true, clock, ct)
                     .ConfigureAwait(false);
                 BackupFilePermissions.RestrictTree(temp);
                 Directory.Move(temp, destination);

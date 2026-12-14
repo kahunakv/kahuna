@@ -2,6 +2,7 @@ using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Replication;
+using Kahuna.Server.Time;
 using Kommander.Data;
 using Microsoft.Extensions.Logging;
 
@@ -62,13 +63,16 @@ internal sealed class DurableOrderedApplyAwaiter
 
     private readonly ILogger<IKahuna>? logger;
 
+    private readonly NodeClock clock;
+
     private readonly TimeSpan waitTimeout;
 
-    internal DurableOrderedApplyAwaiter(DurableApplyResultLedger ledger, PreparedIntentStore preparedIntentStore, ILogger<IKahuna>? logger, TimeSpan? waitTimeout = null)
+    internal DurableOrderedApplyAwaiter(DurableApplyResultLedger ledger, PreparedIntentStore preparedIntentStore, ILogger<IKahuna>? logger, NodeClock clock, TimeSpan? waitTimeout = null)
     {
         this.ledger = ledger;
         this.preparedIntentStore = preparedIntentStore;
         this.logger = logger;
+        this.clock = clock;
         this.waitTimeout = waitTimeout ?? DefaultWaitTimeout;
     }
 
@@ -86,7 +90,7 @@ internal sealed class DurableOrderedApplyAwaiter
     internal async Task<DurableCompletionAnswer> AwaitAppliedAsync(int partitionId, IReadOnlyList<RaftProposalEntry> entries, IReadOnlyList<long>? entryLogIndices, CancellationToken cancellationToken)
     {
         DurableCompletionAnswer answer = DurableCompletionAnswer.Acknowledged;
-        long deadline = Environment.TickCount64 + (long)waitTimeout.TotalMilliseconds;
+        long deadline = clock.TickCount64 + (long)waitTimeout.TotalMilliseconds;
 
         for (int i = 0; i < entries.Count; i++)
         {
@@ -102,7 +106,7 @@ internal sealed class DurableOrderedApplyAwaiter
 
             // One bound for the whole submission: its entries apply in order, so the remaining budget is what the
             // next entry may take, never a fresh bound per entry.
-            TimeSpan remaining = TimeSpan.FromMilliseconds(Math.Max(0, deadline - Environment.TickCount64));
+            TimeSpan remaining = TimeSpan.FromMilliseconds(Math.Max(0, deadline - clock.TickCount64));
 
             DurableApplyWaitOutcome outcome = await ledger.WaitAppliedAsync(partitionId, logIndex, remaining, cancellationToken).ConfigureAwait(false);
 

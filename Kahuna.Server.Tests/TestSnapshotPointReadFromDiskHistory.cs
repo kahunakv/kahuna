@@ -6,6 +6,7 @@ using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -70,7 +71,7 @@ public class TestSnapshotPointReadFromDiskHistory : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "snap-get-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Snapshot get at T — in-memory misses, disk fallback must return as-of revision.
             KeyValueResponse? resp = await actorRef.Ask(
@@ -122,7 +123,7 @@ public class TestSnapshotPointReadFromDiskHistory : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "snap-exists-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Snapshot exists at T — disk fallback must report Exists with the as-of revision.
             KeyValueResponse? resp = await actorRef.Ask(

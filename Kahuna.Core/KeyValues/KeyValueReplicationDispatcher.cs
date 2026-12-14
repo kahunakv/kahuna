@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using Kommander;
+using Kommander.Diagnostics;
 using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.KeyValues.Data;
 using Kommander.Data;
@@ -11,6 +11,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Watch;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Replication;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues;
@@ -210,7 +211,7 @@ internal sealed class KeyValueReplicationDispatcher
         this.restorer = restorer;
         this.replicator = replicator;
 
-        ApplyFingerprintProbe = new PartitionApplyFingerprintProbe(runtime.Raft, runtime.InterNodeCommunication, GetApplyFingerprint);
+        ApplyFingerprintProbe = new PartitionApplyFingerprintProbe(runtime.Raft, runtime.InterNodeCommunication, GetApplyFingerprint, runtime.Configuration.Clock);
         lifetime = runtime.Shutdown.Token;
         ApplyTotals = new KeyValueApplyTotals(EnumeratePartitionTotals);
     }
@@ -266,7 +267,8 @@ internal sealed class KeyValueReplicationDispatcher
     {
         ApplyProgress progress = ProgressOf(partitionId);
         SpinWait spin = new();
-        long deadline = Environment.TickCount64 + FingerprintReadBudgetMs;
+        // Process time: the budget outwaits an apply on another thread that the host descheduled, not time in the node.
+        long deadline = ProcessClock.TickCount64 + FingerprintReadBudgetMs;
 
         while (true)
         {
@@ -282,7 +284,8 @@ internal sealed class KeyValueReplicationDispatcher
                     return new KeyValueApplyFingerprint(lastApplied, heads, intents, headDigest, headRevisionTotal, intentDigest, HasDigests: true);
             }
 
-            if (Environment.TickCount64 >= deadline)
+            // Process time: see the deadline above.
+            if (ProcessClock.TickCount64 >= deadline)
                 return null;
 
             // Past the spin phase this yields and sleeps between attempts: a long wait must not burn a core.
@@ -318,6 +321,8 @@ internal sealed class KeyValueReplicationDispatcher
 
     // Aliases matching the field names the moved bodies use, so those bodies stay byte-for-byte as they were.
     private IRaft raft => runtime.Raft;
+
+    private NodeClock clock => runtime.Configuration.Clock;
 
     private ILogger<IKahuna> logger => runtime.Logger;
 
@@ -444,7 +449,7 @@ internal sealed class KeyValueReplicationDispatcher
         ApplyProgress progress = BeginApply(partitionId, log.Id);
         bool delivered = true;
         KeyValueApplyEntryType type = KeyValueApplyEntryType.Other;
-        long started = ApplyTotals.TimingEnabled ? Stopwatch.GetTimestamp() : 0;
+        long started = ApplyTotals.TimingEnabled ? ValueStopwatch.GetTimestamp() : 0;
         long applyTicks = 0;
 
         try
@@ -452,7 +457,7 @@ internal sealed class KeyValueReplicationDispatcher
             Task<bool> applied = ReplicateCore(partitionId, log, out type);
 
             if (started != 0)
-                applyTicks = Math.Max(1, Stopwatch.GetTimestamp() - started);
+                applyTicks = Math.Max(1, ValueStopwatch.GetTimestamp() - started);
 
             // An apply that is still running releases no read. A later entry does.
             delivered = applied.IsCompleted;
@@ -884,7 +889,7 @@ internal sealed class KeyValueReplicationDispatcher
     private async Task RetryComparisonAsync(int partitionId)
     {
         string local = raft.GetLocalEndpoint();
-        long started = Stopwatch.GetTimestamp();
+        long started = ValueStopwatch.GetTimestamp();
         int rounds = 0;
         TimeSpan delay = ComparisonRetryFirstDelay;
 
@@ -896,7 +901,7 @@ internal sealed class KeyValueReplicationDispatcher
             {
                 while (true)
                 {
-                    await Task.Delay(delay, lifetime).ConfigureAwait(false);
+                    await clock.Delay(delay, lifetime).ConfigureAwait(false);
                     delay = TimeSpan.FromMilliseconds(Math.Min(delay.TotalMilliseconds * 2, ComparisonRetryMaxDelayMs));
 
                     if (!IsUnsettled(partitionId) || !await LeadsAsync(partitionId).ConfigureAwait(false))
@@ -920,7 +925,7 @@ internal sealed class KeyValueReplicationDispatcher
                     break;
             }
 
-            long elapsedMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            long elapsedMs = (long)ValueStopwatch.GetElapsedTime(started, ValueStopwatch.GetTimestamp()).TotalMilliseconds;
             string reason = IsUnsettled(partitionId) ? "this node no longer leads the partition" : "a comparison settled";
             logger.LogApplyFingerprintRetryEnded(partitionId, local, rounds, elapsedMs, reason);
         }
@@ -941,7 +946,7 @@ internal sealed class KeyValueReplicationDispatcher
         try
         {
             using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
-            timeout.CancelAfter(LeadershipCheckTimeoutMs);
+            clock.CancelAfter(timeout, LeadershipCheckTimeoutMs);
             return await raft.AmILeaderIfHosted(partitionId, timeout.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is OperationCanceledException or RaftException)
@@ -965,7 +970,7 @@ internal sealed class KeyValueReplicationDispatcher
         if (lifetime.IsCancellationRequested)
             return;
 
-        long now = Environment.TickCount64;
+        long now = clock.TickCount64;
         if (fenceWedgeReportsSent.TryGetValue(partitionId, out long last) && now - last < FenceWedgeReportIntervalMs)
             return;
 
@@ -980,7 +985,7 @@ internal sealed class KeyValueReplicationDispatcher
         try
         {
             using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
-            timeout.CancelAfter(FenceWedgeReportTimeoutMs);
+            clock.CancelAfter(timeout, FenceWedgeReportTimeoutMs);
 
             string local = raft.GetLocalEndpoint();
             string? leader = await raft.AmILeaderIfHosted(partitionId, timeout.Token).ConfigureAwait(false)
@@ -1033,7 +1038,7 @@ internal sealed class KeyValueReplicationDispatcher
             return false;
         }
 
-        long now = Environment.TickCount64;
+        long now = clock.TickCount64;
         if (fenceWedgeComparisonsStarted.TryGetValue(partitionId, out long last) && now - last < FenceWedgeComparisonIntervalMs)
         {
             KeyValueApplyMetrics.FenceWedgeReports.Add(1, new KeyValuePair<string, object?>("outcome", "rate_limited"));
@@ -1085,12 +1090,12 @@ internal sealed class KeyValueReplicationDispatcher
     private async Task<ApplyFingerprintComparison?> CompareUntilConclusiveAsync(int partitionId, string moment, bool retryRound = false)
     {
         int windowMs = retryRound ? ComparisonRetryRoundWindowMs : ComparisonRetryWindowMs;
-        long deadline = Environment.TickCount64 + windowMs;
+        long deadline = clock.TickCount64 + windowMs;
         ApplyFingerprintComparison? last = null;
 
         while (true)
         {
-            using CancellationTokenSource timeout = new(ComparisonAttemptTimeoutMs);
+            using CancellationTokenSource timeout = clock.CreateCancellationTokenSource(ComparisonAttemptTimeoutMs);
 
             ApplyFingerprintComparison comparison = await ApplyFingerprintProbe
                 .CompareWithReplicasAsync(partitionId, timeout.Token).ConfigureAwait(false);
@@ -1103,10 +1108,10 @@ internal sealed class KeyValueReplicationDispatcher
                     return comparison;
             }
 
-            if (Environment.TickCount64 >= deadline)
+            if (clock.TickCount64 >= deadline)
                 break;
 
-            await Task.Delay(ComparisonRetryDelayMs).ConfigureAwait(false);
+            await clock.Delay(ComparisonRetryDelayMs).ConfigureAwait(false);
         }
 
         if (last is null || retryRound)

@@ -6,6 +6,7 @@ using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Utils;
 using Kommander;
+using Kommander.Diagnostics;
 using Kommander.Time;
 using Nixie;
 
@@ -73,7 +74,7 @@ internal sealed class TryCollectHandler : BaseHandler
 
     public void Execute()
     {
-        Stopwatch stopwatch = Stopwatch.StartNew();
+        ValueStopwatch stopwatch = ValueStopwatch.StartNew();
         int tombstoneEvicted = 0;
         int expiryEvicted = 0;
         int lruEvicted = 0;
@@ -303,6 +304,7 @@ internal sealed class TryCollectHandler : BaseHandler
 
         if (keysToEvict.Count > 0)
         {
+            long elapsedMs = stopwatch.GetElapsedMilliseconds();
             context.Logger.LogKeyValueEviction(
                 keysToEvict.Count,
                 tombstoneEvicted,
@@ -311,12 +313,12 @@ internal sealed class TryCollectHandler : BaseHandler
                 idleEvicted,
                 context.Store.Count,
                 context.ApproximateStoreBytes,
-                stopwatch.ElapsedMilliseconds,
+                elapsedMs,
                 backlog
             );
         }
 
-        lastCycleStats = new(tombstoneEvicted, expiryEvicted, expiryInspected, lruEvicted, lruVisited, idleEvicted, evicted + idleEvicted, backlog, stopwatch.ElapsedMilliseconds);
+        lastCycleStats = new(tombstoneEvicted, expiryEvicted, expiryInspected, lruEvicted, lruVisited, idleEvicted, evicted + idleEvicted, backlog, stopwatch.GetElapsedMilliseconds());
 
         // Publish the same numbers the log line above emits only when something was evicted. A cycle
         // that reclaimed nothing but took a long time is exactly the case an operator needs to see, and

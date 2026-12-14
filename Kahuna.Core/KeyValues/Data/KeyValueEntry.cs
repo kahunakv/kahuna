@@ -1,5 +1,6 @@
 
 using System.Diagnostics.CodeAnalysis;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.KeyValues;
@@ -37,12 +38,26 @@ internal sealed class KeyValueEntry
     /// </summary>
     internal PublishedHead? Retired;
 
+    private KeyValueContext? owner;
+
     /// <summary>
     /// The context whose store this entry is resident in, or null when it is not resident. Set by
     /// <see cref="KeyValueContext.InsertStoreEntry"/>, cleared by <see cref="KeyValueContext.RemoveStoreEntry"/>.
-    /// Lets a head change queue the entry for republication without the handler naming the context.
+    /// Lets a head change queue the entry for republication without the handler naming the context, and gives
+    /// the <see cref="Revision"/> setter the node clock. An entry whose revision was set before it joined a store
+    /// is stamped (<see cref="HeadSeenTicks"/>) when it joins.
     /// </summary>
-    internal KeyValueContext? Owner;
+    internal KeyValueContext? Owner
+    {
+        get => owner;
+        set
+        {
+            owner = value;
+
+            if (value is not null && HeadSeenRevision == revision && HeadSeenTicks == 0)
+                HeadSeenTicks = value.Configuration.Clock.GetTimestamp();
+        }
+    }
 
     /// <summary>True while the entry waits in its owner's republish queue for the end of the current turn.</summary>
     internal bool PublishQueued;
@@ -108,11 +123,12 @@ internal sealed class KeyValueEntry
     internal long HeadSeenRevision = long.MinValue;
 
     /// <summary>
-    /// The process clock (<see cref="System.Diagnostics.Stopwatch.GetTimestamp"/>) when <see cref="HeadSeenRevision"/>
-    /// became the committed head in this process: stamped by the <see cref="Revision"/> setter, so at the install of
-    /// a committed write, and also when the entry is loaded or created. A load stamps a time later than the true
-    /// one. It never states an earlier time than the true one, which is what the read floor of a transaction
-    /// relies on (see <c>TransactionReadFloors</c>).
+    /// The node clock (<see cref="NodeClock.GetTimestamp"/>) when <see cref="HeadSeenRevision"/> became the committed
+    /// head in this process: stamped by the <see cref="Revision"/> setter, so at the install of a committed write,
+    /// and also when the entry is loaded or created. A revision set while the entry is in no store is stamped when
+    /// the entry joins a store (see <see cref="Owner"/>); until then the value is zero, which states nothing. A load
+    /// stamps a time later than the true one. It never states an earlier time than the true one, which is what the
+    /// read floor of a transaction relies on (see <c>TransactionReadFloors</c>).
     /// </summary>
     internal long HeadSeenTicks;
 
@@ -125,7 +141,7 @@ internal sealed class KeyValueEntry
             if (value != revision)
             {
                 HeadSeenRevision = value;
-                HeadSeenTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                HeadSeenTicks = owner?.Configuration.Clock.GetTimestamp() ?? 0;
             }
 
             revision = value;

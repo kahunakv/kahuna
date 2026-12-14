@@ -1,6 +1,7 @@
 
 using Kommander;
 using Kahuna.Server.Configuration;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 using Kahuna.Server.KeyValues.Logging;
@@ -86,6 +87,7 @@ internal sealed class RangeMerger
     /// </summary>
     private readonly int quiesceTtlMs;
 
+    private readonly NodeClock clock;
     private readonly IRaft raft;
     private readonly RangeMapStore rangeMapStore;
     private readonly KeyValuesManager manager;
@@ -103,6 +105,7 @@ internal sealed class RangeMerger
         this.manager       = manager;
         this.logger        = logger;
         quiesceTtlMs       = RangeMoveQuiesce.TtlMsOf(configuration);
+        clock              = configuration.Clock;
     }
 
     /// <summary>
@@ -299,7 +302,7 @@ internal sealed class RangeMerger
         // (see RangeMoveQuiesce). Past the deadline the write fence and the descriptor deadline reopen [B,C)
         // on their own, and a write admitted on P2 after the copy would be lost with the retired partition.
         using CancellationTokenSource window = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        window.CancelAfter(RangeMoveQuiesce.WindowBudgetMs(quiescedUntil, raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()), quiesceTtlMs));
+        clock.CancelAfter(window, RangeMoveQuiesce.WindowBudgetMs(quiescedUntil, raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()), quiesceTtlMs));
         CancellationToken windowCt = window.Token;
 
         // The transaction-state reads below (settle barrier, receipts/records/intents handoff) run
@@ -592,7 +595,7 @@ internal sealed class RangeMerger
         // Re-read the current left leader's LocksByRange and re-import any missing entries.
         if (clampedLocks.Count > 0)
             await KvStateMachineTransfer.EnsureLocksOnDestinationLeaderAsync(
-                manager, keySpace, left.PartitionId, clampedLocks, logger, "RangeMerger", ct);
+                clock, manager, keySpace, left.PartitionId, clampedLocks, logger, "RangeMerger", ct);
 
         logger.LogRangeMergerMerged(keySpace, left.StartKey ?? "-inf", right.EndKey ?? "+inf", left.PartitionId, newGeneration, right.PartitionId);
 

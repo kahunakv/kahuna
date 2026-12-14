@@ -2,6 +2,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Replication;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander.Data;
 using Kommander.Time;
@@ -154,7 +155,7 @@ public sealed class TestReplayCommitRepair : IDisposable
     [Fact]
     public void ARepairWhoseKeyCannotBeRouted_IsStillScheduled_AndSoAreTheOthers()
     {
-        KeyValueReplicator replicator = new(null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance);
+        KeyValueReplicator replicator = new(null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System);
 
         replicator.DeferCommitRepairUntilRestored(Partition, MakeIntent("a", new(0, 1_000, 0), revision: 6, value: 6));
         replicator.DeferCommitRepairUntilRestored(Partition, MakeIntent("b", new(0, 1_000, 0), revision: 6, value: 6));

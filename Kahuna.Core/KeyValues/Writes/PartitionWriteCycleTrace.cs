@@ -17,7 +17,8 @@ internal enum PartitionWriteDispatchTrigger
 
 /// <summary>
 /// One partition's dispatch-to-dispatch cycle split into consecutive stages. The eight stage fields sum
-/// exactly to <see cref="Cycle"/>; all values are milliseconds on the <see cref="Stopwatch"/> clock.
+/// exactly to <see cref="Cycle"/>; all values are milliseconds on the clock of the aggregator's
+/// <see cref="TimeProvider"/>.
 /// </summary>
 internal readonly record struct PartitionWriteCycleStages(
     PartitionWriteDispatchTrigger Trigger,
@@ -44,13 +45,17 @@ internal readonly record struct PartitionWriteCycleStages(
     double Cycle);
 
 /// <summary>
-/// Stamps one partition's aggregator cycle on the shared <see cref="Stopwatch"/> clock: the dispatch, the Raft
-/// return, the completion turn, the hold, the wake and the next dispatch. A cycle is closed only when the batch
-/// that completed was the partition's most recent dispatch, so with more than one batch in flight the
-/// overlapping rounds are not folded into one cycle. Owned by the lane's single-threaded state; no locking.
+/// Stamps one partition's aggregator cycle on the timestamps of the aggregator's <see cref="TimeProvider"/>: the
+/// dispatch, the Raft return, the completion turn, the hold, the wake and the next dispatch. A cycle is closed only
+/// when the batch that completed was the partition's most recent dispatch, so with more than one batch in flight
+/// the overlapping rounds are not folded into one cycle. Owned by the lane's single-threaded state; no locking.
 /// </summary>
 internal sealed class PartitionWriteCycleTrace
 {
+    /// <summary>Timestamps per second of the stamps: the <see cref="TimeProvider.TimestampFrequency"/> of the
+    /// aggregator. The lane sets it when it creates the partition's state.</summary>
+    public long TimestampFrequency { get; set; } = Stopwatch.Frequency;
+
     private long lastDispatch;
 
     private bool completed;
@@ -144,5 +149,5 @@ internal sealed class PartitionWriteCycleTrace
         return true;
     }
 
-    private static double Ms(long stopwatchTicks) => stopwatchTicks * 1000.0 / Stopwatch.Frequency;
+    private double Ms(long timestamps) => timestamps * 1000.0 / TimestampFrequency;
 }

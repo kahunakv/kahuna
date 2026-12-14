@@ -2,6 +2,7 @@
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.KeyValues.Handlers;
@@ -84,12 +85,12 @@ internal static class RangeLockChecks
     /// and bounds the same session, while a plant stamp re-taken on import would restart the clock and
     /// resurrect an orphaned lock.</para>
     /// </summary>
-    internal static bool IsLive(KeyValueRangeLock rangeLock, HLCTimestamp currentTime, int sessionOwnedCeilingMs)
+    internal static bool IsLive(NodeClock clock, KeyValueRangeLock rangeLock, HLCTimestamp currentTime, int sessionOwnedCeilingMs)
     {
         if (rangeLock.Expires != HLCTimestamp.Zero)
         {
             return rangeLock.LeaseEndsAtTick != 0
-                ? rangeLock.LeaseEndsAtTick - Environment.TickCount64 > 0
+                ? rangeLock.LeaseEndsAtTick - clock.TickCount64 > 0
                 : rangeLock.Expires - currentTime > TimeSpan.Zero;
         }
 
@@ -100,7 +101,7 @@ internal static class RangeLockChecks
     }
 
     /// <summary>
-    /// <see cref="IsLive(KeyValueRangeLock, HLCTimestamp, int)"/> for a lock in an actor's table, which also
+    /// <see cref="IsLive(NodeClock, KeyValueRangeLock, HLCTimestamp, int)"/> for a lock in an actor's table, which also
     /// records the holder of a dead lock in the node's <see cref="LapsedRangeLockRegistry"/>. Every path that
     /// decides something on a lock in the table, or refuses to take one into it, uses this entry point: the
     /// caller is about to act as if the lock were not there, and the record is what keeps its holder from
@@ -110,7 +111,7 @@ internal static class RangeLockChecks
     {
         int ceilingMs = context.SessionOwnedIntentCeilingMs;
 
-        if (IsLive(rangeLock, currentTime, ceilingMs))
+        if (IsLive(context.Configuration.Clock, rangeLock, currentTime, ceilingMs))
             return true;
 
         if (!rangeLock.LapseRecorded)
@@ -124,15 +125,15 @@ internal static class RangeLockChecks
 
     /// <summary>
     /// Starts the lease of a lock an actor holds, or starts it over on a renewal: <paramref name="expiresMs"/>
-    /// from now on the node's monotonic clock, with the same deadline kept in hybrid-logical-clock form for
-    /// when the lock leaves the actor. Zero makes the lock session-owned, with no deadline in either form. A
-    /// longer duration than <paramref name="maxLeaseMs"/> is cut to it in both forms.
+    /// from now on the node's monotonic clock (<paramref name="clock"/>), with the same deadline kept in
+    /// hybrid-logical-clock form for when the lock leaves the actor. Zero makes the lock session-owned, with no
+    /// deadline in either form. A longer duration than <paramref name="maxLeaseMs"/> is cut to it in both forms.
     /// </summary>
-    internal static void StartLease(KeyValueRangeLock rangeLock, HLCTimestamp currentTime, int expiresMs, int maxLeaseMs)
+    internal static void StartLease(NodeClock clock, KeyValueRangeLock rangeLock, HLCTimestamp currentTime, int expiresMs, int maxLeaseMs)
     {
         expiresMs = KeyValueWriteIntentLease.Bound(expiresMs, maxLeaseMs);
         rangeLock.Expires = KeyValueWriteIntentLease.FromRequest(currentTime, expiresMs, maxLeaseMs);
-        rangeLock.LeaseEndsAtTick = expiresMs == 0 ? 0 : Environment.TickCount64 + expiresMs;
+        rangeLock.LeaseEndsAtTick = expiresMs == 0 ? 0 : clock.TickCount64 + expiresMs;
     }
 
     /// <summary>
@@ -163,7 +164,7 @@ internal static class RangeLockChecks
             if (!IsLive(context, held, currentTime))
                 return false;
 
-            StartLease(held, currentTime, expiresMs, context.SessionOwnedIntentCeilingMs);
+            StartLease(context.Configuration.Clock, held, currentTime, expiresMs, context.SessionOwnedIntentCeilingMs);
             return true;
         }
 
@@ -177,7 +178,7 @@ internal static class RangeLockChecks
     /// keeps it: it is an instance this process adopted before and is handing in again, and the deadline it
     /// was given then is still the right one.
     /// </summary>
-    internal static void AdoptLease(KeyValueRangeLock rangeLock, HLCTimestamp currentTime)
+    internal static void AdoptLease(NodeClock clock, KeyValueRangeLock rangeLock, HLCTimestamp currentTime)
     {
         if (rangeLock.Expires == HLCTimestamp.Zero)
         {
@@ -189,7 +190,7 @@ internal static class RangeLockChecks
             return;
 
         long remainingMs = Math.Max((long)(rangeLock.Expires - currentTime).TotalMilliseconds, 1);
-        rangeLock.LeaseEndsAtTick = Environment.TickCount64 + remainingMs;
+        rangeLock.LeaseEndsAtTick = clock.TickCount64 + remainingMs;
     }
 
     /// <summary>
@@ -198,13 +199,13 @@ internal static class RangeLockChecks
     /// deadline recorded at the grant would not do, because the clock may have leapt since and would place
     /// it in the past of a lease that has time left.
     /// </summary>
-    internal static KeyValueRangeLock DetachedCopy(KeyValueRangeLock rangeLock, HLCTimestamp currentTime)
+    internal static KeyValueRangeLock DetachedCopy(NodeClock clock, KeyValueRangeLock rangeLock, HLCTimestamp currentTime)
     {
         HLCTimestamp expires = rangeLock.Expires;
 
         if (expires != HLCTimestamp.Zero && rangeLock.LeaseEndsAtTick != 0)
         {
-            long remainingMs = Math.Max(rangeLock.LeaseEndsAtTick - Environment.TickCount64, 1);
+            long remainingMs = Math.Max(rangeLock.LeaseEndsAtTick - clock.TickCount64, 1);
             expires = currentTime + TimeSpan.FromMilliseconds(remainingMs);
         }
 

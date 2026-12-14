@@ -155,11 +155,11 @@ internal sealed class KeySpaceAdminService
                 // mode-flip but doesn't have the descriptor yet).
                 if (rangeMapStore.Current.FindAll(keySpace).Count == 0)
                 {
-                    long deadline = Environment.TickCount64 + 10_000;
-                    while (Environment.TickCount64 < deadline && rangeMapStore.Current.FindAll(keySpace).Count == 0)
+                    long deadline = configuration.Clock.TickCount64 + 10_000;
+                    while (configuration.Clock.TickCount64 < deadline && rangeMapStore.Current.FindAll(keySpace).Count == 0)
                     {
                         Transactions.DurableTransactionMetrics.AddKvRetryWait("EnsureKeyRangeSeededAsync_1005");
-                        await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+                        await configuration.Clock.Delay(25, cancellationToken).ConfigureAwait(false);
                     }
                 }
                 return forwarded;
@@ -239,10 +239,13 @@ internal sealed class KeySpaceAdminService
             {
                 // Forward to the meta-partition leader and wait for the removal to replicate here.
                 bool forwarded = await interNodeCommunication.EnsureKeyRangeRemoved(leader, keySpace, cancellationToken).ConfigureAwait(false);
-                long deadline = Environment.TickCount64 + 10_000;
-                while (Environment.TickCount64 < deadline && rangeMapStore.Current.FindAll(keySpace).Count > 0)
+                long deadline = configuration.Clock.TickCount64 + 10_000;
+                while (configuration.Clock.TickCount64 < deadline && rangeMapStore.Current.FindAll(keySpace).Count > 0)
+                {
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("RemoveKeyRangeAsync_1074");
-                    await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+                    await configuration.Clock.Delay(25, cancellationToken).ConfigureAwait(false);
+                }
+
                 return forwarded;
             }
         }

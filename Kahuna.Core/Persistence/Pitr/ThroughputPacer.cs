@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Persistence.Pitr;
 
@@ -10,10 +10,16 @@ namespace Kahuna.Server.Persistence.Pitr;
 internal sealed class ThroughputPacer
 {
     private readonly long _bytesPerSec;
-    private readonly long _start = Stopwatch.GetTimestamp();
+    private readonly NodeClock _clock;
+    private readonly long _start;
     private long _bytes;
 
-    internal ThroughputPacer(long bytesPerSec) => _bytesPerSec = bytesPerSec;
+    internal ThroughputPacer(long bytesPerSec, NodeClock clock)
+    {
+        _bytesPerSec = bytesPerSec;
+        _clock = clock;
+        _start = bytesPerSec > 0 ? clock.GetTimestamp() : 0;
+    }
 
     internal bool IsUnlimited => _bytesPerSec <= 0;
 
@@ -24,9 +30,9 @@ internal sealed class ThroughputPacer
             return ValueTask.CompletedTask;
 
         _bytes += bytes;
-        double delay = BackupService.ThrottleDelaySeconds(_bytes, _bytesPerSec, Stopwatch.GetElapsedTime(_start).TotalSeconds);
+        double delay = BackupService.ThrottleDelaySeconds(_bytes, _bytesPerSec, _clock.GetElapsedTime(_start).TotalSeconds);
         return delay > 0.001
-            ? new ValueTask(Task.Delay(TimeSpan.FromSeconds(delay), ct))
+            ? new ValueTask(_clock.Delay(TimeSpan.FromSeconds(delay), ct))
             : ValueTask.CompletedTask;
     }
 }

@@ -273,7 +273,7 @@ internal sealed class KeyValueContext
         CompletionReceiptStore = completionReceiptStore ?? new CompletionReceiptStore();
         PreparedIntentStore = preparedIntentStore;
         TransactionRecordStore = transactionRecordStore;
-        LapsedRangeLocks = lapsedRangeLocks ?? new LapsedRangeLockRegistry();
+        LapsedRangeLocks = lapsedRangeLocks ?? new LapsedRangeLockRegistry(configuration.Clock);
         OrphanedIntents = orphanedIntents;
     }
 

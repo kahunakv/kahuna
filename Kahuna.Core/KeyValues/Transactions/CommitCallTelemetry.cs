@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
+using Kommander.Diagnostics;
+
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Transactions;
@@ -80,7 +82,7 @@ internal sealed class CommitCallTelemetry : IDisposable
     /// <summary>Opens the stage clock of a commit call that enters the node now, or returns null when no listener
     /// reads the commit call metrics.</summary>
     internal CommitCallTimeline? Begin() =>
-        CallMs.Enabled || stageMs.Enabled ? new CommitCallTimeline(this, Stopwatch.GetTimestamp()) : null;
+        CallMs.Enabled || stageMs.Enabled ? new CommitCallTimeline(this, ValueStopwatch.GetTimestamp()) : null;
 
     /// <summary>Records one finished call. <paramref name="stages"/> holds its ticks by stage and
     /// <paramref name="totalTicks"/> is their sum.</summary>

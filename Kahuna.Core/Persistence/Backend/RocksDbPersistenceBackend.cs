@@ -9,6 +9,7 @@ using Kahuna.Server.Locks;
 using Kahuna.Persistence.Protos;
 using Kahuna.Server.Persistence.Logging;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.Time;
 using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
@@ -192,6 +193,9 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
     /// store methods' failure contract. Never null (falls back to <see cref="NullLogger"/>).
     /// </summary>
     private readonly ILogger logger;
+
+    /// <summary>The clock of the node that owns the store: revision age retention and the prune time budget read it.</summary>
+    private readonly NodeClock clock;
 
     // Durable pruned-history floor, stored in the kv column family under a reserved meta key and
     // written in the SAME WriteBatch as the revision deletes that advance it — so a crash can never
@@ -642,6 +646,7 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
     /// operations, prefix-based queries, and version-specific retrievals. It integrates
     /// RocksDB's advanced features, ensuring high-performance persistent storage.
     /// </remarks>
+    /// <param name="clock">The clock of the node that owns the store.</param>
     /// <param name="sharedResources">
     /// Optional shared-memory bundle (one block cache + one WriteBufferManager) created and owned by the
     /// composition root and shared with Kommander's Raft WAL so both RocksDB instances draw from a single
@@ -659,9 +664,10 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
     /// True lets a range page read step over delete records and seek past recorded runs of them. False
     /// returns every delete record as a row of its page.
     /// </param>
-    public RocksDbPersistenceBackend(string path = ".", string dbRevision = "v1", RocksDbSharedResources? sharedResources = null, bool directReads = true, bool enableStatistics = false, ILogger? logger = null, long checkpointTrimBytesPerSec = 0,
+    public RocksDbPersistenceBackend(NodeClock clock, string path = ".", string dbRevision = "v1", RocksDbSharedResources? sharedResources = null, bool directReads = true, bool enableStatistics = false, ILogger? logger = null, long checkpointTrimBytesPerSec = 0,
         long compactionBytesPerSec = 0, int maxBackgroundCompactions = 0, bool stepOverDeadRuns = true)
     {
+        this.clock = clock;
         this.stepOverDeadRuns = stepOverDeadRuns;
         this.checkpointTrimBytesPerSec = Math.Max(0, checkpointTrimBytesPerSec);
         this.compactionBytesPerSec = Math.Max(0, compactionBytesPerSec);
@@ -4907,9 +4913,9 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
         // (one key always makes progress, so a caller that arrives with a spent budget still moves
         // forward) and, in a sweep, every SweepBudgetCheckRows stepped rows.
         bool budgeted = timeBudget != Timeout.InfiniteTimeSpan && timeBudget != TimeSpan.MaxValue;
-        long budgetStart = Stopwatch.GetTimestamp();
+        long budgetStart = clock.GetTimestamp();
 
-        bool BudgetExhausted() => budgeted && Stopwatch.GetElapsedTime(budgetStart) >= timeBudget;
+        bool BudgetExhausted() => budgeted && clock.GetElapsedTime(budgetStart) >= timeBudget;
 
         using PruneWalkCursor walk = new(this);
         using PruneWriteBuffer writes = new(this);
@@ -5138,7 +5144,7 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
         if (retentionAge <= TimeSpan.Zero)
             return true;
 
-        long cutoffPhysical = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - (long)retentionAge.TotalMilliseconds;
+        long cutoffPhysical = clock.UnixTimeMilliseconds - (long)retentionAge.TotalMilliseconds;
         return cutoffPhysical <= quiescence.AgeFrontierPhysical;
     }
 
@@ -5195,7 +5201,7 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
         bool needAge = retentionAge > TimeSpan.Zero;
         bool needFloor = floorTimestamp != HLCTimestamp.Zero;
         long cutoffPhysical = needAge
-            ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - (long)retentionAge.TotalMilliseconds
+            ? clock.UnixTimeMilliseconds - (long)retentionAge.TotalMilliseconds
             : long.MinValue;
 
         // The memo answers most visits of a hot key without touching the store: nothing to delete

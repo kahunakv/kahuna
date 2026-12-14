@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
@@ -266,7 +267,7 @@ public sealed class TestTransactionRecordGc
     {
         KeySpaceRegistry registry = new();
         DataPartitionRouter router = new(node.Raft);
-        RangeMap rangeMap = new RangeMapStore(node.Raft, null, null, logger).Current;
+        RangeMap rangeMap = new RangeMapStore(NodeClock.System, node.Raft, null, null, logger).Current;
         return RangeRouting.Locate(registry, rangeMap, router, key).PartitionId;
     }
 

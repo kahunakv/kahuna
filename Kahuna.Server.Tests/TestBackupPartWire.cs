@@ -24,7 +24,7 @@ public sealed class TestBackupPartWire
 
     private static BackupManifest SampleManifest()
     {
-        BackupManifest manifest = BackupManifest.CreateFull([PartitionBackupRange.Create(2, 1, default, 7, SampleTs, 4)]);
+        BackupManifest manifest = BackupManifest.CreateFull(DateTime.UtcNow, [PartitionBackupRange.Create(2, 1, default, 7, SampleTs, 4)]);
         manifest.ClusterPartitions = [1, 2, 3];
         manifest.CoveredPartitions = [2];
         manifest.TopologyGeneration = -8_123_456_789_012L;

@@ -5,7 +5,6 @@ using Kommander.Diagnostics;
 using Kommander.System;
 
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 using Kahuna.Server.Communication.Internode;
@@ -296,7 +295,7 @@ internal sealed class LocatorRouting
                 // The election still names this node while containment is relinquishing the partition:
                 // there is no target to forward to and the local projection must not serve. Every request
                 // routed here takes this branch until the handover lands, so the line is on a cooldown.
-                long now = Environment.TickCount64;
+                long now = configuration.Clock.TickCount64;
                 if (!gatedLeaderWarnedAt.TryGetValue(partitionId, out long last) || now - last >= BeliefOnlyLeaderWarnCooldownMs)
                 {
                     gatedLeaderWarnedAt[partitionId] = now;
@@ -541,7 +540,7 @@ internal sealed class LocatorRouting
     /// </summary>
     private async ValueTask<bool> Confirm(int partitionId, KeyValueActorOperation operation, bool waitForApply, CancellationToken cancellationToken)
     {
-        long start = KeyValueMutationMetrics.ConfirmMs.Enabled ? Stopwatch.GetTimestamp() : 0;
+        long start = KeyValueMutationMetrics.ConfirmMs.Enabled ? ValueStopwatch.GetTimestamp() : 0;
 
         ValueTask<bool> confirmation = waitForApply
             ? ConfirmLeadershipIfHosted(partitionId, cancellationToken)
@@ -786,7 +785,7 @@ internal sealed class LocatorRouting
         return weakest;
     }
 
-    // Last warning per partition for the belief-only leader refusal, in Environment.TickCount64
+    // Last warning per partition for the belief-only leader refusal, in NodeClock.TickCount64
     // milliseconds. A deposed leader receives every operation its stale routers still send it until
     // the cluster's view settles, and one warning per partition per cooldown is enough to place the
     // window in the node log without flooding it.
@@ -817,7 +816,7 @@ internal sealed class LocatorRouting
 
     private void LogBeliefOnlyLeaderRefusal(int partitionId)
     {
-        long now = Environment.TickCount64;
+        long now = configuration.Clock.TickCount64;
 
         if (beliefOnlyLeaderWarnedAt.TryGetValue(partitionId, out long last) && now - last < BeliefOnlyLeaderWarnCooldownMs)
             return;

@@ -1,10 +1,10 @@
-using System.Diagnostics;
 using System.Text;
 using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Sequencer.Data;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Sequences;
 using Kommander;
@@ -341,21 +341,23 @@ internal sealed class SequencerManager
 
     /// <summary>
     /// Sleeps until <paramref name="deadline"/>, a monotonic instant the actor stamped from its confirmed
-    /// write. Measured with <see cref="Stopwatch"/> rather than a wall clock so a clock adjustment during
+    /// write. Measured with <see cref="NodeClock.GetTimestamp"/> rather than a wall clock so a clock adjustment during
     /// the wait can neither shorten nor extend it.
     /// </summary>
-    private static async Task WaitForStaleWindow(long deadline, CancellationToken cancellationToken)
+    private async Task WaitForStaleWindow(long deadline, CancellationToken cancellationToken)
     {
+        NodeClock clock = configuration.Clock;
+
         // Looped rather than delayed once, because a timer may fire early and answering early is exactly
         // what this wait exists to prevent.
         while (true)
         {
-            long now = Stopwatch.GetTimestamp();
+            long now = clock.GetTimestamp();
 
             if (now >= deadline)
                 return;
 
-            await Task.Delay(Stopwatch.GetElapsedTime(now, deadline), cancellationToken).ConfigureAwait(false);
+            await clock.Delay(clock.GetElapsedTime(now, deadline), cancellationToken).ConfigureAwait(false);
         }
     }
 

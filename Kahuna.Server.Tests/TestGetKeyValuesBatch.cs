@@ -3,6 +3,7 @@ using System.Text;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -36,8 +37,8 @@ public sealed class TestGetKeyValuesBatch : IDisposable
 
         return storage switch
         {
-            "rocksdb" => new RocksDbPersistenceBackend(dir, "mg"),
-            "sqlite"  => new SqlitePersistenceBackend(dir, "mg"),
+            "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, dir, "mg"),
+            "sqlite"  => new SqlitePersistenceBackend(NodeClock.System, dir, "mg"),
             "memory"  => new MemoryPersistenceBackend(),
             _         => throw new ArgumentException($"unknown storage '{storage}'", nameof(storage))
         };

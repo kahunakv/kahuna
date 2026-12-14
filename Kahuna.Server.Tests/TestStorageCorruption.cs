@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using RocksDbSharp;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -37,7 +38,7 @@ public sealed class TestStorageCorruption
             FlipByteAtMiddle(sst);
             byte[] damagedBytes = File.ReadAllBytes(sst);
 
-            using RocksDbPersistenceBackend backend = new(dir, Revision);
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision);
 
             // Bookkeeping rows sort first and live in the first block: the open and the identity read see intact data.
             Assert.Null(backend.GetFailStopReason());
@@ -80,7 +81,7 @@ public sealed class TestStorageCorruption
             PrepareFlushedStore(dir);
             FlipByteAtMiddle(LargestSst(dir));
 
-            using RocksDbPersistenceBackend backend = new(dir, Revision);
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision);
 
             // The damaged block holds some of the keys; a point read of one of them is the first to fail,
             // and it fails with the terminal exception — never with a null ("does not exist") or a transient one.
@@ -120,7 +121,7 @@ public sealed class TestStorageCorruption
             PrepareFlushedStore(dir);
             FlipByteAtMiddle(LargestSst(dir));
 
-            using RocksDbPersistenceBackend backend = new(dir, Revision);
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision);
 
             string[] keys = new string[Keys];
             for (int i = 0; i < Keys; i++)
@@ -146,7 +147,7 @@ public sealed class TestStorageCorruption
             PrepareFlushedStore(dir);
             FlipByteAtMiddle(LargestSst(dir));
 
-            using RocksDbPersistenceBackend backend = new(dir, Revision);
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision);
 
             Assert.Throws<StorageCorruptionException>(() =>
             {
@@ -176,7 +177,7 @@ public sealed class TestStorageCorruption
             using (FileStream stream = new(sst, FileMode.Open, FileAccess.ReadWrite))
                 stream.SetLength(stream.Length - 1024);
 
-            StorageCorruptionException thrown = Assert.Throws<StorageCorruptionException>(() => new RocksDbPersistenceBackend(dir, Revision));
+            StorageCorruptionException thrown = Assert.Throws<StorageCorruptionException>(() => new RocksDbPersistenceBackend(NodeClock.System, dir, Revision));
             Assert.Contains("Corruption:", thrown.Message, StringComparison.Ordinal);
         }
         finally
@@ -191,7 +192,7 @@ public sealed class TestStorageCorruption
         string dir = CreateTempDir("kahuna-corrupt-floor-");
         try
         {
-            using (RocksDbPersistenceBackend backend = new(dir, Revision))
+            using (RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision))
             {
                 Assert.True(backend.StoreKeyValues([MakeItem(Key(0), 1)]));
                 Assert.True(backend.StoreDurabilityFloors([(1, 10L)]));
@@ -199,14 +200,14 @@ public sealed class TestStorageCorruption
 
             PutRawKvRow(dir, " durability_floor_1"u8.ToArray(), [1, 2, 3, 4, 5]);
 
-            StorageCorruptionException thrown = Assert.Throws<StorageCorruptionException>(() => new RocksDbPersistenceBackend(dir, Revision));
+            StorageCorruptionException thrown = Assert.Throws<StorageCorruptionException>(() => new RocksDbPersistenceBackend(NodeClock.System, dir, Revision));
             Assert.Contains("durability floor row", thrown.Message, StringComparison.Ordinal);
             Assert.Contains("5 bytes", thrown.Message, StringComparison.Ordinal);
 
             // The refusal released the engine: a corrected row opens again.
             PutRawKvRow(dir, " durability_floor_1"u8.ToArray(), BitConverter.GetBytes(10L));
 
-            using RocksDbPersistenceBackend reopened = new(dir, Revision);
+            using RocksDbPersistenceBackend reopened = new(NodeClock.System, dir, Revision);
             Assert.Equal(10L, reopened.GetDurabilityFloor(1));
         }
         finally
@@ -221,12 +222,12 @@ public sealed class TestStorageCorruption
         string dir = CreateTempDir("kahuna-corrupt-identity-");
         try
         {
-            using (RocksDbPersistenceBackend backend = new(dir, Revision))
-                Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1")));
+            using (RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision))
+                Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1", NodeClock.System)));
 
             PutRawKvRow(dir, "\0store_identity"u8.ToArray(), Encoding.UTF8.GetBytes("garbage"));
 
-            using RocksDbPersistenceBackend reopened = new(dir, Revision);
+            using RocksDbPersistenceBackend reopened = new(NodeClock.System, dir, Revision);
             Assert.Throws<StorageCorruptionException>(() => reopened.GetStoreIdentity());
             Assert.NotNull(reopened.GetFailStopReason());
         }
@@ -243,7 +244,7 @@ public sealed class TestStorageCorruption
     /// <summary>Writes the keys with incompressible values, flushes them to an SST and closes the store.</summary>
     private static void PrepareFlushedStore(string dir)
     {
-        using RocksDbPersistenceBackend backend = new(dir, Revision);
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision);
 
         List<PersistenceRequestItem> items = new(Keys);
         for (int i = 0; i < Keys; i++)

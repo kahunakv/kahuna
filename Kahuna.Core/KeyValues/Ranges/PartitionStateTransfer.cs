@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Google.Protobuf;
 using Kommander;
+using Kommander.Diagnostics;
 using Kommander.Time;
 
 using Kahuna.Server.KeyValues.Logging;
@@ -288,7 +289,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
 
     public async Task<Stream> ExportPartitionState(int partitionId, long upToIndex, CancellationToken ct)
     {
-        long startedAt = Stopwatch.GetTimestamp();
+        long startedAt = ValueStopwatch.GetTimestamp();
         RangeMap map = currentMap();
         Func<string, bool> isOwned = OwnedKeyPredicate(map, partitionId);
 
@@ -391,7 +392,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
 
         logger.LogExportedPartitionState(partitionId, upToIndex, stream.Length);
 
-        TimeSpan elapsed = Stopwatch.GetElapsedTime(startedAt);
+        TimeSpan elapsed = ValueStopwatch.GetElapsedTime(startedAt, ValueStopwatch.GetTimestamp());
         if (elapsed >= SlowExportThreshold)
             logger.LogSlowPartitionExport(partitionId, upToIndex, stream.Length, (long)elapsed.TotalMilliseconds, stream.IsSpilled);
 
@@ -715,7 +716,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// </summary>
     private async Task ImportSeekableAsync(int partitionId, Stream input, CancellationToken ct)
     {
-        long startedAt = Stopwatch.GetTimestamp();
+        long startedAt = ValueStopwatch.GetTimestamp();
         long phaseStartedAt = startedAt;
         long verifyTicks = 0, gateTicks = 0, drainTicks = 0, purgeRowsTicks = 0, purgeStoresTicks = 0;
         long rowsTicks = 0, storesTicks = 0, snapshotsTicks = 0, floorTicks = 0, hooksTicks = 0;
@@ -890,7 +891,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             installGate.Release();
         }
 
-        TimeSpan total = Stopwatch.GetElapsedTime(startedAt);
+        TimeSpan total = ValueStopwatch.GetElapsedTime(startedAt, ValueStopwatch.GetTimestamp());
 
         RecordPhases(total, verifyTicks, gateTicks, drainTicks, purgeRowsTicks, purgeStoresTicks, rowsTicks, storesTicks, snapshotsTicks, floorTicks, hooksTicks);
 
@@ -943,7 +944,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// <summary>Elapsed ticks of the phase that began at <paramref name="phaseStartedAt"/>, which is moved to now.</summary>
     private static long EndPhase(ref long phaseStartedAt)
     {
-        long now = Stopwatch.GetTimestamp();
+        long now = ValueStopwatch.GetTimestamp();
         long elapsed = now - phaseStartedAt;
         phaseStartedAt = now;
         return elapsed;

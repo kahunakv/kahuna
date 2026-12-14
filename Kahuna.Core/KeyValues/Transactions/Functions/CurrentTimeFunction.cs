@@ -6,7 +6,7 @@ namespace Kahuna.Server.KeyValues.Transactions.Functions;
 
 /// <summary>
 /// Provides functionality to retrieve the current UTC time in Unix timestamp format
-/// (milliseconds since Unix epoch).
+/// (milliseconds since Unix epoch), read from the clock of the node that runs the script.
 /// </summary>
 /// <remarks>
 /// The function does not accept any arguments and will throw an exception if arguments are provided.
@@ -17,11 +17,11 @@ namespace Kahuna.Server.KeyValues.Transactions.Functions;
 /// </exception>
 internal static class CurrentTimeFunction
 {
-    internal static KeyValueExpressionResult Execute(NodeAst ast, List<KeyValueExpressionResult> arguments)
+    internal static KeyValueExpressionResult Execute(ScriptTransactionContext context, NodeAst ast, List<KeyValueExpressionResult> arguments)
     {
         if (arguments.Count != 0)
             throw new KahunaScriptException("Invalid number of arguments for 'current_time' function", ast.yyline);
 
-        return new(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        return new(context.Clock.UnixTimeMilliseconds);
     }
 }

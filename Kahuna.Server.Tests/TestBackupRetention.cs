@@ -23,7 +23,7 @@ public sealed class TestBackupRetention : IDisposable
 
     private static BackupManifest Full(Guid id, DateTime created, long bytes = 100)
     {
-        BackupManifest m = BackupManifest.CreateFull([]);
+        BackupManifest m = BackupManifest.CreateFull(DateTime.UtcNow, []);
         m.BackupId = id;
         m.CreatedAtUtc = created;
         m.Sizes["checkpoint/data"] = bytes;
@@ -32,7 +32,7 @@ public sealed class TestBackupRetention : IDisposable
 
     private static BackupManifest Inc(Guid id, Guid parent, DateTime created, long bytes = 10)
     {
-        BackupManifest m = BackupManifest.CreateIncremental(parent, []);
+        BackupManifest m = BackupManifest.CreateIncremental(DateTime.UtcNow, parent, []);
         m.BackupId = id;
         m.CreatedAtUtc = created;
         m.Sizes["partition_1.wal"] = bytes;

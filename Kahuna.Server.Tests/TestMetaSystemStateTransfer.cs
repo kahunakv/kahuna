@@ -2,6 +2,7 @@ using Google.Protobuf;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kommander;
 using Kommander.Communication.Memory;
 using Kommander.Data;
@@ -94,7 +95,7 @@ public sealed class TestMetaSystemStateTransfer : BaseCluster, IDisposable
     }
 
     private HistoryHoldStore NewHistoryHolds(RaftManager raft, string dir, string revision) =>
-        new(raft, dir, revision, kahunaLogger, new HistoryHoldLimits(0, 0, 0));
+        new(NodeClock.System, raft, dir, revision, kahunaLogger, new HistoryHoldLimits(0, 0, 0));
 
     private static RaftLog UpsertHoldLog(params SnapshotHold[] holds)
     {
@@ -127,8 +128,8 @@ public sealed class TestMetaSystemStateTransfer : BaseCluster, IDisposable
         string srcDir = Path.Combine(tempDir, "src");
         Directory.CreateDirectory(srcDir);
 
-        RangeMapStore srcMap = new(srcRaft, srcDir, "src", kahunaLogger);
-        SnapshotFloorStore srcFloor = new(srcRaft, srcDir, "src", kahunaLogger);
+        RangeMapStore srcMap = new(NodeClock.System, srcRaft, srcDir, "src", kahunaLogger);
+        SnapshotFloorStore srcFloor = new(NodeClock.System, srcRaft, srcDir, "src", kahunaLogger);
 
         // Partition 7 was merged away and awaits removal: the retirement travels with the map.
         srcMap.Replicate(RangeMapStore.MetaPartitionId, RangeMapLog([7], ("t:r", 2), ("t:s", 3)));
@@ -154,8 +155,8 @@ public sealed class TestMetaSystemStateTransfer : BaseCluster, IDisposable
         string dstDir = Path.Combine(tempDir, "dst");
         Directory.CreateDirectory(dstDir);
 
-        RangeMapStore dstMap = new(dstRaft, dstDir, "dst", kahunaLogger);
-        SnapshotFloorStore dstFloor = new(dstRaft, dstDir, "dst", kahunaLogger);
+        RangeMapStore dstMap = new(NodeClock.System, dstRaft, dstDir, "dst", kahunaLogger);
+        SnapshotFloorStore dstFloor = new(NodeClock.System, dstRaft, dstDir, "dst", kahunaLogger);
         Assert.Empty(dstFloor.Holds);
 
         HistoryHoldStore dstHistory = NewHistoryHolds(dstRaft, dstDir, "dst");
@@ -194,8 +195,8 @@ public sealed class TestMetaSystemStateTransfer : BaseCluster, IDisposable
         string dir = Path.Combine(tempDir, "atomic");
         Directory.CreateDirectory(dir);
 
-        RangeMapStore map = new(raft, dir, "a", kahunaLogger);
-        SnapshotFloorStore floor = new(raft, dir, "a", kahunaLogger);
+        RangeMapStore map = new(NodeClock.System, raft, dir, "a", kahunaLogger);
+        SnapshotFloorStore floor = new(NodeClock.System, raft, dir, "a", kahunaLogger);
 
         // Prior committed state on the node being (mis-)repaired.
         map.Replicate(RangeMapStore.MetaPartitionId, RangeMapLog(("keep:r", 7)));
@@ -231,14 +232,14 @@ public sealed class TestMetaSystemStateTransfer : BaseCluster, IDisposable
         Directory.CreateDirectory(dir);
 
         // Deltas applied to a store with a disk path persist the full set to disk on every mutation.
-        SnapshotFloorStore store = new(raft, dir, "cr", kahunaLogger);
+        SnapshotFloorStore store = new(NodeClock.System, raft, dir, "cr", kahunaLogger);
         SnapshotHold h1 = new("h1", "c1", new HLCTimestamp(1, 1000, 0), new HLCTimestamp(1, 999_000, 0));
         SnapshotHold h2 = new("h2", "c2", new HLCTimestamp(1, 5000, 0), new HLCTimestamp(1, 999_000, 0));
         store.Restore(RangeMapStore.MetaPartitionId, UpsertHoldLog(h1, h2));
         store.Restore(RangeMapStore.MetaPartitionId, UpsertHoldLog(h1 with { LeaseExpiry = new HLCTimestamp(1, 1_500_000, 0) }));
 
         // A fresh store on the same disk revision reconstructs the complete set without WAL replay.
-        SnapshotFloorStore reopened = new(raft, dir, "cr", kahunaLogger);
+        SnapshotFloorStore reopened = new(NodeClock.System, raft, dir, "cr", kahunaLogger);
         Assert.Equal(2, reopened.Holds.Count);
         Assert.Equal(new HLCTimestamp(1, 1_500_000, 0), reopened.Holds["h1"].LeaseExpiry);
         Assert.Equal(h2.Timestamp, reopened.Holds["h2"].Timestamp);

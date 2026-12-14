@@ -44,15 +44,15 @@ internal sealed class PartitionWriteMessage
     /// <summary>Per-submission settled outcomes for a completed batch, one per submission dispatched.</summary>
     public IReadOnlyList<BatchSubmissionOutcome>? Outcomes { get; }
 
-    /// <summary>For <see cref="PartitionWriteMessageKind.BatchComplete"/>: the <see cref="System.Diagnostics.Stopwatch"/>
-    /// timestamp taken when the detached Raft round trip returned, so the lane can attribute the mailbox wait
+    /// <summary>For <see cref="PartitionWriteMessageKind.BatchComplete"/>: the timestamp of the lane's
+    /// <see cref="TimeProvider"/> taken when the detached Raft round trip returned, so the lane can attribute the mailbox wait
     /// and the ordered completion turn separately from the Raft call itself. For
     /// <see cref="PartitionWriteMessageKind.TimerWake"/>: when the timer fired, so the lane can separate the
     /// timer's lateness from its own mailbox wait.</summary>
     public long SentTimestamp { get; }
 
-    /// <summary>For <see cref="PartitionWriteMessageKind.BatchComplete"/>: the <see cref="System.Diagnostics.Stopwatch"/>
-    /// timestamp of the batch's dispatch, which identifies the batch in the lane's cycle trace.</summary>
+    /// <summary>For <see cref="PartitionWriteMessageKind.BatchComplete"/>: the timestamp of the lane's
+    /// <see cref="TimeProvider"/> at the batch's dispatch, which identifies the batch in the lane's cycle trace.</summary>
     public long DispatchedTimestamp { get; }
 
     /// <summary>For <see cref="PartitionWriteMessageKind.TimerWake"/>: the id the lane assigned when it armed

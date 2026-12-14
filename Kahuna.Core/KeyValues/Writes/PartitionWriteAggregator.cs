@@ -1,5 +1,6 @@
 using System.Diagnostics.Metrics;
 using Nixie;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Writes;
 
@@ -190,10 +191,12 @@ internal sealed class PartitionWriteAggregator : IDisposable
         // Let in-flight batches settle naturally (so they report their real Raft outcome), bounded by the drain
         // timeout. Only if the deadline elapses with work still in flight do we cancel it — a stuck executor must
         // not hang shutdown forever, but a batch that would settle promptly should not be aborted early.
-        long deadlineTicks = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+        // Real time: the drain waits for the lanes and the in-flight round trips to finish while the node stops,
+        // and a simulated clock that nobody moves during the stop would never end it.
+        long deadlineTicks = ProcessClock.TickCount64 + (long)timeout.TotalMilliseconds;
         while ((admission.TotalReservedItems() != 0 || admission.InFlightBatches != 0)
-               && Environment.TickCount64 < deadlineTicks)
-            await Task.Delay(10).ConfigureAwait(false);
+               && ProcessClock.TickCount64 < deadlineTicks)
+            await ProcessClock.Delay(10).ConfigureAwait(false);
 
         CancelShutdown();
         DisposeMeter();

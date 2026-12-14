@@ -14,6 +14,7 @@ using Kahuna.Server.KeyValues.Watch;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.Communication.Grpc;
 using Kahuna.Shared.KeyValue;
 
@@ -62,6 +63,8 @@ internal sealed class KeyValueReplicator
 
     private readonly ILogger<IKahuna> logger;
 
+    private readonly NodeClock clock;
+
     // Reads the key's remembered committed head from the staged-base fence memory (-1 when absent). Feeds the
     // below-head fork witness in Replicate: a committed record entering the log below history this node already
     // saw settle is how a stale-base commit permanently overwrites acknowledged writes, and the witness makes
@@ -105,6 +108,7 @@ internal sealed class KeyValueReplicator
         KeySpaceRegistry keySpaceRegistry,
         CompletionReceiptStore completionReceiptStore,
         ILogger<IKahuna> logger,
+        NodeClock clock,
         UnflushedKeyValueWritesIndex? unflushedWrites = null,
         PartitionDurabilityTracker? durabilityTracker = null,
         Func<int, string, Task<ReadOnlyKeyValueEntry?>>? hydrateFromBackend = null,
@@ -135,6 +139,7 @@ internal sealed class KeyValueReplicator
         this.transactionLocallyAborted  = transactionLocallyAborted;
         this.committedHeadRevisionProbe = committedHeadRevisionProbe;
         this.logger                     = logger;
+        this.clock                      = clock;
     }
 
     /// <summary>
@@ -688,7 +693,7 @@ internal sealed class KeyValueReplicator
                 foreach (TimeSpan delay in CommitRepairBackoff)
                 {
                     if (delay > TimeSpan.Zero)
-                        await Task.Delay(delay).ConfigureAwait(false);
+                        await clock.Delay(delay).ConfigureAwait(false);
 
                     if (await VerifyLocallyDurableAsync(partitionId, intent).ConfigureAwait(false))
                     {

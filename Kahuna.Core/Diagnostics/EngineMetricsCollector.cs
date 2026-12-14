@@ -6,12 +6,12 @@
  */
 
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using Kommander.Diagnostics;
 
 namespace Kahuna.Server.Diagnostics;
 
@@ -420,7 +420,7 @@ public sealed class EngineMetricsCollector : IDisposable
 
             // Two plain stores: the fold tolerates a stamp one sample ahead of its value.
             Volatile.Write(ref stripe.Last, value);
-            Volatile.Write(ref stripe.LastStamp, Stopwatch.GetTimestamp());
+            Volatile.Write(ref stripe.LastStamp, ValueStopwatch.GetTimestamp());
 
             double seen = Volatile.Read(ref stripe.Sum);
 

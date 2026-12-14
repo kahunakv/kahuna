@@ -7,6 +7,7 @@ using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander;
@@ -120,7 +121,7 @@ public sealed class TestTryExistsHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "exists-latest-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeExists("live-key", compareRevision: -1),
@@ -149,7 +150,7 @@ public sealed class TestTryExistsHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "exists-notfound-actor2", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeExists("absent-key", compareRevision: -1),
@@ -183,7 +184,7 @@ public sealed class TestTryExistsHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "latest-shape-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             Task<KeyValueResponse?> getAsk = actorRef.Ask(
                 MakeGet("shape-key"),
@@ -234,7 +235,7 @@ public sealed class TestTryExistsHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "exists-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeExists("hist-key", 4),
@@ -264,7 +265,7 @@ public sealed class TestTryExistsHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "exists-notfound-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeExists("hist-key", 99),
@@ -491,7 +492,7 @@ public sealed class TestTryExistsHandler : RaftTrackingTest
             raft,
             raft.ReadScheduler,
             new KeySpaceRegistry(),
-            new RangeMapStore(raft, null, null, logger),
+            new RangeMapStore(NodeClock.System, raft, null, null, logger),
             config,
             logger
         );

@@ -1,11 +1,12 @@
 using System.Buffers;
-using System.Diagnostics;
 using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Shared.Communication.Rest;
+using Kahuna.Server.Time;
 using Kommander;
+using Kommander.Diagnostics;
 using Kommander.System;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
@@ -65,6 +66,10 @@ internal sealed partial class BackupService : IDisposable
     // entirely, without needing to track per-directory in-flight reservations.
     private readonly SemaphoreSlim _gcGate = new(1, 1);
 
+    /// <summary>The node clock: retry and confirmation waits, retention ages, manifest creation times and
+    /// throttled copies read it.</summary>
+    private readonly NodeClock _clock;
+
     public BackupService(
         IRaft raft,
         IPersistenceBackend persistenceBackend,
@@ -75,6 +80,7 @@ internal sealed partial class BackupService : IDisposable
         string storageRevision,
         Func<Task> flushBeforeCheckpoint,
         Func<Task<HLCTimestamp>> queryMinInFlight,
+        NodeClock clock,
         ILogger? logger = null,
         string? clusterId = null,
         string? macKeyFile = null,
@@ -103,6 +109,7 @@ internal sealed partial class BackupService : IDisposable
         BackupFilePermissions.EnsureRootSecure(backupDir);
 
         _raft = raft;
+        _clock = clock;
         _backupDir = backupDir;
         _storageType = storageType;
         _storageProvider = (storageProviders ?? StorageProviders.CreateDefault()).FindBackend(storageType);
@@ -113,7 +120,7 @@ internal sealed partial class BackupService : IDisposable
         _restoreRoot = string.IsNullOrWhiteSpace(restoreRoot) ? null : Path.GetFullPath(restoreRoot);
         _acquireRetentionHold = acquireRetentionHold;
         _logger = logger;
-        _driver = new BackupDriver(raft, persistenceBackend, flushBeforeCheckpoint,
+        _driver = new BackupDriver(raft, persistenceBackend, clock, flushBeforeCheckpoint,
             acquireSnapshotHold, releaseSnapshotHold, renewSnapshotHold, snapshotHoldLeaseMs, appliedHlcProbe, walkLiveIntents,
             captureThrottleBytesPerSec, applyBarrierTimeoutMs);
         _catalog = new BackupCatalog(manifestTarget);
@@ -165,7 +172,7 @@ internal sealed partial class BackupService : IDisposable
     public async Task<KahunaBackupInfo> TakeFullAsync(HLCTimestamp? snapshotT = null, CancellationToken ct = default)
     {
         await _gcGate.WaitAsync(ct).ConfigureAwait(false);
-        long start = Stopwatch.GetTimestamp();
+        long start = ValueStopwatch.GetTimestamp();
         try
         {
             BackupManifest manifest = await _driver.TakeFullBackupAsync(
@@ -205,7 +212,7 @@ internal sealed partial class BackupService : IDisposable
         Guid parentBackupId, HLCTimestamp? snapshotT = null, CancellationToken ct = default)
     {
         await _gcGate.WaitAsync(ct).ConfigureAwait(false);
-        long start = Stopwatch.GetTimestamp();
+        long start = ValueStopwatch.GetTimestamp();
         try
         {
             // A parent chain composed from several nodes' shares covers partitions this node does not host. Its
@@ -268,7 +275,7 @@ internal sealed partial class BackupService : IDisposable
     public async Task<KahunaBackupInfo> TakeCoordinatedBackupAsync(CancellationToken ct = default)
     {
         await _gcGate.WaitAsync(ct).ConfigureAwait(false);
-        long start = Stopwatch.GetTimestamp();
+        long start = ValueStopwatch.GetTimestamp();
         try
         {
             BackupManifest manifest = await TakeCoordinatedLockedAsync(ct).ConfigureAwait(false);
@@ -388,7 +395,7 @@ internal sealed partial class BackupService : IDisposable
 
                 // A share that saw another topology generation usually trails the committed map by a moment.
                 if (ex.TopologyChanged)
-                    await Task.Delay(TopologyRetryDelayMs * attempt, ct).ConfigureAwait(false);
+                    await _clock.Delay(TopologyRetryDelayMs * attempt, ct).ConfigureAwait(false);
             }
         }
     }
@@ -486,12 +493,12 @@ internal sealed partial class BackupService : IDisposable
     /// </summary>
     private async Task<List<int>> UnconfirmedWithinApplyBarrierAsync(IReadOnlyList<int> partitionIds, CancellationToken ct)
     {
-        long deadline = Environment.TickCount64 + _applyBarrierTimeoutMs;
+        long deadline = _clock.TickCount64 + _applyBarrierTimeoutMs;
 
         List<int> unconfirmed = await UnconfirmedPartitionsAsync(partitionIds, ct).ConfigureAwait(false);
-        while (unconfirmed.Count > 0 && Environment.TickCount64 < deadline)
+        while (unconfirmed.Count > 0 && _clock.TickCount64 < deadline)
         {
-            await Task.Delay(ConfirmationRetryDelayMs, ct).ConfigureAwait(false);
+            await _clock.Delay(ConfirmationRetryDelayMs, ct).ConfigureAwait(false);
             unconfirmed = await UnconfirmedPartitionsAsync(unconfirmed, ct).ConfigureAwait(false);
         }
 
@@ -515,7 +522,7 @@ internal sealed partial class BackupService : IDisposable
             bytes += size;
         BackupIoMetrics.BackupOperations.Add(1);
         BackupIoMetrics.BackupBytes.Add(bytes);
-        BackupIoMetrics.BackupDurationMs.Record(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+        BackupIoMetrics.BackupDurationMs.Record(ValueStopwatch.GetElapsedTime(startTimestamp, ValueStopwatch.GetTimestamp()).TotalMilliseconds);
     }
 
     public async Task<HLCTimestamp> ComputeSafeSnapshotTimeAsync(CancellationToken ct = default) =>
@@ -547,7 +554,7 @@ internal sealed partial class BackupService : IDisposable
             _artifacts, validIds, await ProtectedManifestIdsAsync(ct).ConfigureAwait(false), ct)
             .ConfigureAwait(false);
         IReadOnlyList<BackupGcCandidate> retention = _retentionPolicy.IsEnabled
-            ? BackupRetention.PlanRetention(manifests, _retentionPolicy, DateTime.UtcNow)
+            ? BackupRetention.PlanRetention(manifests, _retentionPolicy, _clock.UtcNow)
             : [];
         return new BackupGcInventory(retention, orphans);
     }
@@ -576,7 +583,7 @@ internal sealed partial class BackupService : IDisposable
         await BackupRetention.ApplyOrphanSweepAsync(orphans, _artifacts, ct).ConfigureAwait(false);
 
         IReadOnlyList<BackupGcCandidate> retention = _retentionPolicy.IsEnabled
-            ? BackupRetention.PlanRetention(manifests, _retentionPolicy, DateTime.UtcNow)
+            ? BackupRetention.PlanRetention(manifests, _retentionPolicy, _clock.UtcNow)
             : [];
         await BackupRetention.ApplyRetentionAsync(retention, _catalog, _artifacts, ct).ConfigureAwait(false);
 
@@ -801,7 +808,7 @@ internal sealed partial class BackupService : IDisposable
         TimeSpan? pitrWindow = null,
         CancellationToken ct = default)
     {
-        long start = Stopwatch.GetTimestamp();
+        long start = ValueStopwatch.GetTimestamp();
         try
         {
         ct.ThrowIfCancellationRequested();
@@ -944,7 +951,7 @@ internal sealed partial class BackupService : IDisposable
         BackupIoMetrics.RestoreOperations.Add(1);
         BackupIoMetrics.RestoreBytes.Add(restoredBytes);
         BackupIoMetrics.RestoreEntriesApplied.Add(result.EntriesApplied);
-        BackupIoMetrics.RestoreDurationMs.Record(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+        BackupIoMetrics.RestoreDurationMs.Record(ValueStopwatch.GetElapsedTime(start, ValueStopwatch.GetTimestamp()).TotalMilliseconds);
 
         return new KahunaRestoreResponse
         {
@@ -1111,12 +1118,12 @@ internal sealed partial class BackupService : IDisposable
     // ── helpers ───────────────────────────────────────────────────────────────────────────────
 
     private IPersistenceBackend OpenBackendAt(string path) =>
-        StorageProvider.OpenAt(path, _storageRevision, _logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        StorageProvider.OpenAt(path, _storageRevision, _logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, _clock);
 
     private const int CopyBufferSize = 1 << 20; // 1 MiB streamed copy chunks — bounded memory per file
 
     private static async Task CopyDirectoryAsync(
-        string source, string destination, long throttleBytesPerSec, CancellationToken ct = default)
+        string source, string destination, long throttleBytesPerSec, NodeClock clock, CancellationToken ct = default)
     {
         Directory.CreateDirectory(destination);
         foreach (string file in Directory.GetFiles(source))
@@ -1126,13 +1133,13 @@ internal sealed partial class BackupService : IDisposable
             // read to arbitrary bytes outside the verified artifact.
             if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
                 throw new BackupArtifactException($"Backup artifact contains a symlink/reparse point: '{file}'.");
-            await CopyFileAsync(file, Path.Combine(destination, Path.GetFileName(file)), throttleBytesPerSec, ct).ConfigureAwait(false);
+            await CopyFileAsync(file, Path.Combine(destination, Path.GetFileName(file)), throttleBytesPerSec, clock, ct).ConfigureAwait(false);
         }
         foreach (string subDir in Directory.GetDirectories(source))
         {
             if ((File.GetAttributes(subDir) & FileAttributes.ReparsePoint) != 0)
                 throw new BackupArtifactException($"Backup artifact contains a symlinked directory: '{subDir}'.");
-            await CopyDirectoryAsync(subDir, Path.Combine(destination, Path.GetFileName(subDir)), throttleBytesPerSec, ct).ConfigureAwait(false);
+            await CopyDirectoryAsync(subDir, Path.Combine(destination, Path.GetFileName(subDir)), throttleBytesPerSec, clock, ct).ConfigureAwait(false);
         }
     }
 
@@ -1140,7 +1147,7 @@ internal sealed partial class BackupService : IDisposable
     // it asynchronously keeps a fixed 1 MiB buffer resident and does not block the calling thread. When
     // a throughput budget is set, the copy is paced to stay at or under it so it does not saturate the
     // disk and starve foreground traffic.
-    private static async Task CopyFileAsync(string source, string destination, long throttleBytesPerSec, CancellationToken ct)
+    private static async Task CopyFileAsync(string source, string destination, long throttleBytesPerSec, NodeClock clock, CancellationToken ct)
     {
         await using FileStream src = new(
             source, FileMode.Open, FileAccess.Read, FileShare.Read, CopyBufferSize, useAsync: true);
@@ -1157,15 +1164,15 @@ internal sealed partial class BackupService : IDisposable
         try
         {
             long copied = 0;
-            long start = Stopwatch.GetTimestamp();
+            long start = clock.GetTimestamp();
             int n;
             while ((n = await src.ReadAsync(buffer.AsMemory(0, CopyBufferSize), ct).ConfigureAwait(false)) > 0)
             {
                 await dst.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
                 copied += n;
-                double sleep = ThrottleDelaySeconds(copied, throttleBytesPerSec, Stopwatch.GetElapsedTime(start).TotalSeconds);
+                double sleep = ThrottleDelaySeconds(copied, throttleBytesPerSec, clock.GetElapsedTime(start).TotalSeconds);
                 if (sleep > 0.001)
-                    await Task.Delay(TimeSpan.FromSeconds(sleep), ct).ConfigureAwait(false);
+                    await clock.Delay(TimeSpan.FromSeconds(sleep), ct).ConfigureAwait(false);
             }
         }
         finally

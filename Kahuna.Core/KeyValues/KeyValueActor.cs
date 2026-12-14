@@ -3,7 +3,7 @@ using Nixie;
 using Kommander;
 using Kommander.Time;
 using Kommander.WAL.IO;
-using System.Diagnostics;
+using Kommander.Diagnostics;
 using Google.Protobuf;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Ranges;
@@ -274,13 +274,6 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
 
     /// <summary>Runs a read that parked behind a live write intent of another transaction again when it wakes.</summary>
     private readonly ResumeIntentWaitHandler resumeIntentWaitHandler;
-
-    /// <summary>
-    /// A high-resolution timer used to measure the time elapsed during the handling of requests within the actor.
-    /// The stopwatch is utilized to record and log the duration of operations, aiding in performance monitoring
-    /// and diagnostics for the KeyValueActor.
-    /// </summary>
-    private readonly Stopwatch stopwatch = Stopwatch.StartNew();
 
     private readonly KeyValueContext? kvContext;
 
@@ -598,7 +591,8 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
     /// <summary>Spacing of the warning that names a refused snapshot read; the counter records every one.</summary>
     private const long SnapshotRefusalWarningSpacingMs = 1_000;
 
-    /// <summary>Tick of the last refused-snapshot warning across every actor on the node.</summary>
+    /// <summary><see cref="ValueStopwatch"/> timestamp of the last refused-snapshot warning across every actor in the
+    /// process. It only spaces a log line.</summary>
     private static long lastSnapshotRefusalWarningTick;
 
     /// <summary>
@@ -633,9 +627,9 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
         {
             KeyValueSnapshotReadMetrics.SnapshotClockFenceRefused.Add(1);
 
-            long tick = Environment.TickCount64;
+            long tick = ValueStopwatch.GetTimestamp();
             long lastTick = Volatile.Read(ref lastSnapshotRefusalWarningTick);
-            if (tick - lastTick >= SnapshotRefusalWarningSpacingMs
+            if (ValueStopwatch.GetElapsedTime(lastTick, tick).TotalMilliseconds >= SnapshotRefusalWarningSpacingMs
                 && Interlocked.CompareExchange(ref lastSnapshotRefusalWarningTick, tick, lastTick) == lastTick)
                 kvContext.Logger.LogSnapshotReadRefusedClockLead(key, readTimestamp, now, leadMs, MaxSnapshotClockLeadMs);
 
@@ -713,9 +707,9 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
 
         KeyValueSnapshotReadMetrics.PrunedHistoryRefused.Add(1);
 
-        long tick = Environment.TickCount64;
+        long tick = ValueStopwatch.GetTimestamp();
         long lastTick = Volatile.Read(ref lastSnapshotRefusalWarningTick);
-        if (tick - lastTick >= SnapshotRefusalWarningSpacingMs
+        if (ValueStopwatch.GetElapsedTime(lastTick, tick).TotalMilliseconds >= SnapshotRefusalWarningSpacingMs
             && Interlocked.CompareExchange(ref lastSnapshotRefusalWarningTick, tick, lastTick) == lastTick)
             kvContext.Logger.LogSnapshotReadRefusedPrunedHistory(message.Key, message.ReadTimestamp, prunedFloor);
 
@@ -737,9 +731,9 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
 
         (installHasIt ? KeyValueSnapshotReadMetrics.RangeHistoryFenceRefused : KeyValueSnapshotReadMetrics.InstalledHistoryFenceRefused).Add(1);
 
-        long tick = Environment.TickCount64;
+        long tick = ValueStopwatch.GetTimestamp();
         long lastTick = Volatile.Read(ref lastSnapshotRefusalWarningTick);
-        if (tick - lastTick >= SnapshotRefusalWarningSpacingMs
+        if (ValueStopwatch.GetElapsedTime(lastTick, tick).TotalMilliseconds >= SnapshotRefusalWarningSpacingMs
             && Interlocked.CompareExchange(ref lastSnapshotRefusalWarningTick, tick, lastTick) == lastTick)
         {
             if (installHasIt)
@@ -771,7 +765,8 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
     /// <returns></returns>
     public async Task<KeyValueResponse?> Receive(KeyValueRequest message)
     {
-        stopwatch.Restart();
+        // Measures the handling of the message for the trace line below.
+        ValueStopwatch stopwatch = ValueStopwatch.StartNew();
 
         KeyValueResponse? response = null;
 
@@ -848,14 +843,17 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
             kvContext?.FlushHeadPublications();
 
             if (logThis)
+            {
+                long elapsedMs = stopwatch.GetElapsedMilliseconds();
                 logger.LogKeyValueActorTook(
                     actorContext.Self.Runner.Name,
                     message.Type,
                     message.Key,
                     response?.Type,
                     response?.Revision,
-                    stopwatch.ElapsedMilliseconds
+                    elapsedMs
                 );
+            }
 
             // Ownership transfer for pooled fire-and-forget messages: the sender kept no reference
             // and cannot recycle, so this actor is the request's sole owner once handled. Runs after

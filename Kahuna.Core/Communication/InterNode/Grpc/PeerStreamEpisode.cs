@@ -1,3 +1,4 @@
+using Kahuna.Server.Time;
 using Microsoft.Extensions.Logging;
 
 namespace Kahuna.Server.Communication.Internode.Grpc;
@@ -62,7 +63,7 @@ internal sealed class PeerStreamEpisode
     private readonly KeyValuePair<string, object?> peerTag;
 
     // An explicit flag, not a sentinel clock value: the clock is whatever the host gives
-    // (Environment.TickCount64 can be anything, a test clock starts at 0).
+    // (the process clock can be anything, a test clock starts at 0).
     private bool open;
 
     /// <summary>Clock reading when the open episode started.</summary>
@@ -93,7 +94,8 @@ internal sealed class PeerStreamEpisode
     {
         this.logger = logger;
         this.peer = peer;
-        this.clockMs = clockMs ?? (static () => Environment.TickCount64);
+        // Process clock: the batcher keeps one episode per peer URL for the whole process, and a simulated node never runs the gRPC transport.
+        this.clockMs = clockMs ?? (static () => ProcessClock.TickCount64);
         peerTag = new("peer", peer);
     }
 

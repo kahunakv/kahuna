@@ -4,6 +4,7 @@ using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.KeyValues;
 using Kommander.Time;
 using Xunit;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -32,7 +33,7 @@ public class BenchmarkRevisionPruneCost
         string path = Path.Combine(Path.GetTempPath(), "kahuna-prune-bench-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(path);
 
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         string[] keys = Enumerable.Range(0, keyCount).Select(i => $"1:1|r/{i:x24}").ToArray();
         long physical = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000;

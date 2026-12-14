@@ -2,6 +2,7 @@
 
 using Kahuna.Server.Persistence.Backend;
 using Microsoft.Extensions.Logging;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Persistence.Providers;
 
@@ -16,9 +17,11 @@ internal sealed class SqlitePersistenceBackendProvider : IPersistenceBackendProv
     public bool KeepsDataOnDisk => true;
 
     public IPersistenceBackend Open(PersistenceBackendContext context) =>
-        new SqlitePersistenceBackend(context.StoragePath, context.StorageRevision, context.Logger);
+        new SqlitePersistenceBackend(context.Configuration.Clock, context.StoragePath, context.StorageRevision, context.Logger);
 
-    public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger) => new SqlitePersistenceBackend(directory, revision, logger);
+    public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger) => OpenAt(directory, revision, logger, NodeClock.System);
+
+    public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger, NodeClock clock) => new SqlitePersistenceBackend(clock, directory, revision, logger);
 
     public string DataDirectory(string storageRoot, string revision) => storageRoot;
 

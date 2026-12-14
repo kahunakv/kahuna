@@ -34,7 +34,7 @@ internal sealed class GetRangeLocksHandler : BaseHandler
         // left on its lease as a deadline against the clock read above, which is the form a transfer needs.
         List<KeyValueRangeLock> snapshot = new(locks.Count);
         foreach (KeyValueRangeLock held in locks)
-            snapshot.Add(RangeLockChecks.DetachedCopy(held, currentTime));
+            snapshot.Add(RangeLockChecks.DetachedCopy(context.Configuration.Clock, held, currentTime));
 
         return KeyValueResponse.ForRangeLocks(snapshot);
     }

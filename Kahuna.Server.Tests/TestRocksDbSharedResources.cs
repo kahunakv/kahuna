@@ -6,6 +6,7 @@ using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Shared.KeyValue;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -71,14 +72,14 @@ public sealed class TestRocksDbSharedResources
                 256 * 1024 * 1024, 64 * 1024 * 1024);
 
             List<(string, ReadOnlyKeyValueEntry)> withoutBundle;
-            using (RocksDbPersistenceBackend backend = new(pathNull, "v1", sharedResources: null))
+            using (RocksDbPersistenceBackend backend = new(NodeClock.System, pathNull, "v1", sharedResources: null))
             {
                 backend.StoreKeyValues(MakeItems("svc", 25));
                 withoutBundle = backend.GetKeyValueByRange("svc", null, 100);
             }
 
             List<(string, ReadOnlyKeyValueEntry)> withBundle;
-            using (RocksDbPersistenceBackend backend = new(pathBundle, "v1", sharedResources: res))
+            using (RocksDbPersistenceBackend backend = new(NodeClock.System, pathBundle, "v1", sharedResources: res))
             {
                 backend.StoreKeyValues(MakeItems("svc", 25));
                 withBundle = backend.GetKeyValueByRange("svc", null, 100);
@@ -112,7 +113,7 @@ public sealed class TestRocksDbSharedResources
 
             long usageBefore = res.MemtableMemoryUsage;
 
-            using RocksDbPersistenceBackend backend = new(path, "v1", sharedResources: res);
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1", sharedResources: res);
 
             // Enough volume to leave a visible memtable footprint well below the 64 MiB flush threshold.
             backend.StoreKeyValues(MakeItems("svc", 500, valueBytes: 1024));
@@ -141,7 +142,7 @@ public sealed class TestRocksDbSharedResources
 
             long usageBefore = res.MemtableMemoryUsage;
 
-            using RocksDbPersistenceBackend backend = new(backendPath, "v1", sharedResources: res);
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, backendPath, "v1", sharedResources: res);
             using RocksDbWAL wal = new(walPath, "wal", NullLogger<IRaft>.Instance,
                 syncWrites: false, sharedResources: res);
 
@@ -178,7 +179,7 @@ public sealed class TestRocksDbSharedResources
             RocksDbSharedResources res = RocksDbSharedResources.CreateWithUnifiedBudget(
                 64 * 1024 * 1024, 16 * 1024 * 1024);
 
-            RocksDbPersistenceBackend backend = new(backendPath, "v1", sharedResources: res);
+            RocksDbPersistenceBackend backend = new(NodeClock.System, backendPath, "v1", sharedResources: res);
             RocksDbWAL wal = new(walPath, "wal", NullLogger<IRaft>.Instance,
                 syncWrites: false, sharedResources: res);
 
@@ -203,7 +204,7 @@ public sealed class TestRocksDbSharedResources
             RocksDbSharedResources res = RocksDbSharedResources.CreateWithUnifiedBudget(
                 64 * 1024 * 1024, 16 * 1024 * 1024);
 
-            RocksDbPersistenceBackend backend = new(backendPath, "v1", sharedResources: res);
+            RocksDbPersistenceBackend backend = new(NodeClock.System, backendPath, "v1", sharedResources: res);
             RocksDbWAL wal = new(walPath, "wal", NullLogger<IRaft>.Instance,
                 syncWrites: false, sharedResources: res);
 

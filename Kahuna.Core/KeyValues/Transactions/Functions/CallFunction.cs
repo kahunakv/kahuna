@@ -3,6 +3,8 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
+using Kommander.Diagnostics;
+
 using Kahuna.Server.KeyValues.Logging;
 
 using Kahuna.Extensibility;
@@ -62,7 +64,6 @@ internal static class CallFunction
         { "expires", GetExpiresFunction.Execute },
         { "len", GetLengthFunction.Execute },
         { "length", GetLengthFunction.Execute },
-        { "current_time", CurrentTimeFunction.Execute },
         { "substring", SubstringFunction.Execute },
         { "starts_with", StartsWithFunction.Execute },
         { "ends_with", EndsWithFunction.Execute },
@@ -75,14 +76,15 @@ internal static class CallFunction
     /// Built-ins that need the running script's context, and cannot be expressed by the signature above.
     ///
     /// <para>They live in a second map rather than behind a widened signature because widening it would
-    /// hand every built-in a reference to transaction state that all but two of them have no business
+    /// hand every built-in a reference to transaction state that all but three of them have no business
     /// reading. They are still ordinary built-ins in every other respect: they are merged into the same
     /// table, so a deployment cannot register a function that shadows one.</para>
     /// </summary>
     private static readonly Dictionary<string, ScriptBuiltInWithContext> ContextualFunctionMap = new()
     {
         { "hlc", HlcFunction.Execute },
-        { "hlc_counter", HlcCounterFunction.Execute }
+        { "hlc_counter", HlcCounterFunction.Execute },
+        { "current_time", CurrentTimeFunction.Execute }
     };
 
     /// <summary>
@@ -245,13 +247,13 @@ internal static class CallFunction
             // what a built-in of the same arity costs.
             bool timed = table.SlowWarnTicks > 0;
 
-            long started = timed ? Stopwatch.GetTimestamp() : 0;
+            long started = timed ? ValueStopwatch.GetTimestamp() : 0;
 
             KahunaValue result = Invoke(entry, functionContext, args, table, name, ast);
 
             if (timed)
             {
-                long elapsed = Stopwatch.GetTimestamp() - started;
+                long elapsed = ValueStopwatch.GetTimestamp() - started;
 
                 entry.Stats?.Record(elapsed);
 

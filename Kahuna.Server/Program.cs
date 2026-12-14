@@ -171,7 +171,7 @@ try
                 new StaticDiscovery([.. opts.InitialCluster!.Select(k => new RaftNode(k))]),
                 walAdapter,
                 new GrpcCommunication(),
-                new HybridLogicalClock(),
+                services.GetRequiredService<KahunaConfiguration>().Clock.CreateHybridLogicalClock(),
                 logger
             );
         });

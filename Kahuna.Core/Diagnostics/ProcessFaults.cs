@@ -1,4 +1,5 @@
 using System.Runtime.ExceptionServices;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Diagnostics;
 
@@ -232,9 +233,10 @@ public static class ProcessFaults
                 exception);
         }
 
+        // Process clock: the fault record is process-wide and may come from any node the process hosts.
         Interlocked.CompareExchange(
             ref fatalFaultObserved,
-            $"{exception.GetType().Name} at {site} ({DateTimeOffset.UtcNow:O})",
+            $"{exception.GetType().Name} at {site} ({ProcessClock.UtcNowOffset:O})",
             null);
     }
 

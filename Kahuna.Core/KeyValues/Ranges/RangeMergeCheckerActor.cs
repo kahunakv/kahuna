@@ -1,4 +1,5 @@
 
+using Kahuna.Server.Time;
 using Nixie;
 
 using Kahuna.Server.Configuration;
@@ -43,7 +44,7 @@ internal sealed class RangeMergeCheckerActor : IActor<RangeMergeCheckerRequest>
         TimeSpan interval = configuration.CollectionInterval;
         TimeSpan initial  = TimeSpan.FromTicks(interval.Ticks * 3 / 4);
 
-        context.ActorSystem.StartPeriodicTimer(
+        NodeTicker.For(context.ActorSystem).StartPeriodic(
             context.Self,
             "range-merge-check",
             new RangeMergeCheckerRequest(),

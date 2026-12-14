@@ -1,11 +1,26 @@
 
 using Kahuna.Server.Persistence.Pitr;
 using Kahuna.Server.Persistence.Providers;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Configuration;
 
 public sealed class KahunaConfiguration
 {
+    /// <summary>
+    /// The clock of this node: elapsed time, wall time and the time provider of every delay, timeout and timer
+    /// in the node. A production node keeps <see cref="NodeClock.System"/>. A simulation gives a clock over the
+    /// tick source that its Raft node reads, so that the harness moves both. Not a command-line option.
+    /// </summary>
+    public NodeClock Clock { get; set; } = NodeClock.System;
+
+    /// <summary>
+    /// The seed that a simulation gives the node. No component reads it: the shard hashes, the transaction-key
+    /// hash, the ids that change behaviour and the retry jitter stay random. Null (the default) outside a
+    /// simulation. Not a command-line option.
+    /// </summary>
+    public int? DeterminismSeed { get; set; }
+
     public string HttpsCertificate { get; set; } = "";
     
     public string HttpsTrustedThumbprint { get; set; } = "";

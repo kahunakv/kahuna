@@ -6,6 +6,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -91,7 +92,7 @@ public abstract class ProbeManyBenchmarkBase : IDisposable
 
         Actor = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
             name + "-kv", null!, null!, backend, Raft, Raft.ReadScheduler,
-            new KeySpaceRegistry(), new RangeMapStore(Raft, null, null, logger), config, logger);
+            new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, Raft, null, null, logger), config, logger);
 
         KeyValueActor? instance = null;
         while (instance is null)
@@ -284,7 +285,7 @@ public class ProbeManyHalfColdBenchmark : ProbeManyBenchmarkBase
         directory = Path.Combine(Path.GetTempPath(), "kahuna-probe-bench-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(directory);
 
-        Start("probe-cold-bench", new RocksDbPersistenceBackend(directory, "bench"));
+        Start("probe-cold-bench", new RocksDbPersistenceBackend(NodeClock.System, directory, "bench"));
 
         warm = new string[Windows][];
         batches = new string[Windows][];

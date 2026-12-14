@@ -7,6 +7,7 @@ using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Pitr;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -37,15 +38,15 @@ public sealed class TestCheckpointComposition : IDisposable
 
     private static IPersistenceBackend Open(string storage, string path) => storage switch
     {
-        "rocksdb" => new RocksDbPersistenceBackend(path, Revision),
-        "sqlite" => new SqlitePersistenceBackend(path, Revision),
+        "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, path, Revision),
+        "sqlite" => new SqlitePersistenceBackend(NodeClock.System, path, Revision),
         _ => MemoryPersistenceBackend.OpenCheckpoint(path)
     };
 
     private static IPersistenceBackend NewStore(string storage, string path) => storage switch
     {
-        "rocksdb" => new RocksDbPersistenceBackend(path, Revision),
-        "sqlite" => new SqlitePersistenceBackend(path, Revision),
+        "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, path, Revision),
+        "sqlite" => new SqlitePersistenceBackend(NodeClock.System, path, Revision),
         _ => new MemoryPersistenceBackend()
     };
 
@@ -162,13 +163,13 @@ public sealed class TestCheckpointComposition : IDisposable
         string target = Path.Combine(NewDir("image"), "target");
         HLCTimestamp cut = new(0, 1_000, 0);
 
-        using (SqlitePersistenceBackend other = new(sourcePath, "other-rev"))
+        using (SqlitePersistenceBackend other = new(NodeClock.System, sourcePath, "other-rev"))
         {
             Assert.True(other.StoreKeyValues([Item("b/k", "b-1", 1, 300)]));
             other.CreateCheckpointAsOf(image, 3, cut, _ => true, ct);
         }
 
-        using (SqlitePersistenceBackend local = new(NewDir("local"), Revision))
+        using (SqlitePersistenceBackend local = new(NodeClock.System, NewDir("local"), Revision))
         {
             Assert.True(local.StoreKeyValues([Item("a/k", "a-1", 1, 300)]));
             local.CreateCheckpointAsOf(target, 4, cut, _ => true, ct);
@@ -176,7 +177,7 @@ public sealed class TestCheckpointComposition : IDisposable
 
         CheckpointComposer.MergeInto("sqlite", Revision, target, image, ct);
 
-        using SqlitePersistenceBackend merged = new(target, Revision);
+        using SqlitePersistenceBackend merged = new(NodeClock.System, target, Revision);
         Assert.Equal("a-1", Value(merged, "a/k"));
         Assert.Equal("b-1", Value(merged, "b/k"));
         Assert.Empty(Directory.GetFiles(target, "*other-rev*"));

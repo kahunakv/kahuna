@@ -10,6 +10,7 @@ using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -129,7 +130,7 @@ public class RangeScanPageBenchmark : IDisposable
 
         IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actor = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
             "range-page-bench-kv", null!, null!, backend, raft, raft.ReadScheduler,
-            new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger,
+            new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger,
             null!, null!, intentStore, null!);
 
         KeyValueActor? instance = null;

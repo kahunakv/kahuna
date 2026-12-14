@@ -3,7 +3,9 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander;
+using Kommander.Simulation.Time;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
 
@@ -221,12 +223,139 @@ public sealed class TestTransactionalReadFloor
     /// finish with an answer. The state of an ended transaction is released only after the last read that had
     /// found it is done, so neither read faults on it and the waiting read is not left waiting.
     /// </summary>
+    /// <summary>A floor judge on a virtual clock that stands still, and a head reader that answers fixed heads.</summary>
+    private sealed class FrozenFloor
+    {
+        public readonly VirtualTickSource Ticks = new();
+
+        public readonly TransactionReadFloors Floors;
+
+        public readonly HLCTimestamp TransactionId = new(0, 100, 0);
+
+        public readonly Dictionary<string, long> Heads = [];
+
+        public readonly List<string> Checked = [];
+
+        public FrozenFloor()
+        {
+            Floors = new(new NodeClock(Ticks, new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero)));
+            Floors.Track(TransactionId);
+        }
+
+        public long Now => Ticks.GetTimestamp();
+
+        public ValueTask<(KeyValueResponseType Type, long Revision)> ReadHead(string key, KeyValueDurability durability, CancellationToken cancellationToken)
+        {
+            lock (Checked)
+                Checked.Add(key);
+
+            return ValueTask.FromResult(Heads.TryGetValue(key, out long revision)
+                ? (KeyValueResponseType.Get, revision)
+                : (KeyValueResponseType.DoesNotExist, 0L));
+        }
+
+        public ValueTask<bool> Admit(CancellationToken ct, params TransactionReadFloors.Observation[] observed) =>
+            Floors.Admit(TransactionId, observed, ReadHead, ct);
+
+        public static TransactionReadFloors.Observation Read(string key, long revision, long headSeen, long served) =>
+            new(key, KeyValueDurability.Persistent, Exists: true, Revision: revision, HeadSeenTicks: headSeen, ServedTicks: served);
+    }
+
+    [Fact]
+    public async Task SecondRead_InTheTickOfTheFloor_ChecksTheEarlierKey_AndRefusesAChange()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        FrozenFloor floor = new();
+        long t = floor.Now;
+
+        // A is read at revision 1. Within the same tick another transaction moves A and B to revision 2.
+        Assert.True(await floor.Admit(ct, FrozenFloor.Read("a", 1, headSeen: t, served: t)));
+        floor.Heads["a"] = 2;
+        floor.Heads["b"] = 2;
+
+        // B's head was first seen in the tick of the floor, so the read proves nothing about A at the floor.
+        Assert.False(await floor.Admit(ct, FrozenFloor.Read("b", 2, headSeen: t, served: t)));
+        Assert.Contains("a", floor.Checked);
+    }
+
+    [Fact]
+    public async Task FirstBatch_WithAHeadFirstSeenInTheTickOfTheEarliestAnswer_IsChecked_AndRefusesAChange()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        FrozenFloor floor = new();
+        floor.Ticks.AdvanceBy(1);
+        long before = floor.Now;
+        floor.Ticks.AdvanceBy(1);
+        long t = floor.Now;
+
+        // A answered revision 1. In the same tick another transaction moved A and B to revision 2, and B answered 2.
+        floor.Heads["a"] = 2;
+        floor.Heads["b"] = 2;
+
+        Assert.False(await floor.Admit(ct,
+            FrozenFloor.Read("a", 1, headSeen: before, served: t),
+            FrozenFloor.Read("b", 2, headSeen: t, served: t)));
+
+        Assert.Contains("a", floor.Checked);
+    }
+
+    [Fact]
+    public async Task LaterRead_WithAHeadSeenBeforeTheFloor_AndAnsweredAfterIt_IsCovered_WithoutAnyCheck()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        FrozenFloor floor = new();
+        long old = floor.Now;
+        floor.Ticks.AdvanceBy(1);
+        long t = floor.Now;
+
+        Assert.True(await floor.Admit(ct,
+            FrozenFloor.Read("a", 1, headSeen: old, served: t),
+            FrozenFloor.Read("b", 1, headSeen: old, served: t)));
+
+        floor.Ticks.AdvanceBy(1);
+        long later = floor.Now;
+
+        Assert.True(await floor.Admit(ct,
+            FrozenFloor.Read("c", 1, headSeen: old, served: later),
+            FrozenFloor.Read("d", 1, headSeen: old, served: later)));
+
+        Assert.Empty(floor.Checked);
+    }
+
+    [Fact]
+    public async Task Refresh_ChecksTheNewKeysToo_AndRefusesANewKeyThatChangedAfterItsAnswer()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        FrozenFloor floor = new();
+        long old = floor.Now;
+        floor.Ticks.AdvanceBy(1);
+        long t = floor.Now;
+
+        Assert.True(await floor.Admit(ct, FrozenFloor.Read("a", 1, headSeen: old, served: t)));
+
+        // B and C were answered together, with heads first seen after the floor. B changed after its answer.
+        floor.Ticks.AdvanceBy(1);
+        long seen = floor.Now;
+        floor.Ticks.AdvanceBy(1);
+        long served = floor.Now;
+
+        floor.Heads["a"] = 1;
+        floor.Heads["b"] = 2;
+        floor.Heads["c"] = 1;
+
+        Assert.False(await floor.Admit(ct,
+            FrozenFloor.Read("b", 1, headSeen: seen, served: served),
+            FrozenFloor.Read("c", 1, headSeen: seen, served: served)));
+
+        Assert.Equal(["a", "b"], floor.Checked);
+    }
+
     [Fact]
     public async Task TransactionEndsWhileReadsAreJudged_BothReadsFinish()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        TransactionReadFloors floors = new();
+        TransactionReadFloors floors = new(NodeClock.System);
         HLCTimestamp transactionId = new(0, 100, 0);
 
         floors.Track(transactionId);

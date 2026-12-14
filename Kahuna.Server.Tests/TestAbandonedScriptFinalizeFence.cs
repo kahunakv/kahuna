@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
 
@@ -155,7 +156,7 @@ public sealed class TestAbandonedScriptFinalizeFence
             [new DurablePartitionPrepare(partition, [new RangeFence(heldKey, generation)], intents)],
             now);
 
-        TransactionContext context = new()
+        TransactionContext context = new(NodeClock.System)
         {
             TransactionId = abandoned,
             CoordinatorKey = heldKey,

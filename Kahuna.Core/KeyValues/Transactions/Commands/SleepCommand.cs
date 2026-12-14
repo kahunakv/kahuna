@@ -1,11 +1,12 @@
 
 using Kahuna.Server.ScriptParser;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions.Commands;
 
 internal sealed class SleepCommand : BaseCommand
 {
-    public static async Task Execute(NodeAst ast, CancellationToken cancellationToken)
+    public static async Task Execute(NodeClock clock, NodeAst ast, CancellationToken cancellationToken)
     {
         if (ast.leftAst is null)
             throw new KahunaScriptException("Invalid SLEEP duration", ast.yyline);
@@ -16,6 +17,6 @@ internal sealed class SleepCommand : BaseCommand
         if (duration is < 0 or > 300000)
             throw new KahunaScriptException($"Invalid SLEEP duration {duration}", ast.yyline);
                     
-        await Task.Delay(TimeSpan.FromMilliseconds(duration), cancellationToken);
+        await clock.Delay(TimeSpan.FromMilliseconds(duration), cancellationToken);
     }
 }

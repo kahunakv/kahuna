@@ -3,6 +3,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
@@ -109,7 +110,7 @@ public sealed class TestSnapshotCommitClockFence : BaseCluster
     [Fact]
     public void StageMutation_KeepsTheHighestStampForAKey()
     {
-        TransactionContext context = new() { CoordinatorKey = "c", TransactionId = new HLCTimestamp(1, 100, 0) };
+        TransactionContext context = new(NodeClock.System) { CoordinatorKey = "c", TransactionId = new HLCTimestamp(1, 100, 0) };
         HLCTimestamp high = new(2, 500, 0);
 
         context.StageMutation("k", "a"u8.ToArray(), KeyValueState.Set, 1, 0, false, high);

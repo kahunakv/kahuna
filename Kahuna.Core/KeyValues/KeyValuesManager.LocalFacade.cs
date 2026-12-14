@@ -79,25 +79,28 @@ internal sealed partial class KeyValuesManager
         HLCTimestamp readTimestamp,
         KeyValueDurability durability,
         KeyValueReadMode readMode = KeyValueReadMode.Default,
-        KeyValueIntentWait intentWait = default
+        KeyValueIntentWait intentWait = default,
+        CancellationToken cancellationToken = default
     ) =>
-        localKeyValueReads.TryGetValueLocal(transactionId, key, revision, readTimestamp, durability, readMode, intentWait);
+        localKeyValueReads.TryGetValueLocal(transactionId, key, revision, readTimestamp, durability, readMode, intentWait, cancellationToken);
 
     public Task<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> TryExistsValue(
         HLCTimestamp transactionId,
         string key,
         long revision,
         HLCTimestamp readTimestamp,
-        KeyValueDurability durability
+        KeyValueDurability durability,
+        CancellationToken cancellationToken = default
     ) =>
-        localKeyValueReads.TryExistsValue(transactionId, key, revision, readTimestamp, durability);
+        localKeyValueReads.TryExistsValue(transactionId, key, revision, readTimestamp, durability, cancellationToken);
 
     public Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> TryGetManyValues(
         HLCTimestamp transactionId,
         HLCTimestamp readTimestamp,
-        List<(string key, long revision, KeyValueDurability durability)> keys
+        List<(string key, long revision, KeyValueDurability durability)> keys,
+        CancellationToken cancellationToken = default
     ) =>
-        localKeyValueReads.TryGetManyValues(transactionId, readTimestamp, keys);
+        localKeyValueReads.TryGetManyValues(transactionId, readTimestamp, keys, cancellationToken);
 
     public Task<KeyValueProbeResult[]> TryProbeMany(
         HLCTimestamp transactionId,
@@ -107,16 +110,18 @@ internal sealed partial class KeyValuesManager
         int expiresMs,
         KeyValueDurability durability,
         KeyValueReadMode readMode = KeyValueReadMode.Default,
-        KeyValueIntentWait intentWait = default
+        KeyValueIntentWait intentWait = default,
+        CancellationToken cancellationToken = default
     ) =>
-        localKeyValueReads.TryProbeMany(transactionId, readTimestamp, keys, lockMode, expiresMs, durability, readMode, intentWait);
+        localKeyValueReads.TryProbeMany(transactionId, readTimestamp, keys, lockMode, expiresMs, durability, readMode, intentWait, cancellationToken);
 
     public Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> TryExistsManyValues(
         HLCTimestamp transactionId,
         HLCTimestamp readTimestamp,
-        List<(string key, long revision, KeyValueDurability durability)> keys
+        List<(string key, long revision, KeyValueDurability durability)> keys,
+        CancellationToken cancellationToken = default
     ) =>
-        localKeyValueReads.TryExistsManyValues(transactionId, readTimestamp, keys);
+        localKeyValueReads.TryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken);
 
     public Task<List<(KeyValueResponseType type, string key, KeyValueDurability durability)>> TryCheckManyWriteIntentValues(
         HLCTimestamp transactionId,
@@ -402,8 +407,13 @@ internal sealed partial class KeyValuesManager
     public Task<KeyValueGetByBucketResult> ScanByPrefixFromDisk(string prefixKeyName, HLCTimestamp readTimestamp, bool includeTombstones = false) =>
         localScans.ScanByPrefixFromDisk(prefixKeyName, readTimestamp, includeTombstones);
 
-    public Task<KeyValueGetByBucketResult> GetByBucket(HLCTimestamp transactionId, string prefixKeyName, HLCTimestamp readTimestamp, KeyValueDurability durability) =>
-        localScans.GetByBucket(transactionId, prefixKeyName, readTimestamp, durability);
+    public Task<KeyValueGetByBucketResult> GetByBucket(
+        HLCTimestamp transactionId,
+        string prefixKeyName,
+        HLCTimestamp readTimestamp,
+        KeyValueDurability durability,
+        CancellationToken cancellationToken = default) =>
+        localScans.GetByBucket(transactionId, prefixKeyName, readTimestamp, durability, cancellationToken);
 
     public Task<KeyValueGetByRangeResult> GetByRange(
         HLCTimestamp transactionId,
@@ -415,8 +425,9 @@ internal sealed partial class KeyValuesManager
         int limit,
         HLCTimestamp readTimestamp,
         KeyValueDurability durability,
-        KeyValueReadMode readMode = KeyValueReadMode.Default) =>
-        localScans.GetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, readMode);
+        KeyValueReadMode readMode = KeyValueReadMode.Default,
+        CancellationToken cancellationToken = default) =>
+        localScans.GetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, readMode, cancellationToken);
 
     public Task<KeyValueProbeRangeResult[]> TryProbeManyRanges(
         HLCTimestamp transactionId,
@@ -426,8 +437,9 @@ internal sealed partial class KeyValuesManager
         KeyValueProbeLock lockMode,
         int expiresMs,
         KeyValueDurability durability,
-        KeyValueReadMode readMode = KeyValueReadMode.Default) =>
-        localScans.TryProbeManyRanges(transactionId, readTimestamp, prefix, seeks, lockMode, expiresMs, durability, readMode);
+        KeyValueReadMode readMode = KeyValueReadMode.Default,
+        CancellationToken cancellationToken = default) =>
+        localScans.TryProbeManyRanges(transactionId, readTimestamp, prefix, seeks, lockMode, expiresMs, durability, readMode, cancellationToken);
 
 
     public Task<(KeyValueResponseType, TransactionHandle)> LocateAndStartTransaction(KeyValueTransactionOptions options, CancellationToken cancellationToken) =>

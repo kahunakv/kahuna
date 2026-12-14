@@ -99,12 +99,12 @@ internal static class KahunaNodeComposer
         // the writer, which look it up by the backend they hold, find it armed.
         StorageFailStopGate storageFailStop = StorageFailStopGate.For(persistenceBackend);
         storageFailStop.Attach(raft, logger);
-        storageFailStop.ReplacedStoreNotice = StoreIdentityGuard.Verify(persistenceBackend, raft, configuration.StoragePath, logger);
+        storageFailStop.ReplacedStoreNotice = StoreIdentityGuard.Verify(persistenceBackend, raft, configuration.StoragePath, logger, configuration.Clock);
 
         // A node whose last starts all died of an out-of-memory early in recovery is not going to finish this
         // one either; armed before the stores load so the exit that follows is recorded, and tripped here so
         // the containment is already in place when the partitions come up.
-        OutOfMemoryRestartBreaker.For(persistenceBackend).Arm(configuration.StoragePath, configuration.OutOfMemoryRestartBreakerThreshold, raft, logger);
+        OutOfMemoryRestartBreaker.For(persistenceBackend).Arm(configuration.StoragePath, configuration.OutOfMemoryRestartBreakerThreshold, raft, configuration.Clock, logger);
 
         // The scheduler only logs its own defensive errors through this logger; production hosts pass a real
         // ILogger<IRaft>, while test harnesses that omit it get a silent sink.
@@ -146,7 +146,7 @@ internal static class KahunaNodeComposer
         FairReadScheduler backendWriteScheduler = new(raftLogger, configuration.BackendWriteIOThreads, configuration.BackendReadQueueDepth);
 #endif
 
-        SnapshotFloorStore snapshotFloorStore = new(raft, configuration.StoragePath, configuration.StorageRevision, logger, configuration.SnapshotHoldStartupGraceWindow,
+        SnapshotFloorStore snapshotFloorStore = new(configuration.Clock, raft, configuration.StoragePath, configuration.StorageRevision, logger, configuration.SnapshotHoldStartupGraceWindow,
             new SnapshotHoldLimits(configuration.SnapshotHoldMaxLeaseMs, configuration.SnapshotHoldMaxPerHolder, configuration.SnapshotHoldMaxTotal));
 
         // One completion-receipt store shared between the background writer (which snapshots it durably at

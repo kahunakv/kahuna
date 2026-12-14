@@ -1,3 +1,4 @@
+using Kahuna.Server.Time;
 using Nixie;
 
 using Kommander;
@@ -55,7 +56,7 @@ internal sealed class WatchProgressTickActor : IActor<WatchProgressTickRequest>
         intervalMs = IntervalFor(watermarks.LagMs);
         TimeSpan interval = TimeSpan.FromMilliseconds(intervalMs);
 
-        context.ActorSystem.StartPeriodicTimer(context.Self, "watch-progress-tick", new(), interval, interval);
+        NodeTicker.For(context.ActorSystem).StartPeriodic(context.Self, "watch-progress-tick", new(), interval, interval);
     }
 
     /// <summary>The tick period for a lag bound: half the lag, between 100 ms and 1 s. The watermark trails the
@@ -67,7 +68,7 @@ internal sealed class WatchProgressTickActor : IActor<WatchProgressTickRequest>
         if (shutdown.IsCancellationRequested)
             return;
 
-        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        long now = watermarks.Clock.UnixTimeMilliseconds;
         List<Task>? proposals = null;
 
         foreach (int partitionId in DataPartitions())

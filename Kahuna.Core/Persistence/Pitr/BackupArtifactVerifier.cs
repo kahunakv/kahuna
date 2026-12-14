@@ -2,6 +2,7 @@
 using System.Buffers;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.Persistence.Pitr;
@@ -43,17 +44,18 @@ internal static class BackupArtifactVerifier
 
     /// <summary>
     /// <see cref="HashDirectory"/> with the reads paced to <paramref name="throttleBytesPerSec"/> over the whole
-    /// directory, so hashing a large image does not load the disk the live store shares. 0 = unlimited.
+    /// directory, so hashing a large image does not load the disk the live store shares. 0 = unlimited. The pace
+    /// is measured on <paramref name="clock"/>.
     /// </summary>
     internal static async Task<(Dictionary<string, string> checksums, Dictionary<string, long> sizes)>
-        HashDirectoryAsync(string directory, string keyPrefix, long throttleBytesPerSec, CancellationToken ct = default)
+        HashDirectoryAsync(string directory, string keyPrefix, long throttleBytesPerSec, NodeClock clock, CancellationToken ct = default)
     {
         if (throttleBytesPerSec <= 0)
             return HashDirectory(directory, keyPrefix, ct);
 
         Dictionary<string, string> checksums = [];
         Dictionary<string, long> sizes = [];
-        ThroughputPacer pacer = new(throttleBytesPerSec);
+        ThroughputPacer pacer = new(throttleBytesPerSec, clock);
 
         foreach (string file in EnumerateRegularFiles(directory))
         {
@@ -85,16 +87,21 @@ internal static class BackupArtifactVerifier
     /// <exception cref="BackupArtifactException">On any integrity discrepancy.</exception>
     internal static Task VerifyAsync(
         BackupManifest manifest, IBackupArtifactStore store, CancellationToken ct = default) =>
-        VerifyAsync(manifest, store, throttleBytesPerSec: 0, ct);
+        VerifyAsync(manifest, store, pacer: null, ct);
 
     /// <summary>
     /// <see cref="VerifyAsync(BackupManifest, IBackupArtifactStore, CancellationToken)"/> with the digest reads
-    /// paced to <paramref name="throttleBytesPerSec"/> over the whole backup; 0 = unlimited.
+    /// paced to <paramref name="throttleBytesPerSec"/> over the whole backup, measured on <paramref name="clock"/>;
+    /// 0 = unlimited.
     /// </summary>
-    internal static async Task VerifyAsync(
-        BackupManifest manifest, IBackupArtifactStore store, long throttleBytesPerSec, CancellationToken ct = default)
+    internal static Task VerifyAsync(
+        BackupManifest manifest, IBackupArtifactStore store, long throttleBytesPerSec, NodeClock clock, CancellationToken ct = default) =>
+        VerifyAsync(manifest, store, throttleBytesPerSec > 0 ? new ThroughputPacer(throttleBytesPerSec, clock) : null, ct);
+
+    /// <summary>The verification, with the digest reads paced by <paramref name="pacer"/>; null reads unpaced.</summary>
+    private static async Task VerifyAsync(
+        BackupManifest manifest, IBackupArtifactStore store, ThroughputPacer? pacer, CancellationToken ct)
     {
-        ThroughputPacer pacer = new(throttleBytesPerSec);
 
         EnsureSupportedVersion(manifest);
 
@@ -572,10 +579,10 @@ internal static class BackupArtifactVerifier
     /// resident and the bytes hashed are the bytes the store would serve to a reader.
     /// </summary>
     private static async Task<string> ComputeSha256Async(
-        IBackupArtifactStore store, Guid backupId, string relativePath, ThroughputPacer pacer, CancellationToken ct)
+        IBackupArtifactStore store, Guid backupId, string relativePath, ThroughputPacer? pacer, CancellationToken ct)
     {
         await using Stream stream = await store.OpenReadAsync(backupId, relativePath, ct: ct).ConfigureAwait(false);
-        if (pacer.IsUnlimited)
+        if (pacer is null || pacer.IsUnlimited)
         {
             byte[] hash = await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false);
             return Convert.ToHexString(hash).ToLowerInvariant();

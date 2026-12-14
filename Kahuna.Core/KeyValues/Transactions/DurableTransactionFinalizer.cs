@@ -5,7 +5,9 @@ using Kahuna.Shared.KeyValue;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
 using Kommander.Data;
+using Kommander.Diagnostics;
 using Kommander.Time;
+using Kahuna.Server.Time;
 using Microsoft.Extensions.Logging;
 
 namespace Kahuna.Server.KeyValues.Transactions;
@@ -438,7 +440,16 @@ internal sealed partial class DurableTransactionFinalizer : IDisposable
     // loop. Null in bare protocol tests.
     private readonly ILogger? logger;
 
+    // The node clock: retry and resend waits, the lease keeper's cadence, the finalize latency that sizes future
+    // decision deadlines, and the rate limit of the unsettled-intent log.
+    private readonly NodeClock clock;
+
+    // Milliseconds since a ValueStopwatch reading, for the stage metrics of a finalize.
+    private static double MetricElapsedMs(long startTimestamp) =>
+        ValueStopwatch.GetElapsedTime(startTimestamp, ValueStopwatch.GetTimestamp()).TotalMilliseconds;
+
     public DurableTransactionFinalizer(
+        NodeClock clock,
         TransactionRecordStore recordStore,
         // Applied by the ordered scheduler-completion path (the single apply owner), never mutated by the
         // finalizer; read here only by the one-phase fast path's pre-flight foreign-intent check.
@@ -474,6 +485,8 @@ internal sealed partial class DurableTransactionFinalizer : IDisposable
         ApplyCommitReportingRelease? applyCommitReportingRelease = null,
         IsCommittedHolderDelegate? isCommittedHolder = null)
     {
+        this.clock = clock;
+        lastUnsettledLogTicks = clock.TickCount64 - UnsettledLogIntervalMs;
         this.isCommittedHolder = isCommittedHolder;
         this.isStopping = isStopping;
         this.applyCommitReportingRelease = applyCommitReportingRelease;
@@ -528,6 +541,14 @@ internal sealed partial class DurableTransactionFinalizer : IDisposable
     /// deterministically. Null (zero-cost) in production.
     /// </summary>
     internal Func<CancellationToken, Task>? TestAfterReadSetValidationHook;
+
+    /// <summary>
+    /// Test-only hook, awaited at the decision barrier of a two-phase finalize that is about to decide a commit:
+    /// every prepare is durable, the read-set validation passed, and no decision was proposed. It gets the frozen
+    /// input, so a test can stop one given transaction in its prepared, undecided state, for example to crash its
+    /// coordinator there. Read once per finalize; null (zero-cost) in production.
+    /// </summary>
+    internal Func<DurableFinalizeInput, CancellationToken, Task>? TestBeforeCommitDecisionHook;
 
     /// <summary>
     /// Test-only interleaving hook, awaited on the deferred-settlement task after the decision was reported to

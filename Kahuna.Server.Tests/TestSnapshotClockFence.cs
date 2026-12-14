@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -134,7 +135,7 @@ public class TestSnapshotClockFence : RaftTrackingTest
     {
         return actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
             name, null!, null!, new MemoryPersistenceBackend(), raft,
-            raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+            raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
     }
 
     /// <summary>An ephemeral set: applied on the actor's clock without a Raft proposal, which is all the fence needs.</summary>

@@ -4,6 +4,7 @@ using Kommander.Time;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -23,8 +24,8 @@ public sealed class TestSnapshotFloorPersistentPrune
 
         IPersistenceBackend backend = storage switch
         {
-            "rocksdb" => new RocksDbPersistenceBackend(dir, "fp"),
-            "sqlite"  => new SqlitePersistenceBackend(dir, "fp"),
+            "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, dir, "fp"),
+            "sqlite"  => new SqlitePersistenceBackend(NodeClock.System, dir, "fp"),
             _         => throw new ArgumentException($"unknown storage '{storage}'", nameof(storage))
         };
 

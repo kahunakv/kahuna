@@ -18,8 +18,8 @@ public sealed class KeyValueRangeLock
 
     /// <summary>
     /// The lease's deadline on the monotonic clock of the node whose actor holds the lock
-    /// (<see cref="Environment.TickCount64"/>). Zero for a lock no actor holds yet — a copy taken for a
-    /// transfer, or one decoded from it — and for a session-owned lock.
+    /// (<see cref="Kahuna.Server.Time.NodeClock.TickCount64"/>). Zero for a lock no actor holds yet — a copy
+    /// taken for a transfer, or one decoded from it — and for a session-owned lock.
     ///
     /// <para>A lease is a promise about elapsed time, and the hybrid logical clock does not measure it: its
     /// physical part follows the wall clock, and it adopts any larger timestamp a peer sends. A stepped wall

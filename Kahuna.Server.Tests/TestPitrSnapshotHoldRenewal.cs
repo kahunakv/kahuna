@@ -12,6 +12,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -135,6 +136,7 @@ public sealed class TestPitrSnapshotHoldRenewal : IDisposable
         // Offload to a pool thread: RunFullAsync runs synchronously up to the blocking checkpoint,
         // so the test thread must stay free to release the gate.
         Task<BackupManifest> run = Task.Run(() => BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog,
             flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken,
             acquireSnapshotHold: acquire, releaseSnapshotHold: release,
@@ -170,7 +172,7 @@ public sealed class TestPitrSnapshotHoldRenewal : IDisposable
         BackupDriver.ReleaseSnapshotHoldDelegate release = (id, _) => { releasedId = id; return Task.CompletedTask; };
 
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, acquireSnapshotHold: acquire, releaseSnapshotHold: release, renewSnapshotHold: renew, snapshotHoldLeaseMs: ShortLeaseMs));
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, acquireSnapshotHold: acquire, releaseSnapshotHold: release, renewSnapshotHold: renew, snapshotHoldLeaseMs: ShortLeaseMs));
 
         Assert.True(ex.ExactCheckpointUnavailable);
         Assert.Empty(await catalog.ListAsync(TestContext.Current.CancellationToken));                 // never published
@@ -196,7 +198,7 @@ public sealed class TestPitrSnapshotHoldRenewal : IDisposable
         BackupDriver.ReleaseSnapshotHoldDelegate release = (_, _) => { released = true; return Task.CompletedTask; };
 
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, acquireSnapshotHold: acquire, releaseSnapshotHold: release, renewSnapshotHold: renew, snapshotHoldLeaseMs: ShortLeaseMs));
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, acquireSnapshotHold: acquire, releaseSnapshotHold: release, renewSnapshotHold: renew, snapshotHoldLeaseMs: ShortLeaseMs));
 
         Assert.True(ex.ExactCheckpointUnavailable);
         Assert.Empty(await catalog.ListAsync(TestContext.Current.CancellationToken));
@@ -222,6 +224,7 @@ public sealed class TestPitrSnapshotHoldRenewal : IDisposable
         // Offload to a pool thread: RunFullAsync blocks synchronously in the checkpoint, so the test
         // thread must stay free to cancel.
         Task<BackupManifest> run = Task.Run(() => BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog,
             flushBeforeCheckpoint: null, snapshotT: null, ct: cts.Token,
             acquireSnapshotHold: acquire, releaseSnapshotHold: release,
@@ -251,7 +254,7 @@ public sealed class TestPitrSnapshotHoldRenewal : IDisposable
         // Release throws after the manifest is already published — must not become a backup failure.
         BackupDriver.ReleaseSnapshotHoldDelegate release = (_, _) => throw new InvalidOperationException("release transport down");
 
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, acquireSnapshotHold: acquire, releaseSnapshotHold: release, renewSnapshotHold: renew, snapshotHoldLeaseMs: ShortLeaseMs);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, acquireSnapshotHold: acquire, releaseSnapshotHold: release, renewSnapshotHold: renew, snapshotHoldLeaseMs: ShortLeaseMs);
 
         Assert.NotNull(manifest);
         Assert.Single(await catalog.ListAsync(TestContext.Current.CancellationToken)); // published despite the release failure

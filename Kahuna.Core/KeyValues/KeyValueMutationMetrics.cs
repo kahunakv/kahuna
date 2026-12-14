@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Kommander.Diagnostics;
 
 namespace Kahuna.Server.KeyValues;
 
@@ -78,7 +78,7 @@ internal static class KeyValueMutationMetrics
 
     /// <summary>One confirmation that began at <paramref name="start"/> and ended now.</summary>
     internal static void RecordConfirm(KeyValueActorOperation operation, long start, bool leaseHit) =>
-        ConfirmMs.Record(KeyValueReadMetrics.ElapsedMs(start, Stopwatch.GetTimestamp()), Operations[(int)operation], leaseHit ? LeaseHit : LeaseMiss);
+        ConfirmMs.Record(KeyValueReadMetrics.ElapsedMs(start, ValueStopwatch.GetTimestamp()), Operations[(int)operation], leaseHit ? LeaseHit : LeaseMiss);
 
     /// <summary>One operation on named keys that kept the wait for the applied frontier.</summary>
     internal static void UndeliveredKey(KeyValueActorOperation operation) => UndeliveredKeyOperations.Add(1, Operations[(int)operation]);

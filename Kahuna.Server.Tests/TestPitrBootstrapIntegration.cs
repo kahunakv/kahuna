@@ -11,6 +11,7 @@ using Kommander.System;
 using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -118,7 +119,7 @@ public sealed class TestPitrBootstrapIntegration : BaseCluster, IDisposable
 
             // Take a Full backup from node 1's WAL and backend. No snapshotT cap needed here;
             // we'll derive targetTime from the manifest's partition ranges after the fact.
-            BackupManifest fullManifest = await BackupDriver.RunFullAsync(raft1.WalAdapter, raft1.GetPartitionMap(), km1.PersistenceBackend, BackupTestStores.Artifacts(artifactsDir), catalog, ct: TestContext.Current.CancellationToken);
+            BackupManifest fullManifest = await BackupDriver.RunFullAsync(NodeClock.System, raft1.WalAdapter, raft1.GetPartitionMap(), km1.PersistenceBackend, BackupTestStores.Artifacts(artifactsDir), catalog, ct: TestContext.Current.CancellationToken);
 
             // targetTime = max ToHlc across all partition ranges captured by the Full backup.
             HLCTimestamp targetTime = fullManifest.PartitionRanges

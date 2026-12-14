@@ -4,6 +4,7 @@ using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Pitr;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -196,7 +197,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(baseDir);
         string cpDir = Path.Combine(baseDir, "cp"); // must NOT exist before Save
 
-        using (RocksDbPersistenceBackend backend = new(baseDir, "v1"))
+        using (RocksDbPersistenceBackend backend = new(NodeClock.System, baseDir, "v1"))
         {
             for (int i = 1; i <= 20; i++)
                 backend.StoreKeyValues([new($"rk/{i:D3}", [(byte)i], i, 0, 0, 0, 0, i, 0, 0, i, 0, 1)]);
@@ -205,7 +206,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         }
 
         // Reopen the checkpoint: path=baseDir, dbRevision="cp" → opens {baseDir}/cp
-        using RocksDbPersistenceBackend restored = new(baseDir, "cp");
+        using RocksDbPersistenceBackend restored = new(NodeClock.System, baseDir, "cp");
         for (int i = 1; i <= 20; i++)
         {
             var e = restored.GetKeyValue($"rk/{i:D3}");
@@ -230,7 +231,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         string plainCp = Path.Combine(baseDir, "cp");
         string asOfCp = Path.Combine(baseDir, "cp_asof");
 
-        using (RocksDbPersistenceBackend backend = new(baseDir, "v1"))
+        using (RocksDbPersistenceBackend backend = new(NodeClock.System, baseDir, "v1"))
         {
             for (int i = 1; i <= 20; i++)
                 backend.StoreKeyValues([Item($"nf/{i:D3}", (byte)i, rev: 1, physicalMs: 50)]);
@@ -244,14 +245,14 @@ public sealed class TestPitrCheckpoint : IDisposable
             Assert.Equal(sstBefore, Directory.GetFiles(liveDir, "*.sst").Length);
         }
 
-        using (RocksDbPersistenceBackend plain = new(baseDir, "cp"))
+        using (RocksDbPersistenceBackend plain = new(NodeClock.System, baseDir, "cp"))
         {
             for (int i = 1; i <= 20; i++)
                 Assert.Equal((byte)i, plain.GetKeyValue($"nf/{i:D3}")!.Value![0]);
             Assert.NotNull(plain.GetKeyValue("nf/post"));
         }
 
-        using RocksDbPersistenceBackend asOf = new(baseDir, "cp_asof");
+        using RocksDbPersistenceBackend asOf = new(NodeClock.System, baseDir, "cp_asof");
         for (int i = 1; i <= 20; i++)
             Assert.Equal((byte)i, asOf.GetKeyValue($"nf/{i:D3}")!.Value![0]);
         Assert.Null(asOf.GetKeyValue("nf/post"));
@@ -264,7 +265,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(baseDir);
         string cpDir = Path.Combine(baseDir, "cp");
 
-        using RocksDbPersistenceBackend backend = new(baseDir, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, baseDir, "v1");
         backend.StoreKeyValues([new("a", [1], 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1)]);
         backend.CreateCheckpoint(cpDir, 1, T(1));
 
@@ -279,14 +280,14 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(baseDir);
         string cpDir = Path.Combine(baseDir, "cp");
 
-        using (RocksDbPersistenceBackend backend = new(baseDir, "v1"))
+        using (RocksDbPersistenceBackend backend = new(NodeClock.System, baseDir, "v1"))
         {
             backend.StoreKeyValues([new("snap/k", [1], 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1)]);
             backend.CreateCheckpoint(cpDir, 1, T(1));
             backend.StoreKeyValues([new("post/k", [2], 2, 0, 0, 0, 0, 2, 0, 0, 2, 0, 1)]);
         }
 
-        using RocksDbPersistenceBackend r = new(baseDir, "cp");
+        using RocksDbPersistenceBackend r = new(NodeClock.System, baseDir, "cp");
         Assert.NotNull(r.GetKeyValue("snap/k"));
         Assert.Null(r.GetKeyValue("post/k"));
     }
@@ -300,7 +301,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(dbDir);
         string cpDir = Path.Combine(_tempRoot, "sqlite_cp"); // must NOT exist; CreateCheckpoint creates it
 
-        using (SqlitePersistenceBackend backend = new(dbDir, "v1"))
+        using (SqlitePersistenceBackend backend = new(NodeClock.System, dbDir, "v1"))
         {
             for (int i = 1; i <= 20; i++)
                 backend.StoreKeyValues([new($"sk/{i:D3}", [(byte)i], i, 0, 0, 0, 0, i, 0, 0, i, 0, 1)]);
@@ -309,7 +310,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         }
 
         // SQLite checkpoint writes {cpDir}/kahuna{shard}_v1.db — reopen with same path+revision.
-        using SqlitePersistenceBackend restored = new(cpDir, "v1");
+        using SqlitePersistenceBackend restored = new(NodeClock.System, cpDir, "v1");
         for (int i = 1; i <= 20; i++)
         {
             var e = restored.GetKeyValue($"sk/{i:D3}");
@@ -330,14 +331,14 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(dbDir);
         string cpDir = Path.Combine(_tempRoot, "sqlite_cp_iso"); // must NOT exist
 
-        using (SqlitePersistenceBackend backend = new(dbDir, "v1"))
+        using (SqlitePersistenceBackend backend = new(NodeClock.System, dbDir, "v1"))
         {
             backend.StoreKeyValues([new("snap/k", [1], 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1)]);
             backend.CreateCheckpoint(cpDir, 1, T(1));
             backend.StoreKeyValues([new("post/k", [2], 2, 0, 0, 0, 0, 2, 0, 0, 2, 0, 1)]);
         }
 
-        using SqlitePersistenceBackend r = new(cpDir, "v1");
+        using SqlitePersistenceBackend r = new(NodeClock.System, cpDir, "v1");
         Assert.NotNull(r.GetKeyValue("snap/k"));
         Assert.Null(r.GetKeyValue("post/k"));
     }
@@ -356,12 +357,12 @@ public sealed class TestPitrCheckpoint : IDisposable
 
         string sqliteDir = Path.Combine(_tempRoot, "asof_sup_sqlite");
         Directory.CreateDirectory(sqliteDir);
-        using SqlitePersistenceBackend sqlite = new(sqliteDir, "v1");
+        using SqlitePersistenceBackend sqlite = new(NodeClock.System, sqliteDir, "v1");
         Assert.True(sqlite.SupportsExactAsOfCheckpoint);
 
         string rocksDir = Path.Combine(_tempRoot, "asof_sup_rocks");
         Directory.CreateDirectory(rocksDir);
-        using RocksDbPersistenceBackend rocks = new(rocksDir, "v1");
+        using RocksDbPersistenceBackend rocks = new(NodeClock.System, rocksDir, "v1");
         Assert.True(rocks.SupportsExactAsOfCheckpoint);
     }
 
@@ -372,7 +373,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(dbDir);
         string cpDir = Path.Combine(_tempRoot, "asof_sqlite_cp");
 
-        using (SqlitePersistenceBackend backend = new(dbDir, "v1"))
+        using (SqlitePersistenceBackend backend = new(NodeClock.System, dbDir, "v1"))
         {
             backend.StoreKeyValues([Item("keep", 1, rev: 1, physicalMs: 50)]);    // ≤ cut → kept
             backend.StoreKeyValues([Item("future", 1, rev: 1, physicalMs: 200)]); // > cut → dropped
@@ -382,7 +383,7 @@ public sealed class TestPitrCheckpoint : IDisposable
             backend.CreateCheckpointAsOf(cpDir, appliedIndex: 10, cut: T(100), ct: TestContext.Current.CancellationToken);
         }
 
-        using SqlitePersistenceBackend r = new(cpDir, "v1");
+        using SqlitePersistenceBackend r = new(NodeClock.System, cpDir, "v1");
         Assert.NotNull(r.GetKeyValue("keep"));
         Assert.Null(r.GetKeyValue("future"));
 
@@ -399,7 +400,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(baseDir);
         string cpDir = Path.Combine(baseDir, "cp");
 
-        using (RocksDbPersistenceBackend backend = new(baseDir, "v1"))
+        using (RocksDbPersistenceBackend backend = new(NodeClock.System, baseDir, "v1"))
         {
             backend.StoreKeyValues([Item("keep", 1, rev: 1, physicalMs: 50)]);
             backend.StoreKeyValues([Item("future", 1, rev: 1, physicalMs: 200)]);
@@ -409,7 +410,7 @@ public sealed class TestPitrCheckpoint : IDisposable
             backend.CreateCheckpointAsOf(cpDir, appliedIndex: 10, cut: T(100), ct: TestContext.Current.CancellationToken);
         }
 
-        using RocksDbPersistenceBackend r = new(baseDir, "cp");
+        using RocksDbPersistenceBackend r = new(NodeClock.System, baseDir, "cp");
         Assert.NotNull(r.GetKeyValue("keep"));
         Assert.Null(r.GetKeyValue("future"));
 
@@ -450,14 +451,14 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(dbDir);
         string cpDir = Path.Combine(_tempRoot, "asof_locks_sql_cp");
 
-        using (SqlitePersistenceBackend b = new(dbDir, "v1"))
+        using (SqlitePersistenceBackend b = new(NodeClock.System, dbDir, "v1"))
         {
             b.StoreKeyValues([Item("k", 1, rev: 1, physicalMs: 1)]);
             b.StoreLocks([LockItem("res", 50)]);
             b.CreateCheckpointAsOf(cpDir, appliedIndex: 1, cut: T(100), ct: TestContext.Current.CancellationToken);
         }
 
-        using SqlitePersistenceBackend r = new(cpDir, "v1");
+        using SqlitePersistenceBackend r = new(NodeClock.System, cpDir, "v1");
         Assert.NotNull(r.GetKeyValue("k"));
         Assert.Null(r.GetLock("res"));
     }
@@ -469,14 +470,14 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(baseDir);
         string cpDir = Path.Combine(baseDir, "cp");
 
-        using (RocksDbPersistenceBackend b = new(baseDir, "v1"))
+        using (RocksDbPersistenceBackend b = new(NodeClock.System, baseDir, "v1"))
         {
             b.StoreKeyValues([Item("k", 1, rev: 1, physicalMs: 1)]);
             b.StoreLocks([LockItem("res", 50)]);
             b.CreateCheckpointAsOf(cpDir, appliedIndex: 1, cut: T(100), ct: TestContext.Current.CancellationToken);
         }
 
-        using RocksDbPersistenceBackend r = new(baseDir, "cp");
+        using RocksDbPersistenceBackend r = new(NodeClock.System, baseDir, "cp");
         Assert.NotNull(r.GetKeyValue("k"));
         Assert.Null(r.GetLock("res"));
     }
@@ -504,13 +505,13 @@ public sealed class TestPitrCheckpoint : IDisposable
         string dbDir = Path.Combine(_tempRoot, "asof_norev_sql");
         Directory.CreateDirectory(dbDir);
         string cpDir = Path.Combine(_tempRoot, "asof_norev_sql_cp");
-        using (SqlitePersistenceBackend b = new(dbDir, "v1"))
+        using (SqlitePersistenceBackend b = new(NodeClock.System, dbDir, "v1"))
         {
             b.StoreKeyValues([NoRevItem("nr", 9, rev: 1, physicalMs: 200)]);
             b.CreateCheckpointAsOf(cpDir, appliedIndex: 1, cut: T(100), ct: TestContext.Current.CancellationToken);
         }
 
-        using SqlitePersistenceBackend r = new(cpDir, "v1");
+        using SqlitePersistenceBackend r = new(NodeClock.System, cpDir, "v1");
         Assert.Null(r.GetKeyValue("nr"));
     }
 
@@ -519,13 +520,13 @@ public sealed class TestPitrCheckpoint : IDisposable
     {
         string baseDir = Path.Combine(_tempRoot, "asof_norev_rocks");
         Directory.CreateDirectory(baseDir);
-        using (RocksDbPersistenceBackend b = new(baseDir, "v1"))
+        using (RocksDbPersistenceBackend b = new(NodeClock.System, baseDir, "v1"))
         {
             b.StoreKeyValues([NoRevItem("nr", 9, rev: 1, physicalMs: 200)]);
             b.CreateCheckpointAsOf(Path.Combine(baseDir, "cp"), appliedIndex: 1, cut: T(100), ct: TestContext.Current.CancellationToken);
         }
 
-        using RocksDbPersistenceBackend r = new(baseDir, "cp");
+        using RocksDbPersistenceBackend r = new(NodeClock.System, baseDir, "cp");
         Assert.Null(r.GetKeyValue("nr"));
     }
 
@@ -579,7 +580,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(dbDir);
         string cpDir = Path.Combine(_tempRoot, "purge_sql_cp");
 
-        using (SqlitePersistenceBackend b = new(dbDir, "v1"))
+        using (SqlitePersistenceBackend b = new(NodeClock.System, dbDir, "v1"))
         {
             b.StoreKeyValues([ValItem("k", PreCutSentinel, rev: 1, physicalMs: 50)]);   // ≤ cut
             b.StoreKeyValues([ValItem("k", PostCutSentinel, rev: 2, physicalMs: 200)]); // > cut → purged
@@ -597,7 +598,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         Directory.CreateDirectory(baseDir);
         string cpDir = Path.Combine(baseDir, "cp");
 
-        using (RocksDbPersistenceBackend b = new(baseDir, "v1"))
+        using (RocksDbPersistenceBackend b = new(NodeClock.System, baseDir, "v1"))
         {
             b.StoreKeyValues([ValItem("k", PreCutSentinel, rev: 1, physicalMs: 50)]);
             b.StoreKeyValues([ValItem("k", PostCutSentinel, rev: 2, physicalMs: 200)]);
@@ -617,7 +618,7 @@ public sealed class TestPitrCheckpoint : IDisposable
         string cpDir = Path.Combine(baseDir, "cp");
 
         const int n = 6000; // > TrimBatchFlushThreshold (4096)
-        using (RocksDbPersistenceBackend b = new(baseDir, "v1"))
+        using (RocksDbPersistenceBackend b = new(NodeClock.System, baseDir, "v1"))
         {
             for (int i = 0; i < n; i++)
             {
@@ -627,7 +628,7 @@ public sealed class TestPitrCheckpoint : IDisposable
             b.CreateCheckpointAsOf(cpDir, appliedIndex: 1, cut: T(100), ct: TestContext.Current.CancellationToken);
         }
 
-        using RocksDbPersistenceBackend r = new(baseDir, "cp");
+        using RocksDbPersistenceBackend r = new(NodeClock.System, baseDir, "cp");
         for (int i = 0; i < n; i++)
         {
             ReadOnlyKeyValueEntry? e = r.GetKeyValue($"k/{i:D5}");

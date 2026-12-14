@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Microsoft.Data.Sqlite;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -193,7 +194,7 @@ public class TestPersistenceBackends
     public void TestSqliteGetByRangeReturnsAllInPrefix()
     {
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 10));
 
         List<(string, ReadOnlyKeyValueEntry)> result = backend.GetKeyValueByRange("svc", null, 100);
@@ -205,7 +206,7 @@ public class TestPersistenceBackends
     public void TestSqliteGetByRangeLimitCaps()
     {
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 10));
 
         List<(string, ReadOnlyKeyValueEntry)> result = backend.GetKeyValueByRange("svc", null, 4);
@@ -217,7 +218,7 @@ public class TestPersistenceBackends
     public void TestSqliteGetByRangeStartKeyResumes()
     {
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 10));
 
         List<(string, ReadOnlyKeyValueEntry)> result = backend.GetKeyValueByRange("svc", "svc/0005", 100);
@@ -231,7 +232,7 @@ public class TestPersistenceBackends
     public void TestSqliteGetByRangeStartKeyBetweenExistingKeys()
     {
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(Enumerable.Range(0, 5)
             .Select(i => MakeItem($"svc/{i * 2:D4}", i))
             .ToList());
@@ -246,7 +247,7 @@ public class TestPersistenceBackends
     public void TestSqliteGetByRangePrefixBoundaryExcludesSiblingPrefix()
     {
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 5));
         backend.StoreKeyValues(MakeItems("config", 5));
 
@@ -261,7 +262,7 @@ public class TestPersistenceBackends
     public void TestSqliteGetByRangeEmptyRange()
     {
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 5));
 
         List<(string, ReadOnlyKeyValueEntry)> result = backend.GetKeyValueByRange("svc", "svc/9999", 100);
@@ -273,7 +274,7 @@ public class TestPersistenceBackends
     public void TestSqliteGetByRangeFullPageCoverage()
     {
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 25));
 
         const int pageSize = 7;
@@ -325,7 +326,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/count";
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "revtest");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "revtest");
 
         StoreRevisions(backend, key, 10);
 
@@ -348,7 +349,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/current";
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "revtest");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "revtest");
 
         StoreRevisions(backend, key, 5);
 
@@ -364,7 +365,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/batch";
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "revtest");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "revtest");
 
         StoreRevisions(backend, key, 10);
 
@@ -383,7 +384,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/age";
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "revtest");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "revtest");
 
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
@@ -418,7 +419,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/sweep";
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "revtest");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "revtest");
 
         StoreRevisions(backend, key, 8);
 
@@ -436,7 +437,7 @@ public class TestPersistenceBackends
         const string keyA = "ret/a";
         const string keyB = "ret/b";
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "revtest");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "revtest");
 
         StoreRevisions(backend, keyA, 4);   // retentionCount 3 → 1 prunable
         StoreRevisions(backend, keyB, 10);  // retentionCount 3 → 7 prunable
@@ -458,7 +459,7 @@ public class TestPersistenceBackends
     {
         // 20 keys under one prefix (same shard), each with 4 revisions and 2 prunable at count 2.
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "revtest");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "revtest");
 
         for (int k = 0; k < 20; k++)
             StoreRevisions(backend, $"swp/k{k:D2}", 4);
@@ -497,7 +498,7 @@ public class TestPersistenceBackends
     {
         // 20 keys, each with a single revision: nothing is ever prunable at count 2.
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "revtest");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "revtest");
 
         for (int k = 0; k < 20; k++)
             StoreRevisions(backend, $"none/k{k:D2}", 1);
@@ -546,7 +547,7 @@ public class TestPersistenceBackends
     {
         string path = RocksDbTempPath();
 
-        using (RocksDbPersistenceBackend backend = new(path, "v1", compactionBytesPerSec: 10_000_000, maxBackgroundCompactions: 3))
+        using (RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1", compactionBytesPerSec: 10_000_000, maxBackgroundCompactions: 3))
         {
             Assert.True(backend.StoreKeyValues(MakeItems("svc", 50)));
             Assert.True(backend.TryRecoverFromStorageFailure());
@@ -555,7 +556,7 @@ public class TestPersistenceBackends
             Assert.Contains("max_background_compactions=3", LatestRocksDbOptions(path));
         }
 
-        using (RocksDbPersistenceBackend reopened = new(path, "v1"))
+        using (RocksDbPersistenceBackend reopened = new(NodeClock.System, path, "v1"))
         {
             AssertOrderedAndBounded(reopened.GetKeyValueByRange("svc", null, 1000), "svc", 100);
             Assert.Contains($"max_background_compactions={Math.Max(2, Environment.ProcessorCount / 2)}", LatestRocksDbOptions(path));
@@ -606,7 +607,7 @@ public class TestPersistenceBackends
     {
         string path = RocksDbTempPath();
 
-        using (RocksDbPersistenceBackend backend = new(path, "v1"))
+        using (RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1"))
         {
             Assert.Equal(-1, backend.GetDurabilityFloor(2));
 
@@ -622,7 +623,7 @@ public class TestPersistenceBackends
             Assert.Equal(50, backend.GetDurabilityFloor(2));
         }
 
-        using (RocksDbPersistenceBackend reopened = new(path, "v1"))
+        using (RocksDbPersistenceBackend reopened = new(NodeClock.System, path, "v1"))
         {
             Assert.Equal(50, reopened.GetDurabilityFloor(2));
             Assert.Equal(7, reopened.GetDurabilityFloor(3));
@@ -637,7 +638,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangeReturnsAllInPrefix()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 10));
 
         List<(string, ReadOnlyKeyValueEntry)> result = backend.GetKeyValueByRange("svc", null, 100);
@@ -649,7 +650,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangeLimitCaps()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 10));
 
         List<(string, ReadOnlyKeyValueEntry)> result = backend.GetKeyValueByRange("svc", null, 4);
@@ -661,7 +662,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangeStartKeyResumes()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 10));
 
         List<(string, ReadOnlyKeyValueEntry)> result = backend.GetKeyValueByRange("svc", "svc/0005", 100);
@@ -675,7 +676,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangeStartKeyBetweenExistingKeys()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(Enumerable.Range(0, 5)
             .Select(i => MakeItem($"svc/{i * 2:D4}", i))
             .ToList());
@@ -691,7 +692,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangePrefixBoundaryExcludesSiblingPrefix()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 5));
         backend.StoreKeyValues(MakeItems("config", 5));
 
@@ -706,7 +707,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangeEmptyRange()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 5));
 
         List<(string, ReadOnlyKeyValueEntry)> result = backend.GetKeyValueByRange("svc", "svc/9999", 100);
@@ -718,7 +719,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangeFullPageCoverage()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
         backend.StoreKeyValues(MakeItems("svc", 25));
 
         const int pageSize = 7;
@@ -773,7 +774,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/count";
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         StoreRevisionsRocksDb(backend, key, 10);
 
@@ -797,7 +798,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/current";
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         StoreRevisionsRocksDb(backend, key, 5);
 
@@ -813,7 +814,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/batch";
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         StoreRevisionsRocksDb(backend, key, 10);
 
@@ -832,7 +833,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/age";
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
@@ -861,7 +862,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/sweep";
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         StoreRevisionsRocksDb(backend, key, 8);
 
@@ -876,7 +877,7 @@ public class TestPersistenceBackends
     {
         const string key = "retention/marker";
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         StoreRevisionsRocksDb(backend, key, 5);
 
@@ -891,7 +892,7 @@ public class TestPersistenceBackends
     {
         const string key = "prefix~part/suffix";
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         StoreRevisionsRocksDb(backend, key, 6);
 
@@ -910,7 +911,7 @@ public class TestPersistenceBackends
         // PruneRevisionsForKey takes the ArrayPool path for both key lookups.
         string key = "services/" + new string('k', 260) + "/state";
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         StoreRevisionsRocksDb(backend, key, 6);
 
@@ -928,7 +929,7 @@ public class TestPersistenceBackends
         const string keyA = "ret/a";
         const string keyB = "ret/b";
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         StoreRevisionsRocksDb(backend, keyA, 4);   // retentionCount 3 → 1 prunable
         StoreRevisionsRocksDb(backend, keyB, 10);  // retentionCount 3 → 7 prunable
@@ -948,7 +949,7 @@ public class TestPersistenceBackends
     public void TestRocksDbSweepIsBoundedAndResumesAcrossPasses()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         for (int k = 0; k < 20; k++)
             StoreRevisionsRocksDb(backend, $"swp/k{k:D2}", 4);  // 2 prunable each at count 2
@@ -984,7 +985,7 @@ public class TestPersistenceBackends
     public void TestRocksDbSweepWithNothingPrunableScansBoundedThenReportsNoBacklog()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         for (int k = 0; k < 20; k++)
             StoreRevisionsRocksDb(backend, $"none/k{k:D2}", 1);
@@ -1018,8 +1019,8 @@ public class TestPersistenceBackends
     private static IPersistenceBackend CreateBackend(string kind) => kind switch
     {
         "memory" => new MemoryPersistenceBackend(),
-        "sqlite" => new SqlitePersistenceBackend(SqliteTempPath(), "v1"),
-        "rocksdb" => new RocksDbPersistenceBackend(RocksDbTempPath(), "v1"),
+        "sqlite" => new SqlitePersistenceBackend(NodeClock.System, SqliteTempPath(), "v1"),
+        "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, RocksDbTempPath(), "v1"),
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
@@ -1227,7 +1228,7 @@ public class TestPersistenceBackends
     public void TestSqliteGetByRangeStopsAtEndKey()
     {
         string path = SqliteTempPath();
-        using SqlitePersistenceBackend backend = new(path, "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, path, "v1");
         AssertEndBoundedRangeContract(backend);
     }
 
@@ -1235,7 +1236,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangeStopsAtEndKey()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
         AssertEndBoundedRangeContract(backend);
     }
 
@@ -1267,7 +1268,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangeWithEndKeyStepsNoRevisionRowsPastTheBound()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         for (int i = 1; i <= 6; i++)
             for (int revision = 1; revision <= 12; revision++)
@@ -1299,7 +1300,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangeInclusiveEndKeyKeepsTheBoundKeyAndNotItsTildeExtension()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         Assert.True(backend.StoreKeyValues([MakeItem("acct/0001", 1), MakeItem("acct/0002", 1), MakeItem("acct/0002~05x", 1), MakeItem("acct/0003", 1)]));
 
@@ -1317,7 +1318,7 @@ public class TestPersistenceBackends
     public void TestRocksDbGetByRangeEndKeyKeepsAHeadThatIsAProperPrefixOfTheBound()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         Assert.True(backend.StoreKeyValues([MakeItem("bucket", 1), MakeItem("bucket/x", 1), MakeItem("bucket/y", 1), MakeItem("c", 1)]));
 

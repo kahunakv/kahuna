@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -31,7 +32,7 @@ public sealed class TestDeletedKeyRevisionPrune : IDisposable
     public TestDeletedKeyRevisionPrune()
     {
         Directory.CreateDirectory(path);
-        backend = new RocksDbPersistenceBackend(path, "v1");
+        backend = new RocksDbPersistenceBackend(NodeClock.System, path, "v1");
     }
 
     public void Dispose()
@@ -358,7 +359,7 @@ public sealed class TestDeletedKeyRevisionPrune : IDisposable
 
         backend.CreateCheckpointAsOf(Path.Combine(path, "asof"), appliedIndex: 3, cut, TestContext.Current.CancellationToken);
 
-        using RocksDbPersistenceBackend image = new(path, "asof");
+        using RocksDbPersistenceBackend image = new(NodeClock.System, path, "asof");
         Assert.Null(image.GetKeyValue(key));
     }
 

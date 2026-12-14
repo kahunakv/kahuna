@@ -8,6 +8,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -1143,7 +1144,7 @@ public sealed class TestPublishedHeadReads : RaftTrackingTest
                     rig.raft,
                     rig.raft.ReadScheduler,
                     new KeySpaceRegistry(),
-                    new RangeMapStore(rig.raft, null, null, logger),
+                    new RangeMapStore(NodeClock.System, rig.raft, null, null, logger),
                     config,
                     logger,
                     null!,
@@ -1180,6 +1181,7 @@ public sealed class TestPublishedHeadReads : RaftTrackingTest
                 Unflushed,
                 Intents,
                 raft,
+                NodeClock.System,
                 enabled: true,
                 installedHistory: installed,
                 maxIntentWaitMs: maxIntentWaitMs);

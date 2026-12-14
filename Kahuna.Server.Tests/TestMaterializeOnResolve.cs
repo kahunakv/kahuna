@@ -17,6 +17,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -412,11 +413,13 @@ public sealed class TestMaterializeOnResolve : BaseCluster, IDisposable
         BackupCatalog catalog = new(new LocalDirectoryStorageTarget(Path.Combine(tempRoot, "catalog_" + name)));
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: ct);
 
         wal.Write([(1, [.. incremental])]);
 
         BackupManifest inc = await BackupDriver.RunIncrementalAsync(
+            NodeClock.System,
             wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: ct);
 
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");

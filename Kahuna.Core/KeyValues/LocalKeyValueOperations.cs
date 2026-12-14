@@ -10,6 +10,7 @@ using Kahuna.Utils;
 using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues;
@@ -35,6 +36,8 @@ internal sealed class LocalKeyValueOperations
 
     // Aliases matching the field names the moved bodies use, so those bodies stay byte-for-byte as they were.
     private IRaft raft => runtime.Raft;
+
+    private NodeClock clock => runtime.Configuration.Clock;
 
     private ILogger<IKahuna> logger => runtime.Logger;
 
@@ -136,7 +139,7 @@ internal sealed class LocalKeyValueOperations
                     }
 
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("TrySetKeyValue_3609");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                     continue;
                 }
 
@@ -490,7 +493,7 @@ internal sealed class LocalKeyValueOperations
                     if (response.Type == KeyValueResponseType.WaitingForReplication)
                     {
                         Transactions.DurableTransactionMetrics.AddKvRetryWait("DeleteManyNodeKeyValue_3760");
-                        if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                        if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                         continue;
                     }
 
@@ -590,7 +593,7 @@ internal sealed class LocalKeyValueOperations
                     }
 
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("TryExtendKeyValue_3840");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                     continue;
                 }
 
@@ -687,7 +690,7 @@ internal sealed class LocalKeyValueOperations
                     }
 
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("TryDeleteKeyValue_3914");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                     continue;
                 }
 
@@ -718,7 +721,13 @@ internal sealed class LocalKeyValueOperations
         }
     }
     
-    internal async Task<bool> TryRouteForeignDecision(KeyValueRequest request, string key, HLCTimestamp transactionId, KeyValueDurability durability, bool alreadyAttempted)
+    internal async Task<bool> TryRouteForeignDecision(
+        KeyValueRequest request,
+        string key,
+        HLCTimestamp transactionId,
+        KeyValueDurability durability,
+        bool alreadyAttempted,
+        CancellationToken cancellationToken = default)
     {
         if (alreadyAttempted || durability == KeyValueDurability.Ephemeral)
             return false;
@@ -732,7 +741,7 @@ internal sealed class LocalKeyValueOperations
         try
         {
             record = await LookupDurableRecordRouted(
-                foreignIntent.TransactionId, foreignIntent.Epoch, foreignIntent.RecordAnchorKey, CancellationToken.None).ConfigureAwait(false);
+                foreignIntent.TransactionId, foreignIntent.Epoch, foreignIntent.RecordAnchorKey, cancellationToken).ConfigureAwait(false);
         }
         catch (PartitionNotHostedException)
         {

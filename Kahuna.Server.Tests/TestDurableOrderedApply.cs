@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Replication;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander.Data;
 using Kommander.Time;
 
@@ -51,13 +52,13 @@ public sealed class TestDurableOrderedApply
     {
         internal readonly TransactionRecordStore Records = new();
         internal readonly PreparedIntentStore Intents = new();
-        internal readonly DurableApplyResultLedger Ledger = new();
+        internal readonly DurableApplyResultLedger Ledger = new(NodeClock.System);
         internal readonly DurableOrderedApplyAwaiter Completion;
 
         internal Node(TimeSpan? waitTimeout = null)
         {
             Records.AttachBundledCommitJudge(Intents.JudgeBundledCommit);
-            Completion = new DurableOrderedApplyAwaiter(Ledger, Intents, logger: null, waitTimeout);
+            Completion = new DurableOrderedApplyAwaiter(Ledger, Intents, logger: null, NodeClock.System, waitTimeout);
         }
 
         /// <summary>The ordered consumer apply of one intent delta at its log index (the dispatcher's path).</summary>

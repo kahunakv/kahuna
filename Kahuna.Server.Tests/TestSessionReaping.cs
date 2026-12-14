@@ -1,5 +1,6 @@
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.Tests;
@@ -14,7 +15,7 @@ namespace Kahuna.Server.Tests;
 public sealed class TestSessionReaping
 {
     private static TransactionContext NewSession() =>
-        new() { CoordinatorKey = "c", TransactionId = new HLCTimestamp(1, 100, 0) };
+        new(NodeClock.System) { CoordinatorKey = "c", TransactionId = new HLCTimestamp(1, 100, 0) };
 
     [Fact]
     public void Reap_ClaimsSlotAndRejectsSubsequentRegistrations()

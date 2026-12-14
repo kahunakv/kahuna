@@ -22,6 +22,11 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 2
+      - name: Determinism boundary
+        # Fails when a file of Kahuna.Core reads the process clock directly more often than
+        # scripts/determinism-boundary-baseline.txt accepts. A simulated node reads time only
+        # through its node clock.
+        run: bash scripts/check-determinism-boundary.sh
       - name: Install .NET
         uses: actions/setup-dotnet@v5
         with:

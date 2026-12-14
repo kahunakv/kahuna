@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
@@ -604,7 +605,7 @@ public sealed class TestOnePhaseCommitWorkingSetRelease : BaseCluster
 
         // An empty key makes the batched release answer InvalidInput for the whole batch, so no mandatory key of
         // the batch is acknowledged.
-        TransactionContext context = new()
+        TransactionContext context = new(NodeClock.System)
         {
             CoordinatorKey = bucket + "/tx",
             TransactionId = ((IRaft)node.Raft).HybridLogicalClock.TrySendOrLocalEvent(node.Raft.GetLocalNodeId()),

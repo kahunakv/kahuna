@@ -9,6 +9,7 @@ using Kahuna.Utils;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues;
@@ -53,6 +54,7 @@ internal sealed class LocalKeyValueReadOperations
             (runtime.PersistenceBackend as UnflushedOverlayPersistenceBackend)?.UnflushedWrites,
             runtime.PreparedIntentStore,
             runtime.Raft,
+            runtime.Configuration.Clock,
             runtime.Configuration.PublishedHeadReads,
             runtime.SnapshotFloorStore?.InstalledHistory,
             runtime.RangeMapStore,
@@ -62,6 +64,8 @@ internal sealed class LocalKeyValueReadOperations
     // Aliases matching the field names the moved bodies use, so those bodies stay byte-for-byte as they were.
     private IRaft raft => runtime.Raft;
 
+    private NodeClock clock => runtime.Configuration.Clock;
+
     private ILogger<IKahuna> logger => runtime.Logger;
 
     private KeyValueLocator locator => runtime.Locator;
@@ -70,8 +74,14 @@ internal sealed class LocalKeyValueReadOperations
 
     private KeyValueActorRing persistentKeyValuesRouter => runtime.Routers.Persistent;
 
-    private Task<bool> TryRouteForeignDecision(KeyValueRequest request, string key, HLCTimestamp transactionId, KeyValueDurability durability, bool alreadyAttempted) =>
-        localKeyValues.TryRouteForeignDecision(request, key, transactionId, durability, alreadyAttempted);
+    private Task<bool> TryRouteForeignDecision(
+        KeyValueRequest request,
+        string key,
+        HLCTimestamp transactionId,
+        KeyValueDurability durability,
+        bool alreadyAttempted,
+        CancellationToken cancellationToken = default) =>
+        localKeyValues.TryRouteForeignDecision(request, key, transactionId, durability, alreadyAttempted, cancellationToken);
 
     private static ValueTask<KeyValueResponse?> AskKeyValueActor(
         KeyValueActorRing router,
@@ -130,6 +140,10 @@ internal sealed class LocalKeyValueReadOperations
     /// thrown from the call itself, so a caller that starts several reads before it awaits any of them cannot
     /// lose the ones it already started.
     /// </para>
+    /// <para>
+    /// A read that waits behind a write intent stops waiting when <paramref name="cancellationToken"/> is
+    /// cancelled, and its result carries an <see cref="OperationCanceledException"/>.
+    /// </para>
     /// </summary>
     public ValueTask<LocalPointRead> TryGetValueLocal(
         HLCTimestamp transactionId,
@@ -138,7 +152,8 @@ internal sealed class LocalKeyValueReadOperations
         HLCTimestamp readTimestamp,
         KeyValueDurability durability,
         KeyValueReadMode readMode = KeyValueReadMode.Default,
-        KeyValueIntentWait intentWait = default
+        KeyValueIntentWait intentWait = default,
+        CancellationToken cancellationToken = default
     )
     {
         PublishedReadFallback fallback;
@@ -156,7 +171,7 @@ internal sealed class LocalKeyValueReadOperations
             return ValueTask.FromException<LocalPointRead>(ex);
         }
 
-        return TryGetValueFromActor(transactionId, key, revision, readTimestamp, durability, readMode, intentWait, fallback);
+        return TryGetValueFromActor(transactionId, key, revision, readTimestamp, durability, readMode, intentWait, fallback, cancellationToken);
     }
 
     private async ValueTask<LocalPointRead> TryGetValueFromActor(
@@ -167,7 +182,8 @@ internal sealed class LocalKeyValueReadOperations
         KeyValueDurability durability,
         KeyValueReadMode readMode,
         KeyValueIntentWait intentWait,
-        PublishedReadFallback fallback
+        PublishedReadFallback fallback,
+        CancellationToken cancellationToken
     )
     {
         KeyValueRequest request = KeyValueRequestPool.Rent(
@@ -200,9 +216,10 @@ internal sealed class LocalKeyValueReadOperations
             //     last up to the intent TTL (DefaultTxCompleteTimeout ≈ 15 s). The poll serves
             //     the read within one short sleep of either: the lag resolving, or the in-flight
             //     write committing, rolling back, or its intent expiring and the actor clearing it.
-            // The deadline is DefaultTxCompleteTimeout + 1 500 ms buffer.
+            // The deadline is DefaultTxCompleteTimeout + 1 500 ms buffer. A cancelled caller token ends the wait
+            // earlier, with an OperationCanceledException.
             int backoffMs = 1;
-            long deadline = Environment.TickCount64 + 16_500;
+            long deadline = clock.TickCount64 + 16_500;
             bool attemptedRoutedResolve = false;
 
             while (true)
@@ -224,18 +241,18 @@ internal sealed class LocalKeyValueReadOperations
                 // remote anchor) would otherwise spin until settlement propagates the decision here. Route the
                 // lookup to the anchor-partition leader once, off the mailbox, and re-issue the read with the
                 // terminal decision so it resolves immediately (the committed value, or the prior value on abort).
-                if (await TryRouteForeignDecision(request, key, transactionId, durability, attemptedRoutedResolve))
+                if (await TryRouteForeignDecision(request, key, transactionId, durability, attemptedRoutedResolve, cancellationToken))
                 {
                     attemptedRoutedResolve = true;
                     if (request.ForeignDecisionHint.TransactionId != HLCTimestamp.Zero)
                         continue; // resolve now, no backoff
                 }
 
-                if (Environment.TickCount64 >= deadline)
+                if (clock.TickCount64 >= deadline)
                     return new(KeyValueResponseType.MustRetry, null, false, fallback);
 
                 Transactions.DurableTransactionMetrics.AddKvRetryWait("TryGetValue_4018");
-                await Task.Delay(ReadWaitBackoff.Next(ref backoffMs, deadline));
+                await clock.Delay(ReadWaitBackoff.Next(clock, ref backoffMs, deadline), cancellationToken);
             }
         }
         finally
@@ -265,7 +282,8 @@ internal sealed class LocalKeyValueReadOperations
         string key,
         long revision,
         HLCTimestamp readTimestamp,
-        KeyValueDurability durability
+        KeyValueDurability durability,
+        CancellationToken cancellationToken = default
     )
     {
         if (IsGatedKey(key))
@@ -293,7 +311,7 @@ internal sealed class LocalKeyValueReadOperations
         try
         {
             int backoffMs = 1;
-            long deadline = Environment.TickCount64 + 16_500;
+            long deadline = clock.TickCount64 + 16_500;
             bool attemptedRoutedResolve = false;
 
             while (true)
@@ -313,18 +331,18 @@ internal sealed class LocalKeyValueReadOperations
 
                 // Resolve a remote-anchor foreign intent's decision once, off the mailbox, and re-issue with the
                 // hint so the read resolves immediately instead of spinning until settlement (see TryGetValue).
-                if (await TryRouteForeignDecision(request, key, transactionId, durability, attemptedRoutedResolve))
+                if (await TryRouteForeignDecision(request, key, transactionId, durability, attemptedRoutedResolve, cancellationToken))
                 {
                     attemptedRoutedResolve = true;
                     if (request.ForeignDecisionHint.TransactionId != HLCTimestamp.Zero)
                         continue;
                 }
 
-                if (Environment.TickCount64 >= deadline)
+                if (clock.TickCount64 >= deadline)
                     return (KeyValueResponseType.MustRetry, null);
 
                 Transactions.DurableTransactionMetrics.AddKvRetryWait("TryExistsValue_4158");
-                await Task.Delay(ReadWaitBackoff.Next(ref backoffMs, deadline));
+                await clock.Delay(ReadWaitBackoff.Next(clock, ref backoffMs, deadline), cancellationToken);
             }
         }
         finally
@@ -346,7 +364,8 @@ internal sealed class LocalKeyValueReadOperations
     public Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> TryGetManyValues(
         HLCTimestamp transactionId,
         HLCTimestamp readTimestamp,
-        List<(string key, long revision, KeyValueDurability durability)> keys
+        List<(string key, long revision, KeyValueDurability durability)> keys,
+        CancellationToken cancellationToken = default
     )
     {
         List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)> results = new(keys.Count);
@@ -356,7 +375,8 @@ internal sealed class LocalKeyValueReadOperations
         {
             (string key, long revision, KeyValueDurability durability) = keys[i];
 
-            ValueTask<LocalPointRead> read = TryGetValueLocal(transactionId, key, revision, readTimestamp, durability);
+            ValueTask<LocalPointRead> read = TryGetValueLocal(
+                transactionId, key, revision, readTimestamp, durability, cancellationToken: cancellationToken);
 
             if (read.IsCompletedSuccessfully)
             {
@@ -408,7 +428,8 @@ internal sealed class LocalKeyValueReadOperations
     public async Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> TryExistsManyValues(
         HLCTimestamp transactionId,
         HLCTimestamp readTimestamp,
-        List<(string key, long revision, KeyValueDurability durability)> keys
+        List<(string key, long revision, KeyValueDurability durability)> keys,
+        CancellationToken cancellationToken = default
     )
     {
         Task<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>[] tasks = new Task<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>[keys.Count];
@@ -430,7 +451,8 @@ internal sealed class LocalKeyValueReadOperations
                 item.key,
                 item.revision,
                 readTimestamp,
-                item.durability
+                item.durability,
+                cancellationToken
             );
 
             return (type, item.key, item.durability, entry);
@@ -463,6 +485,10 @@ internal sealed class LocalKeyValueReadOperations
     ///
     /// <para>A key's <see cref="KeyValueProbeResult.Locked"/> stays set once any attempt reported it: the lock is
     /// session-owned until the transaction finalizes, and reporting it is what lets the caller release it.</para>
+    ///
+    /// <para>A cancelled <paramref name="cancellationToken"/> ends a wait with an
+    /// <see cref="OperationCanceledException"/>. A lock that an earlier attempt took is then not reported and ends
+    /// with its expiry, as it does when a forwarded probe is cancelled.</para>
     /// </summary>
     public async Task<KeyValueProbeResult[]> TryProbeMany(
         HLCTimestamp transactionId,
@@ -472,7 +498,8 @@ internal sealed class LocalKeyValueReadOperations
         int expiresMs,
         KeyValueDurability durability,
         KeyValueReadMode readMode = KeyValueReadMode.Default,
-        KeyValueIntentWait intentWait = default
+        KeyValueIntentWait intentWait = default,
+        CancellationToken cancellationToken = default
     )
     {
         if (keys.Count == 0)
@@ -495,7 +522,7 @@ internal sealed class LocalKeyValueReadOperations
 
         KeyValueActorRing router = durability == KeyValueDurability.Ephemeral ? ephemeralKeyValuesRouter : persistentKeyValuesRouter;
 
-        long start = Environment.TickCount64;
+        long start = clock.TickCount64;
         int backoffMs = 1;
 
         // Indexes (into keys) still to ask, in input order. Null means every key.
@@ -626,7 +653,7 @@ internal sealed class LocalKeyValueReadOperations
                 if (waiting is null)
                     return results;
 
-                long elapsed = Environment.TickCount64 - start;
+                long elapsed = clock.TickCount64 - start;
                 if (elapsed >= (lockWait ? ProbeLockWaitMs : ProbeReadWaitMs))
                 {
                     // Out of budget: the keys still waiting answer MustRetry, as a single read or acquire does.
@@ -642,7 +669,7 @@ internal sealed class LocalKeyValueReadOperations
                     continue; // a decision was resolved: ask again at once
 
                 Transactions.DurableTransactionMetrics.AddKvRetryWait("TryProbeMany");
-                await Task.Delay(ReadWaitBackoff.Next(ref backoffMs, start + (lockWait ? ProbeLockWaitMs : ProbeReadWaitMs)));
+                await clock.Delay(ReadWaitBackoff.Next(clock, ref backoffMs, start + (lockWait ? ProbeLockWaitMs : ProbeReadWaitMs)), cancellationToken);
             }
         }
         finally
@@ -664,7 +691,7 @@ internal sealed class LocalKeyValueReadOperations
 
             scratch.ForeignDecisionHint = default;
 
-            if (!await TryRouteForeignDecision(scratch, key, txId, keyDurability, alreadyAttempted: false))
+            if (!await TryRouteForeignDecision(scratch, key, txId, keyDurability, alreadyAttempted: false, cancellationToken))
                 return false;
 
             routed[index] = true;

@@ -8,6 +8,7 @@ using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -113,7 +114,7 @@ public class ProbeManyRangesBenchmark : IDisposable
             case BackendKind.RocksDb:
                 directory = Path.Combine(Path.GetTempPath(), "kahuna-seek-bench-" + Guid.NewGuid().ToString("N")[..8]);
                 Directory.CreateDirectory(directory);
-                backend = new RocksDbPersistenceBackend(directory, "bench");
+                backend = new RocksDbPersistenceBackend(NodeClock.System, directory, "bench");
                 break;
             case BackendKind.MemoryOnScheduler:
                 backend = new SchedulerOnlyBackend(new MemoryPersistenceBackend());
@@ -130,7 +131,7 @@ public class ProbeManyRangesBenchmark : IDisposable
 
         IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actor = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
             "probe-ranges-bench-kv", null!, null!, backend, raft, raft.ReadScheduler,
-            new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+            new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
         KeyValueActor? instance = null;
         while (instance is null)

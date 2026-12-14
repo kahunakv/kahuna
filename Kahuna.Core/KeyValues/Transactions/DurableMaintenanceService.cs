@@ -1,11 +1,11 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 
 using Nixie;
 using Nixie.Routers;
 
 using Kommander.Data;
 using Kommander;
+using Kommander.Diagnostics;
 using Kommander.Time;
 
 using Kahuna.Server.Communication.Internode;
@@ -14,6 +14,7 @@ using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
@@ -150,6 +151,8 @@ internal sealed class DurableMaintenanceService
         this.localLocks = localLocks;
 
         KahunaConfiguration configuration = runtime.Configuration;
+
+        fenceLagTracker = new(configuration.Clock, ReplicaFenceApplyWaitMs, ReplicaFenceCallBudgetMs, ReplicaFenceLaggingCallBudgetMs);
 
         durableRecordRetentionTtl = configuration.TransactionOutcomeRetentionTtl;
         durableRecordGcMaxPerPass = configuration.DurableRecordGcMaxPerPass;
@@ -460,7 +463,7 @@ internal sealed class DurableMaintenanceService
         }
 
         using CancellationTokenSource budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        budget.CancelAfter(DecidedSettlePassBudget);
+        configuration.Clock.CancelAfter(budget, DecidedSettlePassBudget);
 
         DurableTransactionRecovery recovery = durableBlockerRecovery ??= BuildPreparedIntentRecovery();
 
@@ -916,7 +919,7 @@ internal sealed class DurableMaintenanceService
             LogRetainedStateBudget(heapLimit);
         }
 
-        long nowTicks = Stopwatch.GetTimestamp();
+        long nowTicks = ValueStopwatch.GetTimestamp();
 
         switch (heapShareLogGate.Observe(share >= retainedStateHeapShareLimit, nowTicks))
         {
@@ -1036,7 +1039,7 @@ internal sealed class DurableMaintenanceService
     // on gc_budget_sweeps by outcome, so the cadence of the condition stays visible without the log.
     private void NoteBudgetState(RetentionPressure pressure, int reclaimed, int eligible)
     {
-        long nowTicks = Stopwatch.GetTimestamp();
+        long nowTicks = ValueStopwatch.GetTimestamp();
 
         Volatile.Write(ref retentionOverBudget, pressure.OverBudget);
 
@@ -1284,7 +1287,7 @@ internal sealed class DurableMaintenanceService
             remote = true;
 
             using CancellationTokenSource bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            bounded.CancelAfter(RemoteHelpTimeoutMs);
+            configuration.Clock.CancelAfter(bounded, RemoteHelpTimeoutMs);
 
             string? leader = await durableReplication.ResolveDurableLeader(partitionId, bounded.Token).ConfigureAwait(false);
 
@@ -1416,7 +1419,8 @@ internal sealed class DurableMaintenanceService
         int sourcePartitionId, string? startKey, string? endKey, CancellationToken cancellationToken)
     {
         double budgetMs = Math.Min(configuration.RangeMoveSettleTimeout.TotalMilliseconds, MovingIntentDrainMaxMs);
-        long startTick = Stopwatch.GetTimestamp();
+        NodeClock clock = configuration.Clock;
+        long startTick = clock.GetTimestamp();
 
         while (true)
         {
@@ -1457,7 +1461,7 @@ internal sealed class DurableMaintenanceService
             // The deadline bounds the whole loop, not only the undecided case: a pass whose settles all
             // landed still needs its confirming re-gather to come back empty, and if that confirmation
             // keeps lagging past the deadline the attempt refuses rather than spinning inside the quiesce.
-            double elapsedMs = (Stopwatch.GetTimestamp() - startTick) * 1000.0 / Stopwatch.Frequency;
+            double elapsedMs = (clock.GetTimestamp() - startTick) * 1000.0 / clock.TimestampFrequency;
 
             if (elapsedMs >= budgetMs)
             {
@@ -1470,7 +1474,7 @@ internal sealed class DurableMaintenanceService
             // Unsettled intents are undecided coordinators: give their decisions real time to land before
             // the re-gather. A fully settled pass re-gathers after the same short delay, which lets the
             // settle deltas' ordered apply land so the confirming gather reads them back as absent.
-            await Task.Delay(MovingIntentDrainDelayMs, cancellationToken).ConfigureAwait(false);
+            await clock.Delay(MovingIntentDrainDelayMs, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1608,7 +1612,7 @@ internal sealed class DurableMaintenanceService
         crossCheckRecordlessHold: recordlessIntentPeerCheck.CheckAsync);
 
     private RecordlessIntentPeerCheck recordlessIntentPeerCheck => recordlessIntentPeerCheckInstance ??= new(
-        raft, interNodeCommunication, manager.ReplicationDispatcher.ApplyFingerprintProbe, manager.ReplicationDispatcher.GetApplyFingerprint);
+        configuration.Clock, raft, interNodeCommunication, manager.ReplicationDispatcher.ApplyFingerprintProbe, manager.ReplicationDispatcher.GetApplyFingerprint);
 
     private RecordlessIntentPeerCheck? recordlessIntentPeerCheckInstance;
 
@@ -1753,7 +1757,7 @@ internal sealed class DurableMaintenanceService
     // within the apply wait, or that the leader's acknowledgement snapshot shows cannot attest (durable
     // frontier past the bound behind the commit index, or a durable-write stall), is asked without the wait
     // until consecutive periodic probes see it attest with its frontier caught up.
-    private readonly ReplicaFenceLagTracker fenceLagTracker = new(ReplicaFenceApplyWaitMs, ReplicaFenceCallBudgetMs, ReplicaFenceLaggingCallBudgetMs);
+    private readonly ReplicaFenceLagTracker fenceLagTracker;
 
     /// <summary>The fence's per-replica lag breaker, exposed for the metrics gauge and for tests.</summary>
     internal ReplicaFenceLagTracker FenceLagTracker => fenceLagTracker;
@@ -1781,7 +1785,7 @@ internal sealed class DurableMaintenanceService
             return (true, preparedIntentStore.EvaluateReplicaFenceVerdicts(transactionId, epoch, keys, probes));
 
         KeyValueStagedBaseVerdictEntry[] verdicts = await preparedIntentStore.EvaluateReplicaFenceVerdictsAsync(
-            transactionId, epoch, keys, Math.Clamp(waitMs, 0, ReplicaFenceApplyWaitMs), cancellationToken, probes).ConfigureAwait(false);
+            configuration.Clock, transactionId, epoch, keys, Math.Clamp(waitMs, 0, ReplicaFenceApplyWaitMs), cancellationToken, probes).ConfigureAwait(false);
 
         return (true, verdicts);
     }
@@ -1801,7 +1805,7 @@ internal sealed class DurableMaintenanceService
     /// </summary>
     internal async Task<bool> ConfirmReplicaFenceForCommitAsync(DurableFinalizeInput input, CancellationToken cancellationToken)
     {
-        long fenceStart = Stopwatch.GetTimestamp();
+        ValueStopwatch fenceWatch = ValueStopwatch.StartNew();
 
         try
         {
@@ -1908,17 +1912,17 @@ internal sealed class DurableMaintenanceService
         }
         finally
         {
-            DurableTransactionMetrics.FinalizeReplicaFenceMs.Record(Stopwatch.GetElapsedTime(fenceStart).TotalMilliseconds);
+            DurableTransactionMetrics.FinalizeReplicaFenceMs.Record(fenceWatch.GetElapsedTime().TotalMilliseconds);
         }
     }
 
     /// <summary>Maps one replica call to its three-way outcome: true = refused (stale base proven), false =
     /// clear, null = no verdict (timeout or transport failure — never an objection).</summary>
-    private static async Task<bool?> WrapReplicaCall(Task<bool> call)
+    private async Task<bool?> WrapReplicaCall(Task<bool> call)
     {
         try
         {
-            return await call.WaitAsync(TimeSpan.FromMilliseconds(ReplicaFenceCallBudgetMs)).ConfigureAwait(false);
+            return await configuration.Clock.WaitAsync(call, TimeSpan.FromMilliseconds(ReplicaFenceCallBudgetMs)).ConfigureAwait(false);
         }
         catch
         {
@@ -1979,7 +1983,7 @@ internal sealed class DurableMaintenanceService
         List<string> fencedKeys, List<PreparedIntent> fencedIntents, List<KeyValueStagedBaseProbe> fencedProbes, CancellationToken cancellationToken)
     {
         ReplicaFrontier frontier = ReadReplicaFrontier(partitionId, endpoint);
-        ReplicaFenceLagTracker.AskPlan plan = fenceLagTracker.Plan(endpoint, Stopwatch.GetTimestamp(), frontier);
+        ReplicaFenceLagTracker.AskPlan plan = fenceLagTracker.Plan(endpoint, configuration.Clock.GetTimestamp(), frontier);
 
         if (plan.Tripped is ReplicaFenceLagReason tripped)
             ReportReplicaFenceTrip(endpoint, tripped, frontier);
@@ -1996,7 +2000,7 @@ internal sealed class DurableMaintenanceService
 
             try
             {
-                (serviced, verdicts) = await call.WaitAsync(TimeSpan.FromMilliseconds(plan.CallBudgetMs)).ConfigureAwait(false);
+                (serviced, verdicts) = await configuration.Clock.WaitAsync(call, TimeSpan.FromMilliseconds(plan.CallBudgetMs)).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -2108,7 +2112,7 @@ internal sealed class DurableMaintenanceService
         // Re-read the evidence as the answer lands: a probe that attested while the replica fell behind (or
         // began stalling) during the wait is not recovery evidence.
         ReplicaFrontier frontier = ReadReplicaFrontier(partitionId, endpoint);
-        bool? transition = fenceLagTracker.Observe(endpoint, attested, Stopwatch.GetTimestamp(), plan.IsProbe, frontier, out double laggingMs);
+        bool? transition = fenceLagTracker.Observe(endpoint, attested, configuration.Clock.GetTimestamp(), plan.IsProbe, frontier, out double laggingMs);
 
         if (transition is null)
             return;

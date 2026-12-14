@@ -2,6 +2,7 @@
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 using Kommander;
@@ -113,7 +114,7 @@ public sealed class TestKeyValueLocatorLeaderNotResolved
             raft,
             interNodeCommunication: null!,
             keySpaceRegistry: null!,
-            new PartitionDivergenceContainment(raft, NullLogger<IKahuna>.Instance),
+            new PartitionDivergenceContainment(raft, NullLogger<IKahuna>.Instance, NodeClock.System),
             new Kahuna.Server.KeyValues.Writes.UndeliveredKeys(),
             NullLogger<IKahuna>.Instance);
 

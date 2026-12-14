@@ -3,6 +3,7 @@ using Kommander.System;
 
 using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.KeyValues.Data;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues;
@@ -39,14 +40,18 @@ internal sealed class PartitionApplyFingerprintProbe
 
     private readonly Func<int, KeyValueApplyFingerprint?> readLocal;
 
+    private readonly NodeClock clock;
+
     public PartitionApplyFingerprintProbe(
         IRaft raft,
         IInterNodeCommunication interNodeCommunication,
-        Func<int, KeyValueApplyFingerprint?> readLocal)
+        Func<int, KeyValueApplyFingerprint?> readLocal,
+        NodeClock clock)
     {
         this.raft = raft;
         this.interNodeCommunication = interNodeCommunication;
         this.readLocal = readLocal;
+        this.clock = clock;
     }
 
     /// <summary>
@@ -180,7 +185,7 @@ internal sealed class PartitionApplyFingerprintProbe
     /// </summary>
     private async Task<KeyValueApplyFingerprint?> ReadLocalAsync(int partitionId, CancellationToken cancellationToken)
     {
-        long deadline = Environment.TickCount64 + PeerTimeoutMs;
+        long deadline = clock.TickCount64 + PeerTimeoutMs;
         int delay = TransientRetryDelayMs;
 
         while (true)
@@ -189,10 +194,10 @@ internal sealed class PartitionApplyFingerprintProbe
             if (fingerprint is not null)
                 return fingerprint;
 
-            if (!raft.HostsPartition(partitionId) || Environment.TickCount64 >= deadline || cancellationToken.IsCancellationRequested)
+            if (!raft.HostsPartition(partitionId) || clock.TickCount64 >= deadline || cancellationToken.IsCancellationRequested)
                 return null;
 
-            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            await clock.Delay(delay, cancellationToken).ConfigureAwait(false);
             delay = Math.Min(delay * 2, TransientRetryMaxDelayMs);
         }
     }
@@ -205,7 +210,7 @@ internal sealed class PartitionApplyFingerprintProbe
     private async Task<KeyValueApplyFingerprint?> FetchAsync(string node, int partitionId, CancellationToken cancellationToken)
     {
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(PeerTimeoutMs);
+        clock.CancelAfter(timeout, PeerTimeoutMs);
 
         try
         {
@@ -222,7 +227,7 @@ internal sealed class PartitionApplyFingerprintProbe
                 if (type != KeyValueResponseType.MustRetry)
                     return null;
 
-                await Task.Delay(delay, timeout.Token).ConfigureAwait(false);
+                await clock.Delay(delay, timeout.Token).ConfigureAwait(false);
                 delay = Math.Min(delay * 2, TransientRetryMaxDelayMs);
             }
         }

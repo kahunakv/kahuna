@@ -134,7 +134,7 @@ public partial class GrpcInterNodeCommunication : IInterNodeCommunication
     {
         TransportFailureLogGate gate = transportFailureLogGates.GetOrAdd(node, static _ => new());
 
-        long now = Environment.TickCount64;
+        long now = configuration.Clock.TickCount64;
         long last = Volatile.Read(ref gate.LastLogTicks);
 
         if (now - last < TransportFailureLogQuietMs || Interlocked.CompareExchange(ref gate.LastLogTicks, now, last) != last)

@@ -69,7 +69,7 @@ internal sealed partial class TransactionCoordinator
         int sweepDeadlineMs = Math.Max(1, renewalTtlMs / 2);
         int concurrencyLimit = Math.Min(16, Environment.ProcessorCount);
 
-        using CancellationTokenSource sweepCts = new(sweepDeadlineMs);
+        using CancellationTokenSource sweepCts = configuration.Clock.CreateCancellationTokenSource(sweepDeadlineMs);
         CancellationToken sweepToken = sweepCts.Token;
         using SemaphoreSlim concurrencyGate = new(concurrencyLimit, concurrencyLimit);
         int[] abandoned = [0];
@@ -244,7 +244,7 @@ internal sealed partial class TransactionCoordinator
         if (sessions.IsEmpty)
             return 0;
 
-        long nowTicks = Environment.TickCount64;
+        long nowTicks = configuration.Clock.TickCount64;
         List<(HLCTimestamp TransactionId, TransactionContext Context, string AnchorKey)>? candidates = null;
 
         foreach (KeyValuePair<HLCTimestamp, TransactionContext> pair in sessions)
@@ -262,7 +262,7 @@ internal sealed partial class TransactionCoordinator
         if (candidates is null)
             return 0;
 
-        using CancellationTokenSource budget = new(AbortedAtAnchorPassBudgetMs);
+        using CancellationTokenSource budget = configuration.Clock.CreateCancellationTokenSource(AbortedAtAnchorPassBudgetMs);
 
         Task<bool>[] checks = new Task<bool>[candidates.Count];
         for (int i = 0; i < checks.Length; i++)

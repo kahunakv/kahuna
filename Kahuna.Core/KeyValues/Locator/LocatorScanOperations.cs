@@ -105,7 +105,7 @@ internal sealed class LocatorScanOperations
             int singlePartitionId = routing.RoutePrefixKey(prefixedKey);
 
             if (!raft.Joined || await routing.ConfirmLeadershipForRead(singlePartitionId, cancellationToken))
-                return await manager.GetByBucket(transactionId, prefixedKey, readTimestamp, durability);
+                return await manager.GetByBucket(transactionId, prefixedKey, readTimestamp, durability, cancellationToken);
 
             string? singleLeader = await routing.TryWaitForLeader(singlePartitionId, cancellationToken);
             if (singleLeader is null || singleLeader == raft.GetLocalEndpoint())
@@ -260,7 +260,7 @@ internal sealed class LocatorScanOperations
             int singlePartitionId = routing.RoutePrefixKey(prefix);
 
             if (!raft.Joined || await routing.ConfirmLeadershipForRead(singlePartitionId, cancellationToken))
-                return await manager.GetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, ServedPageSnapshot(readTimestamp, snapshotAtLeader), durability, readMode);
+                return await manager.GetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, ServedPageSnapshot(readTimestamp, snapshotAtLeader), durability, readMode, cancellationToken);
 
             string? singleLeader = await routing.TryWaitForLeader(singlePartitionId, cancellationToken);
             if (singleLeader is null || singleLeader == raft.GetLocalEndpoint())
@@ -369,7 +369,7 @@ internal sealed class LocatorScanOperations
         KeyValueReadMode readMode = KeyValueReadMode.Default)
     {
         if (!raft.Joined || await routing.ConfirmLeadershipForRead(partitionId, cancellationToken))
-            return await manager.GetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, ServedPageSnapshot(readTimestamp, snapshotAtLeader), durability, readMode);
+            return await manager.GetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, ServedPageSnapshot(readTimestamp, snapshotAtLeader), durability, readMode, cancellationToken);
 
         string? leader = await routing.TryWaitForLeader(partitionId, cancellationToken);
         if (leader is null || leader == raft.GetLocalEndpoint())

@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -77,14 +78,14 @@ public sealed class TestRevisionAtOrBefore
     [Fact]
     public void TestSqliteBasicSnapshot()
     {
-        using SqlitePersistenceBackend backend = new(RocksDbTempPath(), "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, RocksDbTempPath(), "v1");
         AssertBasicSnapshot(backend);
     }
 
     [Fact]
     public void TestRocksDbBasicSnapshot()
     {
-        using RocksDbPersistenceBackend backend = new(RocksDbTempPath(), "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, RocksDbTempPath(), "v1");
         AssertBasicSnapshot(backend);
     }
 
@@ -113,14 +114,14 @@ public sealed class TestRevisionAtOrBefore
     [Fact]
     public void TestSqliteSiblingDigitKeyNotMisattributed()
     {
-        using SqlitePersistenceBackend backend = new(RocksDbTempPath(), "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, RocksDbTempPath(), "v1");
         AssertSiblingDigitKeyNotMisattributed(backend);
     }
 
     [Fact]
     public void TestRocksDbSiblingDigitKeyNotMisattributed()
     {
-        using RocksDbPersistenceBackend backend = new(RocksDbTempPath(), "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, RocksDbTempPath(), "v1");
         AssertSiblingDigitKeyNotMisattributed(backend);
     }
 
@@ -149,14 +150,14 @@ public sealed class TestRevisionAtOrBefore
     [Fact]
     public void TestSqliteSiblingDelimiterKeyDoesNotTruncateScan()
     {
-        using SqlitePersistenceBackend backend = new(RocksDbTempPath(), "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, RocksDbTempPath(), "v1");
         AssertSiblingDelimiterKeyDoesNotTruncateScan(backend);
     }
 
     [Fact]
     public void TestRocksDbSiblingDelimiterKeyDoesNotTruncateScan()
     {
-        using RocksDbPersistenceBackend backend = new(RocksDbTempPath(), "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, RocksDbTempPath(), "v1");
         AssertSiblingDelimiterKeyDoesNotTruncateScan(backend);
     }
 }

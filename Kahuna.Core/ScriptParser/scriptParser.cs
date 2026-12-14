@@ -8,6 +8,7 @@
 
 using System.Collections.Concurrent;
 using System.Text;
+using Kahuna.Server.Time;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Logging;
 
@@ -53,7 +54,8 @@ internal sealed partial class scriptParser
     {
         if (!string.IsNullOrEmpty(hash) && Cache.TryGetValue(hash, out ScriptCacheEntry? cached))
         {
-            cached.ExpiresAt = Environment.TickCount64 + (long)configuration.ScriptCacheExpiration.TotalMilliseconds;
+            // Process time: the cache is shared by every node in the process. A hit or a miss gives the same tree.
+            cached.ExpiresAt = ProcessClock.TickCount64 + (long)configuration.ScriptCacheExpiration.TotalMilliseconds;
 
             logger.LogScriptRetrievedFromCache(hash);
 
@@ -78,7 +80,8 @@ internal sealed partial class scriptParser
 
             logger.LogScriptAddedToCache(computedHash);
 
-            Cache.TryAdd(computedHash, new(computedHash, root, Environment.TickCount64 + (long)configuration.ScriptCacheExpiration.TotalMilliseconds));
+            // Process time: the cache is shared by every node in the process. A hit or a miss gives the same tree.
+            Cache.TryAdd(computedHash, new(computedHash, root, ProcessClock.TickCount64 + (long)configuration.ScriptCacheExpiration.TotalMilliseconds));
         }
 #endif
 

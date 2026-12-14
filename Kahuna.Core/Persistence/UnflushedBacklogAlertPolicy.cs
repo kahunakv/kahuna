@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using Kommander.Diagnostics;
 
 namespace Kahuna.Server.Persistence;
 
@@ -49,7 +49,7 @@ internal readonly record struct UnflushedBacklogObservation(UnflushedBacklogAler
 /// exceeded, ordinary writes refused), and a line when it clears — not a line per sample while a saw-toothing
 /// follower lag hovers near the line. Hysteresis (<see cref="ClearFraction"/>) keeps a backlog oscillating
 /// around the warning line from raising and clearing every sample; the reminder interval keeps a sustained
-/// condition visible without flooding. Pure and clock-free (it takes <see cref="Stopwatch"/> timestamps).
+/// condition visible without flooding. Pure and clock-free (it takes <see cref="ValueStopwatch"/> timestamps).
 /// </summary>
 internal sealed class UnflushedBacklogAlertPolicy(long maxItems, long maxBytes, TimeSpan reminderInterval)
 {
@@ -72,7 +72,7 @@ internal sealed class UnflushedBacklogAlertPolicy(long maxItems, long maxBytes, 
     private long levelSinceTicks;
 
     /// <summary>How long the current level has held at <paramref name="nowTicks"/>.</summary>
-    public TimeSpan LevelDuration(long nowTicks) => Stopwatch.GetElapsedTime(levelSinceTicks, nowTicks);
+    public TimeSpan LevelDuration(long nowTicks) => ValueStopwatch.GetElapsedTime(levelSinceTicks, nowTicks);
 
     /// <summary>The backlog as a fraction of the tighter budget: the larger of items ÷ max items and bytes ÷ max
     /// bytes, each term ignored when its bound is disabled (≤ 0). 0 when both bounds are disabled.</summary>
@@ -113,7 +113,7 @@ internal sealed class UnflushedBacklogAlertPolicy(long maxItems, long maxBytes, 
                 _ => UnflushedBacklogAlert.Cleared
             };
         }
-        else if (to != UnflushedBacklogLevel.Normal && Stopwatch.GetElapsedTime(lastLogTicks, nowTicks) >= ReminderInterval)
+        else if (to != UnflushedBacklogLevel.Normal && ValueStopwatch.GetElapsedTime(lastLogTicks, nowTicks) >= ReminderInterval)
         {
             lastLogTicks = nowTicks;
             alert = to == UnflushedBacklogLevel.Gated ? UnflushedBacklogAlert.GateReminder : UnflushedBacklogAlert.WarningReminder;

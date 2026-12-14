@@ -6,6 +6,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Replication;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander;
 using Kommander.Data;
 using Kommander.Time;
@@ -166,7 +167,7 @@ public sealed class TestReplicaFenceConfirmation : BaseCluster
         PreparedIntent incoming = MakeIntent("rfc/wake", Ts(1_100), epoch: 1, revision: 7, baseRevision: 6, KeyValueState.Set);
 
         Task<KeyValueStagedBaseVerdictEntry[]> waiting = store.EvaluateReplicaFenceVerdictsAsync(
-            incoming.TransactionId, 1, ["rfc/wake"], waitMs: 5_000, TestContext.Current.CancellationToken);
+            NodeClock.System, incoming.TransactionId, 1, ["rfc/wake"], waitMs: 5_000, TestContext.Current.CancellationToken);
 
         // The request raced ahead of the apply: the read must park, not answer NotApplied.
         Assert.False(waiting.IsCompleted);
@@ -188,7 +189,7 @@ public sealed class TestReplicaFenceConfirmation : BaseCluster
         PreparedIntent stale = MakeIntent("rfc/wake-stale", Ts(1_100), epoch: 1, revision: 7, baseRevision: 5, KeyValueState.Set);
 
         Task<KeyValueStagedBaseVerdictEntry[]> waiting = store.EvaluateReplicaFenceVerdictsAsync(
-            stale.TransactionId, 1, ["rfc/wake-stale"], waitMs: 5_000, TestContext.Current.CancellationToken);
+            NodeClock.System, stale.TransactionId, 1, ["rfc/wake-stale"], waitMs: 5_000, TestContext.Current.CancellationToken);
 
         Assert.False(waiting.IsCompleted);
 
@@ -207,7 +208,7 @@ public sealed class TestReplicaFenceConfirmation : BaseCluster
         PreparedIntentStore store = new();
 
         Task<KeyValueStagedBaseVerdictEntry[]> waiting = store.EvaluateReplicaFenceVerdictsAsync(
-            Ts(1_100), 1, ["rfc/park"], waitMs: 5_000, TestContext.Current.CancellationToken);
+            NodeClock.System, Ts(1_100), 1, ["rfc/park"], waitMs: 5_000, TestContext.Current.CancellationToken);
 
         Assert.False(waiting.IsCompleted);
 
@@ -233,7 +234,7 @@ public sealed class TestReplicaFenceConfirmation : BaseCluster
         PreparedIntentStore store = new();
 
         KeyValueStagedBaseVerdictEntry[] verdicts = await store.EvaluateReplicaFenceVerdictsAsync(
-            Ts(1_100), 1, ["rfc/never"], waitMs: 50, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            NodeClock.System, Ts(1_100), 1, ["rfc/never"], waitMs: 50, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
 
         Assert.Equal(KeyValueStagedBaseVerdict.NotApplied, Assert.Single(verdicts).Verdict);
     }
@@ -245,7 +246,7 @@ public sealed class TestReplicaFenceConfirmation : BaseCluster
         using CancellationTokenSource cts = new();
 
         Task<KeyValueStagedBaseVerdictEntry[]> waiting = store.EvaluateReplicaFenceVerdictsAsync(
-            Ts(1_100), 1, ["rfc/cancel"], waitMs: 60_000, cts.Token);
+            NodeClock.System, Ts(1_100), 1, ["rfc/cancel"], waitMs: 60_000, cts.Token);
 
         Assert.False(waiting.IsCompleted);
 

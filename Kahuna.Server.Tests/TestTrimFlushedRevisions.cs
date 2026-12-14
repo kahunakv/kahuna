@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -300,7 +301,7 @@ public sealed class TestTrimFlushedRevisions : RaftTrackingTest
             TrimFlushedRevisions = trimFlushed
         });
 
-        SnapshotFloorStore? floorStore = withFloorStore ? new SnapshotFloorStore(raft, null, null, logger) : null;
+        SnapshotFloorStore? floorStore = withFloorStore ? new SnapshotFloorStore(NodeClock.System, raft, null, null, logger) : null;
 
         KeyValueContext context = new(
             actorContext: null!,

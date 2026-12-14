@@ -3,6 +3,8 @@ using System.Text;
 
 using Kommander.Time;
 
+using Kahuna.Server.Time;
+
 namespace Kahuna.Server.KeyValues.Watch;
 
 /// <summary>
@@ -47,6 +49,8 @@ internal sealed class PartitionHistoryBounds
 
     private readonly string? path;
 
+    private readonly NodeClock clock;
+
     private readonly ILogger<IKahuna> logger;
 
     private bool fenced;
@@ -56,12 +60,14 @@ internal sealed class PartitionHistoryBounds
 
     private volatile bool dirty;
 
+    // When the state was last written, in NodeClock.TickCount64 milliseconds.
     private long lastPersistTicks;
 
     private Func<int, long>? logEnd;
 
-    public PartitionHistoryBounds(string? storagePath, string? storageRevision, ILogger<IKahuna> logger)
+    public PartitionHistoryBounds(NodeClock clock, string? storagePath, string? storageRevision, ILogger<IKahuna> logger)
     {
+        this.clock = clock;
         this.logger = logger;
         path = string.IsNullOrEmpty(storagePath) ? null : Path.Combine(storagePath, $"installboundaries_{storageRevision}.txt");
         Load();
@@ -150,7 +156,7 @@ internal sealed class PartitionHistoryBounds
             bounds[partitionId] = current with { UnboundedCeiling = commitTimestamp };
             dirty = true;
 
-            if (Environment.TickCount64 - lastPersistTicks >= PersistIntervalMs)
+            if (clock.TickCount64 - lastPersistTicks >= PersistIntervalMs)
                 TryPersistLocked();
         }
     }
@@ -159,7 +165,7 @@ internal sealed class PartitionHistoryBounds
     /// called from the apply path.</summary>
     public void FlushIfDue()
     {
-        if (!dirty || Environment.TickCount64 - Volatile.Read(ref lastPersistTicks) < PersistIntervalMs)
+        if (!dirty || clock.TickCount64 - Volatile.Read(ref lastPersistTicks) < PersistIntervalMs)
             return;
 
         lock (stateLock)
@@ -225,7 +231,7 @@ internal sealed class PartitionHistoryBounds
         File.Move(tmp, path, overwrite: true);
 
         dirty = false;
-        Volatile.Write(ref lastPersistTicks, Environment.TickCount64);
+        Volatile.Write(ref lastPersistTicks, clock.TickCount64);
     }
 
     private void Load()

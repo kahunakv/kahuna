@@ -4,6 +4,7 @@ using System.Diagnostics.Metrics;
 using Kommander.Time;
 
 using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Watch;
 
@@ -39,7 +40,7 @@ internal sealed class KeyValueWatchWatermarks : IDisposable
         // by the partition's apply thread, read by the ticker and the metric.
         public long LastEntryPhysical;
 
-        // When the last progress frame went out, on the monotonic tick clock. Apply thread only.
+        // When the last progress frame went out, in NodeClock.TickCount64 milliseconds. Apply thread only.
         public long LastPublishTicks;
     }
 
@@ -79,6 +80,9 @@ internal sealed class KeyValueWatchWatermarks : IDisposable
     /// <summary>The lag bound the watermark is computed with.</summary>
     public long LagMs => lagMs;
 
+    /// <summary>The clock of the node that owns these watermarks.</summary>
+    internal NodeClock Clock => broker.Clock;
+
     /// <summary>
     /// Records that this replica applied the entry <paramref name="logIndex"/> of <paramref name="partitionId"/> at <paramref name="entryTime"/>,
     /// after the entry's events were published, and sends the partition's watches a new watermark when one is due.
@@ -95,7 +99,7 @@ internal sealed class KeyValueWatchWatermarks : IDisposable
         if (!broker.HasSubscribers(partitionId))
             return;
 
-        long now = Environment.TickCount64;
+        long now = broker.Clock.TickCount64;
         if (now - progress.LastPublishTicks < MinProgressIntervalMs)
             return;
 
@@ -153,6 +157,6 @@ internal sealed class KeyValueWatchWatermarks : IDisposable
         if (!intents.TryGetLowestPendingCommit(out HLCTimestamp lowest))
             return new Measurement<long>(0);
 
-        return new Measurement<long>(Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - lowest.L));
+        return new Measurement<long>(Math.Max(0, broker.Clock.UnixTimeMilliseconds - lowest.L));
     }
 }

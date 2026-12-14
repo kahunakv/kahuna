@@ -4,6 +4,7 @@ using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -69,7 +70,7 @@ public sealed class TestSnapshotHoldRestartRecovery : RaftTrackingTest
             new HybridLogicalClock(),
             raftLogger
         );
-        SnapshotFloorStore store = new(raft, null, null, kahunaLogger);
+        SnapshotFloorStore store = new(NodeClock.System, raft, null, null, kahunaLogger);
         return (raft, store);
     }
 
@@ -172,7 +173,7 @@ public sealed class TestSnapshotHoldRestartRecovery : RaftTrackingTest
             SnapshotHold hold = LapsedHold("h-downtime", "camus-branch");
             SeedSnapshotFile(dir, "vtest", hold);
 
-            SnapshotFloorStore restarted = new(raft, dir, "vtest", kahunaLogger, TimeSpan.FromMinutes(5));
+            SnapshotFloorStore restarted = new(NodeClock.System, raft, dir, "vtest", kahunaLogger, TimeSpan.FromMinutes(5));
             try
             {
                 (HLCTimestamp pruneFloor, long token) = restarted.BeginPrune();

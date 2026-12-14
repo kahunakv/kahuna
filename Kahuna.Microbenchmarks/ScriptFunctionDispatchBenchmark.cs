@@ -7,6 +7,7 @@ using Kahuna.Extensibility;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.KeyValues.Transactions.Functions;
 using Kahuna.Server.ScriptParser;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Microbenchmarks;
 
@@ -49,7 +50,7 @@ public class ScriptFunctionDispatchBenchmark
 
         ScriptFunctionTable table = new(registry, "bench-node", slowWarnMs: 0, NullLogger<IKahuna>.Instance);
 
-        context = new()
+        context = new(NodeClock.System)
         {
             TransactionId = default,
             FunctionTable = table
@@ -60,7 +61,7 @@ public class ScriptFunctionDispatchBenchmark
 
         timedRegistry.Register("bench_min", static (in KahunaFunctionContext _, ReadOnlySpan<KahunaValue> args) => args[0], 1, -1);
 
-        timedContext = new()
+        timedContext = new(NodeClock.System)
         {
             TransactionId = default,
             FunctionTable = new(timedRegistry, "bench-node", slowWarnMs: 50, NullLogger<IKahuna>.Instance)

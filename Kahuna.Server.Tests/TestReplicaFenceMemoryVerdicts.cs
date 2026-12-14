@@ -2,6 +2,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.Tests;
@@ -153,7 +154,7 @@ public sealed class TestReplicaFenceMemoryVerdicts
 
         // A full apply wait that would have parked the read until the prepare applied — which it never does here.
         Task<KeyValueStagedBaseVerdictEntry[]> read = store.EvaluateReplicaFenceVerdictsAsync(
-            Ts(1_100), 1, ["mem/wait"], waitMs: 60_000, TestContext.Current.CancellationToken, [Probe(baseRevision: 5, revision: 7)]);
+            NodeClock.System, Ts(1_100), 1, ["mem/wait"], waitMs: 60_000, TestContext.Current.CancellationToken, [Probe(baseRevision: 5, revision: 7)]);
 
         KeyValueStagedBaseVerdictEntry[] verdicts = await read.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 

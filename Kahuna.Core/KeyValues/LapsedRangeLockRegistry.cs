@@ -1,5 +1,6 @@
 
 using System.Collections.Concurrent;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.KeyValues;
@@ -30,10 +31,19 @@ internal sealed class LapsedRangeLockRegistry
     /// <summary>Retention used when the caller has no session bound to offer.</summary>
     private const int DefaultRetentionMs = 600_000;
 
-    /// <summary>Holder transaction → the <see cref="Environment.TickCount64"/> past which the entry is forgotten.</summary>
+    /// <summary>Holder transaction → the <see cref="NodeClock.TickCount64"/> past which the entry is forgotten.</summary>
     private readonly ConcurrentDictionary<HLCTimestamp, long> forgetAtTick = new();
 
-    private long nextSweepTick = Environment.TickCount64 + SweepIntervalMs;
+    private readonly NodeClock clock;
+
+    private long nextSweepTick;
+
+    /// <param name="clock">The clock of the node, which measures the retention of an entry.</param>
+    public LapsedRangeLockRegistry(NodeClock clock)
+    {
+        this.clock = clock;
+        nextSweepTick = clock.TickCount64 + SweepIntervalMs;
+    }
 
     /// <summary>Entries currently held, for tests and diagnostics.</summary>
     internal int Count => forgetAtTick.Count;
@@ -48,7 +58,7 @@ internal sealed class LapsedRangeLockRegistry
         if (transactionId == HLCTimestamp.Zero)
             return;
 
-        long now = Environment.TickCount64;
+        long now = clock.TickCount64;
 
         forgetAtTick[transactionId] = now + (retentionMs > 0 ? retentionMs : DefaultRetentionMs);
 

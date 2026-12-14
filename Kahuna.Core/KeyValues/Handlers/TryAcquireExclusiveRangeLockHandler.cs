@@ -124,7 +124,7 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
                 }
                 // X → S downgrade or same-mode re-entry: refresh the expiry from *now* so the
                 // caller can extend the lock beyond its original TTL (heartbeat / lease-renewal).
-                RangeLockChecks.StartLease(existing, currentTime, message.ExpiresMs, context.SessionOwnedIntentCeilingMs);
+                RangeLockChecks.StartLease(context.Configuration.Clock, existing, currentTime, message.ExpiresMs, context.SessionOwnedIntentCeilingMs);
                 return KeyValueStaticResponses.LockedResponse;
             }
 
@@ -192,7 +192,7 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
             Mode           = message.RangeLockMode,
         };
 
-        RangeLockChecks.StartLease(rangeLock, currentTime, message.ExpiresMs, context.SessionOwnedIntentCeilingMs);
+        RangeLockChecks.StartLease(context.Configuration.Clock, rangeLock, currentTime, message.ExpiresMs, context.SessionOwnedIntentCeilingMs);
 
         if (!context.LocksByRange.TryGetValue(keySpace, out List<KeyValueRangeLock>? locks))
         {

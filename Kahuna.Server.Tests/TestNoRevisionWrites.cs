@@ -3,6 +3,7 @@ using System.Text;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -62,14 +63,14 @@ public sealed class TestNoRevisionWrites
     [Fact]
     public void TestRocksDbNoRevisionRowSuppressed()
     {
-        using RocksDbPersistenceBackend backend = new(TempPath(), "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, TempPath(), "v1");
         AssertNoRevisionRowSuppressed(backend);
     }
 
     [Fact]
     public void TestSqliteNoRevisionRowSuppressed()
     {
-        using SqlitePersistenceBackend backend = new(TempPath(), "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, TempPath(), "v1");
         AssertNoRevisionRowSuppressed(backend);
     }
 

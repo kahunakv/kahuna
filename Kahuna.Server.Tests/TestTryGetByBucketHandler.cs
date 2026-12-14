@@ -10,6 +10,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander;
@@ -50,7 +51,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-mem-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Pre-populate two in-memory ephemeral keys under the "usr" bucket.
             await actorRef.Ask(MakeSet("usr/alice", Encoding.UTF8.GetBytes("alice-val"), 1), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -89,7 +90,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-disk-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(MakeBucketScan("doc"), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
@@ -129,7 +130,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-merge-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Start the scan (will block in stage 2 until gate opens).
             Task<KeyValueResponse?> scanTask = actorRef.Ask(MakeBucketScan("cfg"), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
@@ -178,7 +179,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-deleted-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(MakeBucketScan("data"), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
@@ -226,7 +227,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-snap-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Dispatch both scans before either completes; they will race to start their disk reads.
             Task<KeyValueResponse?> latestTask = actorRef.Ask(MakeBucketScan("ord"), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
@@ -281,7 +282,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-txn-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Plain scan (coalesceable) then transactional scan (not coalesceable — must stay private).
             Task<KeyValueResponse?> plainTask = actorRef.Ask(MakeBucketScan("inv"), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
@@ -352,7 +353,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-snap-disk-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeSnapshotBucketScan("db", readTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -404,7 +405,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-mailbox-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Dispatch the snapshot scan — stage 2 will block in GetKeyValueByPrefix.
             Task<KeyValueResponse?> scanTask = actorRef.Ask(
@@ -471,7 +472,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-backpressure-actor", null!, null!, backend, decoratedRaft,
-                    decoratedRaft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(decoratedRaft, null, null, logger), config, logger);
+                    decoratedRaft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, decoratedRaft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(MakeBucketScan("doc"), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
@@ -530,7 +531,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-queued-history-fence-actor", null!, null!, overlay, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // The prefix "d" spans the "db" key space, so its rows are foreign to this actor and never resident.
             KeyValueResponse? fenced = await actorRef.Ask(
@@ -650,7 +651,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-queued-history-flushed-projection-actor", null!, null!, overlay, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // The resident entry as the archive trim leaves it: the queued revisions are retained, the flushed one
             // below them was trimmed.
@@ -740,7 +741,7 @@ public sealed class TestTryGetByBucketHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "bucket-settle-after-read-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger,
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger,
                     null!, null!, intents, null!);
 
             KeyValueResponse? resp = await actorRef.Ask(

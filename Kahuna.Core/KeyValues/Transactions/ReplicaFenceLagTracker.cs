@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
+
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
@@ -89,7 +90,7 @@ internal enum ReplicaFenceLagReason
 /// threshold.</para>
 ///
 /// <para><b>Concurrency.</b> Finalizes run concurrently across the node; the per-endpoint state is guarded by
-/// its own lock. Time is passed in as <see cref="Stopwatch"/> ticks so tests can drive the clock.</para>
+/// its own lock. Time is passed in as <see cref="NodeClock.GetTimestamp"/> ticks so tests can drive the clock.</para>
 /// </summary>
 internal sealed class ReplicaFenceLagTracker
 {
@@ -168,20 +169,24 @@ internal sealed class ReplicaFenceLagTracker
 
     private readonly long maxEntriesBehind;
 
+    // Timestamps per second of the node clock whose readings are passed in.
+    private readonly long timestampFrequency;
+
     private int laggingCount;
 
     /// <summary>Endpoints currently treated as lagging (a gauge for the metrics scrape).</summary>
     internal int LaggingCount => Volatile.Read(ref laggingCount);
 
     internal ReplicaFenceLagTracker(
-        int fullWaitMs, int fullCallBudgetMs, int laggingCallBudgetMs,
+        NodeClock clock, int fullWaitMs, int fullCallBudgetMs, int laggingCallBudgetMs,
         TimeSpan? probeInterval = null, TimeSpan? relapseWindow = null, long? maxEntriesBehind = null)
     {
         this.fullWaitMs = fullWaitMs;
         this.fullCallBudgetMs = fullCallBudgetMs;
         this.laggingCallBudgetMs = laggingCallBudgetMs;
-        probeIntervalTicks = (long)((probeInterval ?? ProbeInterval).TotalSeconds * Stopwatch.Frequency);
-        relapseWindowTicks = (long)((relapseWindow ?? RelapseWindow).TotalSeconds * Stopwatch.Frequency);
+        timestampFrequency = clock.TimestampFrequency;
+        probeIntervalTicks = (long)((probeInterval ?? ProbeInterval).TotalSeconds * timestampFrequency);
+        relapseWindowTicks = (long)((relapseWindow ?? RelapseWindow).TotalSeconds * timestampFrequency);
         this.maxEntriesBehind = maxEntriesBehind ?? MaxEntriesBehind;
     }
 
@@ -292,7 +297,7 @@ internal sealed class ReplicaFenceLagTracker
                 if (++state.RecoveryStreak < state.RequiredRecoveryStreak)
                     return null;
 
-                laggingMs = (nowTicks - state.LaggingSinceTicks) * 1000.0 / Stopwatch.Frequency;
+                laggingMs = (nowTicks - state.LaggingSinceTicks) * 1000.0 / timestampFrequency;
                 state.Lagging = false;
                 state.Strikes = 0;
                 state.RecoveryStreak = 0;

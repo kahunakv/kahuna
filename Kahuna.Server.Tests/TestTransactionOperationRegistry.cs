@@ -1,5 +1,6 @@
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.Tests;
@@ -12,7 +13,7 @@ namespace Kahuna.Server.Tests;
 /// </summary>
 public sealed class TestTransactionOperationRegistry
 {
-    private static TransactionContext NewContext(int timeoutMs = 5000) => new()
+    private static TransactionContext NewContext(int timeoutMs = 5000) => new(NodeClock.System)
     {
         TransactionId = new HLCTimestamp(1, 100, 0),
         CoordinatorKey = "coord",
@@ -465,7 +466,7 @@ public sealed class TestTransactionOperationRegistry
 
     // ── Total per-session operation budget ──────────────────────────────────────────────────────
 
-    private static TransactionContext NewContextWithBudget(int budget) => new()
+    private static TransactionContext NewContextWithBudget(int budget) => new(NodeClock.System)
     {
         TransactionId  = new HLCTimestamp(1, 200, 0),
         CoordinatorKey = "coord",

@@ -1,4 +1,5 @@
-using System.Diagnostics;
+using Kahuna.Server.Time;
+using Kommander.Diagnostics;
 using Kommander.Time;
 
 namespace Kahuna.Server.KeyValues.Handlers;
@@ -31,7 +32,7 @@ internal sealed class ParkedIntentRead
         Request = request;
         Reply = reply;
         DeadlineTick = deadlineTick;
-        StartTimestamp = Stopwatch.GetTimestamp();
+        StartTimestamp = ValueStopwatch.GetTimestamp();
         this.sendToActor = sendToActor;
     }
 
@@ -41,11 +42,11 @@ internal sealed class ParkedIntentRead
     /// <summary>The caller's deferred reply.</summary>
     internal KeyValueReplyRef Reply { get; }
 
-    /// <summary><see cref="Environment.TickCount64"/> at which the wait ends and the read is served as if it had
+    /// <summary><see cref="NodeClock.TickCount64"/> at which the wait ends and the read is served as if it had
     /// not asked to wait. A local timeout on this node, not an ordering of distributed events.</summary>
     internal long DeadlineTick { get; }
 
-    /// <summary><see cref="Stopwatch"/> timestamp of the first park, for the wait-time histogram.</summary>
+    /// <summary><see cref="ValueStopwatch"/> timestamp of the first park, for the wait-time histogram.</summary>
     internal long StartTimestamp { get; }
 
     /// <summary>Incremented at every park.</summary>
@@ -74,12 +75,13 @@ internal sealed class ParkedIntentRead
         sendToActor(KeyValueRequestPool.RentResumeIntentWait(this, generation));
 
     /// <summary>
-    /// Arms the timer of park <paramref name="generation"/>: after <paramref name="delayMs"/> the actor gets a resume
-    /// for it. The timer is not cancelled when a wake comes first; its resume is then stale and dropped.
+    /// Arms the timer of park <paramref name="generation"/>: after <paramref name="delayMs"/> of
+    /// <paramref name="clock"/> the actor gets a resume for it. The timer is not cancelled when a wake comes first;
+    /// its resume is then stale and dropped.
     /// </summary>
-    internal void ArmTimer(long generation, int delayMs)
+    internal void ArmTimer(NodeClock clock, long generation, int delayMs)
     {
-        _ = Task.Delay(Math.Max(delayMs, 1)).ContinueWith(
+        _ = clock.Delay(Math.Max(delayMs, 1)).ContinueWith(
             static (_, state) =>
             {
                 (ParkedIntentRead read, long armed) = ((ParkedIntentRead, long))state!;
@@ -138,7 +140,7 @@ internal sealed class IntentWaitRegistry
 
         long generation = read.BeginPark(entry, intent.TransactionId);
 
-        long delay = read.DeadlineTick - Environment.TickCount64;
+        long delay = read.DeadlineTick - context.Configuration.Clock.TickCount64;
 
         // A positive lease that is not claimed for the commit ends on its own; wake at its end so the read does not
         // wait for a holder that is gone. Any other intent ends only through a change that wakes the read.
@@ -149,7 +151,7 @@ internal sealed class IntentWaitRegistry
                 delay = leaseMs;
         }
 
-        read.ArmTimer(generation, (int)Math.Clamp(delay, 1, int.MaxValue));
+        read.ArmTimer(context.Configuration.Clock, generation, (int)Math.Clamp(delay, 1, int.MaxValue));
 
         IntentWaitMetrics.Parked.Add(1);
     }

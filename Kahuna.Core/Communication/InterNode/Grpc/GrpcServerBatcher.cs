@@ -5,6 +5,7 @@ using Grpc.Core;
 using Grpc.Net.Client;
 using Kommander;
 using Kommander.Communication.Grpc;
+using Kahuna.Server.Time;
 using Microsoft.Extensions.Logging;
 
 namespace Kahuna.Server.Communication.Internode.Grpc;
@@ -798,8 +799,9 @@ internal sealed class GrpcServerBatcher
             {
                 try
                 {
-                    await Task.Delay(ReaperInterval).ConfigureAwait(false);
-                    SweepExpiredRequests(Environment.TickCount64, logger);
+                    // Process clock: one reaper serves every batcher in the process, and a simulated node never runs the gRPC transport.
+                    await ProcessClock.Delay(ReaperInterval).ConfigureAwait(false);
+                    SweepExpiredRequests(ProcessClock.TickCount64, logger);
                 }
                 catch (Exception ex)
                 {
@@ -1261,6 +1263,7 @@ internal sealed class GrpcServerBatcher
     /// <returns>True when the envelope was written; false when the send limit refused it.</returns>
     private async Task<bool> WriteBoundedAsync<TRequest, TResponse>(GrpcServerSharedStreaming sharedStreaming, SemaphoreSlim writeSemaphore, AsyncDuplexStreamingCall<TRequest, TResponse> call, TRequest batchRequest)
     {
+        // Real time: the timeout bounds a stalled gRPC write on a stream shared by the process, which a simulated node never opens.
         if (!await writeSemaphore.WaitAsync(WriteTimeout).ConfigureAwait(false))
         {
             RpcException stalled = new(new(StatusCode.Unavailable, "gRPC inter-node stream stalled: the write pipeline is blocked past the write timeout."));

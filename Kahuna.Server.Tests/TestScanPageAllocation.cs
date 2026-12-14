@@ -7,6 +7,7 @@ using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -501,7 +502,7 @@ public sealed class TestScanPageAllocation : RaftTrackingTest
             raft,
             raft.ReadScheduler,
             new KeySpaceRegistry(),
-            new RangeMapStore(raft, null, null, logger),
+            new RangeMapStore(NodeClock.System, raft, null, null, logger),
             configuration,
             logger);
 

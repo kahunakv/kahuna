@@ -2,6 +2,7 @@
 using Kommander.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions.Data;
 
@@ -24,6 +25,17 @@ public readonly record struct StagedValue(byte[]? Value, KeyValueState State, lo
 /// </summary>
 internal class TransactionContext
 {
+    private readonly NodeClock clock;
+
+    public TransactionContext(NodeClock clock)
+    {
+        this.clock = clock;
+        lastOperationTicks = clock.TickCount64;
+    }
+
+    /// <summary>The clock of the node that runs this transaction.</summary>
+    internal NodeClock Clock => clock;
+
     /// <summary>
     /// HLC timestamp that uniquely identifies this transaction.
     /// </summary>
@@ -287,7 +299,7 @@ internal class TransactionContext
     public Dictionary<RangeLockKey, RangeLockMode>? RangeLocksAcquired { get; set; }
 
     /// <summary>
-    /// The latest moment, in <see cref="Environment.TickCount64"/> milliseconds of this node, at which a lock
+    /// The latest moment, in <see cref="NodeClock.TickCount64"/> milliseconds of this node, at which a lock
     /// this transaction was granted lapses on its own: the greatest grant time plus lease over every grant
     /// folded into the working set (<see cref="OperationCompletionPayload.LockExpiresMs"/>). Zero when no grant
     /// carried a lease. A lock release the cleanup could not get acknowledged is retried until then, and not
@@ -513,7 +525,7 @@ internal class TransactionContext
     }
 
     /// <summary>The tick of the last registration, completion or cancel of an operation of this session, or of its start.</summary>
-    private long lastOperationTicks = Environment.TickCount64;
+    private long lastOperationTicks;
 
     /// <summary>The tick before which <see cref="TryClaimAnchorRecordCheck"/> answers false, and the wait that set it.</summary>
     private long nextAnchorRecordCheckTicks;
@@ -524,7 +536,7 @@ internal class TransactionContext
     /// the next read of the record at the anchor waits for the session to be idle again.</summary>
     private void NoteOperationActivityLocked()
     {
-        lastOperationTicks = Environment.TickCount64;
+        lastOperationTicks = clock.TickCount64;
         anchorRecordCheckDelayMs = 0;
     }
 
@@ -757,7 +769,7 @@ internal class TransactionContext
             else
                 locksReserved += reserved;
 
-            operations[operationId] = new() { Kind = kind, PayloadDigest = payloadDigest, Reserved = reserved, RegisteredTicks = Environment.TickCount64 };
+            operations[operationId] = new() { Kind = kind, PayloadDigest = payloadDigest, Reserved = reserved, RegisteredTicks = clock.TickCount64 };
             pendingOperationCount++;
             retainedOperationCount++;
             NoteOperationActivityLocked();
@@ -941,7 +953,7 @@ internal class TransactionContext
 
         if (payload.LockExpiresMs > 0)
         {
-            long leaseEnd = Environment.TickCount64 + payload.LockExpiresMs;
+            long leaseEnd = clock.TickCount64 + payload.LockExpiresMs;
             if (leaseEnd > LockLeaseEndTicks)
                 LockLeaseEndTicks = leaseEnd;
         }
@@ -1061,7 +1073,7 @@ internal class TransactionContext
     /// </summary>
     internal (List<PendingOperationInfo> Operations, int Total) SnapshotPendingOperations(int max)
     {
-        long now = Environment.TickCount64;
+        long now = clock.TickCount64;
 
         lock (registryLock)
         {

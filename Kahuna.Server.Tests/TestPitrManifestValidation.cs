@@ -10,6 +10,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -54,7 +55,7 @@ public sealed class TestPitrManifestValidation : IDisposable
         string artifacts = ArtifactsDir(tag);
         MemoryPersistenceBackend backend = new();
         Put(backend, "k1", 1);
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog);
         return (artifacts, full);
     }
 
@@ -65,9 +66,9 @@ public sealed class TestPitrManifestValidation : IDisposable
         string artifacts = ArtifactsDir(tag);
         MemoryPersistenceBackend backend = new();
         Put(backend, "k1", 1);
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog);
         wal.Write([(1, [new RaftLog { Id = 2, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 200, 0) }])]);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog);
         return (artifacts, full, inc);
     }
 

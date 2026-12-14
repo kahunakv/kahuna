@@ -5,6 +5,7 @@ using Kahuna.Shared.KeyValue;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
 using Kommander.Data;
+using Kommander.Diagnostics;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
 
@@ -35,7 +36,7 @@ internal sealed partial class DurableTransactionFinalizer
         // Every admitted attempt records its pre-submission wall time exactly once: at a pre-propose exit
         // (route local — nothing left this node), or after the propose answers (the reply's leader-measured
         // bundle round subtracted, so the forwarded route's wire time lands on the pre-bundle side).
-        long attemptStart = Stopwatch.GetTimestamp();
+        long attemptStart = ValueStopwatch.GetTimestamp();
         timeline?.Enter(CommitCallStage.Attempt, attemptStart);
 
         DurablePartitionPrepare partition = input.Partitions[0];
@@ -77,7 +78,7 @@ internal sealed partial class DurableTransactionFinalizer
             if (!applyTimeValidation || !materializeOnResolve || isCommittedHolder is null
                 || !await IsCommittedHolderAsync(partition.PartitionId, holder, committedHolders).ConfigureAwait(false))
             {
-                DurableTransactionMetrics.OnePhasePreBundle(Stopwatch.GetElapsedTime(attemptStart).TotalMilliseconds, forwarded: false);
+                DurableTransactionMetrics.OnePhasePreBundle(MetricElapsedMs(attemptStart), forwarded: false);
                 return (null, OnePhaseFallbackReason.ForeignIntent);
             }
 
@@ -91,12 +92,12 @@ internal sealed partial class DurableTransactionFinalizer
         // ordered apply, and no lock can land on a written key after the range-lock probe ran. A failed
         // validation falls back to the standard flow, which re-validates and drives the durable conflict
         // abort with its usual semantics.
-        long validateStart = Stopwatch.GetTimestamp();
+        long validateStart = ValueStopwatch.GetTimestamp();
         TransactionAbortClass validation = await validateReadSet(cancellationToken).ConfigureAwait(false);
-        DurableTransactionMetrics.FinalizeValidateMs.Record(Stopwatch.GetElapsedTime(validateStart).TotalMilliseconds);
+        DurableTransactionMetrics.FinalizeValidateMs.Record(MetricElapsedMs(validateStart));
         if (validation != TransactionAbortClass.None)
         {
-            DurableTransactionMetrics.OnePhasePreBundle(Stopwatch.GetElapsedTime(attemptStart).TotalMilliseconds, forwarded: false);
+            DurableTransactionMetrics.OnePhasePreBundle(MetricElapsedMs(attemptStart), forwarded: false);
 
             // Checks that proved nothing are not a failed validation: nothing durable exists yet, so the attempt
             // ends as a clean retry. A fallback to the standard flow would make the prepares durable and then
@@ -115,7 +116,7 @@ internal sealed partial class DurableTransactionFinalizer
         // its timestamp.
         if (CommitFloorRefusal(input, claimedCommitFloor?.Invoke() ?? HLCTimestamp.Zero) is { } floorRefusal)
         {
-            DurableTransactionMetrics.OnePhasePreBundle(Stopwatch.GetElapsedTime(attemptStart).TotalMilliseconds, forwarded: false);
+            DurableTransactionMetrics.OnePhasePreBundle(MetricElapsedMs(attemptStart), forwarded: false);
             return (floorRefusal, OnePhaseFallbackReason.None);
         }
 
@@ -141,13 +142,13 @@ internal sealed partial class DurableTransactionFinalizer
                 case StagedBaseValidation.Conflict:
                     // Recorded before the abort's decide round, so that round is never folded into the
                     // pre-submission time of a bundle that was never proposed.
-                    DurableTransactionMetrics.OnePhasePreBundle(Stopwatch.GetElapsedTime(attemptStart).TotalMilliseconds, forwarded: false);
+                    DurableTransactionMetrics.OnePhasePreBundle(MetricElapsedMs(attemptStart), forwarded: false);
                     timeline?.Enter(CommitCallStage.Decision);
                     return (await DecideAsync(input, commit: false, TransactionAbortClass.Conflict, opId, cancellationToken,
                         CommitRefusalClass.StagedBaseMoved, "A validated base moved before the bundle was proposed").ConfigureAwait(false), OnePhaseFallbackReason.None);
 
                 case StagedBaseValidation.Unknown:
-                    DurableTransactionMetrics.OnePhasePreBundle(Stopwatch.GetElapsedTime(attemptStart).TotalMilliseconds, forwarded: false);
+                    DurableTransactionMetrics.OnePhasePreBundle(MetricElapsedMs(attemptStart), forwarded: false);
                     return (Retry(), OnePhaseFallbackReason.None);
             }
         }
@@ -185,7 +186,7 @@ internal sealed partial class DurableTransactionFinalizer
         // staging is caught and the prepared intents keep snapshot reads waiting.
         if (bundledExclusionTerm is not null && exclusionTerm == 0)
         {
-            DurableTransactionMetrics.OnePhasePreBundle(Stopwatch.GetElapsedTime(attemptStart).TotalMilliseconds, forwarded: false);
+            DurableTransactionMetrics.OnePhasePreBundle(MetricElapsedMs(attemptStart), forwarded: false);
             return (null, OnePhaseFallbackReason.ExclusionTermUnknown);
         }
 
@@ -208,9 +209,9 @@ internal sealed partial class DurableTransactionFinalizer
         // wire directions of a forward — is pre-submission time on the route the reply names. A reply without a
         // measured round (never enqueued, or an older remote leader without the field) records no bundle sample:
         // the whole span is honest pre-submission time rather than a fabricated zero-length round.
-        long repliedAt = Stopwatch.GetTimestamp();
+        long repliedAt = ValueStopwatch.GetTimestamp();
         timeline?.Enter(CommitCallStage.Apply, repliedAt);
-        double attemptMs = Stopwatch.GetElapsedTime(attemptStart, repliedAt).TotalMilliseconds;
+        double attemptMs = ValueStopwatch.GetElapsedTime(attemptStart, repliedAt).TotalMilliseconds;
         if (proposed is { BundleMs: > 0 } measured)
         {
             DurableTransactionMetrics.OnePhaseBundleMs.Record(measured.BundleMs);

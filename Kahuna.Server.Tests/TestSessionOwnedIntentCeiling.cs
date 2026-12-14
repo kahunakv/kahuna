@@ -9,6 +9,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander;
@@ -169,8 +170,8 @@ public sealed class TestSessionOwnedIntentCeiling : RaftTrackingTest
             Mode = RangeLockMode.Exclusive
         };
 
-        Assert.True(RangeLockChecks.IsLive(rangeLock, At(CeilingMs - 1), CeilingMs));
-        Assert.False(RangeLockChecks.IsLive(rangeLock, At(CeilingMs), CeilingMs));
+        Assert.True(RangeLockChecks.IsLive(NodeClock.System, rangeLock, At(CeilingMs - 1), CeilingMs));
+        Assert.False(RangeLockChecks.IsLive(NodeClock.System, rangeLock, At(CeilingMs), CeilingMs));
     }
 
     /// <summary>A leased range lock — the shape the split and merge quiesce uses — keeps its own deadline.</summary>
@@ -184,8 +185,8 @@ public sealed class TestSessionOwnedIntentCeiling : RaftTrackingTest
             Mode = RangeLockMode.Exclusive
         };
 
-        Assert.True(RangeLockChecks.IsLive(rangeLock, At(400_000), CeilingMs));
-        Assert.False(RangeLockChecks.IsLive(rangeLock, At(500_001), CeilingMs));
+        Assert.True(RangeLockChecks.IsLive(NodeClock.System, rangeLock, At(400_000), CeilingMs));
+        Assert.False(RangeLockChecks.IsLive(NodeClock.System, rangeLock, At(500_001), CeilingMs));
     }
 
     // ── observability ────────────────────────────────────────────────────────────────
@@ -417,7 +418,7 @@ public sealed class TestSessionOwnedIntentCeiling : RaftTrackingTest
             raft,
             raft.ReadScheduler,
             new KeySpaceRegistry(),
-            new RangeMapStore(raft, null, null, logger),
+            new RangeMapStore(NodeClock.System, raft, null, null, logger),
             config,
             logger
         );

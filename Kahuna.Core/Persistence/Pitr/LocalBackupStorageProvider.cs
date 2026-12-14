@@ -77,7 +77,7 @@ public sealed class LocalBackupStorageProvider : IBackupStorageProvider
                 return Task.CompletedTask;
 
             LocalDirectoryStorageTarget manifestStore = new(backupDir);
-            LocalDirectoryArtifactStore artifactStore = new(backupDir, CreateLiveCheckpointStaging(configuration, logger));
+            LocalDirectoryArtifactStore artifactStore = new(backupDir, configuration.Clock, CreateLiveCheckpointStaging(configuration, logger));
 
             artifacts = artifactStore;
             manifests = manifestStore;

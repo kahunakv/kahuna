@@ -8,6 +8,7 @@ using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander;
@@ -49,7 +50,7 @@ public sealed class TestTryScanByPrefixFromDiskHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "pfx-hit-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(MakePrefixScan("svc/"), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
@@ -78,7 +79,7 @@ public sealed class TestTryScanByPrefixFromDiskHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "pfx-empty-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(MakePrefixScan("nothing/"), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
@@ -110,7 +111,7 @@ public sealed class TestTryScanByPrefixFromDiskHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "pfx-deleted-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(MakePrefixScan("ns/"), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
@@ -144,7 +145,7 @@ public sealed class TestTryScanByPrefixFromDiskHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "pfx-tombstone-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueRequest scan = MakePrefixScan("ns/");
             scan.IncludeTombstones = true;
@@ -183,7 +184,7 @@ public sealed class TestTryScanByPrefixFromDiskHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "pfx-fault-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(MakePrefixScan("err/"), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
@@ -214,7 +215,7 @@ public sealed class TestTryScanByPrefixFromDiskHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "pfx-coalesce-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             const int n = 5;
             Task<KeyValueResponse?>[] asks = Enumerable.Range(0, n)
@@ -292,7 +293,7 @@ public sealed class TestTryScanByPrefixFromDiskHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "pfx-snapshot-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueRequest scan = MakePrefixScan("p/");
             scan.ReadTimestamp = readTs;
@@ -340,7 +341,7 @@ public sealed class TestTryScanByPrefixFromDiskHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "pfx-snap-coalesce-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             HLCTimestamp readTs = new(0, 100, 0);
 
@@ -397,7 +398,7 @@ public sealed class TestTryScanByPrefixFromDiskHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "pfx-snap-distinct-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueRequest first = MakePrefixScan("app/");
             first.ReadTimestamp = new HLCTimestamp(0, 100, 0);

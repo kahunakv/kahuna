@@ -10,6 +10,7 @@ using Kahuna.Server.Persistence.Providers;
 using Kahuna.Shared.Communication.Rest;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -471,7 +472,7 @@ public sealed class TestBackupStorageProviders : IDisposable
 
                 owner.JoinedAtStart = owner.JoinedProbe?.Invoke() ?? false;
                 manifests = new LocalDirectoryStorageTarget(owner.Root);
-                artifacts = new LocalDirectoryArtifactStore(owner.Root);
+                artifacts = new LocalDirectoryArtifactStore(owner.Root, NodeClock.System);
             }
 
             public void Dispose() => Interlocked.Increment(ref owner.disposes);

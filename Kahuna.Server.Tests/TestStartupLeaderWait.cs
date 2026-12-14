@@ -1,3 +1,4 @@
+using Kahuna.Server.Time;
 
 using Kommander;
 using Microsoft.Extensions.Logging;
@@ -46,6 +47,7 @@ public sealed class TestStartupLeaderWait : IDisposable
             partitionId: 1,
             Timeout.InfiniteTimeSpan,
             Logger,
+            NodeClock.System,
             TestContext.Current.CancellationToken);
 
         Assert.Equal("localhost:7002", leader);
@@ -68,6 +70,7 @@ public sealed class TestStartupLeaderWait : IDisposable
                 partitionId: 1,
                 Timeout.InfiniteTimeSpan,
                 Logger,
+                NodeClock.System,
                 TestContext.Current.CancellationToken));
 
         Assert.Same(restoreFailed, thrown);
@@ -86,6 +89,7 @@ public sealed class TestStartupLeaderWait : IDisposable
                 partitionId: 2,
                 Timeout.InfiniteTimeSpan,
                 Logger,
+                NodeClock.System,
                 TestContext.Current.CancellationToken));
 
         Assert.Equal(1, round);
@@ -109,6 +113,7 @@ public sealed class TestStartupLeaderWait : IDisposable
                 partitionId: 1,
                 Timeout.InfiniteTimeSpan,
                 Logger,
+                NodeClock.System,
                 cts.Token));
 
         Assert.Equal(2, round);
@@ -127,6 +132,7 @@ public sealed class TestStartupLeaderWait : IDisposable
                 partitionId: 3,
                 TimeSpan.FromMilliseconds(1),
                 Logger,
+                NodeClock.System,
                 TestContext.Current.CancellationToken));
 
         Assert.Same(Undecided, thrown.InnerException);

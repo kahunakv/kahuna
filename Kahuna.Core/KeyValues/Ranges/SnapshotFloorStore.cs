@@ -6,6 +6,7 @@ using Kommander.Time;
 
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Ranges;
@@ -56,6 +57,8 @@ internal readonly record struct SnapshotHoldLimits(int MaxLeaseMs, int MaxHoldsP
 /// </summary>
 internal sealed class SnapshotFloorStore : IDisposable
 {
+    private readonly NodeClock clock;
+
     private readonly IRaft raft;
 
     private readonly ILogger<IKahuna> logger;
@@ -173,6 +176,7 @@ internal sealed class SnapshotFloorStore : IDisposable
     }
 
     public SnapshotFloorStore(
+        NodeClock clock,
         IRaft raft,
         string? storagePath,
         string? storageRevision,
@@ -180,6 +184,7 @@ internal sealed class SnapshotFloorStore : IDisposable
         TimeSpan startupGraceWindow = default,
         SnapshotHoldLimits limits = default)
     {
+        this.clock = clock;
         this.raft = raft;
         this.logger = logger;
         this.startupGraceWindow = startupGraceWindow;
@@ -675,7 +680,7 @@ internal sealed class SnapshotFloorStore : IDisposable
 
     private async Task WaitForApplyAsync(long logIndex, CancellationToken ct)
     {
-        long deadline = Environment.TickCount64 + (long)ApplyWaitLimit.TotalMilliseconds;
+        long deadline = clock.TickCount64 + (long)ApplyWaitLimit.TotalMilliseconds;
 
         while (Volatile.Read(ref appliedIndex) < logIndex)
         {
@@ -683,7 +688,7 @@ internal sealed class SnapshotFloorStore : IDisposable
             if (Volatile.Read(ref appliedIndex) >= logIndex)
                 return;
 
-            long left = deadline - Environment.TickCount64;
+            long left = deadline - clock.TickCount64;
             if (left <= 0)
             {
                 logger.LogWarning("Snapshot-floor entry {LogIndex} committed but did not apply on this node within {Limit}", logIndex, ApplyWaitLimit);
@@ -692,7 +697,7 @@ internal sealed class SnapshotFloorStore : IDisposable
 
             try
             {
-                await signal.WaitAsync(TimeSpan.FromMilliseconds(left), ct).ConfigureAwait(false);
+                await clock.WaitAsync(signal, TimeSpan.FromMilliseconds(left), ct).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {

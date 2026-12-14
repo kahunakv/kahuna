@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Replication;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander.Data;
 using Kommander.Time;
@@ -118,7 +119,7 @@ public sealed class TestDurableTransactionFinalizer
         PreparedIntentStore intents = new();
         seam.Records = records;
         seam.Intents = intents;
-        return (new DurableTransactionFinalizer(records, intents, seam.Replicate), records, intents);
+        return (new DurableTransactionFinalizer(NodeClock.System, records, intents, seam.Replicate), records, intents);
     }
 
     private static (DurableTransactionFinalizer, TransactionRecordStore, PreparedIntentStore) Build(
@@ -128,7 +129,7 @@ public sealed class TestDurableTransactionFinalizer
         PreparedIntentStore intents = new();
         seam.Records = records;
         seam.Intents = intents;
-        return (new DurableTransactionFinalizer(records, intents, seam.Replicate, scheduler), records, intents);
+        return (new DurableTransactionFinalizer(NodeClock.System, records, intents, seam.Replicate, scheduler), records, intents);
     }
 
     // Wires the anchor [init, prepare] bundle seam, mirroring the production coordinator, so the bundled
@@ -139,7 +140,7 @@ public sealed class TestDurableTransactionFinalizer
         PreparedIntentStore intents = new();
         seam.Records = records;
         seam.Intents = intents;
-        return (new DurableTransactionFinalizer(records, intents, seam.Replicate, replicateAnchorBundle: seam.ReplicateBundle), records, intents);
+        return (new DurableTransactionFinalizer(NodeClock.System, records, intents, seam.Replicate, replicateAnchorBundle: seam.ReplicateBundle), records, intents);
     }
 
     [Fact]
@@ -174,7 +175,7 @@ public sealed class TestDurableTransactionFinalizer
     {
         seam.Records = records;
         seam.Intents = intents;
-        return new DurableTransactionFinalizer(records, intents, seam.Replicate, resolution => capture(resolution),
+        return new DurableTransactionFinalizer(NodeClock.System, records, intents, seam.Replicate, resolution => capture(resolution),
             lookupRecordRouted: (transactionId, epoch, _, _) => Task.FromResult(lookup is null ? records.Get(transactionId, epoch) : lookup(transactionId, epoch)),
             materializeOnResolve: materializeOnResolve, isStopping: isStopping);
     }
@@ -356,7 +357,7 @@ public sealed class TestDurableTransactionFinalizer
         Seam commitSeam = new() { Records = commitRecords, Intents = commitIntents };
         ConcurrentQueue<(int Partition, string Key)> commits = new();
         DurableTransactionFinalizer commitFinalizer = new(
-            commitRecords, commitIntents, commitSeam.Replicate,
+            NodeClock.System, commitRecords, commitIntents, commitSeam.Replicate,
             applyCommitLocally: (p, i) => { commits.Enqueue((p, i.Key)); return Task.FromResult(true); });
 
         await commitFinalizer.FinalizeAsync(
@@ -372,7 +373,7 @@ public sealed class TestDurableTransactionFinalizer
         ConcurrentQueue<(int Partition, string Key)> rollbacks = new();
         ConcurrentQueue<(int Partition, string Key)> abortCommits = new();
         DurableTransactionFinalizer abortFinalizer = new(
-            abortRecords, abortIntents, abortSeam.Replicate,
+            NodeClock.System, abortRecords, abortIntents, abortSeam.Replicate,
             applyCommitLocally: (p, i) => { abortCommits.Enqueue((p, i.Key)); return Task.FromResult(true); },
             applyRollbackLocally: (p, i) => { rollbacks.Enqueue((p, i.Key)); return Task.FromResult(true); });
 
@@ -437,7 +438,7 @@ public sealed class TestDurableTransactionFinalizer
             return await seam.Replicate(partitionId, logType, data, admissionClass, stage, cancellationToken);
         }
 
-        DurableTransactionFinalizer finalizer = new(records, intents, Replicate);
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, Replicate);
         Task<DurableFinalizeOutcome> finalize = finalizer.FinalizeAsync(
             Input(Ts(1000), 1, (5, "acct/1"), (8, "idx/name/bob")), Validate(true), Ts(2000), CancellationToken.None);
 
@@ -476,7 +477,7 @@ public sealed class TestDurableTransactionFinalizer
         }
 
         using DurableTransactionFinalizer finalizer = new(
-            records, intents, Replicate, maxMaterializationBatchItems: 3);
+            NodeClock.System, records, intents, Replicate, maxMaterializationBatchItems: 3);
         Task<DurableFinalizeOutcome> finalize = finalizer.FinalizeAsync(
             Input(Ts(1000), 1,
                 (5, "acct/1"), (5, "acct/2"), (5, "acct/3"), (5, "acct/4"),
@@ -530,7 +531,7 @@ public sealed class TestDurableTransactionFinalizer
         }
 
         using DurableTransactionFinalizer finalizer = new(
-            records,
+            NodeClock.System, records,
             intents,
             Replicate,
             maxMaterializationBatchItems: 10,
@@ -580,7 +581,7 @@ public sealed class TestDurableTransactionFinalizer
         }
 
         using DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate, applyCommitLocally: Apply);
+            NodeClock.System, records, intents, seam.Replicate, applyCommitLocally: Apply);
         (int Partition, string Key)[] firstParticipants = Enumerable.Range(0, 40)
             .Select(i => (5, $"apply/first/{i}"))
             .ToArray();
@@ -919,7 +920,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.Intents = intents;
         // The leader commit-apply throws after the canonical decision is durable Commit.
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             applyCommitLocally: (_, _) => throw new InvalidOperationException("materialize boom"));
 
         DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(
@@ -943,7 +944,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.Intents = intents;
         // The abort resolution's leader rollback-apply throws; it must not escape and must not change the outcome.
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             applyRollbackLocally: (_, _) => throw new InvalidOperationException("rollback boom"));
 
         DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(
@@ -969,7 +970,7 @@ public sealed class TestDurableTransactionFinalizer
         // attempt can ever pass a deadline that does not advance, the finalizer drives the presumed abort itself
         // instead of answering a retry that could never terminate.
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate, attemptClock: () => Ts(10000));
+            NodeClock.System, records, intents, seam.Replicate, attemptClock: () => Ts(10000));
 
         long concluded = await MeasureCounter("kahuna.durable_tx.late_commit_conclusions", async () =>
         {
@@ -1016,7 +1017,7 @@ public sealed class TestDurableTransactionFinalizer
         });
 
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate, attemptClock: () => Ts(10000));
+            NodeClock.System, records, intents, seam.Replicate, attemptClock: () => Ts(10000));
 
         DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(input, Validate(true), opId: Ts(2000), CancellationToken.None);
 
@@ -1036,7 +1037,7 @@ public sealed class TestDurableTransactionFinalizer
         int? recordedIntents = null;
         Func<CancellationToken, Task>? deferredResolution = null;
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             resolutionScheduler: r => deferredResolution = r,
             recordDecisionLatencyMs: (_, manifestSize) => recordedIntents = manifestSize);
 
@@ -1059,7 +1060,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.Intents = intents;
         int? recordedIntents = null;
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             recordDecisionLatencyMs: (_, manifestSize) => recordedIntents = manifestSize);
 
         DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(
@@ -1264,7 +1265,7 @@ public sealed class TestDurableTransactionFinalizer
 
         // A different finalizer (synchronous resolution) fences the "abandoned" attempt: the abort is rejected
         // by the committed record, the outcome is Committed, and the resolution settles the intent inline.
-        DurableTransactionFinalizer fencer = new(records, intents, seam.Replicate);
+        DurableTransactionFinalizer fencer = new(NodeClock.System, records, intents, seam.Replicate);
         DurableFinalizeOutcome fenced = await fencer.FenceAbandonedAsync(input, opId: Ts(3000), CancellationToken.None);
 
         Assert.Equal(DurableFinalizeResult.Committed, fenced.Result);
@@ -1355,7 +1356,7 @@ public sealed class TestDurableTransactionFinalizer
         const double bundleSentinelMs = 3.25;
         DurableTransactionFinalizer.ReplicateOnePhaseBundleDelegate apply = OnePhase(records, intents);
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: async (partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct) =>
             {
                 // Models in-flight time ahead of the aggregator hand-off, so the attempt's pre-bundle share has
@@ -1397,7 +1398,7 @@ public sealed class TestDurableTransactionFinalizer
         ConcurrentQueue<string> asked = new();
 
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             applyCommitLocally: (_, _) => Task.FromResult(true),
             replicateOnePhaseBundle: OnePhase(records, intents),
             applyCommitReportingRelease: (_, intent) =>
@@ -1432,7 +1433,7 @@ public sealed class TestDurableTransactionFinalizer
         Seam seam = new() { Records = records, Intents = intents };
 
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: OnePhase(records, intents),
             applyCommitReportingRelease: (_, _) => Task.FromResult(DurableCommitApply.Applied));
 
@@ -1456,7 +1457,7 @@ public sealed class TestDurableTransactionFinalizer
 
         // A scheduler that never runs the resolution, so only the apply in line reaches the queue.
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             resolutionScheduler: _ => { },
             applyCommitLocally: (_, intent) => { applied.Enqueue(intent.Key); return Task.FromResult(true); },
             replicateOnePhaseBundle: OnePhase(records, intents));
@@ -1483,7 +1484,7 @@ public sealed class TestDurableTransactionFinalizer
         ConcurrentQueue<string> applied = new();
 
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             applyCommitLocally: (_, intent) => { applied.Enqueue(intent.Key); return Task.FromResult(true); },
             replicateOnePhaseBundle: OnePhase(records, intents),
             applyCommitReportingRelease: (_, _) =>
@@ -1517,7 +1518,7 @@ public sealed class TestDurableTransactionFinalizer
         DurableTransactionFinalizer.ReplicateOnePhaseBundleDelegate apply = OnePhase(records, intents);
 
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateAnchorBundle: seam.ReplicateBundle,
             replicateOnePhaseBundle: (partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct) =>
             {
@@ -1565,7 +1566,7 @@ public sealed class TestDurableTransactionFinalizer
         int reportingAsks = 0;
 
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: OnePhase(records, intents),
             applyCommitReportingRelease: (_, _) =>
             {
@@ -1597,7 +1598,7 @@ public sealed class TestDurableTransactionFinalizer
         const double bundleSentinelMs = 2.5;
         DurableTransactionFinalizer.ReplicateOnePhaseBundleDelegate apply = OnePhase(records, intents);
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: async (partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct) =>
             {
                 // Models both wire directions of the forward to a remote anchor leader.
@@ -1656,7 +1657,7 @@ public sealed class TestDurableTransactionFinalizer
 
         int stagedBaseCalls = 0, applies = 0;
         using DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             applyCommitLocally: async (_, _) =>
             {
                 // The first apply is the attempt's own, before the finalize returns; the resolution applies again.
@@ -1710,7 +1711,7 @@ public sealed class TestDurableTransactionFinalizer
         Task Hold(string step) => step == heldStep ? Task.Delay(StageHoldMs) : Task.CompletedTask;
 
         using DurableTransactionFinalizer finalizer = new(
-            records, intents,
+            NodeClock.System, records, intents,
             async (partitionId, logType, data, admissionClass, stage, ct) =>
             {
                 await Hold(stage switch
@@ -1749,7 +1750,7 @@ public sealed class TestDurableTransactionFinalizer
         Seam seam = new() { Records = records, Intents = intents };
 
         using DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: (_, _, _, _, _, _, _, _, _, _, _) => Task.FromResult<DurableOnePhaseReply?>(null));
 
         int checks = 0;
@@ -1793,7 +1794,7 @@ public sealed class TestDurableTransactionFinalizer
         };
 
         using DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: (_, _, _, _, _, _, _, _, _, _, _) => Task.FromResult<DurableOnePhaseReply?>(new(
                 true, true, PrepareRejectionKind.None, true, TransactionDecision.Undecided, TransactionAbortClass.None, BundledCommitVerdict.StaleBase)),
             validateStagedBases: (_, _) => Task.FromResult(
@@ -1820,7 +1821,7 @@ public sealed class TestDurableTransactionFinalizer
         Seam seam = new() { Records = records, Intents = intents };
 
         using DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: async (_, _, _, _, _, _, _, _, _, _, _) =>
             {
                 await Task.Delay(StageHoldMs);
@@ -1856,7 +1857,7 @@ public sealed class TestDurableTransactionFinalizer
         const int validationDelayMs = 1200;
         bool proposed = false;
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: (_, _, _, _, _, _, _, _, _, _, _) =>
             {
                 proposed = true;
@@ -1914,7 +1915,7 @@ public sealed class TestDurableTransactionFinalizer
 
         ConcurrentQueue<string> localApplies = new();
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             applyCommitLocally: (_, i) => { localApplies.Enqueue(i.Key); return Task.FromResult(true); },
             replicateOnePhaseBundle: OnePhase(records, intents,
                 // The competing transaction's prepare lands between this bundle's pre-flight and its ordered
@@ -1948,7 +1949,7 @@ public sealed class TestDurableTransactionFinalizer
         Seam seam = new() { Records = records, Intents = intents };
 
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: (_, _, _, _, _, _, _, _, _, _, _) => Task.FromResult<DurableOnePhaseReply?>(null));
 
         using MetricCapture gate = new("outcome", "kahuna.durable_tx.one_phase_gate");
@@ -1987,7 +1988,7 @@ public sealed class TestDurableTransactionFinalizer
 
         ConcurrentQueue<string> localApplies = new();
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             applyCommitLocally: (_, i) => { localApplies.Enqueue(i.Key); return Task.FromResult(true); },
             replicateOnePhaseBundle: OnePhase(records, intents),
             // The attempt HLC minted before the propose already lies past the frozen deadline (9000).
@@ -2023,7 +2024,7 @@ public sealed class TestDurableTransactionFinalizer
 
         DurableTransactionFinalizer.ReplicateOnePhaseBundleDelegate once = OnePhase(records, intents);
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: async (partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct) =>
             {
                 DurableOnePhaseReply? first = await once(partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct);
@@ -2053,7 +2054,7 @@ public sealed class TestDurableTransactionFinalizer
         (TransactionRecordStore records, PreparedIntentStore intents) = StoresWithProbe();
         Seam seam = new() { Records = records, Intents = intents };
 
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate, replicateOnePhaseBundle: OnePhase(records, intents));
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate, replicateOnePhaseBundle: OnePhase(records, intents));
         DurableFinalizeInput input = Input(txId, 1, (5, "acct/1"));
 
         DurableFinalizeOutcome first = await finalizer.FinalizeAsync(input, Validate(true), opId: Ts(2000), CancellationToken.None);
@@ -2079,7 +2080,7 @@ public sealed class TestDurableTransactionFinalizer
         HLCTimestamp txId = Ts(1000);
         (TransactionRecordStore records, PreparedIntentStore intents) = StoresWithProbe();
         Seam seam = new() { Records = records, Intents = intents };
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate, replicateOnePhaseBundle: OnePhase(records, intents));
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate, replicateOnePhaseBundle: OnePhase(records, intents));
 
         int vetoes = 0;
         intents.AttachStaleBaseVetoer((_, _) => vetoes++);
@@ -2121,7 +2122,7 @@ public sealed class TestDurableTransactionFinalizer
         Seam seam = new() { Records = records, Intents = intents };
 
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: OnePhase(records, intents));
 
         DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(
@@ -2153,7 +2154,7 @@ public sealed class TestDurableTransactionFinalizer
 
         DurableTransactionFinalizer.ReplicateOnePhaseBundleDelegate onePhaseSeam = OnePhase(records, intents);
         DurableTransactionFinalizer finalizer = new(
-            records, intents, seam.Replicate,
+            NodeClock.System, records, intents, seam.Replicate,
             replicateOnePhaseBundle: (partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct) =>
             {
                 onePhaseInvoked = true;
@@ -2223,7 +2224,7 @@ public sealed class TestDurableTransactionFinalizer
             DurableTransactionFinalizer.ReplicateOnePhaseBundleDelegate apply = OnePhase(Records, Intents);
 
             Finalizer = new(
-                Records, Intents, Seam.Replicate,
+                NodeClock.System, Records, Intents, Seam.Replicate,
                 resolutionScheduler: _ => { },
                 replicateAnchorBundle: Seam.ReplicateBundle,
                 replicateOnePhaseBundle: (partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct) =>
@@ -2727,7 +2728,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.Intents = intents;
 
         int helperCalls = 0;
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             resolveDecidedBlockers: (_, _, _, _, _) =>
             {
                 Interlocked.Increment(ref helperCalls);
@@ -2807,7 +2808,7 @@ public sealed class TestDurableTransactionFinalizer
         InstallCommittedBlocker(records, intents, blockerTx, "acct/2");
 
         seam.Fail = (_, type) => type == ReplicationTypes.KeyValues;
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync);
 
         using MetricCapture capture = new("outcome",
@@ -2843,7 +2844,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.Intents = intents;
         InstallCommittedBlocker(records, intents, blockerTx, "acct/2");
 
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync);
 
         using MetricCapture capture = new("outcome",
@@ -2889,7 +2890,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.Fail = (_, type) => type == ReplicationTypes.KeyValues && Interlocked.Decrement(ref materializationsRefused) >= 0;
 
         // The attempt clock stays well inside the frozen deadline (9000) for the whole wait.
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             attemptClock: Clock(2000, 2100, 2200, 2300, 2400, 2500, 2600, 2700, 2800, 2900, 3000, 3100, 3200, 3300, 3400, 3500),
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync);
 
@@ -2927,7 +2928,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.Fail = (_, type) => type == ReplicationTypes.KeyValues;
 
         // Two helping rounds inside the deadline, then the clock jumps past it; renewal is off (the default).
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             attemptClock: Clock(2000, 2500, 9500),
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync);
 
@@ -2973,7 +2974,7 @@ public sealed class TestDurableTransactionFinalizer
         // of the lease and does not renew; round 2 at 8000 has 1000 ms left and renews to 15900; round 3 at 11000
         // settles the blocker and prepares; the pre-decision check at 14000 has 1900 ms left and renews to 21900;
         // the commit's attempt at 17000 is past the frozen deadline but inside the renewed one.
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             attemptClock: Clock(5000, 8000, 11000, 14000, 17000),
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync,
             maxDeadlineExtensions: 4);
@@ -3011,7 +3012,7 @@ public sealed class TestDurableTransactionFinalizer
         int materializationsRefused = 2;
         seam.Fail = (_, type) => type == ReplicationTypes.KeyValues && Interlocked.Decrement(ref materializationsRefused) >= 0;
 
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             attemptClock: Clock(5000, 8000, 8500, 9500),
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync);
 
@@ -3048,7 +3049,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.DelayMs = (_, type) => type == ReplicationTypes.KeyValues ? 2_600 : 0;
 
         Stopwatch clock = Stopwatch.StartNew();
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             attemptClock: () => Ts(1100 + clock.ElapsedMilliseconds),
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync,
             maxDeadlineExtensions: 4);
@@ -3091,7 +3092,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.Fail = (_, type) => type == ReplicationTypes.KeyValues;
 
         // Two helping rounds inside the deadline, then the clock jumps past it before any renewal was due.
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             attemptClock: Clock(2000, 2500, 9500),
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync,
             maxDeadlineExtensions: 4);
@@ -3139,7 +3140,7 @@ public sealed class TestDurableTransactionFinalizer
             blockerTx, 1, "coord", "anchor", CommitTimestamp: Ts(600), DecisionDeadline: Ts(9000),
             ManifestHash: 0, [], OpId: Ts(600), CreatedAt: Ts(500)));
 
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             attemptClock: () => Ts(2000),
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync);
 
@@ -3242,7 +3243,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.Intents = intents;
 
         // The router now places every key on partition 99: the frozen partition 5 is retired for this key.
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate, resolveCurrentPartition: _ => 99);
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate, resolveCurrentPartition: _ => 99);
 
         using MetricCapture capture = new("outcome", "kahuna.durable_tx.finalize_prepare_retries", "kahuna.durable_tx.prepare_retry_loops");
 
@@ -3284,7 +3285,7 @@ public sealed class TestDurableTransactionFinalizer
         ConcurrentQueue<(int Partition, string Key)> applied = new();
 
         DurableTransactionFinalizer finalizer = new(
-            records,
+            NodeClock.System, records,
             intents,
             seam.Replicate,
             applyCommitLocally: (partitionId, intent) =>
@@ -3511,7 +3512,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.Fail = (_, type) => type == ReplicationTypes.TransactionRecord && refuseThisRenewal;
 
         Stopwatch clock = Stopwatch.StartNew();
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             attemptClock: () => Ts(1200 + clock.ElapsedMilliseconds),
             resolveDecidedBlockers: HelpingRecovery(records, intents, seam).TryResolveDecidedBlockersAsync,
             maxDeadlineExtensions: 4);
@@ -3554,7 +3555,7 @@ public sealed class TestDurableTransactionFinalizer
         seam.DelayMs = (_, type) => type == ReplicationTypes.PreparedIntent ? 2_600 : 0;
 
         Stopwatch clock = Stopwatch.StartNew();
-        DurableTransactionFinalizer finalizer = new(records, intents, seam.Replicate,
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
             attemptClock: () => Ts(1100 + clock.ElapsedMilliseconds),
             maxDeadlineExtensions: 4);
 

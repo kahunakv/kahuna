@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander;
@@ -196,7 +197,7 @@ public sealed class TestTryPrepareMutationsHandler : RaftTrackingTest
             raft,
             raft.ReadScheduler,
             new KeySpaceRegistry(),
-            new RangeMapStore(Track(raft), null, null, logger),
+            new RangeMapStore(NodeClock.System, Track(raft), null, null, logger),
             config,
             logger
         );

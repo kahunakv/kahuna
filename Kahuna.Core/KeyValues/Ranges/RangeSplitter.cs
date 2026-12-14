@@ -1,6 +1,7 @@
 using Kommander;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Data;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 using Kahuna.Server.KeyValues.Logging;
@@ -93,6 +94,7 @@ internal sealed class RangeSplitter
     /// </summary>
     private readonly int quiesceTtlMs;
 
+    private readonly NodeClock clock;
     private readonly IRaft raft;
     private readonly RangeMapStore rangeMapStore;
     private readonly KeyValuesManager manager;
@@ -110,6 +112,7 @@ internal sealed class RangeSplitter
         this.manager = manager;
         this.logger = logger;
         quiesceTtlMs = RangeMoveQuiesce.TtlMsOf(configuration);
+        clock = configuration.Clock;
     }
 
     /// <summary>Test seam, invoked between the bulk copy and the quiesce. Never set in production paths.</summary>
@@ -402,7 +405,7 @@ internal sealed class RangeSplitter
         // range on their own, and a write admitted on P after the catch-up copy would be unreachable the moment
         // [K,E) routes to P'. A split that outlives its quiesce refuses its attempt; the trigger retries.
         using CancellationTokenSource window = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        window.CancelAfter(RangeMoveQuiesce.WindowBudgetMs(quiescedUntil, raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()), quiesceTtlMs));
+        clock.CancelAfter(window, RangeMoveQuiesce.WindowBudgetMs(quiescedUntil, raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()), quiesceTtlMs));
         CancellationToken windowCt = window.Token;
 
         try
@@ -666,7 +669,7 @@ internal sealed class RangeSplitter
             // a lock, because locks are in-memory, leader-local, non-replicated.
             if (clampedLocks.Count > 0)
                 await KvStateMachineTransfer.EnsureLocksOnDestinationLeaderAsync(
-                    manager, keySpace, newPartitionId, clampedLocks, logger, "RangeSplitter", ct);
+                    clock, manager, keySpace, newPartitionId, clampedLocks, logger, "RangeSplitter", ct);
 
             logger.LogRangeSplitterSplit(keySpace, splitKey, descriptor.StartKey ?? "-inf", descriptor.EndKey ?? "+inf", descriptor.PartitionId, newPartitionId, newGeneration);
 

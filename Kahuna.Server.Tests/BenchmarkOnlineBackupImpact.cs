@@ -5,6 +5,7 @@ using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Pitr;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -165,7 +166,7 @@ public sealed class BenchmarkOnlineBackupImpact
             : Path.Combine(otherFs!, "kahuna_bench_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(storagePath);
 
-        RocksDbPersistenceBackend backend = new(storagePath, "bench", checkpointTrimBytesPerSec: throttle);
+        RocksDbPersistenceBackend backend = new(NodeClock.System, storagePath, "bench", checkpointTrimBytesPerSec: throttle);
         try
         {
             Seed(backend);
@@ -174,7 +175,7 @@ public sealed class BenchmarkOnlineBackupImpact
                 ? null
                 : new LiveCheckpointStaging(storagePath, Path.Combine(storagePath, "bench"),
                     [Path.Combine(storagePath, "backup-staging")], throttle);
-            LocalDirectoryArtifactStore artifacts = new(backupDir, staging);
+            LocalDirectoryArtifactStore artifacts = new(backupDir, NodeClock.System, staging);
 
             async Task Capture()
             {
@@ -183,7 +184,7 @@ public sealed class BenchmarkOnlineBackupImpact
                 await using (IBackupCheckpointStagingArea area = await artifacts.BeginLiveCheckpointAsync(backupId, ct))
                 {
                     backend.CreateCheckpointAsOf(area.LocalPath, appliedIndex: 1, cut, ct);
-                    await BackupArtifactVerifier.HashDirectoryAsync(area.LocalPath, "checkpoint/", throttle, ct);
+                    await BackupArtifactVerifier.HashDirectoryAsync(area.LocalPath, "checkpoint/", throttle, NodeClock.System, ct);
                     BackupFilePermissions.RestrictTree(area.LocalPath);
                     await area.CommitAsync(ct);
                 }
@@ -191,7 +192,7 @@ public sealed class BenchmarkOnlineBackupImpact
                 // The verify step reads every published file again.
                 await BackupArtifactVerifier.HashDirectoryAsync(
                     Path.Combine(backupDir, backupId.ToString("N"), LocalDirectoryArtifactStore.CheckpointDirectoryName),
-                    "checkpoint/", throttle, ct);
+                    "checkpoint/", throttle, NodeClock.System, ct);
             }
 
             await MeasureAsync($"rocksdb capture, {layout}, {(throttleMbps > 0 ? $"{throttleMbps} MB/s" : "unthrottled")}",
@@ -320,8 +321,8 @@ public sealed class BenchmarkOnlineBackupImpact
         Directory.CreateDirectory(dir);
         return name switch
         {
-            "rocksdb" => new RocksDbPersistenceBackend(dir, "bench"),
-            "sqlite" => new SqlitePersistenceBackend(dir, "bench"),
+            "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, dir, "bench"),
+            "sqlite" => new SqlitePersistenceBackend(NodeClock.System, dir, "bench"),
             _ => throw new ArgumentException($"unknown backend {name}")
         };
     }

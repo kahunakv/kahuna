@@ -14,6 +14,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -104,7 +105,7 @@ public sealed class TestPitrAppliedBarrier : IDisposable
         // condition is the replica's, not the backend's, and it names the partition so the caller can capture it
         // from another replica.
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, appliedHlcProbe: _ => T(50), applyBarrierTimeoutMs: 100));
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, appliedHlcProbe: _ => T(50), applyBarrierTimeoutMs: 100));
 
         Assert.True(ex.NotCaughtUp);
         Assert.False(ex.ExactCheckpointUnavailable);
@@ -127,14 +128,14 @@ public sealed class TestPitrAppliedBarrier : IDisposable
 
         // Entry 4 still has to be applied: the backup fails closed while the probe is below it.
         await Assert.ThrowsAsync<BackupDriverException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(ArtifactsDir("restart_lag")), NewCatalog("restart_lag"),
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(ArtifactsDir("restart_lag")), NewCatalog("restart_lag"),
                 flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken,
                 appliedHlcProbe: _ => HLCTimestamp.Zero, applyBarrierTimeoutMs: 100));
 
         // Once the floor covers every captured entry, nothing is left to wait for.
         Assert.True(backend.StoreDurabilityFloors([(1, 4)]));
         BackupCatalog cat = NewCatalog("restart");
-        BackupManifest m = await BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(ArtifactsDir("restart")), cat,
+        BackupManifest m = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(ArtifactsDir("restart")), cat,
             flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken,
             appliedHlcProbe: _ => HLCTimestamp.Zero, applyBarrierTimeoutMs: 100);
 
@@ -153,7 +154,7 @@ public sealed class TestPitrAppliedBarrier : IDisposable
         Put(backend, "k", 50);
         Assert.True(backend.StoreDurabilityFloors([(1, 3)]));
 
-        BackupManifest m = await BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(ArtifactsDir("restart_above")), NewCatalog("restart_above"),
+        BackupManifest m = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(ArtifactsDir("restart_above")), NewCatalog("restart_above"),
             flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken,
             appliedHlcProbe: _ => T(200), applyBarrierTimeoutMs: 500);
 
@@ -173,7 +174,7 @@ public sealed class TestPitrAppliedBarrier : IDisposable
         BackupCatalog cat = NewCatalog("axis");
         string art = ArtifactsDir("axis");
 
-        BackupManifest m = await BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, appliedHlcProbe: _ => T(100), applyBarrierTimeoutMs: 500);
+        BackupManifest m = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, appliedHlcProbe: _ => T(100), applyBarrierTimeoutMs: 500);
 
         Assert.NotNull(m);
         Assert.Single(await cat.ListAsync(TestContext.Current.CancellationToken));
@@ -188,7 +189,7 @@ public sealed class TestPitrAppliedBarrier : IDisposable
         BackupCatalog cat = NewCatalog("ok");
         string art = ArtifactsDir("ok");
 
-        BackupManifest m = await BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, appliedHlcProbe: _ => T(100), applyBarrierTimeoutMs: 5000);
+        BackupManifest m = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, appliedHlcProbe: _ => T(100), applyBarrierTimeoutMs: 5000);
 
         Assert.NotNull(m);
         Assert.Single(await cat.ListAsync(TestContext.Current.CancellationToken));
@@ -206,7 +207,7 @@ public sealed class TestPitrAppliedBarrier : IDisposable
         // Partition 1 caught up (>=100), partition 2 lagging (<120): the barrier must fail closed, naming only
         // the partition that is behind.
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1), Part(2)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, appliedHlcProbe: p => p == 1 ? T(100) : T(50), applyBarrierTimeoutMs: 100));
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1), Part(2)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: null, ct: TestContext.Current.CancellationToken, appliedHlcProbe: p => p == 1 ? T(100) : T(50), applyBarrierTimeoutMs: 100));
 
         Assert.True(ex.NotCaughtUp);
         Assert.Equal([2], ex.LaggingPartitions);
@@ -227,7 +228,7 @@ public sealed class TestPitrAppliedBarrier : IDisposable
         Task FailingFlush() => throw new IOException("background writer could not persist committed key-values");
 
         await Assert.ThrowsAsync<IOException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: FailingFlush, snapshotT: null, ct: TestContext.Current.CancellationToken, appliedHlcProbe: _ => T(100), applyBarrierTimeoutMs: 5000));
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: FailingFlush, snapshotT: null, ct: TestContext.Current.CancellationToken, appliedHlcProbe: _ => T(100), applyBarrierTimeoutMs: 5000));
 
         Assert.Empty(await cat.ListAsync(TestContext.Current.CancellationToken));
         if (Directory.Exists(art)) Assert.Empty(Directory.GetDirectories(art));

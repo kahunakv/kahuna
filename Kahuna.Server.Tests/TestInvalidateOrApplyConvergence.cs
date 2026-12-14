@@ -6,6 +6,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander;
@@ -108,7 +109,7 @@ public sealed class TestInvalidateOrApplyConvergence : RaftTrackingTest
             // of silently re-introducing the mailbox-parking regression.
             backendReadScheduler: null!,
             keySpaceRegistry: new(),
-            rangeMapStore: new(raft, null, null, NullLogger<IKahuna>.Instance),
+            rangeMapStore: new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance),
             configuration: BuildConfig(),
             logger: NullLogger<IKahuna>.Instance,
             completionReceiptStore: receiptStore);
@@ -650,7 +651,7 @@ public sealed class TestInvalidateOrApplyConvergence : RaftTrackingTest
         // the parked mutation armed — the property run U lacked (a one-shot repair lost in the pause window
         // left the key read-only to run end).
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance);
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System);
 
         PreparedIntent MakeParked(long revision) => new(
             TransactionId: Ts(1_000 + revision), Epoch: 1, Key: "park/k",
@@ -701,7 +702,7 @@ public sealed class TestInvalidateOrApplyConvergence : RaftTrackingTest
         overlay.Record("verify/a", [6], 6, HLCTimestamp.Zero, Ts(6_000), Ts(6_000), KeyValueState.Set, noRevision: false);
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance,
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System,
             unflushedWrites: overlay);
 
         replicator.ScheduleDurableCommitRepair(1, new PreparedIntent(
@@ -724,7 +725,7 @@ public sealed class TestInvalidateOrApplyConvergence : RaftTrackingTest
         KeyValueEntry flushedRow = new() { Revision = 7, Value = [7], State = KeyValueState.Set, LastModified = Ts(7_000) };
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance,
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System,
             hydrateFromBackend: (_, _) => Task.FromResult<ReadOnlyKeyValueEntry?>(flushedRow?.ToRow()));
 
         replicator.ScheduleDurableCommitRepair(1, new PreparedIntent(
@@ -818,7 +819,7 @@ public sealed class TestInvalidateOrApplyConvergence : RaftTrackingTest
             actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                 "inv-repromote-kv", null!, null!, backend, actorRaft,
                 actorRaft.ReadScheduler, new KeySpaceRegistry(),
-                new RangeMapStore(actorRaft, null, null, NullLogger<IKahuna>.Instance),
+                new RangeMapStore(NodeClock.System, actorRaft, null, null, NullLogger<IKahuna>.Instance),
                 config, NullLogger<IKahuna>.Instance);
 
         KeyValueActor? actorInstance = null;
@@ -848,7 +849,7 @@ public sealed class TestInvalidateOrApplyConvergence : RaftTrackingTest
         UnflushedKeyValueWritesIndex overlay = new();
         KeyValueReplicator replicator = new(
             writer, new KeyValueActorRing([actorRef], [actorInstance!.GetContext().PublishedHeads]), null!, null!, null!, null!,
-            NullLogger<IKahuna>.Instance,
+            NullLogger<IKahuna>.Instance, NodeClock.System,
             unflushedWrites: overlay,
             // The durable read path this node actually has: the real backend, which holds nothing for
             // the key — the replicator's durable apply for the commit's log entry never ran here.
@@ -902,7 +903,7 @@ public sealed class TestInvalidateOrApplyConvergence : RaftTrackingTest
         UnflushedKeyValueWritesIndex overlay = new();
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance,
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System,
             unflushedWrites: overlay,
             hydrateFromBackend: (_, _) => Task.FromResult<ReadOnlyKeyValueEntry?>(null),
             transactionLocallyAborted: (_, _) => true);

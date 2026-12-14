@@ -1,5 +1,7 @@
 using System.Diagnostics;
 
+using Kommander.Diagnostics;
+
 namespace Kahuna.Server.KeyValues.Transactions;
 
 /// <summary>
@@ -106,7 +108,7 @@ internal sealed class SessionRegistrationTelemetry
     /// read on the hot path.</para>
     /// </summary>
     internal SessionRegistrationForward BeginForward(SessionRegistrationOp op) =>
-        new(this, op, DurableTransactionMetrics.SessionRegistrationForwardMs.Enabled ? Stopwatch.GetTimestamp() : 0);
+        new(this, op, DurableTransactionMetrics.SessionRegistrationForwardMs.Enabled ? ValueStopwatch.GetTimestamp() : 0);
 
     /// <summary>
     /// Records how long one forwarded call took, when <paramref name="startTicks"/> carries a timestamp. The
@@ -118,7 +120,7 @@ internal sealed class SessionRegistrationTelemetry
         if (startTicks == 0)
             return;
 
-        long elapsedTicks = Stopwatch.GetTimestamp() - startTicks;
+        long elapsedTicks = ValueStopwatch.GetTimestamp() - startTicks;
 
         // A monotonic clock cannot go backwards, but a zero-length sample is meaningful and a negative one is
         // not, so a clock that surprises us is clamped rather than allowed to skew the distribution.

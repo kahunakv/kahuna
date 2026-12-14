@@ -1,6 +1,6 @@
 
 using System.Collections.Concurrent;
-using System.Diagnostics;
+using Kommander.Diagnostics;
 
 using Grpc.Core;
 using Kahuna.Communication.External.Grpc.Logging;
@@ -73,7 +73,7 @@ internal sealed class KeyValueServerBatcher
             Task previous = tail;
             TaskCompletionSource turn = new(TaskCreationOptions.RunContinuationsAsynchronously);
             tail = turn.Task;
-            return new LaneTurn(previous, turn, type, Stopwatch.GetTimestamp());
+            return new LaneTurn(previous, turn, type, ValueStopwatch.GetTimestamp());
         }
     }
 

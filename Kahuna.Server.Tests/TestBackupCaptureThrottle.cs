@@ -4,6 +4,7 @@ using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Pitr;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -39,7 +40,7 @@ public sealed class TestBackupCaptureThrottle : IDisposable
         string baseDir = Path.Combine(_tempRoot, name);
         Directory.CreateDirectory(baseDir);
 
-        using RocksDbPersistenceBackend backend = new(baseDir, "v1", checkpointTrimBytesPerSec: trimBytesPerSec);
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, baseDir, "v1", checkpointTrimBytesPerSec: trimBytesPerSec);
         for (int i = 0; i < keys; i++)
         {
             backend.StoreKeyValues([ValItem($"k/{i:D4}", RandomBytes(valueBytes), rev: 1, physicalMs: 50)]);
@@ -56,7 +57,7 @@ public sealed class TestBackupCaptureThrottle : IDisposable
     {
         CheckpointAsOf("budget", trimBytesPerSec: 64L * 1024 * 1024, keys: 200, valueBytes: 64);
 
-        using RocksDbPersistenceBackend image = new(Path.Combine(_tempRoot, "budget"), "cp");
+        using RocksDbPersistenceBackend image = new(NodeClock.System, Path.Combine(_tempRoot, "budget"), "cp");
         for (int i = 0; i < 200; i++)
         {
             ReadOnlyKeyValueEntry? entry = image.GetKeyValue($"k/{i:D4}");
@@ -93,7 +94,7 @@ public sealed class TestBackupCaptureThrottle : IDisposable
 
         long start = Stopwatch.GetTimestamp();
         (Dictionary<string, string> paced, Dictionary<string, long> pacedSizes) =
-            await BackupArtifactVerifier.HashDirectoryAsync(dir, "checkpoint/", throttleBytesPerSec: 1024 * 1024, ct);
+            await BackupArtifactVerifier.HashDirectoryAsync(dir, "checkpoint/", throttleBytesPerSec: 1024 * 1024, NodeClock.System, ct);
         TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
 
         Assert.Equal(expected, paced);
@@ -105,7 +106,7 @@ public sealed class TestBackupCaptureThrottle : IDisposable
     [Fact]
     public async Task ThroughputPacer_Unlimited_NeverWaits()
     {
-        ThroughputPacer pacer = new(0);
+        ThroughputPacer pacer = new(0, NodeClock.System);
         Assert.True(pacer.IsUnlimited);
 
         long start = Stopwatch.GetTimestamp();

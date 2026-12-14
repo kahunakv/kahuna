@@ -1,6 +1,7 @@
 
 using Nixie;
 using Kahuna.Server.KeyValues.Logging;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.ScriptParser;
 
@@ -15,18 +16,19 @@ public sealed class ScriptParserEvicterActor : IActor<ScriptParserEvicterRequest
     {
         this.logger = logger;
         
-        context.ActorSystem.StartPeriodicTimer(
+        NodeTicker.For(context.ActorSystem).StartPeriodic(
             context.Self, 
             "evict-script-parser",
             new(),
             TimeSpan.FromSeconds(300),
             TimeSpan.FromSeconds(300)
-        );//throw new NotImplementedException();
+        );
     }
     
     public Task Receive(ScriptParserEvicterRequest message)
     {
-        long now = Environment.TickCount64;
+        // Process time: the cache is shared by every node in the process, and its entries carry process time.
+        long now = ProcessClock.TickCount64;
 
         foreach (KeyValuePair<string, ScriptCacheEntry> xv in scriptParser.Cache)
         {

@@ -9,6 +9,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -76,7 +77,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("full_empty");
         string artifacts = ArtifactsDir("full_empty");
 
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         Assert.Equal(BackupType.Full, manifest.Type);
         Assert.Empty(manifest.PartitionRanges);
@@ -93,7 +94,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("full_range");
         string artifacts = ArtifactsDir("full_range");
 
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         Assert.Single(manifest.PartitionRanges);
         PartitionBackupRange r = manifest.PartitionRanges[0];
@@ -114,7 +115,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("full_mixed");
         string artifacts = ArtifactsDir("full_mixed");
 
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         Assert.Equal(3L, manifest.PartitionRanges[0].ToIndex);
         Assert.Equal(new HLCTimestamp(0, 300, 0), manifest.PartitionRanges[0].ToHlc);
@@ -127,7 +128,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("full_disk");
         string artifacts = ArtifactsDir("full_disk");
 
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         string checkpointDir = Path.Combine(artifacts, manifest.BackupId.ToString("N"), "checkpoint");
         Assert.True(Directory.Exists(checkpointDir));
@@ -141,7 +142,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("full_catalog");
         string artifacts = ArtifactsDir("full_catalog");
 
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         BackupManifest? stored = await catalog.GetAsync(manifest.BackupId, TestContext.Current.CancellationToken);
         Assert.NotNull(stored);
@@ -155,7 +156,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("full_checksum");
         string artifacts = ArtifactsDir("full_checksum");
 
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         string key = "checkpoint/" + CheckpointManifest.FileName;
         Assert.True(manifest.Checksums.ContainsKey(key));
@@ -173,7 +174,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("full_drained");
         string artifacts = ArtifactsDir("full_drained");
 
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1), draining], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1), draining], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         Assert.Single(manifest.PartitionRanges);
         Assert.Equal(1, manifest.PartitionRanges[0].PartitionId);
@@ -193,7 +194,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("buried_committed");
         string artifacts = ArtifactsDir("buried_committed");
 
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         // Partition must not be dropped; ToIndex must be the committed entry at index 1.
         Assert.Single(manifest.PartitionRanges);
@@ -222,7 +223,7 @@ public sealed class TestPitrBackupDriver : IDisposable
             return Task.CompletedTask;
         }
 
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, Flush, ct: TestContext.Current.CancellationToken);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, Flush, ct: TestContext.Current.CancellationToken);
 
         Assert.True(flushCalled, "flush delegate must be called");
 
@@ -243,7 +244,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         string artifacts = ArtifactsDir("no_flush");
 
         // Do NOT populate the backend — simulates unflushed in-memory state.
-        BackupManifest manifest = await BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, ct: TestContext.Current.CancellationToken);
+        BackupManifest manifest = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, ct: TestContext.Current.CancellationToken);
 
         // Manifest claims ToIndex = 1, but the checkpoint is empty.
         Assert.Equal(1L, manifest.PartitionRanges[0].ToIndex);
@@ -266,14 +267,14 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("inc_contiguous");
         string artifacts = ArtifactsDir("inc_contiguous");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [
             new RaftLog { Id = 3, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 300, 0) },
             new RaftLog { Id = 4, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 400, 0) }
         ])]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         Assert.Equal(BackupType.Incremental, inc.Type);
         Assert.Equal(full.BackupId, inc.ParentBackupId);
@@ -289,9 +290,9 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("inc_empty");
         string artifacts = ArtifactsDir("inc_empty");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         Assert.Empty(inc.PartitionRanges);
     }
@@ -304,7 +305,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         string artifacts = ArtifactsDir("inc_missing");
 
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(async () =>
-            await BackupDriver.RunIncrementalAsync(wal, [Part(1)], Guid.NewGuid(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken));
+            await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], Guid.NewGuid(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken));
 
         Assert.Contains("not found", ex.Message);
     }
@@ -324,10 +325,10 @@ public sealed class TestPitrBackupDriver : IDisposable
         string artifacts = ArtifactsDir("inc_new_partition");
 
         // Full backup covers only partition 1.
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         // Incremental includes partition 2 (newly joined).
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1), Part(2)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1), Part(2)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         PartitionBackupRange? p2 = inc.PartitionRanges.FirstOrDefault(r => r.PartitionId == 2);
         Assert.NotNull(p2);
@@ -345,12 +346,12 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("inc_floor");
         string artifacts = ArtifactsDir("inc_floor");
 
-        BackupManifest parentManifest = BackupManifest.CreateFull(
+        BackupManifest parentManifest = BackupManifest.CreateFull(DateTime.UtcNow,
             [PartitionBackupRange.Create(1, 1, default, 5, new HLCTimestamp(0, 500, 0))]);
         await catalog.PutAsync(parentManifest, TestContext.Current.CancellationToken);
 
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(async () =>
-            await BackupDriver.RunIncrementalAsync(wal, [Part(1)], parentManifest.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken));
+            await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], parentManifest.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken));
 
         Assert.Contains("compaction floor", ex.Message);
     }
@@ -365,7 +366,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("inc_ckpt");
         string artifacts = ArtifactsDir("inc_ckpt");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [
             new RaftLog { Id = 2, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 200, 0) },
@@ -376,7 +377,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         Assert.Equal(5L, wal.GetLastCheckpoint(1));
         Assert.Equal(0L, wal.GetCompactionFloor(1));
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         Assert.Equal(BackupType.Incremental, inc.Type);
         PartitionBackupRange range = Assert.Single(inc.PartitionRanges);
@@ -392,14 +393,14 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("inc_compacted");
         string artifacts = ArtifactsDir("inc_compacted");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [
             new RaftLog { Id = 2, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 200, 0) },
             new RaftLog { Id = 3, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 300, 0) },
             new RaftLog { Id = 4, Type = RaftLogType.CommittedCheckpoint, Time = new HLCTimestamp(0, 400, 0) }])]);
 
-        BackupManifest inc1 = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc1 = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
         Assert.Equal(4L, Assert.Single(inc1.PartitionRanges).ToIndex);
 
         // A real compaction pass removes everything below the checkpoint: the floor is now 4.
@@ -410,13 +411,13 @@ public sealed class TestPitrBackupDriver : IDisposable
 
         // A second incremental from the FULL would start at 2, below the floor: refused, full required.
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(async () =>
-            await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken));
+            await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken));
         Assert.True(ex.NeedsFullBackup);
         Assert.Contains("compaction floor is 4", ex.Message);
 
         // The chain whose high-water mark sits at or above the floor continues unaffected.
         wal.Write([(1, [new RaftLog { Id = 5, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 500, 0) }])]);
-        BackupManifest inc2 = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], inc1.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc2 = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], inc1.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
         PartitionBackupRange range = Assert.Single(inc2.PartitionRanges);
         Assert.Equal(5L, range.FromIndex);
         Assert.Equal(5L, range.ToIndex);
@@ -433,7 +434,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("inc_hidden_floor");
         string artifacts = ArtifactsDir("inc_hidden_floor");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(inner, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, inner, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         inner.Write([(1, [
             new RaftLog { Id = 2, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 200, 0) },
@@ -446,7 +447,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         Assert.Equal(0L, wal.GetCompactionFloor(1));
 
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(async () =>
-            await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken));
+            await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken));
         Assert.True(ex.NeedsFullBackup);
         Assert.Contains("no longer holds index 2", ex.Message);
 
@@ -468,8 +469,8 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("inc_new_partition_no_floor");
         string artifacts = ArtifactsDir("inc_new_partition_no_floor");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1), Part(2)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1), Part(2)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         PartitionBackupRange p2 = Assert.Single(inc.PartitionRanges, r => r.PartitionId == 2);
         Assert.Equal(5L, p2.FromIndex);
@@ -483,11 +484,11 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("inc_files");
         string artifacts = ArtifactsDir("inc_files");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [new RaftLog { Id = 2, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 200, 0) }])]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         string walFile = Path.Combine(artifacts, inc.BackupId.ToString("N"), "partition_1.wal");
         Assert.True(File.Exists(walFile));
@@ -504,11 +505,11 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("chain");
         string artifacts = ArtifactsDir("chain");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         wal.Write([(1, [new RaftLog { Id = 3, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 300, 0) }])]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         IReadOnlyList<BackupManifest> chain = await catalog.ResolveAndValidateAsync(inc.BackupId, TestContext.Current.CancellationToken);
 
@@ -530,16 +531,16 @@ public sealed class TestPitrBackupDriver : IDisposable
         BackupCatalog catalog = NewCatalog("sparse");
         string artifacts = ArtifactsDir("sparse");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         // No new WAL entries → empty incremental, P1 omitted.
-        BackupManifest inc1 = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc1 = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
         Assert.Empty(inc1.PartitionRanges);
 
         // A new entry appears after inc1.
         wal.Write([(1, [new RaftLog { Id = 3, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 300, 0) }])]);
 
-        BackupManifest inc2 = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], inc1.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc2 = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], inc1.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         PartitionBackupRange? p1 = inc2.PartitionRanges.FirstOrDefault(r => r.PartitionId == 1);
         Assert.NotNull(p1);
@@ -550,10 +551,10 @@ public sealed class TestPitrBackupDriver : IDisposable
     [Fact]
     public void Validate_HiddenGapAcrossSparseIncremental_Throws()
     {
-        BackupManifest full = BackupManifest.CreateFull(
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow,
             [PartitionBackupRange.Create(1, 1, default, 2, new HLCTimestamp(0, 200, 0))]);
-        BackupManifest inc1 = BackupManifest.CreateIncremental(full.BackupId, []); // sparse: omits P1
-        BackupManifest inc2 = BackupManifest.CreateIncremental(inc1.BackupId,
+        BackupManifest inc1 = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, []); // sparse: omits P1
+        BackupManifest inc2 = BackupManifest.CreateIncremental(DateTime.UtcNow, inc1.BackupId,
             [PartitionBackupRange.Create(1, 1, new HLCTimestamp(0, 100, 0), 5, new HLCTimestamp(0, 500, 0))]);
 
         // inc2 restarts P1 at index 1 while the transitive high-water is 2 → hidden gap, rejected.
@@ -563,10 +564,10 @@ public sealed class TestPitrBackupDriver : IDisposable
     [Fact]
     public void Validate_TransitiveContiguityAcrossSparseIncremental_Accepts()
     {
-        BackupManifest full = BackupManifest.CreateFull(
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow,
             [PartitionBackupRange.Create(1, 1, default, 2, new HLCTimestamp(0, 200, 0))]);
-        BackupManifest inc1 = BackupManifest.CreateIncremental(full.BackupId, []); // sparse: omits P1
-        BackupManifest inc2 = BackupManifest.CreateIncremental(inc1.BackupId,
+        BackupManifest inc1 = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, []); // sparse: omits P1
+        BackupManifest inc2 = BackupManifest.CreateIncremental(DateTime.UtcNow, inc1.BackupId,
             [PartitionBackupRange.Create(1, 3, new HLCTimestamp(0, 300, 0), 5, new HLCTimestamp(0, 500, 0))]);
 
         // inc2 continues from the full's high-water (2)+1 = 3 across the sparse link → accepted.
@@ -622,6 +623,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         string artifacts = ArtifactsDir("topo_stable");
 
         BackupManifest manifest = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
             topologyGenerationProbe: () => 12345L, ct: TestContext.Current.CancellationToken);
 
@@ -641,7 +643,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         long Probe() => calls++ == 0 ? 111L : 222L;
 
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
                 topologyGenerationProbe: Probe, ct: TestContext.Current.CancellationToken));
 
         Assert.True(ex.TopologyChanged);
@@ -659,6 +661,7 @@ public sealed class TestPitrBackupDriver : IDisposable
 
         // Full backup at a stable topology.
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
             topologyGenerationProbe: () => 111L, ct: TestContext.Current.CancellationToken);
 
@@ -670,7 +673,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         long Probe() => calls++ == 0 ? 111L : 222L;
 
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(async () =>
-            await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog,
+            await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog,
                 snapshotT: null, acquireRetentionHold: null, identity: default,
                 topologyGenerationProbe: Probe, ct: TestContext.Current.CancellationToken));
 
@@ -688,6 +691,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         string artifacts = ArtifactsDir("topo_diverged_inc");
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
             topologyGenerationProbe: () => 111L, ct: TestContext.Current.CancellationToken);
 
@@ -696,7 +700,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         // The topology is stable for the whole incremental, but it is not the one the full was taken at
         // (a node was evicted in between). Publishing would leave a chain nothing can restore from.
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(async () =>
-            await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog,
+            await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog,
                 topologyGenerationProbe: () => 222L, ct: TestContext.Current.CancellationToken));
 
         Assert.True(ex.NeedsFullBackup);
@@ -716,6 +720,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         string artifacts = ArtifactsDir("topo_diverged_root");
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
             topologyGenerationProbe: () => 111L, ct: TestContext.Current.CancellationToken);
 
@@ -723,6 +728,7 @@ public sealed class TestPitrBackupDriver : IDisposable
 
         // An intermediate link that records no generation must not hide the root's.
         BackupManifest inc1 = await BackupDriver.RunIncrementalAsync(
+            NodeClock.System,
             wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog,
             topologyGenerationProbe: null, ct: TestContext.Current.CancellationToken);
         Assert.Null(inc1.TopologyGeneration);
@@ -730,7 +736,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         wal.Write([(1, [new RaftLog { Id = 3, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 300, 0) }])]);
 
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(async () =>
-            await BackupDriver.RunIncrementalAsync(wal, [Part(1)], inc1.BackupId, BackupTestStores.Artifacts(artifacts), catalog,
+            await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], inc1.BackupId, BackupTestStores.Artifacts(artifacts), catalog,
                 topologyGenerationProbe: () => 222L, ct: TestContext.Current.CancellationToken));
 
         Assert.True(ex.NeedsFullBackup);
@@ -748,6 +754,7 @@ public sealed class TestPitrBackupDriver : IDisposable
 
         // A legacy base records no generation, so it constrains nothing: the validator skips nulls.
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
             topologyGenerationProbe: null, ct: TestContext.Current.CancellationToken);
         Assert.Null(full.TopologyGeneration);
@@ -755,6 +762,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         wal.Write([(1, [new RaftLog { Id = 2, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 200, 0) }])]);
 
         BackupManifest inc = await BackupDriver.RunIncrementalAsync(
+            NodeClock.System,
             wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog,
             topologyGenerationProbe: () => 222L, ct: TestContext.Current.CancellationToken);
 
@@ -774,7 +782,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         string artifacts = ArtifactsDir("coord_lost");
 
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
                 verifyCoordinator: _ => Task.FromResult(false), ct: TestContext.Current.CancellationToken));
 
         Assert.True(ex.RetryableLeadershipLoss);
@@ -791,6 +799,7 @@ public sealed class TestPitrBackupDriver : IDisposable
         string artifacts = ArtifactsDir("coord_ok");
 
         BackupManifest m = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
             verifyCoordinator: _ => Task.FromResult(true), ct: TestContext.Current.CancellationToken);
 

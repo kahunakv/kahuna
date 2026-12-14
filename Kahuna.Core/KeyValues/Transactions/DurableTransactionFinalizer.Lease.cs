@@ -93,7 +93,7 @@ internal sealed partial class DurableTransactionFinalizer
             if (!renewed.Unavailable || now > lease.Deadline || resend >= MaxRenewalResends)
                 return now;
 
-            await Task.Delay(RenewalResendDelayMs, cancellationToken).ConfigureAwait(false);
+            await clock.Delay(RenewalResendDelayMs, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -121,7 +121,7 @@ internal sealed partial class DurableTransactionFinalizer
         {
             while (true)
             {
-                Task tick = Task.Delay(cadenceMs, stepEnded.Token);
+                Task tick = clock.Delay(cadenceMs, stepEnded.Token);
                 if (await Task.WhenAny(step, tick).ConfigureAwait(false) == step || cancellationToken.IsCancellationRequested)
                     break;
 

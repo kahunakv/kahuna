@@ -1,6 +1,7 @@
 using Kahuna.Server.Diagnostics;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -139,7 +140,7 @@ public sealed class TestOutOfMemoryRestartBreaker : IDisposable
         DateTimeOffset before = DateTimeOffset.UtcNow;
         File.WriteAllText(LedgerPath, OutOfMemoryRestartBreaker.FormatLine(Exit(before.AddMinutes(-30), TimeSpan.FromSeconds(60))) + "\n");
 
-        using (OutOfMemoryExitRecorder recorder = new(LedgerPath, HeapLimit))
+        using (OutOfMemoryExitRecorder recorder = new(LedgerPath, HeapLimit, NodeClock.System))
         {
             recorder.RecordExit("DurableMaintenanceService.CollectDurableTransactionRecords");
             recorder.RecordExit(new string('x', 2_000));

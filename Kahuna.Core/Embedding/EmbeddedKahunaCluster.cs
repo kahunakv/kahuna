@@ -3,6 +3,7 @@ using Kommander.Communication;
 using Kommander.Communication.Memory;
 using Kommander.Discovery;
 using Kahuna.Server.Communication.Internode;
+using Kahuna.Server.Time;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Kahuna;
@@ -277,7 +278,8 @@ public sealed class EmbeddedKahunaCluster : IAsyncDisposable
                 }
             }
 
-            await Task.Delay(LeaderPollInterval, cancellationToken).ConfigureAwait(false);
+            // Real time: the poll belongs to the caller, not to a node, and each member has its own clock.
+            await ProcessClock.Delay(LeaderPollInterval, cancellationToken).ConfigureAwait(false);
         }
     }
 

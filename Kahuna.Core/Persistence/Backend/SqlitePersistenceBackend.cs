@@ -3,6 +3,7 @@ using Kahuna.Server.Locks;
 using Kommander;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.Time;
 using Kommander.Time;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
@@ -57,6 +58,9 @@ internal sealed class SqlitePersistenceBackend : IPersistenceBackend, IDisposabl
 
     private readonly ILogger logger;
 
+    /// <summary>The clock of the node that owns the store: revision age retention reads it.</summary>
+    private readonly NodeClock clock;
+
     // Durable pruned-history floor, stored per shard in the pitr_meta table and written (write-ahead)
     // before the revision deletes that advance it, so a crash cannot leave the floor trailing the
     // deleted history. A corrupt/unreadable floor for a store that may have pruned yields
@@ -85,10 +89,12 @@ internal sealed class SqlitePersistenceBackend : IPersistenceBackend, IDisposabl
     /// <summary>
     /// Constructor
     /// </summary>
+    /// <param name="clock">The clock of the node that owns the store.</param>
     /// <param name="path"></param>
     /// <param name="dbRevision"></param>
-    public SqlitePersistenceBackend(string path = ".", string dbRevision = "v1", ILogger? logger = null)
+    public SqlitePersistenceBackend(NodeClock clock, string path = ".", string dbRevision = "v1", ILogger? logger = null)
     {
+        this.clock = clock;
         this.path = path;
         this.dbRevision = dbRevision;
         this.logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
@@ -1372,7 +1378,7 @@ internal sealed class SqlitePersistenceBackend : IPersistenceBackend, IDisposabl
             return true;
 
         long cutoffPhysical = ageEnabled
-            ? DateTimeOffset.UtcNow.Subtract(retentionAge).ToUnixTimeMilliseconds()
+            ? clock.UtcNowOffset.Subtract(retentionAge).ToUnixTimeMilliseconds()
             : 0;
 
         int keysVisited = 0;

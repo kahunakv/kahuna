@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Microsoft.Extensions.Logging;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -44,7 +45,7 @@ public sealed class TestSqliteBackendConcurrency : IDisposable
     // Every key lives under one bucket, so every key routes to the same shard and its connection.
     private static SqlitePersistenceBackend NewPopulatedBackend(string dir, ILogger? logger = null)
     {
-        SqlitePersistenceBackend backend = new(dir, "cc", logger);
+        SqlitePersistenceBackend backend = new(NodeClock.System, dir, "cc", logger);
 
         List<PersistenceRequestItem> items = new(KeyCount);
         for (int i = 0; i < KeyCount; i++)
@@ -125,7 +126,7 @@ public sealed class TestSqliteBackendConcurrency : IDisposable
     public void DisposeThatFailsOnOneShard_StillClosesEveryOtherShard()
     {
         string dir = NewDir();
-        SqlitePersistenceBackend backend = new(dir, "cc");
+        SqlitePersistenceBackend backend = new(NodeClock.System, dir, "cc");
 
         // Spread keys over many buckets so several shard files exist.
         List<PersistenceRequestItem> items = [];

@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -194,7 +195,7 @@ public sealed class TestSnapshotFloorBoundaryTrim : RaftTrackingTest
 
         RaftManager         raft   = BuildRaft();
         KahunaConfiguration config = BuildConfig(retention);
-        SnapshotFloorStore  store  = new(raft, null, null, NullLogger<IKahuna>.Instance);
+        SnapshotFloorStore  store  = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance);
 
         // Hold timestamp = LastModified of revision 2
         HLCTimestamp holdTs     = new(1, boundaryRevision * 1000L, 0);
@@ -232,7 +233,7 @@ public sealed class TestSnapshotFloorBoundaryTrim : RaftTrackingTest
 
         RaftManager         raft   = BuildRaft();
         KahunaConfiguration config = BuildConfig(retention);
-        SnapshotFloorStore  store  = new(raft, null, null, NullLogger<IKahuna>.Instance);
+        SnapshotFloorStore  store  = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance);
         // No holds injected → floor = Zero
 
         KeyValueContext ctx     = BuildContext(raft, config, store);
@@ -322,7 +323,7 @@ public sealed class TestSnapshotFloorBoundaryTrim : RaftTrackingTest
 
         RaftManager         raft   = BuildRaft();
         KahunaConfiguration config = BuildConfig(retention);
-        SnapshotFloorStore  store  = new(raft, null, null, NullLogger<IKahuna>.Instance);
+        SnapshotFloorStore  store  = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance);
 
         // Hold at a timestamp BEFORE any revision's LastModified (revision 1 has ts 1000)
         HLCTimestamp holdTs    = new(1, 500, 0);  // older than every revision
@@ -373,7 +374,7 @@ public sealed class TestSnapshotFloorBoundaryTrim : RaftTrackingTest
 
         RaftManager         raft   = BuildRaft();
         KahunaConfiguration config = BuildConfig(retention);
-        SnapshotFloorStore  store  = new(raft, null, null, NullLogger<IKahuna>.Instance);
+        SnapshotFloorStore  store  = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance);
 
         // Hold at revision 3's timestamp → boundary = 3 (highest revision below cutoff with ts ≤ 3000)
         HLCTimestamp holdTs    = new(1, 3000L, 0);
@@ -415,7 +416,7 @@ public sealed class TestSnapshotFloorBoundaryTrim : RaftTrackingTest
 
         RaftManager         raft   = BuildRaft();
         KahunaConfiguration config = BuildConfig(retention);
-        SnapshotFloorStore  store  = new(raft, null, null, NullLogger<IKahuna>.Instance);
+        SnapshotFloorStore  store  = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance);
 
         // Hold at revision 2's timestamp but with an expiry in the past
         HLCTimestamp holdTs  = new(1, 2000, 0);
@@ -454,7 +455,7 @@ public sealed class TestSnapshotFloorBoundaryTrim : RaftTrackingTest
 
         RaftManager         raft   = BuildRaft();
         KahunaConfiguration config = BuildConfig(retention);
-        SnapshotFloorStore  store  = new(raft, null, null, NullLogger<IKahuna>.Instance);
+        SnapshotFloorStore  store  = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance);
 
         HLCTimestamp holdTs  = new(1, 2000, 0);
         HLCTimestamp expired = new(1, 1, 0);
@@ -527,7 +528,7 @@ public sealed class TestSnapshotFloorBoundaryTrim : RaftTrackingTest
 
         RaftManager         raft   = BuildRaft();
         KahunaConfiguration config = BuildConfig(retention);
-        SnapshotFloorStore  store  = new(raft, null, null, NullLogger<IKahuna>.Instance);
+        SnapshotFloorStore  store  = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance);
 
         HLCTimestamp holdTs    = new(1, 2000L, 0);
         HLCTimestamp farFuture = new(1, long.MaxValue / 2, 0);
@@ -573,7 +574,7 @@ public sealed class TestSnapshotFloorBoundaryTrim : RaftTrackingTest
 
         RaftManager         raft   = BuildRaft();
         KahunaConfiguration config = BuildConfig(retention);
-        SnapshotFloorStore  store  = new(raft, null, null, NullLogger<IKahuna>.Instance);
+        SnapshotFloorStore  store  = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance);
 
         // Hold at revision 2's LastModified → boundary = 2; trim removes revisions 1 and 3.
         HLCTimestamp holdTs    = new(1, 2000L, 0);
@@ -618,7 +619,7 @@ public sealed class TestSnapshotFloorBoundaryTrim : RaftTrackingTest
 
         RaftManager         raft   = BuildRaft();
         KahunaConfiguration config = BuildConfig(retention);
-        SnapshotFloorStore  store  = new(raft, null, null, NullLogger<IKahuna>.Instance);
+        SnapshotFloorStore  store  = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance);
 
         HLCTimestamp holdTs    = new(1, 2000L, 0);
         HLCTimestamp farFuture = new(1, long.MaxValue / 2, 0);
@@ -661,7 +662,7 @@ public sealed class TestSnapshotFloorBoundaryTrim : RaftTrackingTest
 
         RaftManager         raft   = BuildRaft();
         KahunaConfiguration config = BuildConfig(retention);
-        SnapshotFloorStore  store  = new(raft, null, null, NullLogger<IKahuna>.Instance);
+        SnapshotFloorStore  store  = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance);
 
         HLCTimestamp farFuture = new(1, long.MaxValue / 2, 0);
         Assert.True(InjectHold(store, new SnapshotHold("h1", "client", new HLCTimestamp(1, 2000L, 0), farFuture)));

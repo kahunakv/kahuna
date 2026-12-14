@@ -13,6 +13,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -84,6 +85,7 @@ public sealed class TestPitrBootstrapChainTrust : IDisposable
         wal.Write([(1, [KvLog(5, timeMs, "k", "v", 1)])]);
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(backupDir), catalog,
             identity: new BackupOwnerIdentity(clusterId, null, null, null, null, null));
 

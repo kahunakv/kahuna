@@ -333,7 +333,7 @@ internal sealed class ScriptTransactionExecutor
     /// </summary>
     private ScriptTransactionContext GetTempTransactionContext(List<KeyValueParameter>? parameters)
     {
-        return new()
+        return new(configuration.Clock)
         {
             TransactionId = HLCTimestamp.Zero,
             Locking = KeyValueTransactionLocking.Pessimistic,
@@ -508,7 +508,7 @@ internal sealed class ScriptTransactionExecutor
         // synchronously and costs nothing.
         AdmissionLease? lease;
 
-        using (PooledCancellationSource pooledAdmission = CancellationSourcePool.Rent())
+        using (PooledCancellationSource pooledAdmission = CancellationSourcePool.Rent(configuration.Clock))
         {
             CancellationTokenSource admissionCts = pooledAdmission.Source;
 
@@ -546,7 +546,7 @@ internal sealed class ScriptTransactionExecutor
         // The execution deadline starts here rather than at submission, so a script that queued behind a
         // saturated node still gets the full time it asked for to do its work. It is measured from the same
         // point as the transaction's identity below, for the same reason.
-        using PooledCancellationSource pooledExecution = CancellationSourcePool.Rent();
+        using PooledCancellationSource pooledExecution = CancellationSourcePool.Rent(configuration.Clock);
 
         CancellationTokenSource cts = pooledExecution.Source;
 
@@ -554,7 +554,7 @@ internal sealed class ScriptTransactionExecutor
 
         // A factory rather than a single instance: a script that started inside an actor turn and had to leave it
         // runs again from the start, and that second run is a new transaction with an identity of its own.
-        ScriptTransactionContext NewContext() => new()
+        ScriptTransactionContext NewContext() => new(configuration.Clock)
         {
             TransactionId = raft.HybridLogicalClock.SendOrLocalEvent(raft.GetLocalNodeId()),
             Priority = priority,
@@ -1318,7 +1318,7 @@ internal sealed class ScriptTransactionExecutor
 
                 case NodeType.Sleep:
                     RefuseInsideActorTurn(context);
-                    await SleepCommand.Execute(ast, cancellationToken);
+                    await SleepCommand.Execute(context.Clock, ast, cancellationToken);
                     break;
 
                 case NodeType.Throw:

@@ -3,6 +3,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -26,7 +27,7 @@ public sealed class TestRevisionPruneTimeBudget : IDisposable
     public TestRevisionPruneTimeBudget()
     {
         Directory.CreateDirectory(path);
-        backend = new RocksDbPersistenceBackend(path, "v1");
+        backend = new RocksDbPersistenceBackend(NodeClock.System, path, "v1");
     }
 
     public void Dispose()

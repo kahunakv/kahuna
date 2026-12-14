@@ -5,6 +5,7 @@ using Kahuna.Shared.KeyValue;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
 using Kommander.Data;
+using Kommander.Diagnostics;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
 
@@ -60,14 +61,18 @@ internal sealed partial class DurableTransactionFinalizer
         Func<HLCTimestamp>? claimedCommitFloor = null,
         CommitCallTimeline? timeline = null)
     {
-        long startTicks = Stopwatch.GetTimestamp();
+        // The node clock times the finalize up to its decision, which sizes the decision deadline of later
+        // finalizes. The stage metrics and the commit call timeline read the process stopwatch.
+        long startTicks = clock.GetTimestamp();
+        long stageStart = ValueStopwatch.GetTimestamp();
 
-        timeline?.Enter(CommitCallStage.Preflight, startTicks);
+        timeline?.Enter(CommitCallStage.Preflight, stageStart);
 
         // Test-only interleaving point; see TestAfterPreValidationHook. Read once so a concurrent
         // clear cannot fault the invocation below.
         Func<CancellationToken, Task>? afterPreValidationHook = TestAfterPreValidationHook;
         Func<CancellationToken, Task>? afterReadSetValidationHook = TestAfterReadSetValidationHook;
+        Func<DurableFinalizeInput, CancellationToken, Task>? beforeCommitDecisionHook = TestBeforeCommitDecisionHook;
 
         // ── Staged-base compare-and-set, before anything durable is proposed ──
         // Each frozen intent carries the committed base it was validated against; if that base moved — the
@@ -86,9 +91,9 @@ internal sealed partial class DurableTransactionFinalizer
         // so TryOnePhaseFinalizeAsync re-runs this validation immediately before its propose instead.
         if (validateStagedBases is not null)
         {
-            long preflightStart = Stopwatch.GetTimestamp();
+            long preflightStart = ValueStopwatch.GetTimestamp();
             StagedBaseValidation preflight = await validateStagedBases(input, cancellationToken).ConfigureAwait(false);
-            DurableTransactionMetrics.FinalizePreflightMs.Record(Stopwatch.GetElapsedTime(preflightStart).TotalMilliseconds);
+            DurableTransactionMetrics.FinalizePreflightMs.Record(MetricElapsedMs(preflightStart));
 
             switch (preflight)
             {
@@ -193,7 +198,7 @@ internal sealed partial class DurableTransactionFinalizer
         // The 2PC prepare stage's clock. When a one-phase attempt runs first and falls back, the clock restarts
         // at the fallback: the attempt's time is already recorded as one_phase_pre_bundle_ms, and charging the
         // same wall time to finalize_prepare_ms again would double-count it across sibling stage series.
-        long prepareStageStart = startTicks;
+        long prepareStageStart = stageStart;
 
         if (gate == OnePhaseGateOutcome.Entered)
         {
@@ -207,13 +212,13 @@ internal sealed partial class DurableTransactionFinalizer
             {
                 timeline?.Enter(CommitCallStage.Resolution);
 
-                recordDecisionLatencyMs?.Invoke(Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds, input.Manifest.Count);
+                recordDecisionLatencyMs?.Invoke(clock.GetElapsedTime(startTicks).TotalMilliseconds, input.Manifest.Count);
                 await FinishResolutionAsync(input, fastOutcome, cancellationToken).ConfigureAwait(false);
                 return fastOutcome;
             }
 
             DurableTransactionMetrics.OnePhaseFellBack(fallback);
-            prepareStageStart = Stopwatch.GetTimestamp();
+            prepareStageStart = ValueStopwatch.GetTimestamp();
         }
 
         if (timeline is not null)
@@ -246,7 +251,7 @@ internal sealed partial class DurableTransactionFinalizer
 
         // The first barrier alone is timed separately from the whole prepare stage, so the retry loop's share
         // (helping, backoff, re-proposals) is the difference.
-        long firstPrepareStart = Stopwatch.GetTimestamp();
+        long firstPrepareStart = ValueStopwatch.GetTimestamp();
 
         // The decision-deadline lease of this attempt: the frozen deadline, renewed while the attempt is inside a
         // productive wait — during the first prepare barrier and a long retry-loop step by AwaitRenewingLeaseAsync,
@@ -337,7 +342,7 @@ internal sealed partial class DurableTransactionFinalizer
             allPrepared = AllAcknowledged(acknowledged);
         }
 
-        DurableTransactionMetrics.FinalizeFirstPrepareMs.Record(Stopwatch.GetElapsedTime(firstPrepareStart).TotalMilliseconds);
+        DurableTransactionMetrics.FinalizeFirstPrepareMs.Record(MetricElapsedMs(firstPrepareStart));
 
         // ── Prepare retry: a prepare refused because the key still holds another transaction's intent is retried in
         // place — the record is already durable, so no re-init, and an acknowledged participant's intent stays put;
@@ -436,7 +441,7 @@ internal sealed partial class DurableTransactionFinalizer
             bool helped = false;
             if (resolveDecidedBlockers is not null)
             {
-                long helperStart = Stopwatch.GetTimestamp();
+                long helperStart = ValueStopwatch.GetTimestamp();
                 try
                 {
                     Task<BlockerHelpResult>[] helps = new Task<BlockerHelpResult>[unacknowledged.Count];
@@ -456,7 +461,7 @@ internal sealed partial class DurableTransactionFinalizer
                 catch { help = BlockerHelpResult.NotInspected; helped = false; }
                 finally
                 {
-                    helperMs += Stopwatch.GetElapsedTime(helperStart).TotalMilliseconds;
+                    helperMs += MetricElapsedMs(helperStart);
                 }
 
                 if (retryCancelled)
@@ -500,12 +505,12 @@ internal sealed partial class DurableTransactionFinalizer
             {
                 // A lag wait polls more slowly than a live-conflict wait: it may last a whole lease, and every
                 // round is a helping pass over the blockers.
-                long backoffStart = Stopwatch.GetTimestamp();
-                try { await Task.Delay(Math.Min(2 * (retryRounds + 1), settlementLag ? 50 : 20), cancellationToken).ConfigureAwait(false); }
+                long backoffStart = ValueStopwatch.GetTimestamp();
+                try { await clock.Delay(Math.Min(2 * (retryRounds + 1), settlementLag ? 50 : 20), cancellationToken).ConfigureAwait(false); }
                 catch (OperationCanceledException) { retryCancelled = true; }
                 finally
                 {
-                    backoffMs += Stopwatch.GetElapsedTime(backoffStart).TotalMilliseconds;
+                    backoffMs += MetricElapsedMs(backoffStart);
                 }
 
                 if (retryCancelled)
@@ -554,7 +559,7 @@ internal sealed partial class DurableTransactionFinalizer
                 : PrepareRetryLoopOutcome.Exhausted);
         }
 
-        DurableTransactionMetrics.FinalizePrepareMs.Record(Stopwatch.GetElapsedTime(prepareStageStart).TotalMilliseconds);
+        DurableTransactionMetrics.FinalizePrepareMs.Record(MetricElapsedMs(prepareStageStart));
 
         // The range a refused participant was frozen against moved: this input can never prepare there. Nothing
         // decided is durable (the record is Undecided and the acknowledged intents stay recoverable), so a clean
@@ -592,7 +597,7 @@ internal sealed partial class DurableTransactionFinalizer
         // durable and neither depends on the other's answer. A replica proving a validated base moved is the
         // same truthful conflict a failed validation is — ordered ahead of the decision, where the detached
         // stale-base veto carrying the same verdict used to race the commit and lose.
-        long validateStart = Stopwatch.GetTimestamp();
+        long validateStart = ValueStopwatch.GetTimestamp();
         timeline?.Enter(CommitCallStage.Validate, validateStart);
         TransactionAbortClass validation = TransactionAbortClass.None;
         if (allPrepared)
@@ -608,7 +613,7 @@ internal sealed partial class DurableTransactionFinalizer
             if (replicaFenceConfirmation is not null && !await replicaFenceConfirmation.ConfigureAwait(false) && validation == TransactionAbortClass.None)
                 validation = TransactionAbortClass.Conflict;
 
-            DurableTransactionMetrics.FinalizeValidateMs.Record(Stopwatch.GetElapsedTime(validateStart).TotalMilliseconds);
+            DurableTransactionMetrics.FinalizeValidateMs.Record(MetricElapsedMs(validateStart));
         }
 
         bool validated = validation == TransactionAbortClass.None;
@@ -620,7 +625,11 @@ internal sealed partial class DurableTransactionFinalizer
         if (allPrepared && validated && afterReadSetValidationHook is not null)
             await afterReadSetValidationHook(cancellationToken).ConfigureAwait(false);
 
-        long decisionStart = Stopwatch.GetTimestamp();
+        // Test-only: stops a transaction that is about to decide a commit, with every prepare durable.
+        if (allPrepared && validated && !identitySettled && !recordDecided && beforeCommitDecisionHook is not null)
+            await beforeCommitDecisionHook(input, cancellationToken).ConfigureAwait(false);
+
+        long decisionStart = ValueStopwatch.GetTimestamp();
         timeline?.Enter(CommitCallStage.Decision, decisionStart);
         DurableFinalizeOutcome outcome;
         if (identitySettled || recordDecided)
@@ -709,12 +718,12 @@ internal sealed partial class DurableTransactionFinalizer
 
             outcome = await DecideAsync(input, commit: false, abortClass, opId, cancellationToken, refusal, reason).ConfigureAwait(false);
         }
-        DurableTransactionMetrics.FinalizeDecisionMs.Record(Stopwatch.GetElapsedTime(decisionStart).TotalMilliseconds);
+        DurableTransactionMetrics.FinalizeDecisionMs.Record(MetricElapsedMs(decisionStart));
         timeline?.Enter(CommitCallStage.Resolution);
 
         // Record the latency up to the decision only — resolution below is excluded so it never inflates the
         // deadline window that a future finalize's prepare must fit inside.
-        recordDecisionLatencyMs?.Invoke(Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds, input.Manifest.Count);
+        recordDecisionLatencyMs?.Invoke(clock.GetElapsedTime(startTicks).TotalMilliseconds, input.Manifest.Count);
 
         // The deadline in force when the attempt ended travels with the outcome, so a same-identity retry of an
         // unresolved attempt compares its clock against the deadline the record holds, not the frozen one.

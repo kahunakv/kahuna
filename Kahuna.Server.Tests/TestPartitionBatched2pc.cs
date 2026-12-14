@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Time;
@@ -285,7 +286,7 @@ public sealed class TestPartitionBatched2pc
     {
         KeySpaceRegistry registry = new();
         DataPartitionRouter router = new(node.Raft);
-        RangeMap rangeMap = new RangeMapStore(node.Raft, null, null, logger).Current;
+        RangeMap rangeMap = new RangeMapStore(NodeClock.System, node.Raft, null, null, logger).Current;
 
         const string first = "xpb-0/k";
         int firstPartition = RangeRouting.Locate(registry, rangeMap, router, first).PartitionId;

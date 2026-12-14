@@ -1,3 +1,4 @@
+using Kahuna.Server.Time;
 using Kahuna.Server.Configuration;
 using Kahuna.Shared.KeyValue;
 using Nixie;
@@ -28,7 +29,7 @@ internal sealed class KeyValueCollectorActor : IActor<KeyValueCollectorRequest>
         this.ephemeralInstances = ephemeralInstances;
         this.persistentInstances = persistentInstances;
 
-        context.ActorSystem.StartPeriodicTimer(
+        NodeTicker.For(context.ActorSystem).StartPeriodic(
             context.Self,
             "collect-keyvalues",
             new(),
@@ -62,8 +63,9 @@ internal sealed class KeyValueCollectorActor : IActor<KeyValueCollectorRequest>
         long delayTicks = collectionInterval.Ticks * index / total;
         TimeSpan delay = delayTicks > 0 ? TimeSpan.FromTicks(delayTicks) : TimeSpan.Zero;
 
-        actorSystem.ScheduleOnce<KeyValueActor, KeyValueRequest, KeyValueResponse>(
+        NodeTicker.For(actorSystem).ScheduleOnce<KeyValueActor, KeyValueRequest, KeyValueResponse>(
             actor,
+            "collect-keyvalues-shard",
             new KeyValueRequest(KeyValueRequestType.Collect),
             delay
         );

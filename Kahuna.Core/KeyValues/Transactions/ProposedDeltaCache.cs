@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Kahuna.Utils;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
@@ -89,7 +90,7 @@ internal sealed class ProposedDeltaCache<TPayload> where TPayload : class
     }
 
     /// <summary>A cache with explicit bounds, for tests that drive the generations. <paramref name="clock"/> gives the
-    /// time in milliseconds; when it is null the cache reads <see cref="Environment.TickCount64"/>.</summary>
+    /// time in milliseconds; when it is null the cache reads <see cref="ProcessClock.TickCount64"/>.</summary>
     internal ProposedDeltaCache(int stripeCount, int generationCapacity, long generationBytes, long generationAgeMs, int maxRegisteredBytes, Func<long>? clock = null)
     {
         if (stripeCount <= 0 || (stripeCount & (stripeCount - 1)) != 0)
@@ -247,7 +248,9 @@ internal sealed class ProposedDeltaCache<TPayload> where TPayload : class
 
     private Stripe StripeOf(byte[] data) => stripes[RuntimeHelpers.GetHashCode(data) & stripeMask];
 
-    private long Now() => clock is null ? Environment.TickCount64 : clock();
+    // Process time, not a node clock: one cache serves every node of the process, and its age bound only releases
+    // entries that a miss decodes again, so no node behaviour depends on it.
+    private long Now() => clock is null ? ProcessClock.TickCount64 : clock();
 
     private static bool TakeFrom(Dictionary<byte[], Slot> generation, ref long generationKeyBytes, byte[] data, [NotNullWhen(true)] out TPayload? payload)
     {

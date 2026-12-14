@@ -4,7 +4,6 @@ using Kommander.Time;
 using Kommander.Diagnostics;
 
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 using Kahuna.Server.Communication.Internode;
@@ -78,18 +77,18 @@ internal sealed class LocatorReadOperations
         // The leadership check is stamped on both sides and tagged by whether it completed synchronously:
         // a synchronous answer is the leader's lease, an asynchronous one waits for the applied frontier or is an
         // executor read-index round.
-        long confirmStart = Stopwatch.GetTimestamp();
+        long confirmStart = ValueStopwatch.GetTimestamp();
         ValueTask<bool> confirmation = routing.ConfirmLeadershipForKeyRead(partitionId, key, durability, cancellationToken);
         bool leaseHit = confirmation.IsCompleted;
         bool confirmed = await confirmation;
-        long confirmEnd = Stopwatch.GetTimestamp();
+        long confirmEnd = ValueStopwatch.GetTimestamp();
         KeyValueReadMetrics.RecordConfirm(confirmStart, confirmEnd, leaseHit);
 
         if (confirmed)
         {
             routing.RecordLocalKeyRoute(key, partitionId);
-            LocalPointRead local = await manager.TryGetValueLocal(transactionId, key, revision, readTimestamp, durability, readMode, intentWait);
-            KeyValueReadMetrics.RecordActor(confirmEnd, Stopwatch.GetTimestamp(), local.ServedFromPublishedHead, local.Fallback);
+            LocalPointRead local = await manager.TryGetValueLocal(transactionId, key, revision, readTimestamp, durability, readMode, intentWait, cancellationToken);
+            KeyValueReadMetrics.RecordActor(confirmEnd, ValueStopwatch.GetTimestamp(), local.ServedFromPublishedHead, local.Fallback);
 
             // A read that may wait behind a write intent can be answered long after the confirmation above. Confirm
             // again, so its answer is never older than a leadership a quorum confirmed: a node that lost the
@@ -142,7 +141,7 @@ internal sealed class LocatorReadOperations
         if (!await routing.ConfirmLeadershipForKeyRead(partitionId, key, durability, cancellationToken))
             return (KeyValueResponseType.MustRetry, null);
 
-        LocalPointRead local = await manager.TryGetValueLocal(HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, durability, KeyValueReadMode.Default, default);
+        LocalPointRead local = await manager.TryGetValueLocal(HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, durability, KeyValueReadMode.Default, default, cancellationToken);
 
         return (local.Type, local.Entry);
     }
@@ -183,7 +182,7 @@ internal sealed class LocatorReadOperations
         if (await routing.ConfirmLeadershipForKeyRead(partitionId, key, durability, cancellationToken))
         {
             routing.RecordLocalKeyRoute(key, partitionId);
-            return await manager.TryExistsValue(transactionId, key, revision, readTimestamp, durability);
+            return await manager.TryExistsValue(transactionId, key, revision, readTimestamp, durability, cancellationToken);
         }
 
         string? leader = await routing.TryWaitForLeader(partitionId, cancellationToken);
@@ -289,12 +288,12 @@ internal sealed class LocatorReadOperations
         }
 
         if (fallbackKeys is null)
-            return await manager.TryExistsManyValues(transactionId, readTimestamp, localKeys!);
+            return await manager.TryExistsManyValues(transactionId, readTimestamp, localKeys!, cancellationToken);
 
         List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)> responses = new(keys.Count);
 
         if (localKeys is not null)
-            responses.AddRange(await manager.TryExistsManyValues(transactionId, readTimestamp, localKeys));
+            responses.AddRange(await manager.TryExistsManyValues(transactionId, readTimestamp, localKeys, cancellationToken));
 
         responses.AddRange(await LocateAndTryExistsManyValues(transactionId, readTimestamp, fallbackKeys, cancellationToken));
 
@@ -371,7 +370,7 @@ internal sealed class LocatorReadOperations
                     return refused;
                 }
 
-                return await manager.TryGetManyValues(transactionId, readTimestamp, keys);
+                return await manager.TryGetManyValues(transactionId, readTimestamp, keys, cancellationToken);
             }
 
             // One remote leader: the general path below, with the batch as its only group.
@@ -418,7 +417,7 @@ internal sealed class LocatorReadOperations
             }
 
             List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> readResponses =
-                await manager.TryExistsManyValues(transactionId, readTimestamp, xkeys);
+                await manager.TryExistsManyValues(transactionId, readTimestamp, xkeys, cancellationToken);
 
             lock (lockSync)
             {
@@ -460,7 +459,7 @@ internal sealed class LocatorReadOperations
             }
 
             List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> readResponses =
-                await manager.TryGetManyValues(transactionId, readTimestamp, xkeys);
+                await manager.TryGetManyValues(transactionId, readTimestamp, xkeys, cancellationToken);
 
             lock (lockSync)
             {

@@ -10,6 +10,7 @@ using Kahuna.Server.Persistence.Pitr;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Locks;
 using Kahuna.Shared.Sequences;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.Communication.Internode;
@@ -49,8 +50,21 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         /// </summary>
         public volatile HashSet<(string From, string To)>? BlockedLinks;
 
-        /// <summary>Serializes the writers of <see cref="BlockedLinks"/>. Readers never take it.</summary>
+        /// <summary>
+        /// Blocked directions as (from, to) endpoint pairs, or null when no direction is blocked. A message from
+        /// <c>From</c> to <c>To</c> is lost: the request of a call from <c>From</c>, or the reply of a call that
+        /// <c>To</c> made. Published as <see cref="BlockedLinks"/> is.
+        /// </summary>
+        public volatile HashSet<(string From, string To)>? BlockedDirections;
+
+        /// <summary>Serializes the writers of <see cref="BlockedLinks"/> and <see cref="BlockedDirections"/>. Readers never take it.</summary>
         public readonly object LinkGate = new();
+
+        /// <summary>
+        /// The gate that decides the fate of each call between two nodes, or null when calls run inline. Only a
+        /// simulation installs one; see <see cref="InstallCallGate"/>.
+        /// </summary>
+        public volatile IInterNodeCallGate? Gate;
     }
 
     private readonly SharedRoutes routes;
@@ -110,6 +124,130 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
     public int CloseTransactionCallCount => Volatile.Read(ref closeTransactionCallCount);
 
     /// <summary>
+    /// The clock of the node that calls through this view. The test seams that model a slow peer wait on it. The
+    /// node sets it when it is built over this view.
+    /// </summary>
+    internal NodeClock Clock { get; set; } = NodeClock.System;
+
+    /// <summary>
+    /// Installs the gate that decides the fate of each call between two nodes (see <see cref="IInterNodeCallGate"/>),
+    /// or removes it with null. The gate is shared with every view from <see cref="ForNode"/>, and only calls through
+    /// such a view pass it. A call that is already past the gate is not affected.
+    /// </summary>
+    internal void InstallCallGate(IInterNodeCallGate? gate) => routes.Gate = gate;
+
+    private volatile bool fenced;
+
+    /// <summary>
+    /// Cuts this view off from every node: each later call through it answers as for an unreachable node. A
+    /// simulation fences the view of a node that crashed, because the threads of the dead node keep calling
+    /// until its disposal ends, and a restarted node under the same endpoint must not share their link. Other
+    /// views are not affected.
+    /// </summary>
+    internal void Fence() => fenced = true;
+
+    /// <summary>
+    /// Runs one call on <paramref name="target"/>. Without a gate the call runs inline. With a gate, the request waits
+    /// for the gate's admission, then the target is resolved again, because it can have stopped or its link can be
+    /// blocked by then. A request that the gate loses, or whose target is gone, gives the caller
+    /// <paramref name="unanswered"/>. A duplicated request runs twice, and the caller sees the reply of the first copy.
+    /// The reply then waits for the gate, and a lost reply gives the caller <paramref name="unanswered"/> although the
+    /// call ran on the target.
+    /// <para>
+    /// After the call ran, the reply is lost when the direction from the target to this view's node is blocked (see
+    /// <see cref="BlockDirection"/>). With a gate, the reply is also lost when the link between the two nodes was
+    /// blocked while the call ran.
+    /// </para>
+    /// </summary>
+    private async Task<T> DispatchAsync<T>(
+        string node,
+        string operation,
+        IKahuna target,
+        Func<IKahuna, Task<T>> call,
+        Func<T> unanswered,
+        CancellationToken cancellationToken)
+    {
+        IInterNodeCallGate? gate = routes.Gate;
+
+        if (localEndpoint is null)
+            return await call(target);
+
+        if (gate is null)
+        {
+            if (routes.BlockedDirections is null)
+                return await call(target);
+
+            Task<T> inline = Start(call, target);
+
+            try
+            {
+                await inline;
+            }
+            catch (Exception)
+            {
+                // Observed here and rethrown below by the await of the completed task, unless the reply is lost.
+            }
+
+            return ReplyDirectionBlocked(node) ? unanswered() : await inline;
+        }
+
+        InterNodeCallTicket ticket = await gate.AdmitAsync(localEndpoint, node, operation, cancellationToken);
+
+        if (ticket.Fate == InterNodeCallFate.LoseRequest)
+            return unanswered();
+
+        if (!TryGetNode(node, out IKahuna? current))
+        {
+            await gate.ReleaseReplyAsync(ticket, cancellationToken);
+            return unanswered();
+        }
+
+        Task<T> first = Start(call, current);
+
+        try
+        {
+            await first;
+        }
+        catch (Exception)
+        {
+            // Observed here and rethrown below by the await of the completed task, unless the reply is lost.
+        }
+
+        if (ticket.Fate == InterNodeCallFate.Duplicate)
+        {
+            try
+            {
+                await Start(call, current);
+            }
+            catch (Exception)
+            {
+                // The caller sees the reply of the first copy only.
+            }
+        }
+
+        if (!await gate.ReleaseReplyAsync(ticket, cancellationToken))
+            return unanswered();
+
+        if (ReplyDirectionBlocked(node) || IsLinkBlockedEitherWay(node))
+            return unanswered();
+
+        return await first;
+
+        // A call that throws before it returns its task fails as its task would.
+        static Task<T> Start(Func<IKahuna, Task<T>> call, IKahuna target)
+        {
+            try
+            {
+                return call(target);
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException<T>(ex);
+            }
+        }
+    }
+
+    /// <summary>
     /// Sets the nodes for inter-node communication. The map is copied so the published table is never
     /// mutated by the caller after the fact and concurrent readers always observe a complete snapshot.
     /// The table is shared with every view from <see cref="ForNode"/>.
@@ -138,24 +276,68 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
     /// reply, so a call between the two nodes fails in either direction while the link is blocked. It
     /// fails before it runs, as a call to a node that is not registered does, and gets the answer that
     /// the gRPC transport gives for an unreachable peer (see <see cref="UnansweredResults"/>). A real
-    /// network can also lose only the reply after the call ran; this transport does not model that.
-    /// Only calls through a view from <see cref="ForNode"/> are checked.
+    /// network can also lose only the reply after the call ran; a blocked direction (see
+    /// <see cref="BlockDirection"/>) and a call gate (see <see cref="InstallCallGate"/>) model that. Only calls
+    /// through a view from <see cref="ForNode"/> are checked.
     /// </summary>
     public void BlockLink(string from, string to) => ChangeLink(from, to, block: true);
 
     /// <summary>Unblocks the link from <paramref name="from"/> to <paramref name="to"/>.</summary>
     public void UnblockLink(string from, string to) => ChangeLink(from, to, block: false);
 
-    /// <summary>Unblocks every link.</summary>
+    /// <summary>
+    /// Blocks the direction from <paramref name="from"/> to <paramref name="to"/>. A call from
+    /// <paramref name="from"/> to <paramref name="to"/> fails before it runs, as a call over a blocked link does. A
+    /// call from <paramref name="to"/> to <paramref name="from"/> runs, and its reply is lost: the caller gets the
+    /// answer for an unreachable peer, although the call changed the state of <paramref name="from"/>. Only calls
+    /// through a view from <see cref="ForNode"/> are checked.
+    /// </summary>
+    public void BlockDirection(string from, string to) => ChangeDirection(from, to, block: true);
+
+    /// <summary>Unblocks the direction from <paramref name="from"/> to <paramref name="to"/>.</summary>
+    public void UnblockDirection(string from, string to) => ChangeDirection(from, to, block: false);
+
+    /// <summary>Unblocks every link and every direction.</summary>
     public void UnblockAllLinks()
     {
         lock (routes.LinkGate)
+        {
             routes.BlockedLinks = null;
+            routes.BlockedDirections = null;
+        }
     }
 
     /// <summary>True when the link from <paramref name="from"/> to <paramref name="to"/> is blocked.</summary>
     public bool IsLinkBlocked(string from, string to) =>
         routes.BlockedLinks is { } blocked && blocked.Contains((from, to));
+
+    /// <summary>True when the direction from <paramref name="from"/> to <paramref name="to"/> is blocked.</summary>
+    public bool IsDirectionBlocked(string from, string to) =>
+        routes.BlockedDirections is { } blocked && blocked.Contains((from, to));
+
+    private bool ReplyDirectionBlocked(string node) =>
+        routes.BlockedDirections is { } blocked && blocked.Contains((node, localEndpoint!));
+
+    private bool IsLinkBlockedEitherWay(string node) =>
+        routes.BlockedLinks is { } blocked && (blocked.Contains((localEndpoint!, node)) || blocked.Contains((node, localEndpoint!)));
+
+    private void ChangeDirection(string from, string to, bool block)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(from);
+        ArgumentException.ThrowIfNullOrEmpty(to);
+
+        lock (routes.LinkGate)
+        {
+            HashSet<(string, string)> next = routes.BlockedDirections is { } current ? new(current) : [];
+
+            if (block)
+                next.Add((from, to));
+            else
+                next.Remove((from, to));
+
+            routes.BlockedDirections = next.Count == 0 ? null : next;
+        }
+    }
 
     private void ChangeLink(string from, string to, bool block)
     {
@@ -176,14 +358,15 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
     }
 
     /// <summary>
-    /// Resolves the target node of a call. False when the node is not registered, or when the link
-    /// between this view's node and the target is blocked in either direction. On false the call does
+    /// Resolves the target node of a call. False when the node is not registered, when the link
+    /// between this view's node and the target is blocked in either direction, or when the direction from this
+    /// view's node to the target is blocked. On false the call does
     /// not run on the target: an operation with a typed result for an unanswered call returns its
     /// <see cref="UnansweredResults"/> value, and the other operations throw <see cref="Unreachable"/>.
     /// </summary>
     private bool TryGetNode(string node, [NotNullWhen(true)] out IKahuna? kahunaNode)
     {
-        Dictionary<string, IKahuna>? current = routes.Nodes;
+        Dictionary<string, IKahuna>? current = fenced ? null : routes.Nodes;
 
         if (current is null || !current.TryGetValue(node, out kahunaNode))
         {
@@ -193,6 +376,12 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
         if (localEndpoint is not null && routes.BlockedLinks is { } blocked
             && (blocked.Contains((localEndpoint, node)) || blocked.Contains((node, localEndpoint))))
+        {
+            kahunaNode = null;
+            return false;
+        }
+
+        if (localEndpoint is not null && routes.BlockedDirections is { } directions && directions.Contains((localEndpoint, node)))
         {
             kahunaNode = null;
             return false;
@@ -240,7 +429,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             // receiver from forwarding onward.
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryLock(resource, owner, expiresMs, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryLock), kahunaNode, target => target.LocateAndTryLock(resource, owner, expiresMs, durability, cancellationToken), static () => UnansweredResults.TryLock, cancellationToken);
         }
         
         return UnansweredResults.TryLock;
@@ -269,7 +458,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryExtendLock(resource, owner, expiresMs, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryExtendLock), kahunaNode, target => target.LocateAndTryExtendLock(resource, owner, expiresMs, durability, cancellationToken), static () => UnansweredResults.TryExtendLock, cancellationToken);
         }
         
         return UnansweredResults.TryExtendLock;
@@ -296,7 +485,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryUnlock(resource, owner, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryUnlock), kahunaNode, target => target.LocateAndTryUnlock(resource, owner, durability, cancellationToken), static () => UnansweredResults.TryUnlock, cancellationToken);
         }
         
         return UnansweredResults.TryUnlock;
@@ -321,7 +510,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndGetLock(resource, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(GetLock), kahunaNode, target => target.LocateAndGetLock(resource, durability, cancellationToken), static () => UnansweredResults.GetLock, cancellationToken);
         }
         
         return UnansweredResults.GetLock;
@@ -348,7 +537,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             // the forwarded marker keeps a non-hosting receiver from forwarding onward.
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndCreateSequence(name, initialValue, increment, maxValue, blockSize, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(CreateSequence), kahunaNode, target => target.LocateAndCreateSequence(name, initialValue, increment, maxValue, blockSize, durability, cancellationToken), static () => UnansweredResults.CreateSequence, cancellationToken);
         }
 
         return UnansweredResults.CreateSequence;
@@ -369,7 +558,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndUpdateSequence(name, update, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(UpdateSequence), kahunaNode, target => target.LocateAndUpdateSequence(name, update, durability, cancellationToken), static () => UnansweredResults.UpdateSequence, cancellationToken);
         }
 
         return UnansweredResults.UpdateSequence;
@@ -389,7 +578,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndGetSequence(name, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(GetSequence), kahunaNode, target => target.LocateAndGetSequence(name, durability, cancellationToken), static () => UnansweredResults.GetSequence, cancellationToken);
         }
 
         return UnansweredResults.GetSequence;
@@ -410,7 +599,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndNextSequenceValue(name, idempotencyKey, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(NextSequenceValue), kahunaNode, target => target.LocateAndNextSequenceValue(name, idempotencyKey, durability, cancellationToken), static () => UnansweredResults.NextSequenceValue, cancellationToken);
         }
 
         return UnansweredResults.NextSequenceValue;
@@ -432,7 +621,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndReserveSequenceRange(name, count, idempotencyKey, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(ReserveSequenceRange), kahunaNode, target => target.LocateAndReserveSequenceRange(name, count, idempotencyKey, durability, cancellationToken), static () => UnansweredResults.ReserveSequenceRange, cancellationToken);
         }
 
         return UnansweredResults.ReserveSequenceRange;
@@ -452,7 +641,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndDeleteSequence(name, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(DeleteSequence), kahunaNode, target => target.LocateAndDeleteSequence(name, durability, cancellationToken), static () => UnansweredResults.DeleteSequence, cancellationToken);
         }
 
         return UnansweredResults.DeleteSequence;
@@ -490,7 +679,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTrySetKeyValue(transactionId, key, value, compareValue, compareRevision, flags, expiresMs, durability, cancellationToken, routedGeneration);
+            return await DispatchAsync(node, nameof(TrySetKeyValue), kahunaNode, target => target.LocateAndTrySetKeyValue(transactionId, key, value, compareValue, compareRevision, flags, expiresMs, durability, cancellationToken, routedGeneration), static () => UnansweredResults.TrySetKeyValue, cancellationToken);
         }
 
         return UnansweredResults.TrySetKeyValue;
@@ -523,12 +712,21 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             // Hand the receiver the whole batch, as the gRPC transport does: the receiver's batched path
             // keeps every per-item field the single-key tuple cannot carry (the conflict holder, the item's
             // conflict policy) and applies the same group leadership gate the production hop applies.
-            List<KahunaSetKeyValueResponseItem> remote = await kahunaNode.LocateAndTrySetManyKeyValue(items, cancellationToken);
+            List<KahunaSetKeyValueResponseItem>? remote = await DispatchAsync<List<KahunaSetKeyValueResponseItem>?>(
+                node,
+                nameof(TrySetManyNodeKeyValue),
+                kahunaNode,
+                async target => await target.LocateAndTrySetManyKeyValue(items, cancellationToken),
+                static () => null,
+                cancellationToken);
 
-            lock (lockSync)
-                responses.AddRange(remote);
+            if (remote is not null)
+            {
+                lock (lockSync)
+                    responses.AddRange(remote);
 
-            return;
+                return;
+            }
         }
         
         UnansweredResults.TrySetManyNodeKeyValue(items, lockSync, responses);
@@ -546,34 +744,48 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            ConcurrentBag<KahunaDeleteKeyValueResponseItem> bag = [];
-
-            foreach (KahunaDeleteKeyValueRequestItem item in items)
-            {
-                (KeyValueResponseType, long, HLCTimestamp) resp = await kahunaNode.LocateAndTryDeleteKeyValue(
-                    item.TransactionId,
-                    item.Key ?? "",
-                    item.Durability,
-                    cancellationToken
-                );
-
-                bag.Add(new()
+            ConcurrentBag<KahunaDeleteKeyValueResponseItem>? bag = await DispatchAsync<ConcurrentBag<KahunaDeleteKeyValueResponseItem>?>(
+                node,
+                nameof(TryDeleteManyNodeKeyValue),
+                kahunaNode,
+                async target =>
                 {
-                    Key = item.Key,
-                    Type = resp.Item1,
-                    Revision = resp.Item2,
-                    LastModified = resp.Item3,
-                    Durability = item.Durability
-                });
-            }
+                    ConcurrentBag<KahunaDeleteKeyValueResponseItem> deleted = [];
 
-            foreach (KahunaDeleteKeyValueResponseItem responseBag in bag)
+                    foreach (KahunaDeleteKeyValueRequestItem item in items)
+                    {
+                        (KeyValueResponseType, long, HLCTimestamp) resp = await target.LocateAndTryDeleteKeyValue(
+                            item.TransactionId,
+                            item.Key ?? "",
+                            item.Durability,
+                            cancellationToken
+                        );
+
+                        deleted.Add(new()
+                        {
+                            Key = item.Key,
+                            Type = resp.Item1,
+                            Revision = resp.Item2,
+                            LastModified = resp.Item3,
+                            Durability = item.Durability
+                        });
+                    }
+
+                    return deleted;
+                },
+                static () => null,
+                cancellationToken);
+
+            if (bag is not null)
             {
-                lock (lockSync)
-                    responses.Add(responseBag);
-            }
+                foreach (KahunaDeleteKeyValueResponseItem responseBag in bag)
+                {
+                    lock (lockSync)
+                        responses.Add(responseBag);
+                }
 
-            return;
+                return;
+            }
         }
 
         UnansweredResults.TryDeleteManyNodeKeyValue(items, lockSync, responses);
@@ -600,7 +812,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryDeleteKeyValue(transactionId, key, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryDeleteKeyValue), kahunaNode, target => target.LocateAndTryDeleteKeyValue(transactionId, key, durability, cancellationToken), static () => UnansweredResults.TryDeleteKeyValue, cancellationToken);
         }
         
         return UnansweredResults.TryDeleteKeyValue;
@@ -629,7 +841,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryExtendKeyValue(transactionId, key, expiresMs, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryExtendKeyValue), kahunaNode, target => target.LocateAndTryExtendKeyValue(transactionId, key, expiresMs, durability, cancellationToken), static () => UnansweredResults.TryExtendKeyValue, cancellationToken);
         }
         
         return UnansweredResults.TryExtendKeyValue;
@@ -661,7 +873,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryGetValue(transactionId, key, revision, readTimestamp, durability, cancellationToken, readMode: readMode, intentWait: intentWait);
+            return await DispatchAsync<(KeyValueResponseType, ReadOnlyKeyValueEntry?)>(node, nameof(TryGetValue), kahunaNode, target => target.LocateAndTryGetValue(transactionId, key, revision, readTimestamp, durability, cancellationToken, readMode: readMode, intentWait: intentWait).AsTask(), static () => UnansweredResults.TryGetValue, cancellationToken);
         }
 
         return UnansweredResults.TryGetValue;
@@ -691,7 +903,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryExistsValue(transactionId, key, revision, readTimestamp, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryExistsValue), kahunaNode, target => target.LocateAndTryExistsValue(transactionId, key, revision, readTimestamp, durability, cancellationToken), static () => UnansweredResults.TryExistsValue, cancellationToken);
         }
 
         return UnansweredResults.TryExistsValue;
@@ -711,8 +923,20 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> readResponses =
-                await kahunaNode.LocateAndTryGetManyValues(transactionId, readTimestamp, keys, cancellationToken);
+            List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)>? readResponses =
+                await DispatchAsync<List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)>?>(
+                    node,
+                    nameof(TryGetManyNodeValues),
+                    kahunaNode,
+                    async target => await target.LocateAndTryGetManyValues(transactionId, readTimestamp, keys, cancellationToken),
+                    static () => null,
+                    cancellationToken);
+
+            if (readResponses is null)
+            {
+                UnansweredResults.TryGetManyNodeValues(keys, lockSync, responses);
+                return;
+            }
 
             // Test seam: replace designated per-key results with MustRetry to simulate a per-key routing
             // transient. Only fires when GetManyValuesFault is set by a test.
@@ -762,14 +986,23 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            KeyValueProbeResult[] results = await kahunaNode.LocateAndTryProbeMany(
-                transactionId, readTimestamp, keys, lockMode, expiresMs, durability, cancellationToken, readMode: readMode, intentWait: intentWait);
+            return await DispatchAsync(
+                node,
+                nameof(TryProbeMany),
+                kahunaNode,
+                async target =>
+                {
+                    KeyValueProbeResult[] results = await target.LocateAndTryProbeMany(
+                        transactionId, readTimestamp, keys, lockMode, expiresMs, durability, cancellationToken, readMode: readMode, intentWait: intentWait);
 
-            // Test seam: count the forwarded probes, so a test can prove a remote group travelled as one message.
-            if (ProbeManyForwarded is { } observe)
-                observe(node, keys);
+                    // Test seam: count the forwarded probes, so a test can prove a remote group travelled as one message.
+                    if (ProbeManyForwarded is { } observe)
+                        observe(node, keys);
 
-            return results;
+                    return results;
+                },
+                () => UnansweredResults.TryProbeMany(keys.Length),
+                cancellationToken);
         }
 
         return UnansweredResults.TryProbeMany(keys.Length);
@@ -798,14 +1031,23 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            KeyValueProbeRangeResult[] results = await kahunaNode.LocateAndTryProbeManyRanges(
-                transactionId, readTimestamp, prefix, seeks, lockMode, expiresMs, durability, cancellationToken, readMode: readMode);
+            return await DispatchAsync(
+                node,
+                nameof(TryProbeManyRanges),
+                kahunaNode,
+                async target =>
+                {
+                    KeyValueProbeRangeResult[] results = await target.LocateAndTryProbeManyRanges(
+                        transactionId, readTimestamp, prefix, seeks, lockMode, expiresMs, durability, cancellationToken, readMode: readMode);
 
-            // Test seam: count the forwarded range probes, so a test can prove a remote group travelled as one message.
-            if (ProbeManyRangesForwarded is { } observe)
-                observe(node, seeks);
+                    // Test seam: count the forwarded range probes, so a test can prove a remote group travelled as one message.
+                    if (ProbeManyRangesForwarded is { } observe)
+                        observe(node, seeks);
 
-            return results;
+                    return results;
+                },
+                () => UnansweredResults.TryProbeManyRanges(seeks.Length),
+                cancellationToken);
         }
 
         return UnansweredResults.TryProbeManyRanges(seeks.Length);
@@ -846,11 +1088,20 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> readResponses =
-                await kahunaNode.LocateAndTryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken);
+            List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)>? readResponses =
+                await DispatchAsync<List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)>?>(
+                    node,
+                    nameof(TryExistsManyNodeValues),
+                    kahunaNode,
+                    async target => await target.LocateAndTryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken),
+                    static () => null,
+                    cancellationToken);
 
-            AddToReadManyResponses(readResponses, lockSync, responses);
-            return;
+            if (readResponses is not null)
+            {
+                AddToReadManyResponses(readResponses, lockSync, responses);
+                return;
+            }
         }
 
         UnansweredResults.TryExistsManyNodeValues(keys, lockSync, responses);
@@ -883,7 +1134,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryCheckWriteIntent(transactionId, key, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryCheckWriteIntentValue), kahunaNode, target => target.LocateAndTryCheckWriteIntent(transactionId, key, durability, cancellationToken), static () => UnansweredResults.TryCheckWriteIntentValue, cancellationToken);
         }
 
         return UnansweredResults.TryCheckWriteIntentValue;
@@ -904,7 +1155,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
             // The entry the gRPC receiver serves a grouped probe through, so the in-process cluster answers a
             // probe sent to a follower the way a networked one does.
-            return await kahunaNode.TryCheckManyWriteIntentValuesConfirmed(transactionId, keys, cancellationToken);
+            return await DispatchAsync(node, nameof(TryCheckManyWriteIntents), kahunaNode, target => target.TryCheckManyWriteIntentValuesConfirmed(transactionId, keys, cancellationToken), () => UnansweredResults.TryCheckManyWriteIntents(keys), cancellationToken);
         }
 
         return UnansweredResults.TryCheckManyWriteIntents(keys);
@@ -933,7 +1184,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryAcquireExclusiveLockObserved(transactionId, key, expiresMs, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryAcquireExclusiveLock), kahunaNode, target => target.LocateAndTryAcquireExclusiveLockObserved(transactionId, key, expiresMs, durability, cancellationToken), () => UnansweredResults.TryAcquireExclusiveLock(key, durability), cancellationToken);
         }
 
         return UnansweredResults.TryAcquireExclusiveLock(key, durability);
@@ -962,7 +1213,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryAcquireExclusivePrefixLock(transactionId, prefixKey, expiresMs, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryAcquireExclusivePrefixLock), kahunaNode, target => target.LocateAndTryAcquireExclusivePrefixLock(transactionId, prefixKey, expiresMs, durability, cancellationToken), static () => UnansweredResults.TryAcquireExclusivePrefixLock, cancellationToken);
         }
         
         return UnansweredResults.TryAcquireExclusivePrefixLock;
@@ -995,23 +1246,38 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             // leave a transaction holding locks past the one it was already refused, so two transactions over
             // the same keys could each end up holding part of the overlap and both abort with nothing done.
             // Order is preserved for the same reason: the caller reports the first refusal it finds.
-            List<(KeyValueResponseType type, string key, KeyValueDurability durability, HLCTimestamp holder, long baseRevision)> acquired = new(xkeys.Count);
+            List<(KeyValueResponseType type, string key, KeyValueDurability durability, HLCTimestamp holder, long baseRevision)>? acquired =
+                await DispatchAsync<List<(KeyValueResponseType type, string key, KeyValueDurability durability, HLCTimestamp holder, long baseRevision)>?>(
+                    node,
+                    nameof(TryAcquireNodeExclusiveLocks),
+                    kahunaNode,
+                    async target =>
+                    {
+                        List<(KeyValueResponseType type, string key, KeyValueDurability durability, HLCTimestamp holder, long baseRevision)> taken = new(xkeys.Count);
 
-            foreach ((string key, int expiresMs, KeyValueDurability durability) in xkeys)
+                        foreach ((string key, int expiresMs, KeyValueDurability durability) in xkeys)
+                        {
+                            (KeyValueResponseType type, string keyName, KeyValueDurability keyDurability, HLCTimestamp holder, long baseRevision) =
+                                await target.LocateAndTryAcquireExclusiveLockObserved(transactionId, key, expiresMs, durability, cancellationToken);
+
+                            taken.Add((type, keyName, keyDurability, holder, baseRevision));
+
+                            if (type != KeyValueResponseType.Locked)
+                                break;
+                        }
+
+                        return taken;
+                    },
+                    static () => null,
+                    cancellationToken);
+
+            if (acquired is not null)
             {
-                (KeyValueResponseType type, string keyName, KeyValueDurability keyDurability, HLCTimestamp holder, long baseRevision) =
-                    await kahunaNode.LocateAndTryAcquireExclusiveLockObserved(transactionId, key, expiresMs, durability, cancellationToken);
+                lock (lockSync)
+                    responses.AddRange(acquired);
 
-                acquired.Add((type, keyName, keyDurability, holder, baseRevision));
-
-                if (type != KeyValueResponseType.Locked)
-                    break;
+                return;
             }
-
-            lock (lockSync)
-                responses.AddRange(acquired);
-
-            return;
         }
 
         UnansweredResults.TryAcquireNodeExclusiveLocks(xkeys, lockSync, responses);
@@ -1038,7 +1304,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryReleaseExclusiveLock(transactionId, key, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryReleaseExclusiveLock), kahunaNode, target => target.LocateAndTryReleaseExclusiveLock(transactionId, key, durability, cancellationToken), () => UnansweredResults.TryReleaseExclusiveLock(key), cancellationToken);
         }
         
         return UnansweredResults.TryReleaseExclusiveLock(key);
@@ -1067,7 +1333,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryReleaseExclusivePrefixLock(transactionId, prefixKey, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryReleaseExclusivePrefixLock), kahunaNode, target => target.LocateAndTryReleaseExclusivePrefixLock(transactionId, prefixKey, durability, cancellationToken), static () => UnansweredResults.TryReleaseExclusivePrefixLock, cancellationToken);
         }
 
         return UnansweredResults.TryReleaseExclusivePrefixLock;
@@ -1101,7 +1367,13 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken);
+            return await DispatchAsync(
+                node,
+                nameof(TryAcquireRangeLock),
+                kahunaNode,
+                target => target.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken),
+                static () => UnansweredResults.TryAcquireRangeLock,
+                cancellationToken);
         }
         return UnansweredResults.TryAcquireRangeLock;
     }
@@ -1135,10 +1407,15 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             // A partition-pinned release executes on the receiver's own actor state: the sender
             // targeted the node where the lock was acquired, and re-routing through the receiver's
             // locator would misdirect the release after a split/merge cutover moved the bounds.
-            if (targetPartitionId is not null)
-                return await kahunaNode.TryReleaseExclusiveRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, durability);
-
-            return await kahunaNode.LocateAndTryReleaseExclusiveRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, durability, cancellationToken);
+            return await DispatchAsync(
+                node,
+                nameof(TryReleaseExclusiveRangeLock),
+                kahunaNode,
+                target => targetPartitionId is not null
+                    ? target.TryReleaseExclusiveRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, durability)
+                    : target.LocateAndTryReleaseExclusiveRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, durability, cancellationToken),
+                static () => UnansweredResults.TryReleaseExclusiveRangeLock,
+                cancellationToken);
         }
         return UnansweredResults.TryReleaseExclusiveRangeLock;
     }
@@ -1165,16 +1442,31 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            ConcurrentBag<(KeyValueResponseType type, string key, KeyValueDurability durability)> bag = [];
+            ConcurrentBag<(KeyValueResponseType type, string key, KeyValueDurability durability)>? bag =
+                await DispatchAsync<ConcurrentBag<(KeyValueResponseType type, string key, KeyValueDurability durability)>?>(
+                    node,
+                    nameof(TryReleaseNodeExclusiveLocks),
+                    kahunaNode,
+                    async target =>
+                    {
+                        ConcurrentBag<(KeyValueResponseType type, string key, KeyValueDurability durability)> released = [];
 
-            foreach ((string key, KeyValueDurability durability) in xkeys)
+                        foreach ((string key, KeyValueDurability durability) in xkeys)
+                        {
+                            (KeyValueResponseType type, string _) = await target.LocateAndTryReleaseExclusiveLock(transactionId, key, durability, cancellationToken);
+                            released.Add((type, key, durability));
+                        }
+
+                        return released;
+                    },
+                    static () => null,
+                    cancellationToken);
+
+            if (bag is not null)
             {
-                (KeyValueResponseType type, string _) = await kahunaNode.LocateAndTryReleaseExclusiveLock(transactionId, key, durability, cancellationToken);
-                bag.Add((type, key, durability));
+                AddToReleaseLockResponses(bag, lockSync, responses);
+                return;
             }
-
-            AddToReleaseLockResponses(bag, lockSync, responses);
-            return;
         }
         
         UnansweredResults.TryReleaseNodeExclusiveLocks(xkeys, lockSync, responses);
@@ -1220,7 +1512,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndTryPrepareMutations(transactionId, commitId, key, durability, cancellationToken, routedGeneration, recordAnchorKey);
+            return await DispatchAsync(node, nameof(TryPrepareMutations), kahunaNode, target => target.LocateAndTryPrepareMutations(transactionId, commitId, key, durability, cancellationToken, routedGeneration, recordAnchorKey), () => UnansweredResults.TryPrepareMutations(key, durability), cancellationToken);
         }
 
         return UnansweredResults.TryPrepareMutations(key, durability);
@@ -1251,16 +1543,31 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            ConcurrentBag<(KeyValueResponseType type, HLCTimestamp, string key, KeyValueDurability durability)> bag = [];
+            ConcurrentBag<(KeyValueResponseType type, HLCTimestamp, string key, KeyValueDurability durability)>? bag =
+                await DispatchAsync<ConcurrentBag<(KeyValueResponseType type, HLCTimestamp, string key, KeyValueDurability durability)>?>(
+                    node,
+                    nameof(TryPrepareNodeMutations),
+                    kahunaNode,
+                    async target =>
+                    {
+                        ConcurrentBag<(KeyValueResponseType type, HLCTimestamp, string key, KeyValueDurability durability)> prepared = [];
 
-            foreach ((string key, KeyValueDurability durability) in xkeys)
+                        foreach ((string key, KeyValueDurability durability) in xkeys)
+                        {
+                            (KeyValueResponseType type, HLCTimestamp proposalId, string _, KeyValueDurability _) = await target.LocateAndTryPrepareMutations(transactionId, commitId, key, durability, cancellationToken, 0, recordAnchorKey);
+                            prepared.Add((type, proposalId, key, durability));
+                        }
+
+                        return prepared;
+                    },
+                    static () => null,
+                    cancellationToken);
+
+            if (bag is not null)
             {
-                (KeyValueResponseType type, HLCTimestamp proposalId, string _, KeyValueDurability _) = await kahunaNode.LocateAndTryPrepareMutations(transactionId, commitId, key, durability, cancellationToken, 0, recordAnchorKey);
-                bag.Add((type, proposalId, key, durability));
+                AddToPrepareMutationsResponses(bag, lockSync, responses);
+                return;
             }
-
-            AddToPrepareMutationsResponses(bag, lockSync, responses);
-            return;
         }
         
         UnansweredResults.TryPrepareNodeMutations(xkeys, lockSync, responses);
@@ -1323,7 +1630,13 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
                 return (KeyValueResponseType.MustRetry, 0);
             }
 
-            return await kahunaNode.LocateAndTryCommitMutations(transactionId, key, ticketId, durability, cancellationToken);
+            return await DispatchAsync(
+                node,
+                nameof(TryCommitMutations),
+                kahunaNode,
+                target => target.LocateAndTryCommitMutations(transactionId, key, ticketId, durability, cancellationToken),
+                static () => UnansweredResults.TryCommitMutations,
+                cancellationToken);
         }
 
         return UnansweredResults.TryCommitMutations;
@@ -1335,7 +1648,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.DurableOperationLocal(partitionId, kind, logType, payload, cancellationToken);
+            return await DispatchAsync(node, nameof(DurableOperation), kahunaNode, target => target.DurableOperationLocal(partitionId, kind, logType, payload, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1356,7 +1669,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.DurableBundleLocal(partitionId, entries, terminal, stage, fences, cancellationToken);
+            return await DispatchAsync(node, nameof(DurableBundle), kahunaNode, target => target.DurableBundleLocal(partitionId, entries, terminal, stage, fences, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1373,7 +1686,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.DurableDecisionLocal(partitionId, decisionDelta, transactionId, epoch, fences, cancellationToken);
+            return await DispatchAsync(node, nameof(DurableDecision), kahunaNode, target => target.DurableDecisionLocal(partitionId, decisionDelta, transactionId, epoch, fences, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1391,7 +1704,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.DurableOnePhaseLocal(partitionId, recordInitDelta, anchorPrepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, cancellationToken);
+            return await DispatchAsync(node, nameof(DurableOnePhase), kahunaNode, target => target.DurableOnePhaseLocal(partitionId, recordInitDelta, anchorPrepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1405,7 +1718,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
             // The receiving node applies the page when it leads the destination group, and relays
             // it to the leader it resolves otherwise — the sender only guessed a replica.
-            return await kahunaNode.ReplicateKeyValueRangePageOnLeader(partitionId, page, cancellationToken);
+            return await DispatchAsync(node, nameof(ReplicateKeyValueRangePage), kahunaNode, target => target.ReplicateKeyValueRangePageOnLeader(partitionId, page, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1418,7 +1731,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.GetRangeHeldHistoryPageLocal(partitionId, keySpace, startKey, endKey, pins, tombstonesSince, cursor, cancellationToken);
+            return await DispatchAsync(node, nameof(GetRangeHeldHistoryPage), kahunaNode, target => target.GetRangeHeldHistoryPageLocal(partitionId, keySpace, startKey, endKey, pins, tombstonesSince, cursor, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1430,7 +1743,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.GetRangeTransactionStateLocal(partitionId, startKey, endKey, kinds, cursor, maxItems, cancellationToken);
+            return await DispatchAsync(node, nameof(GetRangeTransactionState), kahunaNode, target => target.GetRangeTransactionStateLocal(partitionId, startKey, endKey, kinds, cursor, maxItems, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1455,7 +1768,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         if (StagedBaseVerdictsStalledHook is { } stalled && stalled(node, waitMs))
         {
             if (waitMs > 0)
-                await Task.Delay(waitMs, cancellationToken);
+                await Clock.Delay(waitMs, cancellationToken);
 
             KeyValueStagedBaseVerdictEntry[] notApplied = new KeyValueStagedBaseVerdictEntry[keys.Count];
             for (int i = 0; i < keys.Count; i++)
@@ -1468,7 +1781,13 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.GetStagedBaseVerdictsLocal(partitionId, transactionId, epoch, keys, probes, waitMs, cancellationToken);
+            return await DispatchAsync(
+                node,
+                nameof(GetStagedBaseVerdicts),
+                kahunaNode,
+                target => target.GetStagedBaseVerdictsLocal(partitionId, transactionId, epoch, keys, probes, waitMs, cancellationToken),
+                () => throw Unreachable(node),
+                cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1480,7 +1799,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LookupTransactionRecordLocal(partitionId, transactionId, epoch, anchorKey, cancellationToken);
+            return await DispatchAsync(node, nameof(LookupTransactionRecord), kahunaNode, target => target.LookupTransactionRecordLocal(partitionId, transactionId, epoch, anchorKey, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1508,24 +1827,39 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            ConcurrentBag<(KeyValueResponseType, string, long, KeyValueDurability)> bag = [];
+            ConcurrentBag<(KeyValueResponseType, string, long, KeyValueDurability)>? bag =
+                await DispatchAsync<ConcurrentBag<(KeyValueResponseType, string, long, KeyValueDurability)>?>(
+                    node,
+                    nameof(TryCommitNodeMutations),
+                    kahunaNode,
+                    async target =>
+                    {
+                        ConcurrentBag<(KeyValueResponseType, string, long, KeyValueDurability)> committed = [];
 
-            foreach ((string key, HLCTimestamp ticketId, KeyValueDurability durability) in xkeys)
+                        foreach ((string key, HLCTimestamp ticketId, KeyValueDurability durability) in xkeys)
+                        {
+                            // Same transient fault seam as the single-key inter-node commit: a faulted participant's commit
+                            // never reaches the remote leader, so its prepare survives for recovery to drive.
+                            if (CommitMutationsFault is not null && CommitMutationsFault(transactionId, key))
+                            {
+                                committed.Add((KeyValueResponseType.MustRetry, key, 0, durability));
+                                continue;
+                            }
+
+                            (KeyValueResponseType type, long commitIndex) = await target.LocateAndTryCommitMutations(transactionId, key, ticketId, durability, cancellationToken);
+                            committed.Add((type, key, commitIndex, durability));
+                        }
+
+                        return committed;
+                    },
+                    static () => null,
+                    cancellationToken);
+
+            if (bag is not null)
             {
-                // Same transient fault seam as the single-key inter-node commit: a faulted participant's commit
-                // never reaches the remote leader, so its prepare survives for recovery to drive.
-                if (CommitMutationsFault is not null && CommitMutationsFault(transactionId, key))
-                {
-                    bag.Add((KeyValueResponseType.MustRetry, key, 0, durability));
-                    continue;
-                }
-
-                (KeyValueResponseType type, long commitIndex) = await kahunaNode.LocateAndTryCommitMutations(transactionId, key, ticketId, durability, cancellationToken);
-                bag.Add((type, key, commitIndex, durability));
+                AddToCommitMutationsResponses(bag, lockSync, responses);
+                return;
             }
-
-            AddToCommitMutationsResponses(bag, lockSync, responses);
-            return;
         }
         
         UnansweredResults.TryCommitNodeMutations(xkeys, lockSync, responses);
@@ -1567,7 +1901,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
             RollbackObserver?.Invoke(transactionId, key);
-            return await kahunaNode.LocateAndTryRollbackMutations(transactionId, key, ticketId, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(TryRollbackMutations), kahunaNode, target => target.LocateAndTryRollbackMutations(transactionId, key, ticketId, durability, cancellationToken), static () => UnansweredResults.TryRollbackMutations, cancellationToken);
         }
 
         return UnansweredResults.TryRollbackMutations;
@@ -1588,17 +1922,32 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            ConcurrentBag<(KeyValueResponseType, string, long, KeyValueDurability)> bag = [];
+            ConcurrentBag<(KeyValueResponseType, string, long, KeyValueDurability)>? bag =
+                await DispatchAsync<ConcurrentBag<(KeyValueResponseType, string, long, KeyValueDurability)>?>(
+                    node,
+                    nameof(TryRollbackNodeMutations),
+                    kahunaNode,
+                    async target =>
+                    {
+                        ConcurrentBag<(KeyValueResponseType, string, long, KeyValueDurability)> rolledBack = [];
 
-            foreach ((string key, HLCTimestamp ticketId, KeyValueDurability durability) in xkeys)
+                        foreach ((string key, HLCTimestamp ticketId, KeyValueDurability durability) in xkeys)
+                        {
+                            RollbackObserver?.Invoke(transactionId, key);
+                            (KeyValueResponseType type, long commitIndex) = await target.LocateAndTryRollbackMutations(transactionId, key, ticketId, durability, cancellationToken);
+                            rolledBack.Add((type, key, commitIndex, durability));
+                        }
+
+                        return rolledBack;
+                    },
+                    static () => null,
+                    cancellationToken);
+
+            if (bag is not null)
             {
-                RollbackObserver?.Invoke(transactionId, key);
-                (KeyValueResponseType type, long commitIndex) = await kahunaNode.LocateAndTryRollbackMutations(transactionId, key, ticketId, durability, cancellationToken);
-                bag.Add((type, key, commitIndex, durability));
+                AddToRollbackMutationsResponses(bag, lockSync, responses);
+                return;
             }
-
-            AddToRollbackMutationsResponses(bag, lockSync, responses);
-            return;
         }
         
         UnansweredResults.TryRollbackNodeMutations(xkeys, lockSync, responses);
@@ -1638,7 +1987,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndGetByBucket(transactionId, prefixedKey, readTimestamp, durability, cancellationToken);
+            return await DispatchAsync(node, nameof(GetByBucket), kahunaNode, target => target.LocateAndGetByBucket(transactionId, prefixedKey, readTimestamp, durability, cancellationToken), static () => UnansweredResults.GetByBucket, cancellationToken);
         }
 
         return UnansweredResults.GetByBucket;
@@ -1665,7 +2014,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             // forwarding onward, mirroring the gRPC server-batcher receive path.
             using Kahuna.Server.ForwardedRequestScope.Scope forwardedScope = Kahuna.Server.ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndGetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, cancellationToken, snapshotAtLeader: snapshotAtLeader, readMode: readMode);
+            return await DispatchAsync(node, nameof(GetByRange), kahunaNode, target => target.LocateAndGetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, cancellationToken, snapshotAtLeader: snapshotAtLeader, readMode: readMode), static () => UnansweredResults.GetByRange, cancellationToken);
         }
 
         return UnansweredResults.GetByRange;
@@ -1682,7 +2031,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
     public async Task<KeyValueGetByBucketResult> ScanByPrefix(string node, string prefixedKey, HLCTimestamp readTimestamp, KeyValueDurability durability, bool includeTombstones, CancellationToken cancellationToken)
     {
         if (TryGetNode(node, out IKahuna? kahunaNode))
-            return await kahunaNode.ScanByPrefix(prefixedKey, readTimestamp, durability, includeTombstones);
+            return await DispatchAsync(node, nameof(ScanByPrefix), kahunaNode, target => target.ScanByPrefix(prefixedKey, readTimestamp, durability, includeTombstones), static () => UnansweredResults.ScanByPrefix, cancellationToken);
 
         return UnansweredResults.ScanByPrefix;
     }
@@ -1700,7 +2049,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndStartTransaction(options, cancellationToken);
+            return await DispatchAsync(node, nameof(StartTransaction), kahunaNode, target => target.LocateAndStartTransaction(options, cancellationToken), static () => UnansweredResults.StartTransaction, cancellationToken);
         }
 
         return UnansweredResults.StartTransaction;
@@ -1712,7 +2061,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndCommitTransaction(handle, cancellationToken);
+            return await DispatchAsync(node, nameof(CommitTransaction), kahunaNode, target => target.LocateAndCommitTransaction(handle, cancellationToken), () => UnansweredResults.CommitTransaction(handle), cancellationToken);
         }
 
         return UnansweredResults.CommitTransaction(handle);
@@ -1724,7 +2073,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndRollbackTransaction(handle, cancellationToken);
+            return await DispatchAsync(node, nameof(RollbackTransaction), kahunaNode, target => target.LocateAndRollbackTransaction(handle, cancellationToken), static () => UnansweredResults.RollbackTransaction, cancellationToken);
         }
 
         return UnansweredResults.RollbackTransaction;
@@ -1746,7 +2095,13 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
             (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy) answer =
-                await kahunaNode.LocateAndBeginOperation(coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken);
+                await DispatchAsync(
+                    node,
+                    nameof(BeginOperation),
+                    kahunaNode,
+                    target => target.LocateAndBeginOperation(coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken),
+                    static () => UnansweredResults.BeginOperation,
+                    cancellationToken);
 
             if (BeginOperationResponseFault is not null && BeginOperationResponseFault(transactionId, operationId))
                 return UnansweredResults.BeginOperation;
@@ -1793,7 +2148,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             // only within the forward budget, so a probe's own sends cannot start another probe round.
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.CompleteOperationInbound(coordinatorKey, transactionId, operationId, payload);
+            return await DispatchAsync(node, nameof(CompleteOperation), kahunaNode, target => target.CompleteOperationInbound(coordinatorKey, transactionId, operationId, payload), static () => UnansweredResults.CompleteOperation, cancellationToken);
         }
 
         return UnansweredResults.CompleteOperation;
@@ -1847,7 +2202,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             // the session, or a replica that does not lead, and its own session table answers for neither.
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndGetTransactionWorkingSet(coordinatorKey, transactionId, cancellationToken);
+            return await DispatchAsync(node, nameof(GetTransactionWorkingSet), kahunaNode, target => target.LocateAndGetTransactionWorkingSet(coordinatorKey, transactionId, cancellationToken), static () => UnansweredResults.GetTransactionWorkingSet, cancellationToken);
         }
 
         return UnansweredResults.GetTransactionWorkingSet;
@@ -1862,7 +2217,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             // Route through the locator, for the reason GetTransactionWorkingSet gives.
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndCloseTransaction(coordinatorKey, transactionId, cancellationToken);
+            return await DispatchAsync(node, nameof(CloseTransaction), kahunaNode, target => target.LocateAndCloseTransaction(coordinatorKey, transactionId, cancellationToken), static () => UnansweredResults.CloseTransaction, cancellationToken);
         }
 
         return UnansweredResults.CloseTransaction;
@@ -1874,7 +2229,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.RegisterKeyRangeAsync(keySpace, cancellationToken);
+            return await DispatchAsync(node, nameof(EnsureKeyRangeSeeded), kahunaNode, target => target.RegisterKeyRangeAsync(keySpace, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1886,7 +2241,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.RemoveKeyRangeAsync(keySpace, cancellationToken);
+            return await DispatchAsync(node, nameof(EnsureKeyRangeRemoved), kahunaNode, target => target.RemoveKeyRangeAsync(keySpace, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -1895,7 +2250,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
     public async Task<List<KeyValueRangeLock>> GetRangeLocks(string node, string keySpace, CancellationToken cancellationToken)
     {
         if (TryGetNode(node, out IKahuna? kahunaNode))
-            return await kahunaNode.GetRangeLocks(keySpace);
+            return await DispatchAsync(node, nameof(GetRangeLocks), kahunaNode, target => target.GetRangeLocks(keySpace), () => throw Unreachable(node), cancellationToken);
 
         throw Unreachable(node);
     }
@@ -1904,7 +2259,18 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
     {
         if (TryGetNode(node, out IKahuna? kahunaNode))
         {
-            await kahunaNode.ImportRangeLocks(keySpace, locks);
+            await DispatchAsync(
+                node,
+                nameof(ImportRangeLocks),
+                kahunaNode,
+                async target =>
+                {
+                    await target.ImportRangeLocks(keySpace, locks);
+                    return true;
+                },
+                () => throw Unreachable(node),
+                cancellationToken);
+
             return;
         }
 
@@ -1914,9 +2280,15 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
     public async Task<bool> ImportCompletionReceipts(string node, int partitionId, IReadOnlyCollection<CompletionReceiptRecord> receipts, CancellationToken cancellationToken, bool forget = false)
     {
         if (TryGetNode(node, out IKahuna? kahunaNode))
-            return forget
-                ? await kahunaNode.ForgetCompletionReceiptsReplicated(partitionId, receipts)
-                : await kahunaNode.ImportCompletionReceiptsReplicated(partitionId, receipts);
+            return await DispatchAsync(
+                node,
+                nameof(ImportCompletionReceipts),
+                kahunaNode,
+                target => forget
+                    ? target.ForgetCompletionReceiptsReplicated(partitionId, receipts)
+                    : target.ImportCompletionReceiptsReplicated(partitionId, receipts),
+                () => throw Unreachable(node),
+                cancellationToken);
 
         throw Unreachable(node);
     }
@@ -1928,7 +2300,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndAcquireSnapshotHold(holderId, timestamp, leaseMs, cancellationToken);
+            return await DispatchAsync(node, nameof(AcquireSnapshotHold), kahunaNode, target => target.LocateAndAcquireSnapshotHold(holderId, timestamp, leaseMs, cancellationToken), static () => UnansweredResults.AcquireSnapshotHold, cancellationToken);
         }
 
         return UnansweredResults.AcquireSnapshotHold;
@@ -1941,7 +2313,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndRenewSnapshotHold(holdId, leaseMs, cancellationToken);
+            return await DispatchAsync(node, nameof(RenewSnapshotHold), kahunaNode, target => target.LocateAndRenewSnapshotHold(holdId, leaseMs, cancellationToken), static () => UnansweredResults.RenewSnapshotHold, cancellationToken);
         }
 
         return UnansweredResults.RenewSnapshotHold;
@@ -1954,7 +2326,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.LocateAndReleaseSnapshotHold(holdId, cancellationToken);
+            return await DispatchAsync(node, nameof(ReleaseSnapshotHold), kahunaNode, target => target.LocateAndReleaseSnapshotHold(holdId, cancellationToken), static () => UnansweredResults.ReleaseSnapshotHold, cancellationToken);
         }
 
         return UnansweredResults.ReleaseSnapshotHold;
@@ -1967,7 +2339,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.GetSnapshotFloor(cancellationToken);
+            return await DispatchAsync(node, nameof(GetSnapshotFloor), kahunaNode, target => target.GetSnapshotFloor(cancellationToken), static () => UnansweredResults.GetSnapshotFloor, cancellationToken);
         }
 
         return UnansweredResults.GetSnapshotFloor;
@@ -1979,30 +2351,44 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.HistoryHold(request, cancellationToken);
+            return await DispatchAsync(node, nameof(HistoryHold), kahunaNode, target => target.HistoryHold(request, cancellationToken), static () => UnansweredResults.HistoryHold, cancellationToken);
         }
 
         return UnansweredResults.HistoryHold;
     }
 
-    public Task<IReadOnlyList<string>?> GetAppliedLogTypes(string node, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<string>?> GetAppliedLogTypes(string node, CancellationToken cancellationToken)
     {
         // A node that is gone, or not yet registered here, does not answer.
         if (!TryGetNode(node, out IKahuna? kahunaNode))
-            return Task.FromResult(UnansweredResults.GetAppliedLogTypes);
+            return UnansweredResults.GetAppliedLogTypes;
 
         using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
-        return Task.FromResult(kahunaNode.GetAppliedLogTypes());
+
+        return await DispatchAsync(
+            node,
+            nameof(GetAppliedLogTypes),
+            kahunaNode,
+            target => Task.FromResult(target.GetAppliedLogTypes()),
+            static () => UnansweredResults.GetAppliedLogTypes,
+            cancellationToken);
     }
 
-    public Task<bool> ReportFenceWedge(string node, int partitionId, string key, long headRevision, string reporter, CancellationToken cancellationToken)
+    public async Task<bool> ReportFenceWedge(string node, int partitionId, string key, long headRevision, string reporter, CancellationToken cancellationToken)
     {
         // A node that is gone, or not yet registered here, does not answer.
         if (!TryGetNode(node, out IKahuna? kahunaNode))
-            return Task.FromResult(UnansweredResults.ReportFenceWedge);
+            return UnansweredResults.ReportFenceWedge;
 
         using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
-        return Task.FromResult(kahunaNode.ReportFenceWedge(partitionId, key, headRevision, reporter));
+
+        return await DispatchAsync(
+            node,
+            nameof(ReportFenceWedge),
+            kahunaNode,
+            target => Task.FromResult(target.ReportFenceWedge(partitionId, key, headRevision, reporter)),
+            static () => UnansweredResults.ReportFenceWedge,
+            cancellationToken);
     }
 
     public async Task<(KeyValueResponseType Type, KeyValueApplyFingerprint Fingerprint)>
@@ -2012,7 +2398,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.GetPartitionApplyFingerprint(partitionId, cancellationToken);
+            return await DispatchAsync(node, nameof(GetPartitionApplyFingerprint), kahunaNode, target => target.GetPartitionApplyFingerprint(partitionId, cancellationToken), static () => UnansweredResults.GetPartitionApplyFingerprint, cancellationToken);
         }
 
         return UnansweredResults.GetPartitionApplyFingerprint;
@@ -2025,7 +2411,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.CaptureBackupPartAsync(request, sink, cancellationToken);
+            return await DispatchAsync(node, nameof(CaptureBackupPart), kahunaNode, target => target.CaptureBackupPartAsync(request, sink, cancellationToken), () => throw Unreachable(node), cancellationToken);
         }
 
         throw Unreachable(node);
@@ -2038,7 +2424,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.GetPreparedIntentPresence(partitionId, transactionId, epoch, key, cancellationToken);
+            return await DispatchAsync(node, nameof(GetPreparedIntentPresence), kahunaNode, target => target.GetPreparedIntentPresence(partitionId, transactionId, epoch, key, cancellationToken), static () => UnansweredResults.GetPreparedIntentPresence, cancellationToken);
         }
 
         return UnansweredResults.GetPreparedIntentPresence;
@@ -2051,7 +2437,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.ConfirmRangeQuiesce(partitionId, keySpace, startKey, endKey, owner, cancellationToken);
+            return await DispatchAsync(node, nameof(ConfirmRangeQuiesce), kahunaNode, target => target.ConfirmRangeQuiesce(partitionId, keySpace, startKey, endKey, owner, cancellationToken), static () => UnansweredResults.ConfirmRangeQuiesce, cancellationToken);
         }
 
         return UnansweredResults.ConfirmRangeQuiesce;
@@ -2064,7 +2450,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await kahunaNode.SettleDecidedBlockers(partitionId, keys, transactionId, epoch, cancellationToken);
+            return await DispatchAsync(node, nameof(SettleDecidedBlockers), kahunaNode, target => target.SettleDecidedBlockers(partitionId, keys, transactionId, epoch, cancellationToken), static () => UnansweredResults.SettleDecidedBlockers, cancellationToken);
         }
 
         return UnansweredResults.SettleDecidedBlockers;

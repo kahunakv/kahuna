@@ -1,4 +1,5 @@
 
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.Persistence.Pitr;
@@ -33,7 +34,11 @@ public sealed class BackupManifest
 
     public BackupType Type { get; set; }
 
-    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    /// <summary>
+    /// When the backup was created, on the wall clock of the node that created it. A manifest built without a time
+    /// starts with the time of the system clock.
+    /// </summary>
+    public DateTime CreatedAtUtc { get; set; } = NodeClock.System.UtcNow;
 
     /// <summary>
     /// Null for Full backups; the <see cref="BackupId"/> of the immediately preceding
@@ -189,17 +194,29 @@ public sealed class BackupManifest
     /// </summary>
     public Dictionary<string, long> Sizes { get; set; } = [];
 
-    public static BackupManifest CreateFull(List<PartitionBackupRange> partitionRanges) => new()
+    /// <summary>A Full manifest created now, on the system clock.</summary>
+    public static BackupManifest CreateFull(List<PartitionBackupRange> partitionRanges) =>
+        CreateFull(NodeClock.System.UtcNow, partitionRanges);
+
+    /// <summary>A Full manifest created at <paramref name="createdAtUtc"/>.</summary>
+    public static BackupManifest CreateFull(DateTime createdAtUtc, List<PartitionBackupRange> partitionRanges) => new()
     {
         FormatVersion = CurrentFormatVersion,
         Type = BackupType.Full,
+        CreatedAtUtc = createdAtUtc,
         PartitionRanges = partitionRanges
     };
 
-    public static BackupManifest CreateIncremental(Guid parentId, List<PartitionBackupRange> partitionRanges) => new()
+    /// <summary>An Incremental manifest over <paramref name="parentId"/>, created now, on the system clock.</summary>
+    public static BackupManifest CreateIncremental(Guid parentId, List<PartitionBackupRange> partitionRanges) =>
+        CreateIncremental(NodeClock.System.UtcNow, parentId, partitionRanges);
+
+    /// <summary>An Incremental manifest over <paramref name="parentId"/>, created at <paramref name="createdAtUtc"/>.</summary>
+    public static BackupManifest CreateIncremental(DateTime createdAtUtc, Guid parentId, List<PartitionBackupRange> partitionRanges) => new()
     {
         FormatVersion = CurrentFormatVersion,
         Type = BackupType.Incremental,
+        CreatedAtUtc = createdAtUtc,
         ParentBackupId = parentId,
         PartitionRanges = partitionRanges
     };

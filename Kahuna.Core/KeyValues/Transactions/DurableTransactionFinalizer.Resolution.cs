@@ -59,7 +59,7 @@ internal sealed partial class DurableTransactionFinalizer
     // One line a second at most: a partition without a leader fails the settlement of every transaction in flight.
     private const int UnsettledLogIntervalMs = 1_000;
 
-    private long lastUnsettledLogTicks = Environment.TickCount64 - UnsettledLogIntervalMs;
+    private long lastUnsettledLogTicks;
 
     private int suppressedUnsettledLogs;
 
@@ -68,7 +68,7 @@ internal sealed partial class DurableTransactionFinalizer
         if (logger is null)
             return;
 
-        long now = Environment.TickCount64;
+        long now = clock.TickCount64;
         long last = Interlocked.Read(ref lastUnsettledLogTicks);
 
         if (now - last < UnsettledLogIntervalMs || Interlocked.CompareExchange(ref lastUnsettledLogTicks, now, last) != last)
@@ -123,7 +123,7 @@ internal sealed partial class DurableTransactionFinalizer
             if (isStopping is not null && isStopping())
                 return unsettled;
 
-            await Task.Delay(SettleResendDelaysMs[attempt], cancellationToken).ConfigureAwait(false);
+            await clock.Delay(SettleResendDelaysMs[attempt], cancellationToken).ConfigureAwait(false);
 
             TransactionRecord? record = await ReadCanonicalRecordAsync(input, cancellationToken).ConfigureAwait(false);
             if (record is null || !record.IsTerminal)

@@ -194,7 +194,7 @@ internal sealed partial class TransactionCoordinator : IDisposable
             {
                 transactionId = raft.HybridLogicalClock.SendOrLocalEvent(raft.GetLocalNodeId());
 
-                TransactionContext context = new()
+                TransactionContext context = new(configuration.Clock)
                 {
                     CoordinatorKey     = coordinatorKey,
                     TransactionId      = transactionId,

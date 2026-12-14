@@ -5,6 +5,7 @@ using Kommander.Time;
 using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Ranges;
 
@@ -63,6 +64,8 @@ internal sealed class RangeMapStore : IDisposable
 
     /// <summary>Default number of committed mutations between meta-partition checkpoints.</summary>
     public const int DefaultCheckpointEveryMutations = 32;
+
+    private readonly NodeClock clock;
 
     private readonly IRaft raft;
 
@@ -143,6 +146,7 @@ internal sealed class RangeMapStore : IDisposable
     /// <summary>Serializes the index check and the swap of <see cref="current"/>.</summary>
     private readonly object installLock = new();
 
+    /// <param name="clock">The node clock that bounds the settle wait.</param>
     /// <param name="storagePath">Directory for the durable snapshot file; empty disables disk persistence.</param>
     /// <param name="storageRevision">Per-node revision so each node's snapshot file is distinct and stable across restarts.</param>
     /// <param name="checkpointEveryMutations">Committed mutations between meta-partition checkpoints; ≤ 0 disables periodic checkpointing.</param>
@@ -150,6 +154,7 @@ internal sealed class RangeMapStore : IDisposable
     /// <param name="routingModes">The node's routing-mode registry, kept as the projection of every map this store installs
     /// (the durable snapshot loaded here included); null when the store owns no routing.</param>
     public RangeMapStore(
+        NodeClock clock,
         IRaft raft,
         string? storagePath,
         string? storageRevision,
@@ -158,6 +163,7 @@ internal sealed class RangeMapStore : IDisposable
         TimeSpan? indeterminateOutcomeBudget = null,
         KeySpaceRegistry? routingModes = null)
     {
+        this.clock = clock;
         this.raft = raft;
         this.logger = logger;
         this.checkpointEveryMutations = checkpointEveryMutations;
@@ -384,7 +390,7 @@ internal sealed class RangeMapStore : IDisposable
     {
         RangeMap expected = FromMessage(ReplicationSerializer.UnserializeRangeMapMessage(proposed));
 
-        long deadline = Environment.TickCount64 + (long)indeterminateOutcomeBudget.TotalMilliseconds;
+        long deadline = clock.TickCount64 + (long)indeterminateOutcomeBudget.TotalMilliseconds;
 
         while (true)
         {
@@ -407,10 +413,10 @@ internal sealed class RangeMapStore : IDisposable
             if (confirmed)
                 return SameMaps(current, expected) ? IndeterminateOutcome.Installed : IndeterminateOutcome.NotInstalled;
 
-            if (Environment.TickCount64 >= deadline)
+            if (clock.TickCount64 >= deadline)
                 return IndeterminateOutcome.Unresolved;
 
-            await Task.Delay(IndeterminateOutcomePollInterval, cancellationToken).ConfigureAwait(false);
+            await clock.Delay(IndeterminateOutcomePollInterval, cancellationToken).ConfigureAwait(false);
         }
     }
 

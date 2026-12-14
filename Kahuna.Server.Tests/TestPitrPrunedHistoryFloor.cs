@@ -12,6 +12,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -69,8 +70,8 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
         Directory.CreateDirectory(dir);
         IPersistenceBackend backend = storage switch
         {
-            "rocksdb" => new RocksDbPersistenceBackend(dir, "pf"),
-            "sqlite"  => new SqlitePersistenceBackend(dir, "pf"),
+            "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, dir, "pf"),
+            "sqlite"  => new SqlitePersistenceBackend(NodeClock.System, dir, "pf"),
             _         => throw new ArgumentException($"unknown storage '{storage}'", nameof(storage))
         };
         return (backend, dir);
@@ -78,8 +79,8 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
 
     private static IPersistenceBackend Reopen(string storage, string dir) => storage switch
     {
-        "rocksdb" => new RocksDbPersistenceBackend(dir, "pf"),
-        "sqlite"  => new SqlitePersistenceBackend(dir, "pf"),
+        "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, dir, "pf"),
+        "sqlite"  => new SqlitePersistenceBackend(NodeClock.System, dir, "pf"),
         _         => throw new ArgumentException($"unknown storage '{storage}'", nameof(storage))
     };
 
@@ -142,7 +143,7 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
             BackupCatalog catBelow = NewCatalog(storage + "_below");
             string artBelow = ArtifactsDir(storage + "_below");
             BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-                BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(artBelow), catBelow, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 3000, 0), ct: TestContext.Current.CancellationToken));
+                BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(artBelow), catBelow, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 3000, 0), ct: TestContext.Current.CancellationToken));
 
             Assert.True(ex.ExactCheckpointUnavailable);
             Assert.Empty(await catBelow.ListAsync(TestContext.Current.CancellationToken));
@@ -153,7 +154,7 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
             BackupCatalog catAbove = NewCatalog(storage + "_above");
             string artAbove = ArtifactsDir(storage + "_above");
             InMemoryWAL walAbove = BuildWal(1, 1, 6000);
-            BackupManifest ok = await BackupDriver.RunFullAsync(walAbove, [Part(1)], backend, BackupTestStores.Artifacts(artAbove), catAbove, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 6000, 0), ct: TestContext.Current.CancellationToken);
+            BackupManifest ok = await BackupDriver.RunFullAsync(NodeClock.System, walAbove, [Part(1)], backend, BackupTestStores.Artifacts(artAbove), catAbove, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 6000, 0), ct: TestContext.Current.CancellationToken);
             Assert.NotNull(ok);
             Assert.Single(await catAbove.ListAsync(TestContext.Current.CancellationToken));
         }
@@ -192,7 +193,7 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
             BackupCatalog cat = NewCatalog(storage + "_norev");
             string art = ArtifactsDir(storage + "_norev");
             BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-                BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: TS(75), ct: TestContext.Current.CancellationToken));
+                BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: TS(75), ct: TestContext.Current.CancellationToken));
             Assert.True(ex.ExactCheckpointUnavailable);
             Assert.Empty(await cat.ListAsync(TestContext.Current.CancellationToken));
         }
@@ -239,7 +240,7 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
         Directory.CreateDirectory(dir);
 
         // A store with data but no prune under the current build: no floor under the current key.
-        using (RocksDbPersistenceBackend backend = new(dir, "pf"))
+        using (RocksDbPersistenceBackend backend = new(NodeClock.System, dir, "pf"))
         {
             backend.StoreKeyValues([ItemAt(key, 1, TS(1000))]);
             Assert.Equal(HLCTimestamp.Zero, ((IPersistenceBackend)backend).GetPrunedHistoryFloor());
@@ -269,7 +270,7 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
 
         // Reopen with the current build: the legacy floor must be adopted, not read as "never
         // pruned" — a zero floor would let a backup trust already-deleted history.
-        using (RocksDbPersistenceBackend reopened = new(dir, "pf"))
+        using (RocksDbPersistenceBackend reopened = new(NodeClock.System, dir, "pf"))
         {
             Assert.Equal(new HLCTimestamp(0, 5000L, 0), ((IPersistenceBackend)reopened).GetPrunedHistoryFloor());
         }
@@ -290,7 +291,7 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
         string dir = Path.Combine(_tempRoot, "rocks_corrupt_" + Guid.NewGuid().ToString("N")[..6]);
         Directory.CreateDirectory(dir);
 
-        using (RocksDbPersistenceBackend backend = new(dir, "pf"))
+        using (RocksDbPersistenceBackend backend = new(NodeClock.System, dir, "pf"))
         {
             for (long i = 1; i <= 5; i++)
                 backend.StoreKeyValues([ItemAt(key, i, new HLCTimestamp(0, i * 1000L, 0))]);
@@ -313,12 +314,12 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
         }
 
         // Reopen: an unreadable floor for a store that pruned must refuse every cut.
-        using RocksDbPersistenceBackend reopened = new(dir, "pf");
+        using RocksDbPersistenceBackend reopened = new(NodeClock.System, dir, "pf");
         BackupCatalog cat = NewCatalog("rocks_corrupt");
         string art = ArtifactsDir("rocks_corrupt");
         InMemoryWAL wal = BuildWal(1, 1, 100_000);
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], reopened, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 100_000, 0), ct: TestContext.Current.CancellationToken));
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], reopened, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 100_000, 0), ct: TestContext.Current.CancellationToken));
         Assert.True(ex.ExactCheckpointUnavailable);
         Assert.Empty(await cat.ListAsync(TestContext.Current.CancellationToken));
     }
@@ -330,7 +331,7 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
         string dir = Path.Combine(_tempRoot, "sql_corrupt_" + Guid.NewGuid().ToString("N")[..6]);
         Directory.CreateDirectory(dir);
 
-        using (SqlitePersistenceBackend backend = new(dir, "pf"))
+        using (SqlitePersistenceBackend backend = new(NodeClock.System, dir, "pf"))
         {
             for (long i = 1; i <= 5; i++)
                 backend.StoreKeyValues([ItemAt(key, i, new HLCTimestamp(0, i * 1000L, 0))]);
@@ -343,12 +344,12 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
         foreach (string db in Directory.GetFiles(dir, "*.db"))
             File.WriteAllBytes(db, "not a sqlite database at all"u8.ToArray());
 
-        using SqlitePersistenceBackend reopened = new(dir, "pf");
+        using SqlitePersistenceBackend reopened = new(NodeClock.System, dir, "pf");
         BackupCatalog cat = NewCatalog("sql_corrupt");
         string art = ArtifactsDir("sql_corrupt");
         InMemoryWAL wal = BuildWal(1, 1, 100_000);
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], reopened, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 100_000, 0), ct: TestContext.Current.CancellationToken));
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], reopened, BackupTestStores.Artifacts(art), cat, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 100_000, 0), ct: TestContext.Current.CancellationToken));
         Assert.True(ex.ExactCheckpointUnavailable);
         Assert.Empty(await cat.ListAsync(TestContext.Current.CancellationToken));
     }
@@ -371,7 +372,7 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
         BackupCatalog catalog = NewCatalog("mem");
         string artifacts = ArtifactsDir("mem");
         InMemoryWAL wal = BuildWal(1, 1, 2000);
-        BackupManifest ok = await BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 2500, 0), ct: TestContext.Current.CancellationToken);
+        BackupManifest ok = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 2500, 0), ct: TestContext.Current.CancellationToken);
         Assert.NotNull(ok);
         Assert.Single(await catalog.ListAsync(TestContext.Current.CancellationToken));
     }
@@ -412,7 +413,7 @@ public sealed class TestPitrPrunedHistoryFloor : IDisposable
         string artifacts = ArtifactsDir("stub");
 
         BackupDriverException ex = await Assert.ThrowsAsync<BackupDriverException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 3000, 0), ct: TestContext.Current.CancellationToken));
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog, flushBeforeCheckpoint: null, snapshotT: new HLCTimestamp(0, 3000, 0), ct: TestContext.Current.CancellationToken));
 
         Assert.True(ex.ExactCheckpointUnavailable);
         Assert.Empty(await catalog.ListAsync(TestContext.Current.CancellationToken));

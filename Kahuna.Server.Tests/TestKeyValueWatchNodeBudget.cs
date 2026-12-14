@@ -1,4 +1,5 @@
 using Kahuna.Server.KeyValues.Watch;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
@@ -29,7 +30,7 @@ public sealed class TestKeyValueWatchNodeBudget
         const int rounds = 12;
 
         // The per-watch cap stays at its default, far above what any one watch reaches here: only the node budget acts.
-        KeyValueWatchBroker broker = new(maxNodeBufferedBytes: budget);
+        KeyValueWatchBroker broker = new(NodeClock.System, maxNodeBufferedBytes: budget);
 
         KeyValueWatch[] slow = new KeyValueWatch[slowCount];
         for (int i = 0; i < slowCount; i++)
@@ -108,7 +109,7 @@ public sealed class TestKeyValueWatchNodeBudget
         long frame = FrameBytes("a", valueBytes);
         long budget = frame * 10;
 
-        KeyValueWatchBroker broker = new(maxNodeBufferedBytes: budget);
+        KeyValueWatchBroker broker = new(NodeClock.System, maxNodeBufferedBytes: budget);
         KeyValueWatch large = broker.Register(KeyValueWatchScope.ForKey("a"), keysOnly: false, capacity: 100, [1]);
         await using KeyValueWatch small = broker.Register(KeyValueWatchScope.ForKey("b"), keysOnly: false, capacity: 100, [1]);
 
@@ -138,7 +139,7 @@ public sealed class TestKeyValueWatchNodeBudget
         const int valueBytes = 1000;
         long frame = FrameBytes("a", valueBytes);
 
-        KeyValueWatchBroker broker = new(maxNodeBufferedBytes: frame * 4);
+        KeyValueWatchBroker broker = new(NodeClock.System, maxNodeBufferedBytes: frame * 4);
         KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForKey("a"), keysOnly: false, capacity: 100, [1]);
         await using KeyValueWatch idle = broker.Register(KeyValueWatchScope.ForKey("b"), keysOnly: false, capacity: 100, [1]);
 
@@ -156,7 +157,7 @@ public sealed class TestKeyValueWatchNodeBudget
     [Fact]
     public async Task TheAggregateReturnsToZero_AfterEveryKindOfEnd()
     {
-        KeyValueWatchBroker broker = new(maxBufferedBytes: 1024 * 1024, maxNodeBufferedBytes: 64L * 1024 * 1024);
+        KeyValueWatchBroker broker = new(NodeClock.System, maxBufferedBytes: 1024 * 1024, maxNodeBufferedBytes: 64L * 1024 * 1024);
         byte[] value = new byte[100];
 
         KeyValueWatch drained = broker.Register(KeyValueWatchScope.ForPrefix("ks/"), keysOnly: false, capacity: 100, [1]);
@@ -188,7 +189,7 @@ public sealed class TestKeyValueWatchNodeBudget
     [Fact]
     public async Task HeldBackHeldBehindAKeyAndFilteredFrames_AreReleasedExactlyOnce()
     {
-        KeyValueWatchBroker broker = new(maxNodeBufferedBytes: 64L * 1024 * 1024);
+        KeyValueWatchBroker broker = new(NodeClock.System, maxNodeBufferedBytes: 64L * 1024 * 1024);
         byte[] value = new byte[10];
         long frame = FrameBytes("ks/a", value.Length);
 
@@ -243,7 +244,7 @@ public sealed class TestKeyValueWatchNodeBudget
         const int valueBytes = 1000;
         long frame = FrameBytes("a", valueBytes);
 
-        KeyValueWatchBroker broker = new(maxNodeBufferedBytes: frame * 4);
+        KeyValueWatchBroker broker = new(NodeClock.System, maxNodeBufferedBytes: frame * 4);
         KeyValueWatch slow = broker.Register(KeyValueWatchScope.ForKey("a"), keysOnly: false, capacity: 100, [1]);
         await using KeyValueWatch replaying = broker.TryRegister(KeyValueWatchScope.ForKey("b"), false, 100, [2], replayPartitions: [2])!;
 
@@ -276,7 +277,7 @@ public sealed class TestKeyValueWatchNodeBudget
         for (int iteration = 0; iteration < iterations; iteration++)
         {
             // A budget a few watches fill, so node-budget ends race the readers and the other ends too.
-            KeyValueWatchBroker broker = new(maxNodeBufferedBytes: 96 * 1024);
+            KeyValueWatchBroker broker = new(NodeClock.System, maxNodeBufferedBytes: 96 * 1024);
             using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(testToken);
             stop.CancelAfter(TimeSpan.FromSeconds(30));
 

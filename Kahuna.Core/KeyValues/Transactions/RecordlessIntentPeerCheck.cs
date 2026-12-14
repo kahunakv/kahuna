@@ -5,6 +5,7 @@ using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.KeyValues.Data;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
@@ -65,12 +66,16 @@ internal sealed class RecordlessIntentPeerCheck
 
     private readonly Func<int, KeyValueApplyFingerprint?> readLocal;
 
+    private readonly NodeClock clock;
+
     public RecordlessIntentPeerCheck(
+        NodeClock clock,
         IRaft raft,
         IInterNodeCommunication interNodeCommunication,
         PartitionApplyFingerprintProbe probe,
         Func<int, KeyValueApplyFingerprint?> readLocal)
     {
+        this.clock = clock;
         this.raft = raft;
         this.interNodeCommunication = interNodeCommunication;
         this.probe = probe;
@@ -140,7 +145,7 @@ internal sealed class RecordlessIntentPeerCheck
     private async Task<(KeyValueResponseType, bool, long)> AskAsync(string node, int partitionId, PreparedIntent intent, CancellationToken cancellationToken)
     {
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(PeerTimeoutMs);
+        clock.CancelAfter(timeout, PeerTimeoutMs);
 
         try
         {

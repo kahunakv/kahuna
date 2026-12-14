@@ -6,6 +6,7 @@ using Kommander.System;
 using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Replication;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Writes;
 
@@ -67,6 +68,8 @@ internal sealed class OnePhaseBundlePeerGuard : IDisposable
 
     private readonly ILogger<IKahuna> logger;
 
+    private readonly NodeClock clock;
+
     private readonly bool enabled;
 
     // Every replica runs in this process, on this build: its phantom witnesses apply no entries and are not asked.
@@ -107,6 +110,7 @@ internal sealed class OnePhaseBundlePeerGuard : IDisposable
         IRaft raft,
         IInterNodeCommunication transport,
         ILogger<IKahuna> logger,
+        NodeClock clock,
         bool enabled,
         bool singleProcessGroup = false,
         TimeSpan? retryInterval = null,
@@ -115,6 +119,7 @@ internal sealed class OnePhaseBundlePeerGuard : IDisposable
         this.raft = raft;
         this.transport = transport;
         this.logger = logger;
+        this.clock = clock;
         this.enabled = enabled;
         this.singleProcessGroup = singleProcessGroup;
         retryMs = (long)(retryInterval ?? DefaultRetryInterval).TotalMilliseconds;
@@ -149,7 +154,7 @@ internal sealed class OnePhaseBundlePeerGuard : IDisposable
         PartitionState state = partitions.GetOrAdd(partitionId, static _ => new PartitionState());
         Verdict? verdict = Volatile.Read(ref state.Verdict);
         long stamp = Volatile.Read(ref replicaStamp);
-        long now = Environment.TickCount64;
+        long now = clock.TickCount64;
 
         if (verdict is { Confirmed: true } && verdict.Term == term && verdict.Stamp == stamp)
         {
@@ -216,7 +221,7 @@ internal sealed class OnePhaseBundlePeerGuard : IDisposable
                 IReadOnlyList<string>? types;
                 using (CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token))
                 {
-                    timeout.CancelAfter(AskTimeout);
+                    clock.CancelAfter(timeout, AskTimeout);
                     types = await transport.GetAppliedLogTypes(replica, timeout.Token).ConfigureAwait(false);
                 }
 
@@ -236,7 +241,7 @@ internal sealed class OnePhaseBundlePeerGuard : IDisposable
         }
         finally
         {
-            Volatile.Write(ref state.Verdict, new Verdict(term, stamp, confirmed, Environment.TickCount64));
+            Volatile.Write(ref state.Verdict, new Verdict(term, stamp, confirmed, clock.TickCount64));
             Volatile.Write(ref state.Asking, 0);
         }
     }

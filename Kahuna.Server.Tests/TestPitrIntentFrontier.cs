@@ -15,6 +15,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -133,6 +134,7 @@ public sealed class TestPitrIntentFrontier : IDisposable
     private static Task<BackupManifest> FullAsync(
         Backups backups, InMemoryWAL wal, HLCTimestamp? snapshotT = null, PreparedIntentStore? store = null) =>
         BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, Partitions(), new MemoryPersistenceBackend(), backups.Store, backups.Catalog,
             snapshotT: snapshotT,
             walkLiveIntents: store is null ? null : store.WalkLiveIntents,
@@ -143,7 +145,7 @@ public sealed class TestPitrIntentFrontier : IDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, Partitions(), full.BackupId, backups.Store, backups.Catalog, ct: ct);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, Partitions(), full.BackupId, backups.Store, backups.Catalog, ct: ct);
 
         string checkpointPath = Path.Combine(backups.Artifacts, full.BackupId.ToString("N"), "checkpoint");
         MemoryPersistenceBackend restored = MemoryPersistenceBackend.OpenCheckpoint(checkpointPath);
@@ -293,7 +295,7 @@ public sealed class TestPitrIntentFrontier : IDisposable
         BackupManifest full = await FullAsync(backups, wal);
 
         wal.Write([(PartitionId, [IntentLog(3, 310, Settle(materialize: true, intent))])]);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, Partitions(), full.BackupId, backups.Store, backups.Catalog, ct: ct);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, Partitions(), full.BackupId, backups.Store, backups.Catalog, ct: ct);
 
         string frontierPath = Path.Combine(backups.Artifacts, full.BackupId.ToString("N"), IntentFrontier.ArtifactName);
         byte[] bytes = await File.ReadAllBytesAsync(frontierPath, ct);

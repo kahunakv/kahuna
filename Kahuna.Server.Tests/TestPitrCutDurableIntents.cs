@@ -13,6 +13,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -143,6 +144,7 @@ public sealed class TestPitrCutDurableIntents : IDisposable
             storageRevision: "",
             flushBeforeCheckpoint: flush ?? (() => Task.CompletedTask),
             queryMinInFlight: queryMinInFlight,
+            clock: NodeClock.System,
             beginCommitObservation: store.BeginCommitObservation);
     }
 

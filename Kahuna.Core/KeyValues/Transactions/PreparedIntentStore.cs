@@ -868,8 +868,9 @@ internal sealed partial class PreparedIntentStore
     // the retention horizon from the node-wide watermark. Guarded by applyGate.
     private long ledgerSizeFloor;
 
-    // Tick of the last size-bound log line, so a load that raises the floor every few seconds logs once a minute.
-    private long lastLedgerBoundLogTicks = -LedgerBoundLogIntervalMs;
+    // ValueStopwatch reading of the last size-bound log line, so a load that raises the floor every few seconds logs
+    // once a minute. Zero before the first line.
+    private long lastLedgerBoundLogTicks;
 
     private const int LedgerBoundLogIntervalMs = 60_000;
 

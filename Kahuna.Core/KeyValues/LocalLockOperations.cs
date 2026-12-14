@@ -6,6 +6,7 @@ using Kommander.Time;
 
 using Kahuna.Utils;
 using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues;
@@ -50,6 +51,8 @@ internal sealed class LocalLockOperations
 
     // Aliases matching the field names the moved bodies use, so those bodies stay byte-for-byte as they were.
     private IRaft raft => runtime.Raft;
+
+    private NodeClock clock => runtime.Configuration.Clock;
 
     private ILogger<IKahuna> logger => runtime.Logger;
 
@@ -106,7 +109,7 @@ internal sealed class LocalLockOperations
         try
         {
             (KeyValueResponseType type, HLCTimestamp holder, long baseRevision) = await AcquireExclusiveLockWithWait(
-                request, key, transactionId, durability, Environment.TickCount64 + AcquireLockWaitMs);
+                request, key, transactionId, durability, clock.TickCount64 + AcquireLockWaitMs);
 
             return (type, key, durability, holder, baseRevision);
         }
@@ -162,11 +165,11 @@ internal sealed class LocalLockOperations
             // The wait budget ran out on lag (a holder still settling or still deciding, a replication intent in
             // flight), not on a lock conflict: answer the wait itself, so the caller can give it a longer budget
             // than a deadlock wait.
-            if (Environment.TickCount64 >= deadline)
+            if (clock.TickCount64 >= deadline)
                 return (KeyValueResponseType.WaitingForReplication, response.HolderTransactionId, PointLockBase.None);
 
             Transactions.DurableTransactionMetrics.AddKvRetryWait("AcquireExclusiveLockWithWait_4389");
-            await Task.Delay(backoffMs);
+            await clock.Delay(backoffMs);
             backoffMs = Math.Min(backoffMs * 2, 100);
         }
     }
@@ -221,7 +224,7 @@ internal sealed class LocalLockOperations
                 if (response.Type == KeyValueResponseType.WaitingForReplication)
                 {
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("TryAcquireExclusivePrefixLock_4442");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                     continue;
                 }
 
@@ -251,7 +254,7 @@ internal sealed class LocalLockOperations
 
         // One wait budget for the whole batch: a key that has to wait out a resolution must not let a long key list
         // multiply the caller's worst case.
-        long deadline = Environment.TickCount64 + AcquireLockWaitMs;
+        long deadline = clock.TickCount64 + AcquireLockWaitMs;
 
         foreach ((string key, int expiresMs, KeyValueDurability durability) key in keys)
         {
@@ -356,7 +359,7 @@ internal sealed class LocalLockOperations
                 if (response.Type == KeyValueResponseType.WaitingForReplication)
                 {
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("TryReleaseExclusiveLock_4556");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                     continue;
                 }
 
@@ -428,7 +431,7 @@ internal sealed class LocalLockOperations
                 if (response.Type == KeyValueResponseType.WaitingForReplication)
                 {
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("TryReleaseExclusivePrefixLock_4613");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                     continue;
                 }
 
@@ -487,7 +490,7 @@ internal sealed class LocalLockOperations
 
         try
         {
-            return await AcquireRangeLockWithWait(request, transactionId, durability, Environment.TickCount64 + AcquireLockWaitMs);
+            return await AcquireRangeLockWithWait(request, transactionId, durability, clock.TickCount64 + AcquireLockWaitMs);
         }
         finally
         {
@@ -569,7 +572,7 @@ internal sealed class LocalLockOperations
                 {
                     Transactions.DurableTransactionMetrics.RangeLockAcquireBlockersSettled.Add(settled);
 
-                    if (Environment.TickCount64 < deadline)
+                    if (clock.TickCount64 < deadline)
                         continue;
 
                     return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero);
@@ -577,10 +580,10 @@ internal sealed class LocalLockOperations
             }
 
             Transactions.DurableTransactionMetrics.AddKvRetryWait("TryAcquireRangeLock_4686");
-            if (!retryDelays.TryNext(out TimeSpan delay) || Environment.TickCount64 >= deadline)
+            if (!retryDelays.TryNext(out TimeSpan delay) || clock.TickCount64 >= deadline)
                 return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero);
 
-            await Task.Delay(delay);
+            await clock.Delay(delay);
         }
     }
 
@@ -657,7 +660,7 @@ internal sealed class LocalLockOperations
                 if (response.Type == KeyValueResponseType.WaitingForReplication)
                 {
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("TryReleaseExclusiveRangeLock_4747");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                     continue;
                 }
 

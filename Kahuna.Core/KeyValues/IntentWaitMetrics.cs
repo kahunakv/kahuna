@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Kommander.Diagnostics;
 
 namespace Kahuna.Server.KeyValues;
 
@@ -66,7 +66,7 @@ internal static class IntentWaitMetrics
     });
 
     internal static void RecordWait(long startTimestamp) =>
-        WaitMs.Record((Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / Stopwatch.Frequency);
+        WaitMs.Record(ValueStopwatch.GetElapsedTime(startTimestamp, ValueStopwatch.GetTimestamp()).TotalMilliseconds);
 }
 
 /// <summary>How an intent wait ended, or why it did not start (see <see cref="IntentWaitMetrics.Exits"/>).</summary>

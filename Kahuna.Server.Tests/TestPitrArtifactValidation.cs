@@ -9,6 +9,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -68,11 +69,12 @@ public sealed class TestPitrArtifactValidation : IDisposable
         Put(backend, "k1", Encoding.UTF8.GetBytes("v1"), 1);
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, BackupTestStores.Artifacts(artifacts), catalog);
 
         wal.Write([(1, [new RaftLog { Id = 2, Type = RaftLogType.Committed, Time = new HLCTimestamp(0, 200, 0) }])]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog);
         return (catalog, artifacts, full, inc);
     }
 
@@ -246,7 +248,7 @@ public sealed class TestPitrArtifactValidation : IDisposable
         await cts.CancelAsync();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            BackupDriver.RunFullAsync(wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
+            BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], new MemoryPersistenceBackend(), BackupTestStores.Artifacts(artifacts), catalog,
                 flushBeforeCheckpoint: null, snapshotT: null, ct: cts.Token));
 
         Assert.Empty(await catalog.ListAsync(TestContext.Current.CancellationToken));
@@ -268,7 +270,7 @@ public sealed class TestPitrArtifactValidation : IDisposable
 
         InMemoryWAL wal = BuildWal((1, 1, 100), (1, 2, 200));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog,
+            BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog,
                 snapshotT: null, ct: cts.Token));
 
         // No new catalog entry and no new artifact directory beyond what already existed.
@@ -296,7 +298,7 @@ public sealed class TestPitrArtifactValidation : IDisposable
     [Fact]
     public void Validate_FromHlcSortsAfterToHlc_Throws()
     {
-        BackupManifest full = BackupManifest.CreateFull(
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow,
             [PartitionBackupRange.Create(1, 1, new HLCTimestamp(0, 500, 0), 5, new HLCTimestamp(0, 100, 0))]);
 
         Assert.Throws<BackupChainException>(() => BackupCatalog.Validate([full]));
@@ -311,7 +313,7 @@ public sealed class TestPitrArtifactValidation : IDisposable
         LocalDirectoryStorageTarget target = new(catalogDir);
 
         // One valid manifest.
-        BackupManifest valid = BackupManifest.CreateFull([]);
+        BackupManifest valid = BackupManifest.CreateFull(DateTime.UtcNow, []);
         await target.PutAsync(valid, TestContext.Current.CancellationToken);
 
         // One garbage manifest file with a recognizable id in its name.

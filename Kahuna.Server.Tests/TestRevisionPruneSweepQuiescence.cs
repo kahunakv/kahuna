@@ -2,6 +2,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -23,7 +24,7 @@ public sealed class TestRevisionPruneSweepQuiescence : IDisposable
     public TestRevisionPruneSweepQuiescence()
     {
         Directory.CreateDirectory(path);
-        backend = new RocksDbPersistenceBackend(path, "v1");
+        backend = new RocksDbPersistenceBackend(NodeClock.System, path, "v1");
     }
 
     public void Dispose()

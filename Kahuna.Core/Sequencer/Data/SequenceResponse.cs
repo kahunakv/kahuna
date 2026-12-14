@@ -16,7 +16,7 @@ internal sealed class SequenceResponse
     public long Revision { get; }
 
     /// <summary>
-    /// Monotonic (<see cref="System.Diagnostics.Stopwatch"/>) instant at which a block reserved from the
+    /// Monotonic (<see cref="Kahuna.Server.Time.NodeClock.GetTimestamp"/>) instant at which a block reserved from the
     /// incarnation this update replaced can no longer be served anywhere, so the caller may be told the
     /// update succeeded. Zero for every other operation.
     ///

@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Kahuna.Server.Configuration;
+using Kommander.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Nixie;
 
@@ -58,7 +58,7 @@ internal sealed class PersistenceBacklogMonitor : IDisposable
 
     private readonly UnflushedBacklogAlertPolicy alertPolicy;
 
-    private readonly Timer? sampler;
+    private readonly ITimer? sampler;
 
     private int sampling;
 
@@ -89,13 +89,13 @@ internal sealed class PersistenceBacklogMonitor : IDisposable
         // The sampler exists only for the log: without a logger there is nobody to tell. Both bounds
         // disabled means no budget to measure against, so no alerts either.
         if (logger is not null && (maxItems > 0 || maxBytes > 0))
-            sampler = new Timer(static state => ((PersistenceBacklogMonitor)state!).Sample(), this, SamplePeriod, SamplePeriod);
+            sampler = configuration.Clock.TimeProvider.CreateTimer(static state => ((PersistenceBacklogMonitor)state!).Sample(), this, SamplePeriod, SamplePeriod);
 
         // The stall sampler reports a store write that is still in flight past the threshold — the completion
         // line alone would say nothing until the device answers, which under a device pause is the whole pause.
         stallWarnMs = configuration.PersistenceWriteStallWarnMs;
         if (logger is not null && stallWarnMs > 0)
-            stallSampler = new Timer(static state => ((PersistenceBacklogMonitor)state!).SampleStall(), this, StallSamplePeriod, StallSamplePeriod);
+            stallSampler = configuration.Clock.TimeProvider.CreateTimer(static state => ((PersistenceBacklogMonitor)state!).SampleStall(), this, StallSamplePeriod, StallSamplePeriod);
     }
 
     /// <summary>How often the stall sampler reads the in-flight write's age.</summary>
@@ -106,7 +106,7 @@ internal sealed class PersistenceBacklogMonitor : IDisposable
 
     private readonly int stallWarnMs;
 
-    private readonly Timer? stallSampler;
+    private readonly ITimer? stallSampler;
 
     private int stallSampling;
 
@@ -128,7 +128,7 @@ internal sealed class PersistenceBacklogMonitor : IDisposable
         {
             BackgroundWriterActor? actor = Actor;
             double ageMs = actor?.InflightStoreAgeMs ?? 0;
-            long now = Stopwatch.GetTimestamp();
+            long now = ValueStopwatch.GetTimestamp();
 
             if (ageMs < stallWarnMs)
             {
@@ -146,7 +146,7 @@ internal sealed class PersistenceBacklogMonitor : IDisposable
                 return;
             }
 
-            if (Stopwatch.GetElapsedTime(lastStallReminderTicks) < StallReminderInterval)
+            if (ValueStopwatch.GetElapsedTime(lastStallReminderTicks, now) < StallReminderInterval)
                 return;
 
             lastStallReminderTicks = now;
@@ -216,7 +216,7 @@ internal sealed class PersistenceBacklogMonitor : IDisposable
             long items = UnflushedItems;
             long bytes = UnflushedBytes;
             bool gateClosed = (maxItems > 0 && items > maxItems) || (maxBytes > 0 && bytes > maxBytes);
-            long now = Stopwatch.GetTimestamp();
+            long now = ValueStopwatch.GetTimestamp();
 
             UnflushedBacklogObservation observation = alertPolicy.Observe(items, bytes, gateClosed, now);
             if (observation.Alert == UnflushedBacklogAlert.None || logger is null)

@@ -358,11 +358,11 @@ internal sealed partial class TransactionCoordinator
     /// Waits the inter-retry backoff, honouring cancellation.
     /// Returns true when the delay elapsed normally; false when cancellation fired.
     /// </summary>
-    internal static async Task<bool> DelayBetweenRetries(CancellationToken cancellationToken)
+    internal async Task<bool> DelayBetweenRetries(CancellationToken cancellationToken)
     {
         try
         {
-            await Task.Delay(Phase2RetryDelayMs, cancellationToken);
+            await configuration.Clock.Delay(Phase2RetryDelayMs, cancellationToken);
             return true;
         }
         catch (OperationCanceledException)

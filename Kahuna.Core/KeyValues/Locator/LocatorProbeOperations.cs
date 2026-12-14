@@ -191,7 +191,7 @@ internal sealed class LocatorProbeOperations
             }
 
             KeyValueProbeResult[] answers = await manager.TryProbeMany(
-                transactionId, readTimestamp, Subset(keys, positions), lockMode, expiresMs, durability, readMode, intentWait);
+                transactionId, readTimestamp, Subset(keys, positions), lockMode, expiresMs, durability, readMode, intentWait, cancellationToken);
 
             // A probe that may wait behind a write intent can be answered long after the confirmation above: confirm
             // again, as a single read does. A key that took a lock keeps reporting it, so the caller releases it.
@@ -482,7 +482,7 @@ internal sealed class LocatorProbeOperations
             }
 
             KeyValueProbeRangeResult[] answers = await manager.TryProbeManyRanges(
-                transactionId, readTimestamp, prefix, Subset(seeks, positions), lockMode, expiresMs, durability, readMode);
+                transactionId, readTimestamp, prefix, Subset(seeks, positions), lockMode, expiresMs, durability, readMode, cancellationToken);
 
             bool anyLocked = false;
             string? routingKey = null;

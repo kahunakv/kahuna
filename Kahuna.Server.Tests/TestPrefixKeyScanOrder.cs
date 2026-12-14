@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -44,8 +45,8 @@ public sealed class TestPrefixKeyScanOrder
         return kind switch
         {
             "memory" => new MemoryPersistenceBackend(),
-            "sqlite" => new SqlitePersistenceBackend(dir, "v1"),
-            "rocksdb" => new RocksDbPersistenceBackend(dir, "v1"),
+            "sqlite" => new SqlitePersistenceBackend(NodeClock.System, dir, "v1"),
+            "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, dir, "v1"),
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         };
     }
@@ -457,7 +458,7 @@ public sealed class TestPrefixKeyScanOrder
         Directory.CreateDirectory(dir);
 
         UnflushedKeyValueWritesIndex queued = new();
-        using UnflushedOverlayPersistenceBackend backend = new(new RocksDbPersistenceBackend(dir, "v1"), queued, new UnflushedLockWritesIndex());
+        using UnflushedOverlayPersistenceBackend backend = new(new RocksDbPersistenceBackend(NodeClock.System, dir, "v1"), queued, new UnflushedLockWritesIndex());
 
         Assert.True(backend.StoreKeyValues([
             KeyValueItem("p/db:x", 1, 1),

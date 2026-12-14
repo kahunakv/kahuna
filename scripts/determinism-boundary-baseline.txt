@@ -1,0 +1,16 @@
+# Determinism boundary baseline for Kahuna.Core.
+#
+# Format: <repo-relative-file>|<pattern-label> <accepted-count>
+#
+# Each line is a direct read of the process clock that a simulated node never runs. Raising a number here is a
+# deliberate act: say in the change why the new read cannot change a decision of a simulated node, or read the
+# node clock instead.
+
+# The fallback when a caller passes no TimeProvider. The node builder always passes the provider of the node
+# clock, so only a test that builds the class on its own uses the system provider.
+Kahuna.Core/KeyValues/Transactions/TransactionPriorityOrderer.cs|system-time-provider 1
+Kahuna.Core/KeyValues/Writes/PartitionWriteAggregator.cs|system-time-provider 1
+
+# The wait between attempts to reopen a RocksDB store after a storage failure (TryRecoverFromStorageFailure). The
+# recovery is synchronous, and a simulated node uses the simulated persistence backend, never RocksDB.
+Kahuna.Core/Persistence/Backend/RocksDbPersistenceBackend.cs|wall-clock-sleep 1

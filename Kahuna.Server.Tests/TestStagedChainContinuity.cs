@@ -1,6 +1,7 @@
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.Tests;
@@ -17,7 +18,7 @@ public sealed class TestStagedChainContinuity
 {
     private const string Key = "chain/key";
 
-    private static TransactionContext NewContext() => new()
+    private static TransactionContext NewContext() => new(NodeClock.System)
     {
         TransactionId = new HLCTimestamp(1, 100, 0),
         CoordinatorKey = "coord",

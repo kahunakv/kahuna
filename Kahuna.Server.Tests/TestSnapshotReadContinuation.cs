@@ -6,6 +6,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -88,7 +89,7 @@ public sealed class TestSnapshotReadContinuation : RaftTrackingTest
         ActorSystem actorSystem, string name, IPersistenceBackend backend, RaftManager raft, KahunaConfiguration config, ILogger<IKahuna> logger) =>
         actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
             name, null!, null!, backend, raft, raft.ReadScheduler, new KeySpaceRegistry(),
-            new RangeMapStore(raft, null, null, logger), config, logger);
+            new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
     private static async Task<KeyValueResponse> Ask(IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actor, KeyValueRequest request)
     {

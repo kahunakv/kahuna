@@ -13,6 +13,7 @@ using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Communication.Grpc;
 using TransactionHandle = Kahuna.Shared.KeyValue.TransactionHandle;
 using Kahuna.Server.KeyValues.Handlers;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
@@ -299,7 +300,8 @@ internal sealed partial class TransactionCoordinator
         // The releases a retry sends are new fan-out this node starts, as the commit's own cleanup is.
         using ForwardedRequestScope.SuppressScope _ = ForwardedRequestScope.Suppress();
 
-        long startedTicks = Environment.TickCount64;
+        NodeClock clock = configuration.Clock;
+        long startedTicks = clock.TickCount64;
 
         // A lock granted with a lease is gone once the lease ends, so the retry ends there too. A lock that
         // carried no lease (a write's intent) is bounded by the participant effect window instead.
@@ -318,13 +320,13 @@ internal sealed partial class TransactionCoordinator
                     break;
                 }
 
-                long remainingMs = retryUntil - Environment.TickCount64;
+                long remainingMs = retryUntil - clock.TickCount64;
                 if (remainingMs <= 0)
                     break;
 
                 try
                 {
-                    await Task.Delay((int)Math.Min(delayMs, remainingMs), shutdown).ConfigureAwait(false);
+                    await clock.Delay((int)Math.Min(delayMs, remainingMs), shutdown).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -353,7 +355,7 @@ internal sealed partial class TransactionCoordinator
             logger.LogError("Retrying the lock releases of transaction {TransactionId}: {Type} {Message}", context.TransactionId, ex.GetType().Name, ex.Message);
         }
 
-        long elapsedMs = Environment.TickCount64 - startedTicks;
+        long elapsedMs = clock.TickCount64 - startedTicks;
 
         if (pending.Count == 0)
         {

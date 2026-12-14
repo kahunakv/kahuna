@@ -12,6 +12,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -82,7 +83,7 @@ public sealed class TestPitrBootstrapSeeding : IDisposable
         MemoryPersistenceBackend src = new();
 
         int[] partitions = entries.Select(e => e.partition).Distinct().ToArray();
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, partitions.Select(Part).ToArray(), src, BackupTestStores.Artifacts(artifacts), catalog);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, partitions.Select(Part).ToArray(), src, BackupTestStores.Artifacts(artifacts), catalog);
         IReadOnlyList<BackupManifest> chain = await catalog.ResolveAndValidateAsync(full.BackupId);
 
         string cpPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
@@ -254,10 +255,11 @@ public sealed class TestPitrBootstrapSeeding : IDisposable
         Directory.CreateDirectory(sourcePath);
 
         BackupManifest full;
-        using (RocksDbPersistenceBackend source = new(sourcePath, "v1"))
+        using (RocksDbPersistenceBackend source = new(NodeClock.System, sourcePath, "v1"))
         {
             // Partition 9 stands for a partition that has a floor in the store and no range in the chain.
             full = await BackupDriver.RunFullAsync(
+                NodeClock.System,
                 sourceWal, [Part(1)], source, BackupTestStores.Artifacts(artifacts), catalog,
                 flushBeforeCheckpoint: () =>
                 {
@@ -274,7 +276,7 @@ public sealed class TestPitrBootstrapSeeding : IDisposable
         // artifacts stay as the manifest records them for the seed's verification.
         string storePath = Path.Combine(_tempRoot, "store_image_floor");
         CopyDirectory(Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint"), Path.Combine(storePath, "v1"));
-        using RocksDbPersistenceBackend dst = new(storePath, "v1");
+        using RocksDbPersistenceBackend dst = new(NodeClock.System, storePath, "v1");
         Assert.Equal(500, dst.GetDurabilityFloor(1));
         Assert.Equal(40, dst.GetDurabilityFloor(9));
 

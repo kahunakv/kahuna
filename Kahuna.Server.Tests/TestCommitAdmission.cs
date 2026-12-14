@@ -14,6 +14,7 @@ using Kahuna.Server.Persistence.Pitr;
 using Kahuna.Server.Persistence.Providers;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Data;
@@ -128,7 +129,7 @@ public sealed class TestCommitAdmission : BaseCluster
         PreparedIntentStore store = new();
         store.ConfigureCommitAdmission(true);
 
-        KeyValueWatchBroker broker = new() { TracksTransactionEnds = true };
+        KeyValueWatchBroker broker = new(NodeClock.System) { TracksTransactionEnds = true };
         store.AttachWatchBroker(broker);
         KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForPrefix("pend|"), keysOnly: false, capacity: 100, partitions: [1]);
 

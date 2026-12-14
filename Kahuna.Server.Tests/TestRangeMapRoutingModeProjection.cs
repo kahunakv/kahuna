@@ -1,5 +1,6 @@
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Replication;
+using Kahuna.Server.Time;
 using Kommander.Data;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -31,7 +32,7 @@ public sealed class TestRangeMapRoutingModeProjection : IDisposable
     }
 
     private static RangeMapStore NewStore(ProposeOutcomeStubRaft raft, KeySpaceRegistry? registry, string? path = null) =>
-        new(raft, path, path is null ? null : "n1", NullLogger<IKahuna>.Instance, checkpointEveryMutations: 0, routingModes: registry);
+        new(NodeClock.System, raft, path, path is null ? null : "n1", NullLogger<IKahuna>.Instance, checkpointEveryMutations: 0, routingModes: registry);
 
     private static RangeDescriptor FullRange(string keySpace, int partitionId) => new()
     {

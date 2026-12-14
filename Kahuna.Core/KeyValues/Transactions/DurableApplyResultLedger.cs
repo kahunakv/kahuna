@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 
+using Kahuna.Server.Time;
+
 namespace Kahuna.Server.KeyValues.Transactions;
 
 /// <summary>What a completion learned about the ordered apply of one durable entry.</summary>
@@ -90,6 +92,13 @@ internal sealed class DurableApplyResultLedger
     }
 
     private readonly ConcurrentDictionary<int, PartitionState> partitions = new();
+
+    private readonly NodeClock clock;
+
+    public DurableApplyResultLedger(NodeClock clock)
+    {
+        this.clock = clock;
+    }
 
     private PartitionState StateOf(int partitionId) =>
         partitions.TryGetValue(partitionId, out PartitionState? existing)
@@ -245,7 +254,7 @@ internal sealed class DurableApplyResultLedger
 
         try
         {
-            DurableApplyWaitOutcome outcome = await registered.Task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            DurableApplyWaitOutcome outcome = await clock.WaitAsync(registered.Task, timeout, cancellationToken).ConfigureAwait(false);
 
             // A recorded result is also in the ring; take it so the slot is not claimable a second time (and the
             // reuse is counted once, like a result claimed without waiting).

@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Replication;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander.Data;
 using Kommander.Time;
 
@@ -459,8 +460,8 @@ public sealed class TestOnePhaseBundleEntry
             ? Kahuna.Server.KeyValues.Writes.DurableCompletionAnswer.Acknowledged
             : Kahuna.Server.KeyValues.Writes.DurableCompletionAnswer.Refused;
         (byte[] init, byte[] prepare, byte[] decision) = Parts(Ts(8_000), "await/a");
-        DurableApplyResultLedger ledger = new();
-        Kahuna.Server.KeyValues.Writes.DurableOrderedApplyAwaiter awaiter = new(ledger, new PreparedIntentStore(), logger: null);
+        DurableApplyResultLedger ledger = new(NodeClock.System);
+        Kahuna.Server.KeyValues.Writes.DurableOrderedApplyAwaiter awaiter = new(ledger, new PreparedIntentStore(), logger: null, Kahuna.Server.Time.NodeClock.System);
 
         ledger.RecordApplied(Partition, 40, acknowledged);
 
@@ -477,8 +478,8 @@ public sealed class TestOnePhaseBundleEntry
         HLCTimestamp txId = Ts(9_000);
         (byte[] init, byte[] prepare, byte[] decision) = Parts(txId, "await/b");
         Replica replica = new();
-        DurableApplyResultLedger ledger = new();
-        Kahuna.Server.KeyValues.Writes.DurableOrderedApplyAwaiter awaiter = new(ledger, replica.Intents, logger: null);
+        DurableApplyResultLedger ledger = new(NodeClock.System);
+        Kahuna.Server.KeyValues.Writes.DurableOrderedApplyAwaiter awaiter = new(ledger, replica.Intents, logger: null, Kahuna.Server.Time.NodeClock.System);
 
         if (held)
         {

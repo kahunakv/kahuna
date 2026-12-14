@@ -80,7 +80,7 @@ internal sealed class PartitionWriteState
         this.maxInFlightBatches = Math.Max(1, maxInFlightBatches);
     }
 
-    /// <summary>Stopwatch stamps of this partition's dispatch-to-dispatch cycle, for the cycle-stage metrics.</summary>
+    /// <summary>Stamps of the lane's TimeProvider over this partition's dispatch-to-dispatch cycle, for the cycle-stage metrics.</summary>
     public PartitionWriteCycleTrace Cycle { get; } = new();
 
     /// <summary>This partition's slot on the shared wake timer, created by the lane on first use; null while

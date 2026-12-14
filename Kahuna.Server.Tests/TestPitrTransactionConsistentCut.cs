@@ -15,6 +15,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -133,6 +134,7 @@ public sealed class TestPitrTransactionConsistentCut : IDisposable
         string artifacts = ArtifactsDir(name);
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, partitions.Select(Part).ToArray(), backend, BackupTestStores.Artifacts(artifacts), catalog);
 
         return (full, wal, backend, catalog, artifacts);
@@ -160,7 +162,7 @@ public sealed class TestPitrTransactionConsistentCut : IDisposable
         wal.Write([(1, [KvLog(2, walTimeMs: 240, commitMs: 250, "txA", "va", 1)])]);
         wal.Write([(2, [KvLog(2, walTimeMs: 260, commitMs: 250, "txB", "vb", 1)])]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1), Part(2)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1), Part(2)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         MemoryPersistenceBackend restored = OpenBase(artifacts, full);
         IReadOnlyList<BackupManifest> chain = await catalog.ResolveAndValidateAsync(inc.BackupId, TestContext.Current.CancellationToken);
@@ -187,7 +189,7 @@ public sealed class TestPitrTransactionConsistentCut : IDisposable
         wal.Write([(1, [KvLog(2, walTimeMs: 240, commitMs: 250, "txA", "va", 1)])]);
         wal.Write([(2, [KvLog(2, walTimeMs: 260, commitMs: 250, "txB", "vb", 1)])]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1), Part(2)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, snapshotT: T(250), ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1), Part(2)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, snapshotT: T(250), ct: TestContext.Current.CancellationToken);
 
         // The full contiguous range is captured even though shard 2's WAL Time exceeds the cut.
         PartitionBackupRange p2 = inc.PartitionRanges.Single(r => r.PartitionId == 2);
@@ -217,7 +219,7 @@ public sealed class TestPitrTransactionConsistentCut : IDisposable
             KvLog(3, walTimeMs: 420, commitMs: 200, "early", "ve", 1)
         ])]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         MemoryPersistenceBackend restored = OpenBase(artifacts, full);
         IReadOnlyList<BackupManifest> chain = await catalog.ResolveAndValidateAsync(inc.BackupId, TestContext.Current.CancellationToken);
@@ -247,7 +249,7 @@ public sealed class TestPitrTransactionConsistentCut : IDisposable
             KvLog(3, walTimeMs: 500, commitMs: 500, "c3", "v3", 1, commitCounter: 3)
         ])]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         MemoryPersistenceBackend restored = OpenBase(artifacts, full);
         IReadOnlyList<BackupManifest> chain = await catalog.ResolveAndValidateAsync(inc.BackupId, TestContext.Current.CancellationToken);
@@ -263,7 +265,7 @@ public sealed class TestPitrTransactionConsistentCut : IDisposable
         // Chain covers [baseCut (0,100,0) .. newest ToHlc (0,200,0)]. A wall-clock target at ms 200 maps
         // to the inclusive end of that millisecond (counter = max). It must resolve, not be rejected as
         // "outside coverage" for sorting after the newest captured entry within the same millisecond.
-        BackupManifest full = BackupManifest.CreateFull(
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow,
             [PartitionBackupRange.Create(1, 1, default, 5, new HLCTimestamp(0, 200, 0), 1)]);
         full.SetBaseCut(new HLCTimestamp(0, 100, 0));
         IReadOnlyList<BackupManifest> chain = [full];

@@ -184,7 +184,7 @@ internal sealed partial class TransactionCoordinator
                     LostLockDetection.Unconfirmed,
                     "no partition leader confirmed that it still leads under the term in which it granted this transaction a lock");
 
-            await Task.Delay(attempt * 10, cancellationToken).ConfigureAwait(false);
+            await configuration.Clock.Delay(attempt * 10, cancellationToken).ConfigureAwait(false);
         }
     }
 

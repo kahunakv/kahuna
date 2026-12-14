@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using Kommander.Diagnostics;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
@@ -24,7 +24,7 @@ internal enum RetentionBudgetLogAction
 /// budget, and nothing but a config change alters that — so the sweep must not turn every tick into a
 /// warning. The gate allows one line when a streak starts, one reminder per <see cref="ReminderInterval"/>
 /// while it continues (carrying current numbers), and one line when it ends; the state in between is left
-/// to the gauges. Pure and clock-free (it takes <see cref="Stopwatch"/> timestamps), so the cadence is testable.
+/// to the gauges. Pure and clock-free (it takes <see cref="ValueStopwatch.GetTimestamp"/> timestamps), so the cadence is testable.
 /// </summary>
 internal sealed class RetentionBudgetLogGate(TimeSpan reminderInterval)
 {
@@ -41,7 +41,7 @@ internal sealed class RetentionBudgetLogGate(TimeSpan reminderInterval)
     public bool Active => active;
 
     /// <summary>How long the current streak has lasted at <paramref name="nowTicks"/>; zero outside a streak.</summary>
-    public TimeSpan StreakDuration(long nowTicks) => active ? Stopwatch.GetElapsedTime(streakStartTicks, nowTicks) : TimeSpan.Zero;
+    public TimeSpan StreakDuration(long nowTicks) => active ? ValueStopwatch.GetElapsedTime(streakStartTicks, nowTicks) : TimeSpan.Zero;
 
     public RetentionBudgetLogAction Observe(bool overBudget, long nowTicks)
     {
@@ -62,7 +62,7 @@ internal sealed class RetentionBudgetLogGate(TimeSpan reminderInterval)
             return RetentionBudgetLogAction.StreakStarted;
         }
 
-        if (Stopwatch.GetElapsedTime(lastLogTicks, nowTicks) < ReminderInterval)
+        if (ValueStopwatch.GetElapsedTime(lastLogTicks, nowTicks) < ReminderInterval)
             return RetentionBudgetLogAction.None;
 
         lastLogTicks = nowTicks;

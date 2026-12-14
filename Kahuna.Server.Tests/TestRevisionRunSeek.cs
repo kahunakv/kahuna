@@ -15,6 +15,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging.Abstractions;
 using RocksDbSharp;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -68,7 +69,7 @@ public sealed class TestRevisionRunSeek : RaftTrackingTest
     public void RangeScan_DeepRevisionBlocks_ReturnsOneCurrentRowPerKey()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         for (int i = 1; i <= 6; i++)
             StoreDeepKey(backend, $"acct/{i:D4}", 40);
@@ -88,7 +89,7 @@ public sealed class TestRevisionRunSeek : RaftTrackingTest
     public void RangeScan_TildeSiblingInsideDeepBlock_IsNeverSkipped()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         // The sibling's whole row block sorts between acct/0001's revision rows and
         // acct/0001~CURRENT ("05x" &lt; "CURRENT" ordinally). A blind seek would jump it.
@@ -117,13 +118,13 @@ public sealed class TestRevisionRunSeek : RaftTrackingTest
     {
         string path = RocksDbTempPath();
 
-        using (RocksDbPersistenceBackend backend = new(path, "v1"))
+        using (RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1"))
         {
             StoreDeepKey(backend, "acct/0001", 20);
             StoreDeepKey(backend, "acct/0001~05x", 1);
         }
 
-        using (RocksDbPersistenceBackend reopened = new(path, "v1"))
+        using (RocksDbPersistenceBackend reopened = new(NodeClock.System, path, "v1"))
         {
             // New deep revisions after the reopen: the loaded registry must still block the
             // seek in this bucket, or the sibling written before the restart disappears.
@@ -146,7 +147,7 @@ public sealed class TestRevisionRunSeek : RaftTrackingTest
     {
         string path = RocksDbTempPath();
 
-        using (RocksDbPersistenceBackend backend = new(path, "v1"))
+        using (RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1"))
         {
             StoreDeepKey(backend, "acct/0001", 40);
             StoreDeepKey(backend, "acct/0001~05x", 1);
@@ -165,7 +166,7 @@ public sealed class TestRevisionRunSeek : RaftTrackingTest
             raw.Remove(Encoding.UTF8.GetBytes("\0tilde/acct/"), cf: kv);
         }
 
-        using (RocksDbPersistenceBackend reopened = new(path, "v1"))
+        using (RocksDbPersistenceBackend reopened = new(NodeClock.System, path, "v1"))
         {
             List<(string, ReadOnlyKeyValueEntry)> items = reopened.GetKeyValueByRange("acct", null, 100);
 
@@ -188,7 +189,7 @@ public sealed class TestRevisionRunSeek : RaftTrackingTest
     public void PrefixScan_DeepRevisionBlocks_ReturnsAllCurrentRows()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         for (int i = 1; i <= 5; i++)
             StoreDeepKey(backend, $"idx/{i:D4}", 30);
@@ -204,7 +205,7 @@ public sealed class TestRevisionRunSeek : RaftTrackingTest
     public void ScanKeyValues_DeepRevisionBlocks_PagesEveryCurrentRow()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         for (int i = 1; i <= 7; i++)
             StoreDeepKey(backend, $"acct/{i:D4}", 25);
@@ -235,7 +236,7 @@ public sealed class TestRevisionRunSeek : RaftTrackingTest
     public void RevisionReads_UnaffectedByDeepBlockSeeks()
     {
         string path = RocksDbTempPath();
-        using RocksDbPersistenceBackend backend = new(path, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
         StoreDeepKey(backend, "acct/0001", 40);
 
@@ -287,7 +288,7 @@ public sealed class TestRevisionRunSeek : RaftTrackingTest
             raft: raft,
             backendReadScheduler: null!,
             keySpaceRegistry: new(),
-            rangeMapStore: new(raft, null, null, NullLogger<IKahuna>.Instance),
+            rangeMapStore: new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance),
             configuration: ConfigurationValidator.Validate(new()
             {
                 LocksWorkers = 1,

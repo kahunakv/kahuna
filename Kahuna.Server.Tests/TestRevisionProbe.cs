@@ -4,6 +4,7 @@ using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -168,7 +169,7 @@ public class TestRevisionProbe
         switch (kind)
         {
             case "rocksdb":
-                RocksDbPersistenceBackend rocks = new(RocksDbTempPath(), "v1");
+                RocksDbPersistenceBackend rocks = new(NodeClock.System, RocksDbTempPath(), "v1");
                 backend = rocks;
                 return rocks;
             case "memory":

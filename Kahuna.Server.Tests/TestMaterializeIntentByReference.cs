@@ -9,6 +9,7 @@ using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Pitr;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Data;
@@ -374,7 +375,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         // The settle already removed the intent AND the flush already pruned the overlay entry, so the only
         // synchronous proof left is the staged-base fence's committed-head memory.
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance,
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System,
             committedHeadRevisionProbe: key => key == "acct/1" ? 9 : -1);
 
         PreparedIntent intent = Intent("acct/1", revision: 9, value: [4, 5, 6]);
@@ -396,7 +397,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         overlay.Record("acct/1", [4, 5, 6], 9, HLCTimestamp.Zero, Ts(1_234), Ts(1_234), KeyValueState.Set, noRevision: false);
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, unflushedWrites: overlay);
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System, unflushedWrites: overlay);
 
         PreparedIntent intent = Intent("acct/1", revision: 9, value: [4, 5, 6]);
         byte[] record = PreparedIntentMaterializer.ToKeyValueRecord(intent, new KeyValueMessage(), byReference: true);
@@ -418,7 +419,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         KeyValueEntry flushed = new() { Revision = 9, Value = [4, 5, 6], State = KeyValueState.Set, LastModified = Ts(1_234) };
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance,
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System,
             hydrateFromBackend: (_, _) => Task.FromResult<ReadOnlyKeyValueEntry?>(flushed?.ToRow()));
 
         PreparedIntent intent = Intent("acct/1", revision: 9, value: [4, 5, 6]);
@@ -441,7 +442,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         TaskCompletionSource verified = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance,
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System,
             hydrateFromBackend: (_, _) =>
             {
                 verified.TrySetResult();
@@ -474,7 +475,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, loggerFactory.CreateLogger<IKahuna>(),
+            null!, null!, null!, null!, null!, null!, loggerFactory.CreateLogger<IKahuna>(), NodeClock.System,
             hydrateFromBackend: (_, _) => Task.FromResult<ReadOnlyKeyValueEntry?>(stale?.ToRow()),
             keyOwner: _ => PartitionId,
             materializationMissing: (partition, logIndex, key, revision) => reported.TrySetResult((partition, logIndex, key, revision)));
@@ -499,7 +500,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         int reported = 0;
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, loggerFactory.CreateLogger<IKahuna>(),
+            null!, null!, null!, null!, null!, null!, loggerFactory.CreateLogger<IKahuna>(), NodeClock.System,
             hydrateFromBackend: (_, _) =>
             {
                 verified.TrySetResult();
@@ -542,7 +543,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         TaskCompletionSource live = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, loggerFactory.CreateLogger<IKahuna>(),
+            null!, null!, null!, null!, null!, null!, loggerFactory.CreateLogger<IKahuna>(), NodeClock.System,
             hydrateFromBackend: (_, _) => Task.FromResult<ReadOnlyKeyValueEntry?>(stale?.ToRow()),
             preparedIntentStore: store,
             keyOwner: _ => PartitionId,
@@ -589,7 +590,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         int hydrations = 0;
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, loggerFactory.CreateLogger<IKahuna>(),
+            null!, null!, null!, null!, null!, null!, loggerFactory.CreateLogger<IKahuna>(), NodeClock.System,
             hydrateFromBackend: (_, _) =>
             {
                 Interlocked.Increment(ref hydrations);
@@ -632,7 +633,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         TaskCompletionSource verified = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance,
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System,
             hydrateFromBackend: (_, _) =>
             {
                 verified.TrySetResult();
@@ -719,6 +720,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
 
         MemoryPersistenceBackend fullBackend = new();
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: ct);
 
         PreparedIntent intent = Intent("acct/1", revision: 9, value: "committed"u8.ToArray()) with
@@ -735,6 +737,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         ])]);
 
         BackupManifest inc = await BackupDriver.RunIncrementalAsync(
+            NodeClock.System,
             wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: ct);
 
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
@@ -767,6 +770,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
 
         MemoryPersistenceBackend fullBackend = new();
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: ct);
 
         PreparedIntent intent = Intent("acct/1", revision: 9, value: "committed"u8.ToArray()) with
@@ -780,6 +784,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         ])]);
 
         BackupManifest inc = await BackupDriver.RunIncrementalAsync(
+            NodeClock.System,
             wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: ct);
 
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
@@ -813,6 +818,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
 
         MemoryPersistenceBackend fullBackend = new();
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: ct);
 
         PreparedIntent intent = Intent("acct/1", revision: 9, value: "committed"u8.ToArray()) with
@@ -824,6 +830,7 @@ public sealed class TestMaterializeIntentByReference : BaseCluster, IDisposable
         wal.Write([(1, [ByReferenceLog(2, 300, intent)])]);
 
         BackupManifest inc = await BackupDriver.RunIncrementalAsync(
+            NodeClock.System,
             wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: ct);
 
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");

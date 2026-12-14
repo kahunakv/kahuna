@@ -90,7 +90,7 @@ public sealed class TestTrimSafeJson
     [Fact]
     public void BackupManifest_GeneratedOutputMatchesReflection()
     {
-        BackupManifest manifest = BackupManifest.CreateIncremental(Guid.NewGuid(),
+        BackupManifest manifest = BackupManifest.CreateIncremental(DateTime.UtcNow, Guid.NewGuid(),
         [
             new PartitionBackupRange { PartitionId = 1, FromIndex = 1, ToIndex = 10, ToTerm = 2 }
         ]);

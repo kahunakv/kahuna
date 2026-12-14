@@ -1,9 +1,9 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
 using Kommander.Time;
 
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Transactions;
@@ -18,30 +18,35 @@ namespace Kahuna.Server.KeyValues.Transactions;
 /// that were never committed together. Its commit is refused, because A no longer has the revision it read, but
 /// the application has the values before that.</para>
 ///
-/// <para><b>The rule.</b> Each transaction has a floor: a time on this process's clock at which every key it has
-/// read held the revision it read. A read of a new key is consistent with the earlier ones when the revision it
-/// answered has been the committed head since the floor or longer; the actor that answered states since when it
-/// has seen that head (<see cref="ReadOnlyKeyValueEntry.HeadSeenTicks"/>). When it cannot state that, or states a
-/// later time, the floor is refreshed: every key read before is read again, outside the transaction, and must still
-/// have the revision the transaction read. The new key was pinned before those checks ran, and each earlier key
-/// kept its revision from its own pin to its check, so at the moment between the pin and the first check all of
-/// them held the revisions read; that moment becomes the floor. If one of them changed, the read is refused.</para>
+/// <para><b>The rule.</b> Each transaction has a floor: a tick of this node's clock, in which there is one moment
+/// at which every key it has read held the revision it read. A read of a new key is consistent with the earlier
+/// ones when the revision it answered was the committed head in a tick before the floor, and it was answered in a
+/// tick after the floor: it then held its revision at that moment too. The actor that answered states since when
+/// it has seen that head (<see cref="ReadOnlyKeyValueEntry.HeadSeenTicks"/>) and when it answered
+/// (<see cref="ReadOnlyKeyValueEntry.ServedTicks"/>). A tick is coarse, and two stamps in one tick give no order
+/// between their events, so a stamp equal to the floor proves nothing. When the actor cannot state its times, or
+/// they do not fall on the two sides of the floor, the floor is refreshed: every key, read before or new, is read
+/// again, outside the transaction, and must still have the revision the transaction read. Every key was pinned
+/// before the moment the refresh starts, and each one kept its revision from its pin to its check after that
+/// moment, so all of them held the revisions read at that moment; its tick becomes the floor. If one of them
+/// changed, the read is refused.</para>
 ///
 /// <para><b>Why the commit timestamp is not used.</b> A key's <c>LastModified</c> is stamped when its write is
 /// prepared, before the write becomes the committed head, and by a clock that may belong to another node. A head
 /// can therefore become visible after the floor while carrying a stamp below it. The time an actor first saw a
-/// head is taken on the answering process's own clock after the head was visible, so it can only be late, which
+/// head is taken on the answering node's own clock after the head was visible, so it can only be late, which
 /// costs a refresh and never hides a change.</para>
 ///
-/// <para><b>Since when a head is the head.</b> The key's actor stamps its process clock when a committed write is
+/// <para><b>Since when a head is the head.</b> The key's actor stamps its node's clock when a committed write is
 /// installed as the head, and when it loads or creates the entry. A load stamps late, which costs a refresh and
 /// never hides a change. The stamp travels with the published head record, so a read answered from that record
 /// on the caller's thread states it too.</para>
 ///
 /// <para><b>What states nothing.</b> A read answered by another node, a missing key, a pin taken from a committed
-/// intent the resident head does not include yet. Each of these refreshes. The keys of one batch are consistent
-/// with each other when every head was first seen no later than the earliest answer of the batch; otherwise they
-/// are checked like earlier keys.</para>
+/// intent the resident head does not include yet. Each of these refreshes. The keys of the first read of a
+/// transaction are consistent with each other when there is one key, or when every head was first seen in a tick
+/// before the tick of the earliest answer of the batch; otherwise they are checked like the keys of a later
+/// read.</para>
 ///
 /// <para><b>What is not judged.</b> A read that the key's actor answered from the transaction's own staged write:
 /// a staged value, or the absence that a staged delete or a staged expiry leaves
@@ -60,8 +65,8 @@ internal sealed class TransactionReadFloors
 
     /// <summary>
     /// Reads of keys new to their transaction, tagged by <c>outcome</c>: <c>first</c> (nothing read before),
-    /// <c>covered</c> (the head was already seen at the floor, no refresh), <c>refreshed</c> (the earlier keys
-    /// were checked and held), <c>refused</c> (an earlier key changed, or a check gave no answer).
+    /// <c>covered</c> (the head was already seen before the floor, no refresh), <c>refreshed</c> (every key was
+    /// checked and held), <c>refused</c> (a key changed, or a check gave no answer).
     /// </summary>
     private static readonly Counter<long> Decisions =
         Meter.CreateCounter<long>(
@@ -95,7 +100,7 @@ internal sealed class TransactionReadFloors
         public readonly SemaphoreSlim Gate = new(1, 1);
         public readonly Dictionary<(string, KeyValueDurability), (bool Exists, long Revision)> Keys = [];
         public long FloorTicks;
-        public long TouchedTicks = Stopwatch.GetTimestamp();
+        public long TouchedTicks;
         public bool Refused;
 
         // The gate is disposed once, after the state left the table and the last read that had already found it
@@ -158,13 +163,22 @@ internal sealed class TransactionReadFloors
 
     private readonly ConcurrentDictionary<HLCTimestamp, State> states = new();
 
+    // The node clock: the floor and the first-seen times it is compared with, the stale-state sweep, and the
+    // retry wait of a check.
+    private readonly NodeClock clock;
+
     private int admissions;
+
+    internal TransactionReadFloors(NodeClock clock)
+    {
+        this.clock = clock;
+    }
 
     /// <summary>Transactions with a tracked floor.</summary>
     internal int Count => states.Count;
 
     /// <summary>Starts holding the reads of a transaction that asked for a read floor.</summary>
-    internal void Track(HLCTimestamp transactionId) => states.TryAdd(transactionId, new State());
+    internal void Track(HLCTimestamp transactionId) => states.TryAdd(transactionId, new State { TouchedTicks = clock.GetTimestamp() });
 
     /// <summary>Whether the reads of <paramref name="transactionId"/> are held to a floor.</summary>
     internal bool Tracks(HLCTimestamp transactionId) => !states.IsEmpty && states.ContainsKey(transactionId);
@@ -203,13 +217,13 @@ internal sealed class TransactionReadFloors
     }
 
     /// <summary>Judges one read under the transaction's gate, so two reads of one transaction are judged in turn.</summary>
-    private static async ValueTask<bool> AdmitHeld(State state, IReadOnlyList<Observation> observed, HeadReader readHead, CancellationToken cancellationToken)
+    private async ValueTask<bool> AdmitHeld(State state, IReadOnlyList<Observation> observed, HeadReader readHead, CancellationToken cancellationToken)
     {
         await state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         try
         {
-            state.TouchedTicks = Stopwatch.GetTimestamp();
+            state.TouchedTicks = clock.GetTimestamp();
 
             // A transaction refused once stays refused: its earlier reads no longer hold.
             if (state.Refused)
@@ -234,9 +248,9 @@ internal sealed class TransactionReadFloors
             if (fresh is null)
                 return true;
 
-            // Each new key held its revision from the time its head was first seen to the time it was answered.
-            // When the latest first-seen time is not after the earliest answer time, all of them held their
-            // revisions together at the earliest answer time. One key always does.
+            // Each new key held its revision from the tick its head was first seen, or earlier, to a moment in the
+            // tick it was answered. One key held it at that moment. Several keys held theirs together at the start
+            // of the tick of the earliest answer when every head was first seen in an earlier tick.
             long latestSeen = 0;
             long earliestServed = long.MaxValue;
             bool known = true;
@@ -253,10 +267,10 @@ internal sealed class TransactionReadFloors
                 earliestServed = Math.Min(earliestServed, fresh[i].ServedTicks);
             }
 
-            bool oneTurn = known && latestSeen <= earliestServed;
+            bool together = known && (fresh.Count == 1 || latestSeen < earliestServed);
             bool nothingBefore = state.Keys.Count == 0;
 
-            if (nothingBefore && oneTurn)
+            if (nothingBefore && together)
             {
                 state.FloorTicks = earliestServed;
                 Remember(state, fresh);
@@ -264,15 +278,18 @@ internal sealed class TransactionReadFloors
                 return true;
             }
 
-            if (!nothingBefore && oneTurn && state.FloorTicks != 0 && latestSeen <= state.FloorTicks)
+            // Every new head was the head in a tick before the floor and was answered in a tick after it, so each
+            // new key held its revision at the moment of the floor, as every earlier key did.
+            if (!nothingBefore && known && state.FloorTicks != 0 && latestSeen < state.FloorTicks && earliestServed > state.FloorTicks)
             {
                 Remember(state, fresh);
                 Decisions.Add(1, Covered);
                 return true;
             }
 
-            // Refresh. Every key below was pinned before this line, and is checked after it.
-            long floor = Stopwatch.GetTimestamp();
+            // Refresh. Every key below was pinned before this line and is checked after it, the new keys too: a new
+            // key that is not checked is not known to hold its revision at this moment.
+            long floor = clock.GetTimestamp();
             int checkedKeys = 0;
 
             foreach (KeyValuePair<(string Key, KeyValueDurability Durability), (bool Exists, long Revision)> earlier in state.Keys)
@@ -283,15 +300,12 @@ internal sealed class TransactionReadFloors
                     return Refuse(state, checkedKeys);
             }
 
-            if (!oneTurn)
+            for (int i = 0; i < fresh.Count; i++)
             {
-                for (int i = 0; i < fresh.Count; i++)
-                {
-                    checkedKeys++;
+                checkedKeys++;
 
-                    if (!await Holds(fresh[i].Key, fresh[i].Durability, fresh[i].Exists, fresh[i].Revision, readHead, cancellationToken).ConfigureAwait(false))
-                        return Refuse(state, checkedKeys);
-                }
+                if (!await Holds(fresh[i].Key, fresh[i].Durability, fresh[i].Exists, fresh[i].Revision, readHead, cancellationToken).ConfigureAwait(false))
+                    return Refuse(state, checkedKeys);
             }
 
             state.FloorTicks = floor;
@@ -324,7 +338,7 @@ internal sealed class TransactionReadFloors
     /// Whether the committed head of <paramref name="key"/> is still what the transaction read. A transient answer
     /// is asked again a few times; an answer that never comes counts as a change.
     /// </summary>
-    private static async ValueTask<bool> Holds(string key, KeyValueDurability durability, bool exists, long revision, HeadReader readHead, CancellationToken cancellationToken)
+    private async ValueTask<bool> Holds(string key, KeyValueDurability durability, bool exists, long revision, HeadReader readHead, CancellationToken cancellationToken)
     {
         for (int attempt = 0; attempt < 5; attempt++)
         {
@@ -340,7 +354,7 @@ internal sealed class TransactionReadFloors
 
                 case KeyValueResponseType.MustRetry:
                 case KeyValueResponseType.WaitingForReplication:
-                    await Task.Delay(1 << attempt, cancellationToken).ConfigureAwait(false);
+                    await clock.Delay(1 << attempt, cancellationToken).ConfigureAwait(false);
                     continue;
 
                 default:
@@ -353,11 +367,11 @@ internal sealed class TransactionReadFloors
 
     private void Sweep()
     {
-        long now = Stopwatch.GetTimestamp();
+        long now = clock.GetTimestamp();
 
         foreach (KeyValuePair<HLCTimestamp, State> pair in states)
         {
-            if (Stopwatch.GetElapsedTime(pair.Value.TouchedTicks, now) > StaleAfter && states.TryRemove(pair.Key, out State? stale))
+            if (clock.GetElapsedTime(pair.Value.TouchedTicks, now) > StaleAfter && states.TryRemove(pair.Key, out State? stale))
                 stale.Dispose();
         }
     }

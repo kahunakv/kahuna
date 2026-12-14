@@ -1,3 +1,4 @@
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
@@ -31,19 +32,25 @@ internal static class CancellationSourcePool
     private static readonly CancellationTokenSource?[] Slots = new CancellationTokenSource?[Capacity];
 
     /// <summary>
-    /// Takes an idle source, or builds one when none is free.
+    /// Takes an idle source, or builds one when none is free. A node with a simulated clock gets a source of
+    /// its own clock, so that <see cref="CancellationTokenSource.CancelAfter(TimeSpan)"/> measures that clock;
+    /// such a source is disposed at the end of the rental and never parked, because the pool is shared by every
+    /// node of the process.
     /// </summary>
-    internal static PooledCancellationSource Rent()
+    internal static PooledCancellationSource Rent(NodeClock clock)
     {
+        if (!clock.IsSystem)
+            return new PooledCancellationSource(clock.CreateCancellationTokenSource(), pooled: false);
+
         for (int i = 0; i < Capacity; i++)
         {
             CancellationTokenSource? source = Interlocked.Exchange(ref Slots[i], null);
 
             if (source is not null)
-                return new PooledCancellationSource(source);
+                return new PooledCancellationSource(source, pooled: true);
         }
 
-        return new PooledCancellationSource(new CancellationTokenSource());
+        return new PooledCancellationSource(new CancellationTokenSource(), pooled: true);
     }
 
     /// <summary>
@@ -75,9 +82,21 @@ internal static class CancellationSourcePool
 /// </summary>
 internal readonly struct PooledCancellationSource : IDisposable
 {
+    private readonly bool pooled;
+
     internal CancellationTokenSource Source { get; }
 
-    internal PooledCancellationSource(CancellationTokenSource source) => Source = source;
+    internal PooledCancellationSource(CancellationTokenSource source, bool pooled)
+    {
+        Source = source;
+        this.pooled = pooled;
+    }
 
-    public void Dispose() => CancellationSourcePool.Return(Source);
+    public void Dispose()
+    {
+        if (pooled)
+            CancellationSourcePool.Return(Source);
+        else
+            Source.Dispose();
+    }
 }

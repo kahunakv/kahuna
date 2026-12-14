@@ -6,6 +6,7 @@ using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander;
@@ -141,7 +142,7 @@ public sealed class TestBackendIoScheduler : RaftTrackingTest
                     raft,
                     backendReadScheduler,
                     new KeySpaceRegistry(),
-                    new RangeMapStore(Track(raft), null, null, logger),
+                    new RangeMapStore(NodeClock.System, Track(raft), null, null, logger),
                     config,
                     logger,
                     null!, null!, null!, null!);

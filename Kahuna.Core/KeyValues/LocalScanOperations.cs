@@ -8,6 +8,7 @@ using Kahuna.Utils;
 using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues;
@@ -38,6 +39,8 @@ internal sealed class LocalScanOperations
 
     // Aliases matching the field names the moved bodies use, so those bodies stay byte-for-byte as they were.
     private IRaft raft => runtime.Raft;
+
+    private NodeClock clock => runtime.Configuration.Clock;
 
     private ILogger<IKahuna> logger => runtime.Logger;
 
@@ -198,8 +201,14 @@ internal sealed class LocalScanOperations
     /// <param name="transactionId"></param>
     /// <param name="prefixKeyName"></param>
     /// <param name="durability"></param>
+    /// <param name="cancellationToken">Ends a wait behind a write intent with an <see cref="OperationCanceledException"/>.</param>
     /// <returns></returns>
-    public async Task<KeyValueGetByBucketResult> GetByBucket(HLCTimestamp transactionId, string prefixKeyName, HLCTimestamp readTimestamp, KeyValueDurability durability)
+    public async Task<KeyValueGetByBucketResult> GetByBucket(
+        HLCTimestamp transactionId,
+        string prefixKeyName,
+        HLCTimestamp readTimestamp,
+        KeyValueDurability durability,
+        CancellationToken cancellationToken = default)
     {
         KeyValueRequest request = KeyValueRequestPool.Rent(
             KeyValueRequestType.GetByBucket,
@@ -223,7 +232,7 @@ internal sealed class LocalScanOperations
         try
         {
             int backoffMs = 1;
-            long deadline = Environment.TickCount64 + 16_500;
+            long deadline = clock.TickCount64 + 16_500;
             bool attemptedRoutedResolve = false;
 
             while (true)
@@ -253,7 +262,7 @@ internal sealed class LocalScanOperations
 
                         IReadOnlyDictionary<(HLCTimestamp TransactionId, long Epoch), TransactionDecision>? routed =
                             await TryRouteForeignScanDecisions(
-                                preparedIntentStore.SnapshotPrefix(prefixKeyName), transactionId, CancellationToken.None);
+                                preparedIntentStore.SnapshotPrefix(prefixKeyName), transactionId, cancellationToken);
 
                         if (routed is not null)
                         {
@@ -267,11 +276,11 @@ internal sealed class LocalScanOperations
                     return new(response.Type, []);
                 }
 
-                if (Environment.TickCount64 >= deadline)
+                if (clock.TickCount64 >= deadline)
                     return new(KeyValueResponseType.MustRetry, []);
 
                 Transactions.DurableTransactionMetrics.AddKvRetryWait("GetByBucket_6080");
-                await Task.Delay(ReadWaitBackoff.Next(ref backoffMs, deadline));
+                await clock.Delay(ReadWaitBackoff.Next(clock, ref backoffMs, deadline), cancellationToken);
             }
         }
         finally
@@ -293,7 +302,8 @@ internal sealed class LocalScanOperations
         int limit,
         HLCTimestamp readTimestamp,
         KeyValueDurability durability,
-        KeyValueReadMode readMode = KeyValueReadMode.Default)
+        KeyValueReadMode readMode = KeyValueReadMode.Default,
+        CancellationToken cancellationToken = default)
     {
         KeyValueRequest request = KeyValueRequestPool.RentRange(
             transactionId,
@@ -336,7 +346,7 @@ internal sealed class LocalScanOperations
                     retriedAttempts = AddRetriedAttempt(retriedAttempts, response.RangeResult);
                     retries++;
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("GetByRange_6135");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay, cancellationToken);
                     continue;
                 }
 
@@ -357,7 +367,7 @@ internal sealed class LocalScanOperations
                     IReadOnlyDictionary<(HLCTimestamp TransactionId, long Epoch), TransactionDecision>? routed =
                         await TryRouteForeignScanDecisions(
                             preparedIntentStore.SnapshotScanWindow(rStart, rStartIncl, rEnd, rEndIncl),
-                            transactionId, CancellationToken.None);
+                            transactionId, cancellationToken);
 
                     if (routed is not null)
                     {
@@ -410,6 +420,10 @@ internal sealed class LocalScanOperations
     ///
     /// <para>A seek's <see cref="KeyValueProbeRangeResult.Locked"/> stays set once any attempt reported it: the lock
     /// is session-owned until the transaction finalizes, and reporting it is what lets the caller release it.</para>
+    ///
+    /// <para>A cancelled <paramref name="cancellationToken"/> ends a wait with an
+    /// <see cref="OperationCanceledException"/>. A lock that an earlier attempt took is then not reported and ends
+    /// with its expiry, as it does when a forwarded probe is cancelled.</para>
     /// </summary>
     public async Task<KeyValueProbeRangeResult[]> TryProbeManyRanges(
         HLCTimestamp transactionId,
@@ -419,7 +433,8 @@ internal sealed class LocalScanOperations
         KeyValueProbeLock lockMode,
         int expiresMs,
         KeyValueDurability durability,
-        KeyValueReadMode readMode = KeyValueReadMode.Default
+        KeyValueReadMode readMode = KeyValueReadMode.Default,
+        CancellationToken cancellationToken = default
     )
     {
         KeyValueProbeRangeResult[] results = new KeyValueProbeRangeResult[seeks.Count];
@@ -429,7 +444,7 @@ internal sealed class LocalScanOperations
 
         KeyValueActorRing router = durability == KeyValueDurability.Ephemeral ? ephemeralKeyValuesRouter : persistentKeyValuesRouter;
 
-        long start = Environment.TickCount64;
+        long start = clock.TickCount64;
         int backoffMs = 1;
         int readAttempts = 0;
         bool routedAttempted = durability == KeyValueDurability.Ephemeral;
@@ -518,7 +533,7 @@ internal sealed class LocalScanOperations
                     windowIntents.AddRange(preparedIntentStore.SnapshotScanWindow(rStart, rStartIncl, rEnd, rEndIncl));
                 }
 
-                routed = await TryRouteForeignScanDecisions(windowIntents, transactionId, CancellationToken.None);
+                routed = await TryRouteForeignScanDecisions(windowIntents, transactionId, cancellationToken);
 
                 if (routed is not null)
                 {
@@ -531,7 +546,7 @@ internal sealed class LocalScanOperations
                 return results;
 
             bool outOfBudget = lockWait
-                ? Environment.TickCount64 - start >= ProbeLockWaitMs
+                ? clock.TickCount64 - start >= ProbeLockWaitMs
                 : readAttempts >= MaxRetries && !retryNow;
 
             if (outOfBudget)
@@ -551,9 +566,9 @@ internal sealed class LocalScanOperations
                 continue;
 
             Transactions.DurableTransactionMetrics.AddKvRetryWait("TryProbeManyRanges");
-            await Task.Delay(lockWait
-                ? ReadWaitBackoff.Next(ref backoffMs, start + ProbeLockWaitMs)
-                : ReadWaitBackoff.Next(ref backoffMs));
+            await clock.Delay(lockWait
+                ? ReadWaitBackoff.Next(clock, ref backoffMs, start + ProbeLockWaitMs)
+                : ReadWaitBackoff.Next(ref backoffMs), cancellationToken);
         }
     }
 

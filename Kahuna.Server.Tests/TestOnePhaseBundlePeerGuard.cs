@@ -3,6 +3,7 @@ using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Replication;
 using Kommander.System;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -46,7 +47,7 @@ public sealed class TestOnePhaseBundlePeerGuard
     }
 
     private static OnePhaseBundlePeerGuard Guard(PeerGuardStubRaft raft, MemoryInterNodeCommmunication transport, bool enabled = true, bool singleProcess = false, int retryMs = 50, int refreshMs = 60_000) =>
-        new(raft, transport, NullLogger<IKahuna>.Instance, enabled, singleProcess, TimeSpan.FromMilliseconds(retryMs), TimeSpan.FromMilliseconds(refreshMs));
+        new(raft, transport, NullLogger<IKahuna>.Instance, NodeClock.System, enabled, singleProcess, TimeSpan.FromMilliseconds(retryMs), TimeSpan.FromMilliseconds(refreshMs));
 
     private static async Task WaitUntilAsync(Func<bool> condition, string what, int timeoutMs = 5_000)
     {

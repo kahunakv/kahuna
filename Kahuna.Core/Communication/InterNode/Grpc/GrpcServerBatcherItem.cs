@@ -1,4 +1,6 @@
 
+using Kahuna.Server.Time;
+
 namespace Kahuna.Server.Communication.Internode.Grpc;
 
 /// <summary>
@@ -28,7 +30,7 @@ internal readonly struct GrpcServerBatcherItem
     public TaskCompletionSource<GrpcServerBatcherResponse> Promise { get; }
 
     /// <summary>
-    /// Monotonic enqueue time (<see cref="Environment.TickCount64"/>). The batcher's reaper fails
+    /// Monotonic enqueue time (<see cref="ProcessClock.TickCount64"/>). The batcher's reaper fails
     /// the promise once the item has waited longer than the request deadline — the only backstop
     /// when the peer's stream goes quiet without dying, because no response and no stream error
     /// will ever complete the promise on that path.
@@ -68,7 +70,8 @@ internal readonly struct GrpcServerBatcherItem
         RequestId = requestId;
         Request = request;
         Promise = promise;
-        EnqueuedAtTicks = Environment.TickCount64;
+        // Process clock: the process-wide reaper of the gRPC transport compares it, and a simulated node never runs that transport.
+        EnqueuedAtTicks = ProcessClock.TickCount64;
         ForwardHops = ForwardedRequestScope.ChainedHops;
         PayloadBytes = request.PayloadSize;
     }

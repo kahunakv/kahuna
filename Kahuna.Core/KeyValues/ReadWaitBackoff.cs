@@ -1,4 +1,6 @@
 
+using Kahuna.Server.Time;
+
 namespace Kahuna.Server.KeyValues;
 
 /// <summary>
@@ -25,12 +27,13 @@ internal static class ReadWaitBackoff
 
     /// <summary>
     /// The sleep before the next retry, with the back-off advanced for the retry after it.
-    /// <paramref name="deadlineTick"/> is the <see cref="Environment.TickCount64"/> at which the caller gives
-    /// up; the sleep is cut so that it ends at the deadline, and is never below one millisecond.
+    /// <paramref name="deadlineTick"/> is the <see cref="NodeClock.TickCount64"/> of <paramref name="clock"/> at
+    /// which the caller gives up; the sleep is cut so that it ends at the deadline, and is never below one
+    /// millisecond.
     /// </summary>
-    internal static int Next(ref int backoffMs, long deadlineTick)
+    internal static int Next(NodeClock clock, ref int backoffMs, long deadlineTick)
     {
-        long remaining = deadlineTick - Environment.TickCount64;
+        long remaining = deadlineTick - clock.TickCount64;
         int delay = (int)Math.Clamp(Math.Min((long)backoffMs, remaining), 1L, MaxDelayMs);
         backoffMs = Math.Min(backoffMs * 2, MaxDelayMs);
         return delay;

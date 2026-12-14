@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -90,14 +91,14 @@ public sealed class TestPrefixScanAtOrBefore
     [Fact]
     public void TestSqliteAsOfProjection()
     {
-        using SqlitePersistenceBackend backend = new(TempPath(), "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, TempPath(), "v1");
         AssertAsOfProjection(backend);
     }
 
     [Fact]
     public void TestRocksDbAsOfProjection()
     {
-        using RocksDbPersistenceBackend backend = new(TempPath(), "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, TempPath(), "v1");
         AssertAsOfProjection(backend);
     }
 
@@ -130,14 +131,14 @@ public sealed class TestPrefixScanAtOrBefore
     [Fact]
     public void TestSqliteDeletedAtSnapshotKept()
     {
-        using SqlitePersistenceBackend backend = new(TempPath(), "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, TempPath(), "v1");
         AssertDeletedAtSnapshotKept(backend);
     }
 
     [Fact]
     public void TestRocksDbDeletedAtSnapshotKept()
     {
-        using RocksDbPersistenceBackend backend = new(TempPath(), "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, TempPath(), "v1");
         AssertDeletedAtSnapshotKept(backend);
     }
 
@@ -181,14 +182,14 @@ public sealed class TestPrefixScanAtOrBefore
     [Fact]
     public void TestSqliteSiblingKeysAttributedIndependently()
     {
-        using SqlitePersistenceBackend backend = new(TempPath(), "v1");
+        using SqlitePersistenceBackend backend = new(NodeClock.System, TempPath(), "v1");
         AssertSiblingKeysAttributedIndependently(backend);
     }
 
     [Fact]
     public void TestRocksDbSiblingKeysAttributedIndependently()
     {
-        using RocksDbPersistenceBackend backend = new(TempPath(), "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, TempPath(), "v1");
         AssertSiblingKeysAttributedIndependently(backend);
     }
 
@@ -198,7 +199,7 @@ public sealed class TestPrefixScanAtOrBefore
     public void TestRocksDbMatchesCompositionSemantics()
     {
         using MemoryPersistenceBackend reference = new();
-        using RocksDbPersistenceBackend rocks = new(TempPath(), "v1");
+        using RocksDbPersistenceBackend rocks = new(NodeClock.System, TempPath(), "v1");
 
         foreach (IPersistenceBackend backend in new IPersistenceBackend[] { reference, rocks })
         {
@@ -230,7 +231,7 @@ public sealed class TestPrefixScanAtOrBefore
     [Fact]
     public void TestRocksDbAbortStopsScan()
     {
-        using RocksDbPersistenceBackend backend = new(TempPath(), "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, TempPath(), "v1");
         StoreRevisions(backend, "big/a", 10);
         StoreRevisions(backend, "big/b", 10);
 

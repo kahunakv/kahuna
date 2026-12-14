@@ -1,3 +1,4 @@
+using Kahuna.Server.Time;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Transactions;
 using Nixie;
@@ -28,7 +29,7 @@ internal sealed class TransactionReaperActor : IActor<TransactionReaperRequest>
         this.coordinator = coordinator;
         this.logger = logger;
 
-        context.ActorSystem.StartPeriodicTimer(
+        NodeTicker.For(context.ActorSystem).StartPeriodic(
             context.Self,
             "reap-transactions",
             new(),
@@ -42,7 +43,7 @@ internal sealed class TransactionReaperActor : IActor<TransactionReaperRequest>
         if (abortedInterval > configuration.CollectionInterval)
             abortedInterval = configuration.CollectionInterval;
 
-        context.ActorSystem.StartPeriodicTimer(
+        NodeTicker.For(context.ActorSystem).StartPeriodic(
             context.Self,
             "end-sessions-aborted-at-anchor",
             new() { EndSessionsAbortedAtAnchor = true },

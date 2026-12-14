@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 
 using Kommander.Time;
 
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Watch;
@@ -28,6 +29,8 @@ namespace Kahuna.Server.KeyValues.Watch;
 /// </summary>
 internal sealed class KeyValueWatchBroker
 {
+    private readonly NodeClock clock;
+
     private readonly object registrationLock = new();
 
     private readonly ConcurrentDictionary<int, KeyValueWatch[]> byPartition = new();
@@ -54,16 +57,21 @@ internal sealed class KeyValueWatchBroker
 
     private readonly long maxNodeBufferedBytes;
 
+    /// <param name="clock">The node clock that the watches of this node wait on.</param>
     /// <param name="maxWatches">The most watches open on the node at once; zero or less for no limit.</param>
     /// <param name="maxBufferedBytes">The byte budget of each watch's buffer; zero or less for the default.</param>
     /// <param name="maxNodeBufferedBytes">The byte budget of every watch buffer on the node together; zero or less
     /// for no limit.</param>
-    public KeyValueWatchBroker(int maxWatches = 0, long maxBufferedBytes = 0, long maxNodeBufferedBytes = 0)
+    public KeyValueWatchBroker(NodeClock clock, int maxWatches = 0, long maxBufferedBytes = 0, long maxNodeBufferedBytes = 0)
     {
+        this.clock = clock;
         this.maxWatches = maxWatches;
         this.maxBufferedBytes = maxBufferedBytes > 0 ? maxBufferedBytes : KeyValueWatch.DefaultMaxBufferedBytes;
         this.maxNodeBufferedBytes = maxNodeBufferedBytes;
     }
+
+    /// <summary>The clock of the node that owns this broker.</summary>
+    internal NodeClock Clock => clock;
 
     /// <summary>The bytes every open watch on the node buffers together, as charged against the node budget.</summary>
     public long BufferedBytes => Interlocked.Read(ref bufferedBytes);

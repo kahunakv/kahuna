@@ -2,6 +2,7 @@
 using System.Collections.Concurrent;
 using Nixie;
 using Kommander;
+using Kommander.Diagnostics;
 using Kommander.WAL.IO;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -12,6 +13,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Logging;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.Time;
 using Kommander.System;
 using Kommander.Time;
 using Polly.Contrib.WaitAndRetry;
@@ -93,6 +95,10 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
 
     private readonly KahunaConfiguration configuration;
 
+    /// <summary>The node clock: flush budgets, checkpoint intervals, retry backoff and the revision-sweep
+    /// interval read it.</summary>
+    private readonly NodeClock clock;
+
     private readonly ILogger<IKahuna> logger;
 
     private readonly FlushNotificationSink flushNotificationSink;
@@ -146,8 +152,8 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         Floors
     }
 
-    /// <summary>Stopwatch timestamp at which the store write currently handed to the backend started; 0 while
-    /// none is in flight. The writer awaits every store, so at most one is in flight at a time.</summary>
+    /// <summary><see cref="ValueStopwatch"/> timestamp at which the store write currently handed to the backend
+    /// started; 0 while none is in flight. The writer awaits every store, so at most one is in flight at a time.</summary>
     private long inflightStoreStartedTicks;
 
     /// <summary>Kind of the store write in flight; meaningful only while <see cref="inflightStoreStartedTicks"/> is set.</summary>
@@ -169,7 +175,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         get
         {
             long started = Volatile.Read(ref inflightStoreStartedTicks);
-            return started == 0 ? 0 : Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            return started == 0 ? 0 : ValueStopwatch.GetElapsedTime(started, ValueStopwatch.GetTimestamp()).TotalMilliseconds;
         }
     }
 
@@ -186,7 +192,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
     /// </summary>
     private async Task<bool> RunStoreAsync(StoreWriteKind kind, int count, Func<bool> store)
     {
-        long started = Stopwatch.GetTimestamp();
+        long started = ValueStopwatch.GetTimestamp();
         inflightStoreKind = kind;
         Volatile.Write(ref inflightStoreStartedTicks, started);
 
@@ -210,7 +216,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
 
             if (!refusedByQueue)
             {
-                double elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                double elapsedMs = ValueStopwatch.GetElapsedTime(started, ValueStopwatch.GetTimestamp()).TotalMilliseconds;
 
                 PersistenceMetrics.StoreWriteMs.Record(elapsedMs, KindTag(kind), result);
 
@@ -230,7 +236,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
 
     private void LogStalledStoreCompletion(StoreWriteKind kind, int count, double elapsedMs, string result, int warnMs)
     {
-        long now = Stopwatch.GetTimestamp();
+        long now = ValueStopwatch.GetTimestamp();
 
         if (lastStallCompletionLogTicks != 0 && now - lastStallCompletionLogTicks < Stopwatch.Frequency)
         {
@@ -279,8 +285,6 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
     /// partition checkpoints, so the next write starts a fresh interval.
     /// </summary>
     private readonly Dictionary<int, DateTime> partitionDirtySince = [];
-    
-    private readonly Stopwatch stopwatch = Stopwatch.StartNew();
     
     /// <summary>
     /// If a write fails, these lock items are kept in memory until the next write attempt.
@@ -408,10 +412,10 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
     /// <summary>
     /// Wall-clock timestamp of the last completed (or attempted) full backend-wide sweep,
     /// used to enforce <see cref="KahunaConfiguration.PersistentRevisionCleanupInterval"/>.
-    /// Initialised to <see cref="DateTime.UtcNow"/> so the first sweep is not triggered until
-    /// at least one full interval has elapsed after startup.
+    /// Initialised to the node clock's <see cref="NodeClock.UtcNow"/> at construction so the first sweep is not
+    /// triggered until at least one full interval has elapsed after startup.
     /// </summary>
-    private DateTime lastFullSweepUtc = DateTime.UtcNow;
+    private DateTime lastFullSweepUtc;
 
     /// <summary>
     /// The PITR WAL-retention floor last computed for each partition this node hosts, with the
@@ -460,7 +464,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
     internal Func<CancellationToken, ValueTask<bool>>? ConfirmPruneFreshnessOverride;
 
     /// <summary>
-    /// Monotonic stamp (<see cref="Environment.TickCount64"/>) before which no catch-up confirmation is
+    /// Monotonic stamp (<see cref="NodeClock.TickCount64"/>) before which no catch-up confirmation is
     /// attempted: set when one runs out of time, to <see cref="KahunaConfiguration.RevisionPruneConfirmRetryInterval"/>
     /// ahead. A node whose confirmation parks (not yet a roster member, partitioned from the meta leader)
     /// then costs the writer at most one deadline per interval; without it every flush cycle with queued
@@ -500,7 +504,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         if (snapshotFloorStore is null)
             return true;
 
-        long nowTicks = Environment.TickCount64;
+        long nowTicks = clock.TickCount64;
         if (nowTicks < nextConfirmAttemptTicks)
         {
             ConfirmAttemptsSkipped++;
@@ -508,7 +512,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         }
 
         bool confirmed;
-        using CancellationTokenSource deadline = new(configuration.RevisionPruneConfirmTimeout);
+        using CancellationTokenSource deadline = clock.CreateCancellationTokenSource(configuration.RevisionPruneConfirmTimeout);
 
         try
         {
@@ -526,7 +530,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         if (deadline.IsCancellationRequested)
         {
             SnapshotFloorMetrics.PruneConfirmTimedOut.Add(1);
-            nextConfirmAttemptTicks = Environment.TickCount64 + (long)configuration.RevisionPruneConfirmRetryInterval.TotalMilliseconds;
+            nextConfirmAttemptTicks = clock.TickCount64 + (long)configuration.RevisionPruneConfirmRetryInterval.TotalMilliseconds;
         }
 
         return confirmed;
@@ -557,6 +561,8 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         this.preparedIntentStore = preparedIntentStore;
         this.durabilityTracker = durabilityTracker;
         this.configuration = configuration;
+        clock = configuration.Clock;
+        lastFullSweepUtc = clock.UtcNow;
         this.logger = logger;
         this.flushNotificationSink = flushNotificationSink;
         this.self = context.Self;
@@ -565,7 +571,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
             ? TimeSpan.FromMilliseconds(configuration.DirtyObjectsWriterDelay)
             : TimeSpan.FromSeconds(5);
 
-        context.ActorSystem.StartPeriodicTimer(
+        NodeTicker.For(context.ActorSystem).StartPeriodic(
             context.Self,
             "flush-diry-objects",
             new(BackgroundWriteType.Flush),
@@ -832,7 +838,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         if (!pendingCheckpoint)
             return;
 
-        DateTime currentTime = DateTime.UtcNow;
+        DateTime currentTime = clock.UtcNow;
         TimeSpan maxTime = configuration.CheckpointInterval;
 
         List<int>? duePartitions = null;
@@ -878,7 +884,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
             // partition's checkpoint and retry next cycle rather than compacting away the only proof of a commit
             // or decision. Entries applied after a capture are above the position it certifies, and the
             // application-durability floor keeps them in the WAL until a later capture or flush covers them.
-            long captureTicks = Environment.TickCount64;
+            long captureTicks = clock.TickCount64;
             bool[] captured = TryCaptureCheckpointSnapshots(group);
 
             // The captures raised the live floor, and compaction follows the live floor. The floor a restart reads
@@ -1118,7 +1124,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
     }
 
     /// <summary>
-    /// Monotonic timestamp (<see cref="Environment.TickCount64"/>) of the last snapshot-channel
+    /// Monotonic timestamp (<see cref="NodeClock.TickCount64"/>) of the last snapshot-channel
     /// capture pass started from <see cref="AdvanceDurabilityFloors"/>; negative means "never".
     /// Capture rewrites each store's entire per-partition snapshot file, and under sustained
     /// durable-2PC load the stores mutate continuously while retaining minutes of settled outcomes
@@ -1130,7 +1136,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
 
     /// <summary>
     /// For each partition, when the checkpoint pass started its last durable capture
-    /// (<see cref="Environment.TickCount64"/>). That capture resolves the same snapshot channels as the capture of
+    /// (<see cref="NodeClock.TickCount64"/>). That capture resolves the same snapshot channels as the capture of
     /// <see cref="AdvanceDurabilityFloors"/>, so the periodic floor pass leaves out a partition that the checkpoint
     /// pass captured within the last <see cref="KahunaConfiguration.CheckpointInterval"/>. Without this, a busy
     /// leader rewrote every snapshot twice in each interval, a few seconds apart.
@@ -1176,7 +1182,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         if (durabilityTracker is null)
             return;
 
-        long nowTicks = Environment.TickCount64;
+        long nowTicks = clock.TickCount64;
         long intervalMs = (long)configuration.CheckpointInterval.TotalMilliseconds;
         bool captureSnapshots = forceSnapshotCapture
             || lastSnapshotCaptureTicks < 0
@@ -1395,11 +1401,11 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
             ? configuration.DirtyObjectsWriterDelay
             : 5000;
 
-        long startTick = Environment.TickCount64;
+        long startTick = clock.TickCount64;
 
         while (dirtyLocks.Count > 0 || pendingLockItems != null)
         {
-            stopwatch.Restart();
+            ValueStopwatch batchTimer = ValueStopwatch.StartNew();
 
             List<PersistenceRequestItem> items;
             List<(int PartitionId, long LogIndex)>? batchIndexes;
@@ -1419,7 +1425,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
 
                 long size = 0;
                 int counter = 0;
-                DateTime timestamp = DateTime.UtcNow;
+                DateTime timestamp = clock.UtcNow;
 
                 while (dirtyLocks.TryDequeue(out BackgroundWriteRequest? lockRequest))
                 {
@@ -1507,7 +1513,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
                     break;
 
                 logger.LogWarning("Coundn't store batch of {Count} locks. Waiting...", items.Count);
-                if (backoffDelays.TryNext(out TimeSpan timeSpan)) await Task.Delay(timeSpan);
+                if (backoffDelays.TryNext(out TimeSpan timeSpan)) await clock.Delay(timeSpan);
             }
 
             if (!success)
@@ -1518,7 +1524,8 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
                 return false;
             }
 
-            logger.LogSuccessfullyStoredLocks(items.Count, stopwatch.ElapsedMilliseconds);
+            long storedLocksMs = batchTimer.GetElapsedMilliseconds();
+            logger.LogSuccessfullyStoredLocks(items.Count, storedLocksMs);
 
             storeSuccessSinceLastRecoveryCheck = true;
 
@@ -1538,7 +1545,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
 
             pendingCheckpoint = true;
 
-            if (!drainFully && (Environment.TickCount64 - startTick) >= budgetMs)
+            if (!drainFully && (clock.TickCount64 - startTick) >= budgetMs)
                 return true;
         }
 
@@ -1565,11 +1572,11 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
             ? configuration.DirtyObjectsWriterDelay
             : 5000;
 
-        long startTick = Environment.TickCount64;
+        long startTick = clock.TickCount64;
 
         while (dirtyKeyValues.Count > 0 || pendingKeyValuesItems != null)
         {
-            stopwatch.Restart();
+            ValueStopwatch batchTimer = ValueStopwatch.StartNew();
 
             List<PersistenceRequestItem> items;
             List<(int PartitionId, long LogIndex)>? batchIndexes;
@@ -1590,7 +1597,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
                 long size = 0;
                 int counter = 0;
 
-                DateTime timestamp = DateTime.UtcNow;
+                DateTime timestamp = clock.UtcNow;
 
                 drainedKeyValueIdentities.Clear();
 
@@ -1698,7 +1705,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
                     break;
 
                 logger.LogWarning("Coundn't store batch of {Count} key-values. Waiting...", items.Count);
-                if (backoffDelays.TryNext(out TimeSpan timeSpan)) await Task.Delay(timeSpan);
+                if (backoffDelays.TryNext(out TimeSpan timeSpan)) await clock.Delay(timeSpan);
             }
 
             if (!success)
@@ -1712,7 +1719,8 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
                 return false;
             }
 
-            logger.LogSuccessfullyStoredKeyValues(items.Count, stopwatch.ElapsedMilliseconds);
+            long storedKeyValuesMs = batchTimer.GetElapsedMilliseconds();
+            logger.LogSuccessfullyStoredKeyValues(items.Count, storedKeyValuesMs);
 
             storeSuccessSinceLastRecoveryCheck = true;
 
@@ -1748,7 +1756,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
 
             pendingCheckpoint = true;
 
-            if (!drainFully && (Environment.TickCount64 - startTick) >= budgetMs)
+            if (!drainFully && (clock.TickCount64 - startTick) >= budgetMs)
                 return true;
         }
 
@@ -1823,7 +1831,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         TimeSpan timeBudget = configuration.PersistentRevisionCleanupTimeBudget;
         int deleteBudget = configuration.PersistentRevisionCleanupBatchSize;
 
-        stopwatch.Restart();
+        long pruneStarted = clock.GetTimestamp();
 
         int keysVisited = 0;
         int keysSkipped = 0;
@@ -1844,7 +1852,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         {
             while (offset < keysToClean.Count)
             {
-                if (stopwatch.Elapsed >= timeBudget)
+                if (clock.GetElapsedTime(pruneStarted) >= timeBudget)
                 {
                     budgetExhausted = true;
                     break;
@@ -1857,7 +1865,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
                 // What is left of the cycle's budget goes to the backend, which checks it before every
                 // key: a chunk of un-memoized keys with deep blocks can no longer overrun the budget by
                 // the whole chunk. The first key of a chunk always runs, so progress is guaranteed.
-                TimeSpan chunkTimeBudget = timeBudget - stopwatch.Elapsed;
+                TimeSpan chunkTimeBudget = timeBudget - clock.GetElapsedTime(pruneStarted);
                 if (chunkTimeBudget < TimeSpan.Zero)
                     chunkTimeBudget = TimeSpan.Zero;
 
@@ -1943,7 +1951,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         if (offset < keysToClean.Count)
             RequeueRevisionCleanupKeys(keysToClean, offset);
 
-        targetedPruneElapsedThisCycle = stopwatch.Elapsed;
+        targetedPruneElapsedThisCycle = clock.GetElapsedTime(pruneStarted);
         double elapsedMs = targetedPruneElapsedThisCycle.TotalMilliseconds;
 
         PersistenceMetrics.PruneKeysWalked.Add(keysVisited - keysSkipped);
@@ -2021,7 +2029,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         if (!ConfigurationValidator.IsPersistentRevisionRetentionEnabled(configuration))
             return false;
 
-        DateTime now = DateTime.UtcNow;
+        DateTime now = clock.UtcNow;
 
         bool intervalElapsed = (now - lastFullSweepUtc) >= configuration.PersistentRevisionCleanupInterval;
 
@@ -2049,7 +2057,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         if (sweepBudget < sweepMinimum)
             sweepBudget = sweepMinimum;
 
-        stopwatch.Restart();
+        ValueStopwatch sweepTimer = ValueStopwatch.StartNew();
         RevisionPruneResult pruneResult = default;
 
         SnapshotFloorStore? capturedSweepFloorStore = snapshotFloorStore;
@@ -2106,20 +2114,23 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
                 PersistenceMetrics.PruneRevisionsDeleted.Add(pruneResult.RevisionsDeleted);
                 if (pruneResult.DeleteRecordsReleased > 0)
                     PersistenceMetrics.PruneDeleteRecordsReleased.Add(pruneResult.DeleteRecordsReleased);
-                PersistenceMetrics.SweepPassMs.Record(stopwatch.Elapsed.TotalMilliseconds);
+                PersistenceMetrics.SweepPassMs.Record(sweepTimer.GetElapsedTime().TotalMilliseconds);
                 if (pruneResult.TimeBudgetExhausted)
                     PersistenceMetrics.SweepBudgetExhausted.Add(1);
 
                 if (pruneResult.RevisionsDeleted > 0 || pruneResult.BatchLimitReached)
+                {
+                    long sweepMs = sweepTimer.GetElapsedMilliseconds();
                     logger.LogPrunedKeyValueRevisionsSweep(
                         pruneResult.KeysVisited,
                         pruneResult.RevisionsDeleted,
                         pruneResult.BatchLimitReached,
-                        stopwatch.ElapsedMilliseconds,
+                        sweepMs,
                         configuration.Storage,
                         configuration.PersistentRevisionRetentionCount,
                         configuration.PersistentRevisionRetentionAge
                     );
+                }
 
                 if (pruneResult.FloorViolations > 0)
                 {
@@ -2222,7 +2233,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
         if (string.IsNullOrWhiteSpace(configuration.BackupDir))
             return;
 
-        DateTime now = DateTime.UtcNow;
+        DateTime now = clock.UtcNow;
         TimeSpan recomputeInterval = configuration.BaseSnapshotInterval > TimeSpan.Zero
             ? configuration.BaseSnapshotInterval
             : configuration.PitrWindow;

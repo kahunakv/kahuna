@@ -1,6 +1,7 @@
 using Kommander;
 using Kommander.Communication;
 using Kommander.Communication.Memory;
+using Kommander.Diagnostics;
 using Kommander.Discovery;
 using Kommander.Time;
 using Kommander.WAL;
@@ -8,6 +9,7 @@ using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.Persistence.Providers;
+using Kahuna.Server.Time;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Nixie;
@@ -23,6 +25,18 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
     private readonly ILogger<IKahuna> nodeLogger;
 
     private readonly ActorSystem actorSystem;
+
+    /// <summary>The clock of this node: the system clock, or the simulated clock of <see cref="EmbeddedKahunaOptions.Simulation"/>.</summary>
+    internal NodeClock Clock { get; }
+
+    /// <summary>The configuration that this node's managers run on.</summary>
+    internal KahunaConfiguration Configuration { get; }
+
+    /// <summary>The actor system of this node.</summary>
+    internal ActorSystem ActorSystem => actorSystem;
+
+    /// <summary>The ticker that starts the periodic messages of this node's actors.</summary>
+    internal NodeTicker Ticker { get; }
 
     private readonly MemoryInterNodeCommmunication? standaloneComm;
 
@@ -85,15 +99,19 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
         // This constructor forms its quorum from phantom witnesses; the only real node is this one.
         ConfigurationValidator.ValidateReplicaPlacement(options.ReplicationFactor, seedNodeCount: 1, raftLogger);
 
-        actorSystem = new(logger: raftLogger);
+        EmbeddedSimulationHooks? simulation = options.Simulation;
+        Clock = simulation?.BuildClock(options) ?? NodeClock.System;
+        actorSystem = simulation?.BuildActorSystem(options, Clock, raftLogger) ?? new(logger: raftLogger);
+        Ticker = NodeTicker.Attach(actorSystem, Clock, simulation?.EnableKahunaInternalTimers ?? true);
         EmbeddedRaftCommunication raftCommunication = new();
 
-        InstallProcessFaultPolicy(options);
+        if (simulation?.InstallProcessFaultPolicy ?? true)
+            InstallProcessFaultPolicy(options);
 #if !KAHUNA_THREAD_FREE
         this.sharedResources = CreateSharedResources(options);
 #endif
 
-        RaftConfiguration raftConfiguration = CreateRaftConfiguration(options);
+        RaftConfiguration raftConfiguration = CreateRaftConfiguration(options, Clock);
 
         // The standalone quorum is formed by phantom witnesses that persist nothing and auto-ACK
         // every AppendLogs — they exist only to grant a ceremonial majority so the sole real node
@@ -132,7 +150,8 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
         };
 
         // Built before the WAL opens: the WAL and the store share the configuration's memtable budget.
-        KahunaConfiguration kahunaConfiguration = CreateKahunaConfiguration(options, singleProcessRaftGroup: true);
+        KahunaConfiguration kahunaConfiguration = CreateKahunaConfiguration(options, singleProcessRaftGroup: true, Clock);
+        Configuration = kahunaConfiguration;
 
         this.Raft = new RaftManager(
             raftConfiguration,
@@ -143,11 +162,11 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
             CreateWal(options, raftLogger, sharedResources, kahunaConfiguration.SharedMemory),
 #endif
             raftCommunication,
-            new HybridLogicalClock(),
+            simulation?.BuildHybridLogicalClock(options, Clock) ?? Clock.CreateHybridLogicalClock(),
             raftLogger
         );
 
-        this.standaloneComm = new();
+        this.standaloneComm = new() { Clock = Clock };
 #if KAHUNA_THREAD_FREE
         this.Kahuna = new KahunaManager(actorSystem, Raft, kahunaConfiguration, standaloneComm, CreateBackend(options, kahunaConfiguration), kahunaLogger, raftLogger, options.WriteBatchExecutorDecorator);
 #else
@@ -157,6 +176,8 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
         // Restart replay and WAL compaction consult Kahuna's application-durability floor; wired
         // before StartAsync joins the cluster, so the first partition restore already sees it.
         raftConfiguration.ApplicationDurabilityProvider = ((KahunaManager)Kahuna).DurabilityProvider;
+
+        simulation?.NodeCreated?.Invoke(this);
     }
 
     /// <summary>
@@ -208,17 +229,22 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
 
         joinExistingSeeds = options.JoinExistingSeeds is { Count: > 0 } seeds ? seeds : null;
 
-        actorSystem = new(logger: raftLogger);
+        EmbeddedSimulationHooks? simulation = options.Simulation;
+        Clock = simulation?.BuildClock(options) ?? NodeClock.System;
+        actorSystem = simulation?.BuildActorSystem(options, Clock, raftLogger) ?? new(logger: raftLogger);
+        Ticker = NodeTicker.Attach(actorSystem, Clock, simulation?.EnableKahunaInternalTimers ?? true);
 
-        InstallProcessFaultPolicy(options);
+        if (simulation?.InstallProcessFaultPolicy ?? true)
+            InstallProcessFaultPolicy(options);
 #if !KAHUNA_THREAD_FREE
         this.sharedResources = CreateSharedResources(options);
 #endif
 
-        RaftConfiguration raftConfiguration = CreateRaftConfiguration(options);
+        RaftConfiguration raftConfiguration = CreateRaftConfiguration(options, Clock);
 
         // Built before the WAL opens: the WAL and the store share the configuration's memtable budget.
-        KahunaConfiguration kahunaConfiguration = CreateKahunaConfiguration(options, singleProcessRaftGroup: false);
+        KahunaConfiguration kahunaConfiguration = CreateKahunaConfiguration(options, singleProcessRaftGroup: false, Clock);
+        Configuration = kahunaConfiguration;
 
         this.Raft = new RaftManager(
             raftConfiguration,
@@ -229,11 +255,15 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
             CreateWal(options, raftLogger, sharedResources, kahunaConfiguration.SharedMemory),
 #endif
             raftComm,
-            new HybridLogicalClock(),
+            simulation?.BuildHybridLogicalClock(options, Clock) ?? Clock.CreateHybridLogicalClock(),
             raftLogger
         );
 
         this.standaloneComm = null;
+
+        // The in-memory transport's test seams that model a slow peer wait on the clock of the calling node.
+        if (interNode is MemoryInterNodeCommmunication memoryInterNode)
+            memoryInterNode.Clock = Clock;
 #if KAHUNA_THREAD_FREE
         this.Kahuna = new KahunaManager(actorSystem, Raft, kahunaConfiguration, interNode, CreateBackend(options, kahunaConfiguration), kahunaLogger, raftLogger, options.WriteBatchExecutorDecorator);
 #else
@@ -243,6 +273,8 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
         // Restart replay and WAL compaction consult Kahuna's application-durability floor; wired
         // before StartAsync joins the cluster, so the first partition restore already sees it.
         raftConfiguration.ApplicationDurabilityProvider = ((KahunaManager)Kahuna).DurabilityProvider;
+
+        simulation?.NodeCreated?.Invoke(this);
     }
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
@@ -325,6 +357,7 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
             partitionId,
             startupLeaderWait,
             nodeLogger,
+            Clock,
             startToken);
 
     public async Task<string> WaitForLeaderForKeyAsync(string key, CancellationToken cancellationToken = default)
@@ -360,7 +393,7 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
         if (started)
         {
             KahunaManager? kahunaManager = Kahuna as KahunaManager;
-            long disposeStartedTicks = Environment.TickCount64;
+            ValueStopwatch disposeStopwatch = ValueStopwatch.StartNew();
 
             // Tell the background passes to stop before anything is torn down. A range split or merge caught
             // mid-flight otherwise keeps its checker actor busy settling a Raft proposal whose outcome the
@@ -393,7 +426,7 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
             // completion answers its producer "unobserved" now rather than at its wait bound.
             kahunaManager?.ReleaseParkedDurableCompletionsForShutdown();
 
-            long drainedTicks = Environment.TickCount64;
+            long drainedMs = disposeStopwatch.GetElapsedMilliseconds();
 
             // Skip the graceful-leave commit (CommitGracefulLeaveAsync) — in a
             // single-node embedded cluster there are no peers to notify, and the
@@ -404,7 +437,7 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
             if (Raft is IDisposable disposableRaft)
                 disposableRaft.Dispose();
 
-            long raftDisposedTicks = Environment.TickCount64;
+            long raftDisposedMs = disposeStopwatch.GetElapsedMilliseconds();
 
             // Drain all actor inboxes before disposing, so that background tasks
             // from this instance do not race with the next instance's actors on the
@@ -413,14 +446,15 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
 
             // Each stage has its own bound (the drain and the actor stop both 5 s), so a dispose that ran one of
             // them out shows which; a process that disposes many nodes pays such a stall on every one.
-            nodeLogger.LogEmbeddedNodeDisposeStages(
-                drainedTicks - disposeStartedTicks, raftDisposedTicks - drainedTicks, Environment.TickCount64 - raftDisposedTicks);
+            long actorsStoppedMs = disposeStopwatch.GetElapsedMilliseconds();
+            nodeLogger.LogEmbeddedNodeDisposeStages(drainedMs, raftDisposedMs - drainedMs, actorsStoppedMs - raftDisposedMs);
 
             actorSystem.Dispose();
 
             // Brief pause for dispatcher drain tasks and partition stop tasks that complete
-            // asynchronously after Stop()/Dispose() return.
-            await Task.Delay(50).ConfigureAwait(false);
+            // asynchronously after Stop()/Dispose() return. Real time: it waits for threads to finish, and a
+            // simulated clock that nobody moves after the node stops would never end it.
+            await ProcessClock.Delay(50).ConfigureAwait(false);
         }
 
         if (Kahuna is IDisposable disposable)
@@ -443,7 +477,9 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
     private static Server.Persistence.Backend.IPersistenceBackend CreateBackend(
         EmbeddedKahunaOptions options, KahunaConfiguration configuration)
     {
-        Server.Persistence.Backend.IPersistenceBackend backend = Server.Composition.KahunaNodeComposer.CreateBackend(configuration);
+        Server.Persistence.Backend.IPersistenceBackend backend =
+            options.Simulation?.CreatePersistenceBackend?.Invoke(options, configuration)
+            ?? Server.Composition.KahunaNodeComposer.CreateBackend(configuration);
 
         return options.PersistenceBackendDecorator?.Invoke(backend) ?? backend;
     }
@@ -451,7 +487,9 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
     private static Server.Persistence.Backend.IPersistenceBackend CreateBackend(
         EmbeddedKahunaOptions options, KahunaConfiguration configuration, ILogger<IKahuna> logger, RocksDbSharedResources? sharedResources)
     {
-        Server.Persistence.Backend.IPersistenceBackend backend = Server.Composition.KahunaNodeComposer.CreateBackend(configuration, logger, sharedResources);
+        Server.Persistence.Backend.IPersistenceBackend backend =
+            options.Simulation?.CreatePersistenceBackend?.Invoke(options, configuration)
+            ?? Server.Composition.KahunaNodeComposer.CreateBackend(configuration, logger, sharedResources);
 
         return options.PersistenceBackendDecorator?.Invoke(backend) ?? backend;
     }
@@ -462,6 +500,9 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
     // RocksDB or SQLite WAL.
     private static IWAL CreateWal(EmbeddedKahunaOptions options, ILogger<IRaft> logger, SharedStorageMemory? sharedMemory)
     {
+        if (options.Simulation?.CreateWal is { } createWal)
+            return createWal(options, logger);
+
         return options.StorageProviders.GetWal(options.WalStorage).Open(new WalContext
         {
             Path = options.WalPath,
@@ -476,6 +517,9 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
     private static IWAL CreateWal(
         EmbeddedKahunaOptions options, ILogger<IRaft> logger, RocksDbSharedResources? sharedResources, SharedStorageMemory? sharedMemory)
     {
+        if (options.Simulation?.CreateWal is { } createWal)
+            return createWal(options, logger);
+
         return options.StorageProviders.GetWal(options.WalStorage).Open(new WalContext
         {
             Path = options.WalPath,
@@ -548,9 +592,19 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
     /// the process and no remote replica can ever join — the topological guarantee the one-phase
     /// read-carrying fast path relies on. Always false for a real cluster.
     /// </param>
+    /// <param name="clock">The clock of the node; null for the system clock.</param>
     internal static KahunaConfiguration CreateKahunaConfiguration(
-        EmbeddedKahunaOptions options, bool singleProcessRaftGroup) =>
-        ConfigurationValidator.Validate(BuildKahunaConfiguration(options, singleProcessRaftGroup), options.WalPath);
+        EmbeddedKahunaOptions options, bool singleProcessRaftGroup, NodeClock? clock = null)
+    {
+        KahunaConfiguration configuration = BuildKahunaConfiguration(options, singleProcessRaftGroup);
+
+        configuration.Clock = clock ?? NodeClock.System;
+
+        if (options.Simulation is { } simulation)
+            configuration.DeterminismSeed = simulation.Seed;
+
+        return ConfigurationValidator.Validate(configuration, options.WalPath);
+    }
 
     /// <summary>
     /// The mapping behind <see cref="CreateKahunaConfiguration"/>, before validation. The clustered server
@@ -725,7 +779,12 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
         };
     }
 
-    internal static RaftConfiguration CreateRaftConfiguration(EmbeddedKahunaOptions options)
+    /// <param name="options">The options of the node.</param>
+    /// <param name="clock">
+    /// The clock of the node; null for the system clock. A simulated clock becomes the Raft tick source, so that
+    /// Raft and Kahuna measure elapsed time on one source.
+    /// </param>
+    internal static RaftConfiguration CreateRaftConfiguration(EmbeddedKahunaOptions options, NodeClock? clock = null)
     {
         RaftConfiguration configuration = new()
         {
@@ -827,6 +886,18 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
 
         if (options.RaftLostAcknowledgedEntriesPolicy is { } lostEntriesPolicy)
             configuration.LostAcknowledgedEntriesPolicy = lostEntriesPolicy;
+
+        if (clock is { IsSystem: false })
+            configuration.TickSource = clock.TickSource;
+
+        if (options.Simulation is { } simulation)
+        {
+            configuration.EnableInternalTimers = simulation.EnableRaftInternalTimers;
+            configuration.EnableInternalSchedulingThreads = simulation.EnableRaftInternalSchedulingThreads;
+
+            if (simulation.ElectionTimeoutSeedFor(options.NodeId) is int electionSeed)
+                configuration.ElectionTimeoutSeed = electionSeed;
+        }
 
         return configuration;
     }

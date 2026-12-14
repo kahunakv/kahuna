@@ -1,3 +1,4 @@
+using Kahuna.Server.Time;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Ranges;
 using Nixie;
@@ -29,7 +30,7 @@ internal sealed class SnapshotFloorReaperActor : IActor<SnapshotFloorReaperReque
         this.historyHoldStore = historyHoldStore;
         this.logger = logger;
 
-        context.ActorSystem.StartPeriodicTimer(
+        NodeTicker.For(context.ActorSystem).StartPeriodic(
             context.Self,
             "reap-snapshot-holds",
             new(),

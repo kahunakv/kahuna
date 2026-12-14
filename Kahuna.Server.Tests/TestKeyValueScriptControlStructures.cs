@@ -6,6 +6,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.ScriptParser;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander;
 using Microsoft.Extensions.Logging;
 
@@ -830,7 +831,7 @@ public class TestKeyValueScriptControlStructures : BaseCluster
         HashSet<string> ephemeralPrefixes = [];
         HashSet<string> persistentPrefixes = [];
 
-        KeyValueLockHelper.GetLocksToAcquire(new ScriptTransactionContext(), ast, ephemeral, persistent, ephemeralPrefixes, persistentPrefixes);
+        KeyValueLockHelper.GetLocksToAcquire(new ScriptTransactionContext(NodeClock.System), ast, ephemeral, persistent, ephemeralPrefixes, persistentPrefixes);
 
         Assert.Equal(ExpectedPersistentKeys, persistent.Order(StringComparer.Ordinal));
         Assert.Equal("second", Assert.Single(ephemeral));

@@ -1,3 +1,4 @@
+using Kahuna.Server.Time;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Handlers;
@@ -82,7 +83,7 @@ public sealed class TestCommittedApplyKeepsLockHolderState : RaftTrackingTest
             raft: raft,
             backendReadScheduler: null!,
             keySpaceRegistry: new(),
-            rangeMapStore: new(raft, null, null, NullLogger<IKahuna>.Instance),
+            rangeMapStore: new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance),
             configuration: BuildConfig(),
             logger: NullLogger<IKahuna>.Instance);
 

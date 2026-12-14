@@ -8,6 +8,7 @@ using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -100,7 +101,7 @@ public class PublishedHeadReadBenchmark : IDisposable
                 raft,
                 raft.ReadScheduler,
                 new KeySpaceRegistry(),
-                new RangeMapStore(raft, null, null, logger),
+                new RangeMapStore(NodeClock.System, raft, null, null, logger),
                 config,
                 logger);
 
@@ -114,7 +115,7 @@ public class PublishedHeadReadBenchmark : IDisposable
 
         PublishedHeadTable table = instance.GetContext().PublishedHeads;
         ring = new KeyValueActorRing([actorRef], [table]);
-        reader = new PublishedHeadReader(ring, ring, null, new PreparedIntentStore(), raft, enabled: true);
+        reader = new PublishedHeadReader(ring, ring, null, new PreparedIntentStore(), raft, NodeClock.System, enabled: true);
 
         keys = new string[Keys];
         byte[] value = Encoding.UTF8.GetBytes("{\"balance\":1000,\"owner\":\"bench\"}");

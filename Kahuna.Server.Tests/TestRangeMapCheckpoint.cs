@@ -1,6 +1,7 @@
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kommander;
 using Kommander.Communication.Memory;
 using Kommander.Data;
@@ -74,13 +75,13 @@ public sealed class TestRangeMapCheckpoint : BaseCluster, IDisposable
         RaftManager raft = UnjoinedRaft();
 
         // Applying a committed meta entry (the follower/restore path) persists the snapshot to disk.
-        RangeMapStore store = new(raft, tempDir, revision, kahunaLogger);
+        RangeMapStore store = new(NodeClock.System, raft, tempDir, revision, kahunaLogger);
         Assert.True(store.Replicate(RangeMapStore.MetaPartitionId, RangeMapLog(("t:r", 2))));
 
         // A fresh store at the same path/revision rebuilds purely from disk — it never sees a WAL
         // entry. This is exactly what keeps the map alive after the meta WAL is checkpointed +
         // compacted.
-        RangeMapStore fresh = new(raft, tempDir, revision, kahunaLogger);
+        RangeMapStore fresh = new(NodeClock.System, raft, tempDir, revision, kahunaLogger);
 
         RangeDescriptor? descriptor = fresh.Current.Find("t:r", "anything");
         Assert.NotNull(descriptor);
@@ -95,14 +96,14 @@ public sealed class TestRangeMapCheckpoint : BaseCluster, IDisposable
         const string revision = "rev-empty";
         RaftManager raft = UnjoinedRaft();
 
-        RangeMapStore store = new(raft, tempDir, revision, kahunaLogger);
+        RangeMapStore store = new(NodeClock.System, raft, tempDir, revision, kahunaLogger);
         Assert.True(store.Replicate(RangeMapStore.MetaPartitionId, RangeMapLog(("t:r", 2))));
 
         // Clear back to empty — the end state of a drop-table / full merge (0-byte snapshot).
         Assert.True(store.Replicate(RangeMapStore.MetaPartitionId, RangeMapLog()));
         Assert.Empty(store.Current.Descriptors);
 
-        RangeMapStore fresh = new(raft, tempDir, revision, kahunaLogger);
+        RangeMapStore fresh = new(NodeClock.System, raft, tempDir, revision, kahunaLogger);
         Assert.Empty(fresh.Current.Descriptors);
         Assert.Null(fresh.Current.Find("t:r", "anything"));
     }
@@ -114,7 +115,7 @@ public sealed class TestRangeMapCheckpoint : BaseCluster, IDisposable
     {
         // A store over a raft that never joined a cluster is not the meta leader: checkpoint is a
         // no-op (returns false) and never throws.
-        RangeMapStore store = new(UnjoinedRaft(), tempDir, "rev-noleader", kahunaLogger);
+        RangeMapStore store = new(NodeClock.System, UnjoinedRaft(), tempDir, "rev-noleader", kahunaLogger);
 
         bool checkpointed = await store.CheckpointNowAsync(TestContext.Current.CancellationToken);
         Assert.False(checkpointed);

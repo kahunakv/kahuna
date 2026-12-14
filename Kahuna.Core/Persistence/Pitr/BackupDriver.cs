@@ -7,6 +7,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kommander;
 using Kommander.Data;
 using Kommander.System;
@@ -36,6 +37,7 @@ internal sealed class BackupDriver
 {
     private readonly IRaft _raft;
     private readonly IPersistenceBackend _persistenceBackend;
+    private readonly NodeClock _clock;
 
     /// <summary>
     /// Optional async callback that drains all pending dirty objects to the storage backend
@@ -94,7 +96,7 @@ internal sealed class BackupDriver
     // persistence before it reports them as not caught up (see WaitForAppliedBarrierAsync).
     private readonly int _applyBarrierTimeoutMs;
 
-    public BackupDriver(IRaft raft, IPersistenceBackend persistenceBackend,
+    public BackupDriver(IRaft raft, IPersistenceBackend persistenceBackend, NodeClock clock,
         Func<Task>? flushBeforeCheckpoint = null,
         AcquireSnapshotHoldDelegate? acquireSnapshotHold = null,
         ReleaseSnapshotHoldDelegate? releaseSnapshotHold = null,
@@ -106,6 +108,7 @@ internal sealed class BackupDriver
         int applyBarrierTimeoutMs = DefaultApplyBarrierTimeoutMs)
     {
         _raft = raft;
+        _clock = clock;
         _captureThrottleBytesPerSec = Math.Max(0, captureThrottleBytesPerSec);
         _applyBarrierTimeoutMs = applyBarrierTimeoutMs > 0 ? applyBarrierTimeoutMs : DefaultApplyBarrierTimeoutMs;
         _walkLiveIntents = walkLiveIntents;
@@ -142,7 +145,7 @@ internal sealed class BackupDriver
         Func<CancellationToken, Task<bool>>? verifyCoordinator = null, Action<BackupManifest>? signManifest = null,
         VerifyCutDelegate? verifyCut = null, IReadOnlySet<int>? capturePartitions = null,
         Func<string, bool>? retainKey = null, CancellationToken ct = default) =>
-        RunFullAsync(_raft.WalAdapter, _raft.GetPartitionMap(), _persistenceBackend,
+        RunFullAsync(_clock, _raft.WalAdapter, _raft.GetPartitionMap(), _persistenceBackend,
             artifacts, catalog, _flushBeforeCheckpoint, snapshotT,
             _acquireSnapshotHold, _releaseSnapshotHold, _renewSnapshotHold, _snapshotHoldLeaseMs, _appliedHlcProbe,
             applyBarrierTimeoutMs: _applyBarrierTimeoutMs,
@@ -169,7 +172,7 @@ internal sealed class BackupDriver
         Func<int, long, IDisposable>? acquireRetentionHold = null, BackupOwnerIdentity identity = default,
         Action<BackupManifest>? signManifest = null, IReadOnlySet<int>? capturePartitions = null,
         CancellationToken ct = default) =>
-        RunIncrementalAsync(_raft.WalAdapter, _raft.GetPartitionMap(), parentBackupId, artifacts, catalog, snapshotT,
+        RunIncrementalAsync(_clock, _raft.WalAdapter, _raft.GetPartitionMap(), parentBackupId, artifacts, catalog, snapshotT,
             acquireRetentionHold, identity, ComposeTopologyGeneration, _raft.HostsPartition, signManifest,
             capturePartitions, _captureThrottleBytesPerSec, ct);
 
@@ -234,6 +237,7 @@ internal sealed class BackupDriver
     /// where every shard must present a state as-of the same HLC.
     /// </param>
     internal static async Task<BackupManifest> RunFullAsync(
+        NodeClock clock,
         IWAL wal,
         IReadOnlyList<RaftPartitionRange> partitions,
         IPersistenceBackend persistenceBackend,
@@ -363,7 +367,7 @@ internal sealed class BackupDriver
             // never publish a checkpoint that may lack committed data.
             if (appliedHlcProbe is not null)
                 await WaitForAppliedBarrierAsync(
-                    wal, ranges, appliedHlcProbe, persistenceBackend.GetDurabilityFloor, applyBarrierTimeoutMs, ct);
+                    clock, wal, ranges, appliedHlcProbe, persistenceBackend.GetDurabilityFloor, applyBarrierTimeoutMs, ct);
 
             if (flushBeforeCheckpoint is not null)
                 await flushBeforeCheckpoint();
@@ -419,7 +423,7 @@ internal sealed class BackupDriver
                 linkedWork = CancellationTokenSource.CreateLinkedTokenSource(ct, renewalLost.Token);
                 workCt = linkedWork.Token;
                 renewalLoop = RenewSnapshotHoldLoop(
-                    renewSnapshotHold, snapshotHoldId, snapshotHoldLeaseMs, renewalLost, renewalStop.Token);
+                    clock, renewSnapshotHold, snapshotHoldId, snapshotHoldLeaseMs, renewalLost, renewalStop.Token);
             }
 
             // Every captured range must be at or below the cut — otherwise the manifest would claim
@@ -461,7 +465,7 @@ internal sealed class BackupDriver
                 // sidecar, so a truncated or altered checkpoint is caught before replay. Hashing happens
                 // on the staged bytes, which is also the last point they are guaranteed to be local.
                 (checksums, sizes) = await BackupArtifactVerifier.HashDirectoryAsync(
-                    staging.LocalPath, "checkpoint/", captureThrottleBytesPerSec, workCt).ConfigureAwait(false);
+                    staging.LocalPath, "checkpoint/", captureThrottleBytesPerSec, clock, workCt).ConfigureAwait(false);
 
                 // The backend created the checkpoint files at the process umask; lock the staged tree down
                 // to owner-only (0600 files / 0700 dirs) before it is published. Backup bytes sit on local
@@ -483,7 +487,7 @@ internal sealed class BackupDriver
                 sizes[IntentFrontier.ArtifactName] = length;
             }
 
-            BackupManifest manifest = BackupManifest.CreateFull(ranges);
+            BackupManifest manifest = BackupManifest.CreateFull(clock.UtcNow, ranges);
             manifest.BackupId = backupId;
             manifest.Checksums = checksums;
             manifest.Sizes = sizes;
@@ -499,7 +503,7 @@ internal sealed class BackupDriver
             // Fail closed: never publish a manifest whose artifacts don't verify. Verification reads back
             // through the store, so it checks what a restore would actually get rather than what was
             // staged locally.
-            await BackupArtifactVerifier.VerifyAsync(manifest, artifacts, captureThrottleBytesPerSec, workCt).ConfigureAwait(false);
+            await BackupArtifactVerifier.VerifyAsync(manifest, artifacts, captureThrottleBytesPerSec, clock, workCt).ConfigureAwait(false);
 
             // Final gate before publishing: if renewal was lost at any point the hold may have
             // expired and pruning may have reclaimed the as-of history, so the checkpoint we just
@@ -590,6 +594,7 @@ internal sealed class BackupDriver
     /// exits. Never throws to its awaiter.
     /// </summary>
     internal static async Task RenewSnapshotHoldLoop(
+        NodeClock clock,
         RenewSnapshotHoldDelegate renew,
         string holdId,
         int leaseMs,
@@ -605,7 +610,7 @@ internal sealed class BackupDriver
             {
                 try
                 {
-                    await Task.Delay(intervalMs, stopCt).ConfigureAwait(false);
+                    await clock.Delay(intervalMs, stopCt).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -666,10 +671,10 @@ internal sealed class BackupDriver
     /// </para>
     /// </summary>
     private static async Task WaitForAppliedBarrierAsync(
-        IWAL wal, List<PartitionBackupRange> ranges, Func<int, HLCTimestamp> appliedHlcProbe,
+        NodeClock clock, IWAL wal, List<PartitionBackupRange> ranges, Func<int, HLCTimestamp> appliedHlcProbe,
         Func<int, long> durabilityFloor, int timeoutMs, CancellationToken ct)
     {
-        long deadline = Environment.TickCount64 + timeoutMs;
+        long deadline = clock.TickCount64 + timeoutMs;
 
         // Every partition still behind at the deadline is reported, not only the first one found: once the
         // deadline has passed the remaining partitions are probed once each, so the caller learns the whole set
@@ -691,7 +696,7 @@ internal sealed class BackupDriver
             while ((applied = appliedHlcProbe(range.PartitionId)).CompareTo(target) < 0)
             {
                 ct.ThrowIfCancellationRequested();
-                if (Environment.TickCount64 > deadline)
+                if (clock.TickCount64 > deadline)
                 {
                     laggingPartitions ??= [];
                     laggingPartitions.Add(range.PartitionId);
@@ -702,7 +707,7 @@ internal sealed class BackupDriver
                         .Append(", committed through ").Append(target).Append(')');
                     break;
                 }
-                await Task.Delay(10, ct).ConfigureAwait(false);
+                await clock.Delay(10, ct).ConfigureAwait(false);
             }
         }
 
@@ -795,6 +800,7 @@ internal sealed class BackupDriver
     }
 
     internal static async Task<BackupManifest> RunIncrementalAsync(
+        NodeClock clock,
         IWAL wal,
         IReadOnlyList<RaftPartitionRange> partitions,
         Guid parentBackupId,
@@ -948,7 +954,7 @@ internal sealed class BackupDriver
                     partitionId, pr is not null ? fromIndex : seg.FromId, seg.FromHlc, seg.ToId, seg.ToHlc, seg.ToTerm));
             }
 
-            BackupManifest manifest = BackupManifest.CreateIncremental(parentBackupId, ranges);
+            BackupManifest manifest = BackupManifest.CreateIncremental(clock.UtcNow, parentBackupId, ranges);
             manifest.BackupId = backupId;
             manifest.Checksums = checksums;
             manifest.Sizes = sizes;
@@ -964,7 +970,7 @@ internal sealed class BackupDriver
             // treats a genuinely empty incremental (no ranges, no segments) as valid. Each segment was
             // already restricted to owner-only as the store published it, so there is no separate
             // permission-tightening step here.
-            await BackupArtifactVerifier.VerifyAsync(manifest, artifacts, captureThrottleBytesPerSec, ct).ConfigureAwait(false);
+            await BackupArtifactVerifier.VerifyAsync(manifest, artifacts, captureThrottleBytesPerSec, clock, ct).ConfigureAwait(false);
 
             // Fail closed if the cluster topology moved while capturing this incremental: the segment set
             // would not correspond to one partition layout. Stamping the current generation also lets the

@@ -47,6 +47,7 @@ internal sealed partial class TransactionCoordinator
     // durable-intent visibility path (local record, or routed to the anchor leader), so no stale value is served.
     // Recovery completes a lost background run. A null scheduler settles inline (synchronous).
     private DurableTransactionFinalizer DurableFinalizer => durableFinalizer ??= new DurableTransactionFinalizer(
+        configuration.Clock,
         manager.DurableTransactionRecordStore, manager.DurablePreparedIntentStore, ReplicateDurableAsync,
         resolutionScheduler: configuration.DurableDeferredSettlement ? ScheduleDeferredResolution : null,
         ApplyDurableCommitLocally, ApplyDurableRollbackLocally,

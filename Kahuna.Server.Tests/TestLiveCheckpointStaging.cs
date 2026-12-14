@@ -8,6 +8,7 @@ using Kommander.System;
 using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -124,7 +125,7 @@ public sealed class TestLiveCheckpointStaging : IDisposable
     public async Task StagedCheckpoint_DisposedWithoutCommit_LeavesNothingBehind()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        LocalDirectoryArtifactStore store = new(BackupDir, Staging(LinkRefusedInto(BackupDir)));
+        LocalDirectoryArtifactStore store = new(BackupDir, NodeClock.System, Staging(LinkRefusedInto(BackupDir)));
         Guid backupId = Guid.NewGuid();
 
         await using (IBackupCheckpointStagingArea area = await store.BeginLiveCheckpointAsync(backupId, ct))
@@ -142,7 +143,7 @@ public sealed class TestLiveCheckpointStaging : IDisposable
     public async Task StagedCheckpoint_Commit_PublishesTheTreeIntoTheBackupDirectory()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        LocalDirectoryArtifactStore store = new(BackupDir, Staging(LinkRefusedInto(BackupDir)));
+        LocalDirectoryArtifactStore store = new(BackupDir, NodeClock.System, Staging(LinkRefusedInto(BackupDir)));
         Guid backupId = Guid.NewGuid();
 
         await using (IBackupCheckpointStagingArea area = await store.BeginLiveCheckpointAsync(backupId, ct))
@@ -165,7 +166,7 @@ public sealed class TestLiveCheckpointStaging : IDisposable
     public async Task Leftovers_ListOnlyUnusedStagingEntries_AndDeleteThem()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        LocalDirectoryArtifactStore store = new(BackupDir, Staging(LinkRefusedInto(BackupDir)));
+        LocalDirectoryArtifactStore store = new(BackupDir, NodeClock.System, Staging(LinkRefusedInto(BackupDir)));
 
         await using IBackupCheckpointStagingArea active = await store.BeginLiveCheckpointAsync(Guid.NewGuid(), ct);
         string crashed = Path.Combine(StagingRoot, Guid.NewGuid().ToString("N"));
@@ -189,7 +190,7 @@ public sealed class TestLiveCheckpointStaging : IDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         Directory.CreateDirectory(StoragePath);
 
-        using RocksDbPersistenceBackend backend = new(StoragePath, "v1");
+        using RocksDbPersistenceBackend backend = new(NodeClock.System, StoragePath, "v1");
         backend.StoreKeyValues([Item("kept", 1, rev: 1, physicalMs: 50)]);
         backend.StoreKeyValues([Item("after-cut", 2, rev: 1, physicalMs: 500)]);
 
@@ -214,11 +215,12 @@ public sealed class TestLiveCheckpointStaging : IDisposable
             backend,
             BackupDir,
             BackupTestStores.Manifests(BackupDir),
-            new LocalDirectoryArtifactStore(BackupDir, Staging(LinkProbed)),
+            new LocalDirectoryArtifactStore(BackupDir, NodeClock.System, Staging(LinkProbed)),
             storageType: "rocksdb",
             storageRevision: "v1",
             flushBeforeCheckpoint: () => Task.CompletedTask,
             queryMinInFlight: () => Task.FromResult(HLCTimestamp.Zero),
+            clock: NodeClock.System,
             acquireRetentionHold: raft.AcquireRetentionHold);
 
         Kahuna.Shared.Communication.Rest.KahunaBackupInfo info = await service.TakeFullAsync(ct: ct);
@@ -233,7 +235,7 @@ public sealed class TestLiveCheckpointStaging : IDisposable
         Assert.False(listed.IsInvalid, listed.InvalidReason);
 
         // The published image is the trimmed one.
-        using RocksDbPersistenceBackend image = new(Path.Combine(BackupDir, info.BackupId.ToString("N")), "checkpoint");
+        using RocksDbPersistenceBackend image = new(NodeClock.System, Path.Combine(BackupDir, info.BackupId.ToString("N")), "checkpoint");
         Assert.Equal((byte)1, image.GetKeyValue("kept")!.Value![0]);
         Assert.Null(image.GetKeyValue("after-cut"));
     }

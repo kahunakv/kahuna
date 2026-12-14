@@ -17,6 +17,7 @@ using Kommander.WAL;
 using Kommander.WAL.IO;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -88,6 +89,7 @@ public sealed class TestBackupService : IDisposable
             storageRevision: "",
             flushBeforeCheckpoint: flush ?? (() => Task.CompletedTask),
             queryMinInFlight: queryMinInFlight ?? (() => Task.FromResult(HLCTimestamp.Zero)),
+            clock: NodeClock.System,
             clusterId: clusterId,
             macKeyFile: macKeyFile,
             restoreRoot: restoreRoot,
@@ -437,8 +439,8 @@ public sealed class TestBackupService : IDisposable
     {
         // Manifests written before coverage existed have null fields; they could only be produced
         // under full replication, so the chain passes untouched.
-        BackupManifest full = BackupManifest.CreateFull([]);
-        BackupManifest incr = BackupManifest.CreateIncremental(full.BackupId, []);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, []);
+        BackupManifest incr = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, []);
         BackupChainCoverage.ValidatePartitionCoverage([full, incr]);
     }
 
@@ -447,10 +449,10 @@ public sealed class TestBackupService : IDisposable
     {
         // A union over the chain is not coverage: partition 2 has no base image in the full, and partition 1
         // loses its changes in the incremental's range. Every link must cover the cluster on its own.
-        BackupManifest full = BackupManifest.CreateFull([]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, []);
         full.ClusterPartitions = [1, 2];
         full.CoveredPartitions = [1];
-        BackupManifest incr = BackupManifest.CreateIncremental(full.BackupId, []);
+        BackupManifest incr = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, []);
         incr.ClusterPartitions = [1, 2];
         incr.CoveredPartitions = [2];
 
@@ -465,10 +467,10 @@ public sealed class TestBackupService : IDisposable
     {
         // The hole a union hid: a whole-cluster full and an incremental taken on a node that hosts only
         // partition 1 would restore partition 2 without any of its changes after the full.
-        BackupManifest full = BackupManifest.CreateFull([]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, []);
         full.ClusterPartitions = [1, 2];
         full.CoveredPartitions = [1, 2];
-        BackupManifest incr = BackupManifest.CreateIncremental(full.BackupId, []);
+        BackupManifest incr = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, []);
         incr.ClusterPartitions = [1, 2];
         incr.CoveredPartitions = [1];
 
@@ -482,10 +484,10 @@ public sealed class TestBackupService : IDisposable
     [Fact]
     public void CoverageValidation_EveryLinkCoversTheCluster_Passes()
     {
-        BackupManifest full = BackupManifest.CreateFull([]);
+        BackupManifest full = BackupManifest.CreateFull(DateTime.UtcNow, []);
         full.ClusterPartitions = [1, 2];
         full.CoveredPartitions = [2, 1];
-        BackupManifest incr = BackupManifest.CreateIncremental(full.BackupId, []);
+        BackupManifest incr = BackupManifest.CreateIncremental(DateTime.UtcNow, full.BackupId, []);
         incr.ClusterPartitions = [1, 2];
         incr.CoveredPartitions = [1, 2];
         BackupChainCoverage.ValidatePartitionCoverage([full, incr]);
@@ -1183,7 +1185,8 @@ public sealed class TestBackupService : IDisposable
             storageType: "memory",
             storageRevision: "",
             flushBeforeCheckpoint: () => Task.CompletedTask,
-            queryMinInFlight: () => Task.FromResult(HLCTimestamp.Zero));
+            queryMinInFlight: () => Task.FromResult(HLCTimestamp.Zero),
+            clock: NodeClock.System);
 
         Kahuna.Shared.Communication.Rest.KahunaBackupInfo full = await svc.TakeFullAsync(ct: TestContext.Current.CancellationToken);
 
@@ -1362,7 +1365,7 @@ public sealed class TestBackupService : IDisposable
         Kahuna.Shared.Communication.Rest.KahunaBackupInfo current = await svc.TakeFullAsync(ct: TestContext.Current.CancellationToken);
 
         // Simulate a pre-hardening (legacy) manifest sitting in the same backup directory.
-        BackupManifest legacy = BackupManifest.CreateFull([]);
+        BackupManifest legacy = BackupManifest.CreateFull(DateTime.UtcNow, []);
         legacy.FormatVersion = 0;
         await new LocalDirectoryStorageTarget(BackupDir("legacy_list")).PutAsync(legacy, TestContext.Current.CancellationToken);
 

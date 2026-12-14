@@ -5,6 +5,7 @@ using Kahuna.Shared.KeyValue;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Handlers;
 
@@ -52,7 +53,7 @@ internal sealed class TryGetHandler : BaseHandler
     /// <para>A transactional latest read, and a read that the durable-intent overlay answers, load a non-resident
     /// head inline. <paramref name="preloadedHeads"/> holds heads the caller already loaded from the backend for
     /// that purpose; a head is taken from it at most once.</para>
-    /// <para><paramref name="intentWaitDeadline"/> is the <see cref="Environment.TickCount64"/> until which the read
+    /// <para><paramref name="intentWaitDeadline"/> is the <see cref="NodeClock.TickCount64"/> until which the read
     /// may park behind a live write intent of another transaction (see <see cref="MustParkBehindIntent"/>), or zero
     /// when the caller cannot park it. A read that must park answers <see cref="PointReadDetach.IntentWait"/> and
     /// changes nothing on the key.</para>
@@ -290,7 +291,7 @@ internal sealed class TryGetHandler : BaseHandler
             // For the read floor of the transaction (see TransactionReadFloors): how long the served revision has
             // been the committed head, as far as this actor can vouch. A pin taken from a committed intent that
             // the resident head does not include yet, or a staged write of the transaction, states nothing.
-            long servedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            long servedTicks = context.Configuration.Clock.GetTimestamp();
             long headSeenTicks = 0;
 
             if (mvccEntry.StagedUnder is not null)
@@ -299,8 +300,9 @@ internal sealed class TryGetHandler : BaseHandler
             }
             else if (mvccEntry.Revision == entry.Revision)
             {
-                // Stamped at the head's install; an entry whose stamp belongs to another revision states now.
-                if (entry.HeadSeenRevision != entry.Revision)
+                // Stamped at the head's install; an entry whose stamp belongs to another revision, or that has no
+                // stamp yet, states now.
+                if (entry.HeadSeenRevision != entry.Revision || entry.HeadSeenTicks == 0)
                 {
                     entry.HeadSeenRevision = entry.Revision;
                     entry.HeadSeenTicks = servedTicks;
@@ -414,7 +416,7 @@ internal sealed class TryGetHandler : BaseHandler
     private IntentWaitExit? lastWaitExit;
 
     /// <summary>
-    /// The <see cref="Environment.TickCount64"/> until which <paramref name="message"/> may park behind a live
+    /// The <see cref="NodeClock.TickCount64"/> until which <paramref name="message"/> may park behind a live
     /// write intent of another transaction, or zero when it cannot park: the read did not ask to wait, the server
     /// turned the wait off, it is not a transactional latest read, or it is served inline from another request's
     /// turn (whose reply is not this read's to defer).
@@ -431,7 +433,7 @@ internal sealed class TryGetHandler : BaseHandler
             || !context.ActorContext.Reply.HasValue)
             return 0;
 
-        return Environment.TickCount64 + limitMs;
+        return context.Configuration.Clock.TickCount64 + limitMs;
     }
 
     /// <summary>
@@ -468,7 +470,7 @@ internal sealed class TryGetHandler : BaseHandler
 
         IntentWaitExit exit;
 
-        if (Environment.TickCount64 >= deadline)
+        if (context.Configuration.Clock.TickCount64 >= deadline)
             exit = IntentWaitExit.Limit;
         else if (wait.HoldsLocks && transactionId.CompareTo(intent.TransactionId) > 0)
             exit = IntentWaitExit.WaitDie;

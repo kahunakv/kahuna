@@ -1,5 +1,6 @@
 using System.Text;
 using Kahuna.Server.KeyValues.Watch;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
@@ -44,7 +45,7 @@ public sealed class TestKeyValueWatchBroker
     [Fact]
     public async Task Publish_DeliversToMatchingWatchesOnly_AndKeysOnlyDropsTheValue()
     {
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         Assert.False(broker.HasSubscribers(1));
 
         await using KeyValueWatch full = broker.Register(KeyValueWatchScope.ForPrefix("ks/"), keysOnly: false, capacity: 16, [1]);
@@ -76,7 +77,7 @@ public sealed class TestKeyValueWatchBroker
     [Fact]
     public async Task SlowReader_GetsOneOverflowFrame_AndTheBacklogIsDropped()
     {
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForPrefix("ks/"), keysOnly: false, capacity: 3, [1, 2]);
 
         for (int i = 0; i < 10; i++)
@@ -95,7 +96,7 @@ public sealed class TestKeyValueWatchBroker
     [Fact]
     public async Task EndPartition_EndsOnlyTheWatchesOnThatPartition_AfterWhatTheyAlreadyRead()
     {
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         KeyValueWatch onOne = broker.Register(KeyValueWatchScope.ForPrefix("ks/"), keysOnly: false, capacity: 16, [1, 2]);
         await using KeyValueWatch onThree = broker.Register(KeyValueWatchScope.ForPrefix("ks/"), keysOnly: false, capacity: 16, [3]);
 
@@ -117,7 +118,7 @@ public sealed class TestKeyValueWatchBroker
     [Fact]
     public async Task Dispose_Unregisters_AndTheReaderEndsWithoutAFrame()
     {
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForKey("ks/a"), keysOnly: false, capacity: 16, [1]);
 
         await watch.DisposeAsync();
@@ -134,7 +135,7 @@ public sealed class TestKeyValueWatchBroker
     [Fact]
     public async Task ConcurrentPublishersAndRegistrations_DeliverEveryEventToAWatchThatStaysOpen()
     {
-        KeyValueWatchBroker broker = new();
+        KeyValueWatchBroker broker = new(NodeClock.System);
         const int perPartition = 2_000;
         await using KeyValueWatch watch = broker.Register(KeyValueWatchScope.ForPrefix("ks/"), keysOnly: true, capacity: perPartition * 4, [1, 2, 3, 4]);
 

@@ -7,6 +7,7 @@ using Kommander.Time;
 
 using Kahuna.Utils;
 using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues;
@@ -45,6 +46,8 @@ internal sealed class LocalMutationTicketOperations
 
     // Aliases matching the field names the moved bodies use, so those bodies stay byte-for-byte as they were.
     private IRaft raft => runtime.Raft;
+
+    private NodeClock clock => runtime.Configuration.Clock;
 
     private ILogger<IKahuna> logger => runtime.Logger;
 
@@ -200,7 +203,7 @@ internal sealed class LocalMutationTicketOperations
                 if (response.Type == KeyValueResponseType.WaitingForReplication)
                 {
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("TryPrepareMutations_5521");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                     continue;
                 }
 
@@ -347,7 +350,7 @@ internal sealed class LocalMutationTicketOperations
                 if (response.Type == KeyValueResponseType.WaitingForReplication)
                 {
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("TryCommitMutations_5666");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                     continue;
                 }
 

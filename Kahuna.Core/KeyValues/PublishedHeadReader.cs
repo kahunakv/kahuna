@@ -6,6 +6,7 @@ using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Persistence;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues;
@@ -66,6 +67,8 @@ internal sealed class PublishedHeadReader
 
     private readonly IRaft raft;
 
+    private readonly NodeClock clock;
+
     // What bounds the history this node can answer a snapshot from: the partitions whose state came from an install,
     // and the ranges moved by a split or merge. Null in a rig that has neither.
     private readonly InstalledHistoryFence? installedHistory;
@@ -84,6 +87,7 @@ internal sealed class PublishedHeadReader
         UnflushedKeyValueWritesIndex? unflushedWrites,
         PreparedIntentStore preparedIntentStore,
         IRaft raft,
+        NodeClock clock,
         bool enabled,
         InstalledHistoryFence? installedHistory = null,
         RangeMapStore? rangeMaps = null,
@@ -97,6 +101,7 @@ internal sealed class PublishedHeadReader
         this.unflushedWrites = unflushedWrites;
         this.preparedIntentStore = preparedIntentStore;
         this.raft = raft;
+        this.clock = clock;
         this.enabled = enabled;
     }
 
@@ -167,7 +172,7 @@ internal sealed class PublishedHeadReader
 
         // For the read floor of a transaction: a time at which the record below was the committed head. Taken
         // before the record is looked up, so only a record installed after it needs the later of the two.
-        long beforeLookupTicks = transactional && !snapshot ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        long beforeLookupTicks = transactional && !snapshot ? clock.GetTimestamp() : 0;
 
         if (!table.TryGet(key, out PublishedHead head))
             return Refuse(PublishedReadFallback.Absent, out fallback);

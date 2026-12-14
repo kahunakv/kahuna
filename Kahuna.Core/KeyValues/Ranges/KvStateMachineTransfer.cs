@@ -6,6 +6,7 @@ using Kommander.Time;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Shared.KeyValue;
 
@@ -65,6 +66,8 @@ internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
     private const ulong FnvOffsetBasis = 14695981039346656037UL;
     private const ulong FnvPrime = 1099511628211UL;
 
+    private readonly NodeClock clock;
+
     private readonly KeyValuesManager manager;
 
     private readonly IPersistenceBackend persistenceBackend;
@@ -72,10 +75,12 @@ internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
     private readonly ILogger<IKahuna> logger;
 
     public KvStateMachineTransfer(
+        NodeClock clock,
         KeyValuesManager manager,
         IPersistenceBackend persistenceBackend,
         ILogger<IKahuna> logger)
     {
+        this.clock = clock;
         this.manager = manager;
         this.persistenceBackend = persistenceBackend;
         this.logger = logger;
@@ -137,7 +142,7 @@ internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
                      && attempt < PageRetryMaxAttempts;
                  attempt++)
             {
-                await Task.Delay(PageRetryDelayMs, ct).ConfigureAwait(false);
+                await clock.Delay(PageRetryDelayMs, ct).ConfigureAwait(false);
 
                 page = await manager.GetByRange(
                     readerTransactionId,
@@ -490,6 +495,7 @@ internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
     /// lock — the robust fix is to replicate through the partition's Raft log.
     /// </summary>
     internal static async Task EnsureLocksOnDestinationLeaderAsync(
+        NodeClock clock,
         KeyValuesManager manager,
         string keySpace,
         int partitionId,
@@ -520,7 +526,7 @@ internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
                     .ConfigureAwait(false);
             }
 
-            await Task.Delay(LockConfirmRetryDelayMs, ct).ConfigureAwait(false);
+            await clock.Delay(LockConfirmRetryDelayMs, ct).ConfigureAwait(false);
         }
 
         logger.LogWarning(

@@ -1,4 +1,5 @@
 
+using Kahuna.Server.Time;
 using Nixie;
 
 using Kahuna.Server.Configuration;
@@ -37,7 +38,7 @@ internal sealed class RangeSplitLoadCheckerActor : IActor<RangeSplitLoadCheckerR
         TimeSpan interval = configuration.RangeSplitLoadPollInterval;
         TimeSpan initial  = TimeSpan.FromTicks(interval.Ticks / 2);
 
-        context.ActorSystem.StartPeriodicTimer(
+        NodeTicker.For(context.ActorSystem).StartPeriodic(
             context.Self,
             "range-split-load-check",
             new RangeSplitLoadCheckerRequest(),

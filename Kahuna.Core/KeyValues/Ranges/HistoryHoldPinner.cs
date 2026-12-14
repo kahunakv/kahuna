@@ -1,3 +1,4 @@
+using Kahuna.Server.Time;
 using System.Diagnostics.Metrics;
 
 using Nixie;
@@ -209,7 +210,7 @@ internal sealed class HistoryHoldPinnerActor : IActor<HistoryHoldPinnerRequest>
         this.pinner = pinner;
         this.logger = logger;
 
-        context.ActorSystem.StartPeriodicTimer(context.Self, "history-hold-reconcile", new(), Period, Period);
+        NodeTicker.For(context.ActorSystem).StartPeriodic(context.Self, "history-hold-reconcile", new(), Period, Period);
     }
 
     public Task Receive(HistoryHoldPinnerRequest message)

@@ -1,8 +1,8 @@
-using System.Diagnostics;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Sequencer.Data;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Sequences;
 using Kommander;
@@ -147,7 +147,7 @@ internal sealed class SequenceActor : IActor<SequenceRequest, SequenceResponse>
                 if (state is null)
                     return Static(loadError);
 
-                block = new(GetStorageKey(message.Name), state, revision)
+                block = new(GetStorageKey(message.Name), state, revision, configuration.Clock.GetTimestamp())
                 {
                     AllocationHeldUntil = ResolveAllocationHold(state)
                 };
@@ -173,7 +173,7 @@ internal sealed class SequenceActor : IActor<SequenceRequest, SequenceResponse>
             // MustRetry is the accurate answer rather than a failure.
             if (block.AllocationHeldUntil != 0)
             {
-                if (Stopwatch.GetTimestamp() < block.AllocationHeldUntil)
+                if (configuration.Clock.GetTimestamp() < block.AllocationHeldUntil)
                     return SequenceStaticResponses.MustRetry;
 
                 block.AllocationHeldUntil = 0;
@@ -241,7 +241,7 @@ internal sealed class SequenceActor : IActor<SequenceRequest, SequenceResponse>
             if (writeType == KeyValueResponseType.Set)
             {
                 block.Revision = writtenRevision;
-                block.Verified = Stopwatch.GetTimestamp();
+                block.Verified = configuration.Clock.GetTimestamp();
 
                 if (!fromBlock)
                 {
@@ -268,7 +268,7 @@ internal sealed class SequenceActor : IActor<SequenceRequest, SequenceResponse>
             // in-memory block is untouched — it was reserved by an earlier, successful bump and is
             // still exclusively ours — while the refresh discards the unconfirmed mutations above and
             // surfaces any idempotency entry another writer recorded.
-            await Task.Delay(RetryDelays[attempt], cancellationToken).ConfigureAwait(false);
+            await configuration.Clock.Delay(RetryDelays[attempt], cancellationToken).ConfigureAwait(false);
 
             if (blocks.TryGetValue(message.Name, out SequenceBlock? retained))
             {
@@ -299,14 +299,14 @@ internal sealed class SequenceActor : IActor<SequenceRequest, SequenceResponse>
         }
 
         Adopt(block, refreshed, revision);
-        block.Verified = Stopwatch.GetTimestamp();
+        block.Verified = configuration.Clock.GetTimestamp();
         return null;
     }
 
     private bool LeaseExpired(SequenceBlock block)
     {
         TimeSpan lease = configuration.SequencerBlockLease;
-        return lease > TimeSpan.Zero && Stopwatch.GetElapsedTime(block.Verified) > lease;
+        return lease > TimeSpan.Zero && configuration.Clock.GetElapsedTime(block.Verified) > lease;
     }
 
     /// <summary>
@@ -471,7 +471,7 @@ internal sealed class SequenceActor : IActor<SequenceRequest, SequenceResponse>
             if (writeType is not (KeyValueResponseType.NotSet or KeyValueResponseType.MustRetry))
                 return Static(Map(writeType));
 
-            await Task.Delay(RetryDelays[attempt], cancellationToken).ConfigureAwait(false);
+            await configuration.Clock.Delay(RetryDelays[attempt], cancellationToken).ConfigureAwait(false);
         }
 
         logger.LogWarning("Sequence update exhausted retries for {Name}", message.Name);
@@ -667,7 +667,8 @@ internal sealed class SequenceActor : IActor<SequenceRequest, SequenceResponse>
         if (remainingMs > leaseMs)
             remainingMs = leaseMs;
 
-        return Stopwatch.GetTimestamp() + (long)(remainingMs * Stopwatch.Frequency / 1000d);
+        NodeClock clock = configuration.Clock;
+        return clock.GetTimestamp() + (long)(remainingMs * clock.TimestampFrequency / 1000d);
     }
 
     /// <summary>
@@ -676,8 +677,9 @@ internal sealed class SequenceActor : IActor<SequenceRequest, SequenceResponse>
     /// </summary>
     private long StaleWindowDeadline()
     {
-        return Stopwatch.GetTimestamp()
-            + (long)(configuration.SequencerBlockLease.TotalMilliseconds * Stopwatch.Frequency / 1000d);
+        NodeClock clock = configuration.Clock;
+        return clock.GetTimestamp()
+            + (long)(configuration.SequencerBlockLease.TotalMilliseconds * clock.TimestampFrequency / 1000d);
     }
 
     // ── residency ───────────────────────────────────────────────────────────────────────────────
@@ -789,20 +791,20 @@ internal sealed class SequenceActor : IActor<SequenceRequest, SequenceResponse>
         public long AllocationHeldUntil { get; set; }
 
         /// <summary>
-        /// Monotonic (<see cref="Stopwatch"/>) instant of the last successful durable round trip, from
+        /// Monotonic (<see cref="NodeClock.GetTimestamp"/>) instant of the last successful durable round trip, from
         /// which the revalidation lease is measured. Local elapsed time only — never used to order
         /// events across nodes.
         /// </summary>
         public long Verified { get; set; }
 
-        public SequenceBlock(string storageKey, SequenceState state, long revision)
+        public SequenceBlock(string storageKey, SequenceState state, long revision, long verified)
         {
             StorageKey = storageKey;
             State = state;
             Revision = revision;
             Current = state.CurrentValue;
             Ceiling = state.CurrentValue;
-            Verified = Stopwatch.GetTimestamp();
+            Verified = verified;
         }
     }
 }

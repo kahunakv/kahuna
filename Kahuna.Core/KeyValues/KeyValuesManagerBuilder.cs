@@ -56,7 +56,7 @@ internal sealed class KeyValuesManagerBuilder
 
     internal readonly KeySpaceRegistry keySpaceRegistry = new();
     internal readonly KeyWriteFrequencyRegistry writeFrequencyRegistry = new();
-    internal readonly DurableApplyResultLedger durableApplyResults = new();
+    internal readonly DurableApplyResultLedger durableApplyResults;
 
     internal KeyValuesRuntime runtime = null!;
     internal IActorRef<ScriptParserEvicterActor, ScriptParserEvicterRequest> scriptParserEvicter = null!;
@@ -140,6 +140,7 @@ internal sealed class KeyValuesManagerBuilder
         this.backgroundWriter = backgroundWriter;
         this.logger = logger;
         this.durabilityTracker = durabilityTracker;
+        durableApplyResults = new(configuration.Clock);
 
 
 
@@ -150,7 +151,7 @@ internal sealed class KeyValuesManagerBuilder
         // store flips a space to key-range routing as it installs the map that seeds it (the durable
         // snapshot loaded here included), so routing and the map can never disagree about a space the
         // map covers.
-        rangeMapStore = new(raft, configuration.StoragePath, configuration.StorageRevision, logger, routingModes: keySpaceRegistry);
+        rangeMapStore = new(configuration.Clock, raft, configuration.StoragePath, configuration.StorageRevision, logger, routingModes: keySpaceRegistry);
 
         // The hash pool every classification of a hash-routed key below shares: its size is the bootstrap
         // partition count of the committed map, so a restart with another configured InitialPartitions
@@ -164,12 +165,13 @@ internal sealed class KeyValuesManagerBuilder
         // Snapshot-floor registry: replicated on the same meta partition as the range map.
         // When an external store is provided (shared with BackgroundWriterActor) use it directly;
         // otherwise create a new instance owned by this manager.
-        snapshotFloorStore = externalFloorStore ?? new(raft, configuration.StoragePath, configuration.StorageRevision, logger, configuration.SnapshotHoldStartupGraceWindow,
+        snapshotFloorStore = externalFloorStore ?? new(configuration.Clock, raft, configuration.StoragePath, configuration.StorageRevision, logger, configuration.SnapshotHoldStartupGraceWindow,
             new SnapshotHoldLimits(configuration.SnapshotHoldMaxLeaseMs, configuration.SnapshotHoldMaxPerHolder, configuration.SnapshotHoldMaxTotal));
 
         // History hold registry: replicated on the meta partition too. Loaded from its durable copy here, before Raft
         // starts the partitions, so each restored partition can be pinned before its first compaction.
         historyHoldStore = new(
+            configuration.Clock,
             raft,
             configuration.StoragePath,
             configuration.StorageRevision,
@@ -256,7 +258,7 @@ internal sealed class KeyValuesManagerBuilder
         // A partition proven incomplete on this node is gated (served with MustRetry, leadership
         // relinquished) until a whole-partition install replaces its projection, which is why the
         // clearing of the gate rides the same install hook as the resident-state eviction.
-        divergenceContainment = new(raft, logger);
+        divergenceContainment = new(raft, logger, configuration.Clock);
         partitionStateTransfer.AddResidentStateInvalidationHook(divergenceContainment.ClearAsync);
 
         Writes.IPartitionBatchExecutor realBatchExecutor = new Writes.RaftPartitionBatchExecutor(raft);
@@ -265,7 +267,7 @@ internal sealed class KeyValuesManagerBuilder
 
         // A merged settle entry waits for its ordered apply the way each settle did, with no producer's cancellation:
         // the answer goes to every settle that it carries.
-        Writes.DurableOrderedApplyAwaiter mergedSettleApply = new(durableApplyResults, preparedIntentStore, logger);
+        Writes.DurableOrderedApplyAwaiter mergedSettleApply = new(durableApplyResults, preparedIntentStore, logger, configuration.Clock);
 
         writeAggregator = new Writes.PartitionWriteAggregator(
             actorSystem,
@@ -301,7 +303,8 @@ internal sealed class KeyValuesManagerBuilder
             },
             new Writes.RangeMapWriteFence(keySpaceRegistry, rangeMapStore, raft),
             logger,
-            undeliveredKeys: undeliveredKeys
+            configuration.Clock.TimeProvider,
+            undeliveredKeys
         );
 
         // Everything the collaborators share, gathered once. The locator slot is filled below, after the
@@ -335,7 +338,7 @@ internal sealed class KeyValuesManagerBuilder
 
         // Asks the replicas of each partition that this node leads whether they apply the one-phase bundle entry.
         runtime.BundlePeerGuard = new Writes.OnePhaseBundlePeerGuard(
-            raft, interNodeCommunication, logger, configuration.DurableOnePhaseBundleEntry, configuration.SingleProcessRaftGroup);
+            raft, interNodeCommunication, logger, configuration.Clock, configuration.DurableOnePhaseBundleEntry, configuration.SingleProcessRaftGroup);
 
         // A durable transaction's write is reported to watches when its intent settles on the partition; the
         // store publishes there, so it needs the broker before any delta applies.
@@ -361,13 +364,15 @@ internal sealed class KeyValuesManagerBuilder
             configuration.MaxConcurrentSessions,
             configuration.TransactionPriorityReservedSlots,
             configuration.TransactionPriorityAgingThreshold,
-            configuration.TransactionPriorityMaxQueued);
+            configuration.TransactionPriorityMaxQueued,
+            configuration.Clock.TimeProvider);
 
         scriptOrderer = new(
             configuration.MaxConcurrentTransactions,
             configuration.TransactionPriorityReservedSlots,
             configuration.TransactionPriorityAgingThreshold,
-            configuration.TransactionPriorityMaxQueued);
+            configuration.TransactionPriorityMaxQueued,
+            configuration.Clock.TimeProvider);
 
         txCoordinator = new(manager, configuration, raft, logger, sessionOrderer, runtime.Shutdown.Token);
         scriptExecutor = new(manager, configuration, raft, logger, txCoordinator, scriptOrderer);
@@ -458,7 +463,7 @@ internal sealed class KeyValuesManagerBuilder
             // A miss for a key whose range moved out of the partition after the floor is the un-host purge's
             // doing, not a hole; the same routing the store's checkpoint attributes intents with.
             keyOwner: key => locator.LocateRange(key).PartitionId);
-        replicator = new(backgroundWriter, routers.Persistent, raft, writeFrequencyRegistry, keySpaceRegistry, completionReceiptStore, logger, unflushedWrites, durabilityTracker,
+        replicator = new(backgroundWriter, routers.Persistent, raft, writeFrequencyRegistry, keySpaceRegistry, completionReceiptStore, logger, configuration.Clock, unflushedWrites, durabilityTracker,
             // Off-actor hydration for the durable commit-apply's non-resident cold path: the point read runs
             // on the queued backend read scheduler HERE (the sender side), never inside the owning actor's
             // message loop — an in-actor await on this read parks the whole mailbox behind one disk read and,
@@ -604,7 +609,7 @@ internal sealed class KeyValuesManagerBuilder
         // A resume replays the retained log. A snapshot install leaves no per-entry history below its boundary, and an
         // entry admitted with no bound can carry a commit the replay start does not cover: both are recorded (durably)
         // for the replay to refuse. Every apply and restore of a value write or a prepare feeds the second.
-        PartitionHistoryBounds historyBounds = new(configuration.StoragePath, configuration.StorageRevision, logger);
+        PartitionHistoryBounds historyBounds = new(configuration.Clock, configuration.StoragePath, configuration.StorageRevision, logger);
         historyBounds.AttachLogEnd(partitionId => raft.WalAdapter.GetMaxLog(partitionId));
         partitionStateTransfer.AttachHistoryBounds(historyBounds.RecordInstall, historyBounds.UnboundedCeiling);
 
@@ -708,7 +713,7 @@ internal sealed class KeyValuesManagerBuilder
         routedScans = new(runtime, operationRegistrar);
         transactionSessions = new(runtime, txCoordinator, scriptExecutor);
         nodeMaintenance = new(runtime);
-        kvStateMachineTransfer = new(manager, persistenceBackend, logger);
+        kvStateMachineTransfer = new(configuration.Clock, manager, persistenceBackend, logger);
 
         // Whole-partition state transfer for the meta partition (id 0). Repairs a node below the
         // meta WAL compaction floor by shipping the range map + snapshot-floor holds together —

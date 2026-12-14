@@ -2,6 +2,7 @@
 
 using Kahuna.Server.Persistence.Backend;
 using Microsoft.Extensions.Logging;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Persistence.Providers;
 
@@ -19,6 +20,7 @@ internal sealed class RocksDbPersistenceBackendProvider : IPersistenceBackendPro
 
     public IPersistenceBackend Open(PersistenceBackendContext context) =>
         new RocksDbPersistenceBackend(
+            context.Configuration.Clock,
             context.StoragePath,
             context.StorageRevision,
             context.SharedResources,
@@ -30,7 +32,9 @@ internal sealed class RocksDbPersistenceBackendProvider : IPersistenceBackendPro
             context.Configuration.StorageMaxBackgroundCompactions,
             context.Configuration.RocksDbStepOverDeadRuns);
 
-    public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger) => new RocksDbPersistenceBackend(directory, revision);
+    public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger) => OpenAt(directory, revision, logger, NodeClock.System);
+
+    public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger, NodeClock clock) => new RocksDbPersistenceBackend(clock, directory, revision);
 
     // An empty revision opens the root itself.
     public string DataDirectory(string storageRoot, string revision) =>

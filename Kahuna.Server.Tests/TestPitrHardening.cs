@@ -16,6 +16,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -147,14 +148,14 @@ public sealed class TestPitrHardening : IDisposable
         BackupCatalog catalog = NewCatalog(tag);
         string artifacts = ArtifactsDir(tag);
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog);
 
         List<RaftLog> more = [];
         for (int i = 0; i < entryCount; i++)
             more.Add(KvLog(2 + i, 200 + i, $"k{i}", $"v{i}", 1));
         wal.Write([(1, more)]);
 
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog);
         IReadOnlyList<BackupManifest> chain = await catalog.ResolveAndValidateAsync(inc.BackupId);
         string checkpointPath = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
         return (chain, artifacts, checkpointPath);
@@ -192,7 +193,7 @@ public sealed class TestPitrHardening : IDisposable
     public async Task StreamingWriter_WritesJsonLines_MetadataAndDigestMatchPublishedArtifact()
     {
         Directory.CreateDirectory(_tempRoot);
-        LocalDirectoryArtifactStore store = new(_tempRoot);
+        LocalDirectoryArtifactStore store = new(_tempRoot, NodeClock.System);
         Guid backupId = Guid.NewGuid();
         const string relPath = "partition_1.wal";
 
@@ -248,7 +249,7 @@ public sealed class TestPitrHardening : IDisposable
     public async Task StreamingWriter_NoEntries_PublishesNothing()
     {
         Directory.CreateDirectory(_tempRoot);
-        LocalDirectoryArtifactStore store = new(_tempRoot);
+        LocalDirectoryArtifactStore store = new(_tempRoot, NodeClock.System);
         Guid backupId = Guid.NewGuid();
         const string relPath = "partition_1.wal";
 
@@ -272,7 +273,7 @@ public sealed class TestPitrHardening : IDisposable
     public async Task StreamingWriter_ConsumesLazily_AndCancels_WithoutPublishingOrLeavingTemp()
     {
         Directory.CreateDirectory(_tempRoot);
-        LocalDirectoryArtifactStore store = new(_tempRoot);
+        LocalDirectoryArtifactStore store = new(_tempRoot, NodeClock.System);
         Guid backupId = Guid.NewGuid();
         const string relPath = "partition_1.wal";
         using CancellationTokenSource cts = new();
@@ -360,9 +361,9 @@ public sealed class TestPitrHardening : IDisposable
         BackupCatalog catalog = NewCatalog("tamper");
         string artifacts = ArtifactsDir("tamper");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
         wal.Write([(1, [KvLog(2, 200, "b", "vvv", 1)])]);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
 
         string seg = Path.Combine(artifacts, inc.BackupId.ToString("N"), "partition_1.wal");
 
@@ -412,14 +413,14 @@ public sealed class TestPitrHardening : IDisposable
         BackupCatalog catalog = NewCatalog("eom");
         string artifacts = ArtifactsDir("eom");
 
-        BackupManifest full = await BackupDriver.RunFullAsync(wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], fullBackend, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
         wal.Write([(1,
         [
             KvLog(2, 200, "b", "v2", 1, counter: 0),
             KvLog(3, 200, "c", "v3", 1, counter: 5),
             KvLog(4, 201, "d", "v4", 1, counter: 0),
         ])]);
-        BackupManifest inc = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
+        BackupManifest inc = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, BackupTestStores.Artifacts(artifacts), catalog, ct: TestContext.Current.CancellationToken);
         IReadOnlyList<BackupManifest> chain = await catalog.ResolveAndValidateAsync(inc.BackupId, TestContext.Current.CancellationToken);
         string cp = Path.Combine(artifacts, full.BackupId.ToString("N"), "checkpoint");
 

@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
 
@@ -25,7 +26,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public void RecordedResult_IsConsumedExactlyOnce()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
         ledger.RecordApplied(PartitionId, 42, result: true);
 
         Assert.True(ledger.TryConsume(PartitionId, 42, out bool applied));
@@ -38,7 +39,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public void RejectedPrepare_IsCarriedFaithfully()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
 
         // A rejected prepare must reach the producer as a rejection; silently reporting success here would let a
         // transaction commit a mutation whose recoverable intent it never owned.
@@ -51,7 +52,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public void UnrecordedEntry_IsNotClaimable()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
         ledger.RecordApplied(PartitionId, 42, result: true);
 
         Assert.False(ledger.TryConsume(PartitionId, 41, out _));
@@ -64,7 +65,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public void UnindexedEntry_IsNeverMatched()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
 
         // A non-positive index carries no entry identity; recording it must not create a result that some unrelated
         // entry could consume in place of its own apply, nor advance the applied cursor.
@@ -79,7 +80,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public void UnclaimedResults_DoNotAccumulate()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
 
         // Follower applies never have a completion to claim them. Those must not pile up for the process's lifetime.
         for (long index = 1; index <= 20_000; index++)
@@ -96,7 +97,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public async Task WaitApplied_AnswersARecordedResultAtOnce()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
         ledger.RecordApplied(PartitionId, 42, result: false);
 
         DurableApplyWaitOutcome outcome = await ledger.WaitAppliedAsync(PartitionId, 42, Long, CancellationToken.None);
@@ -111,7 +112,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public async Task WaitApplied_ParksUntilTheConsumerRecordsTheEntry()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
 
         ValueTask<DurableApplyWaitOutcome> wait = ledger.WaitAppliedAsync(PartitionId, 42, Long, CancellationToken.None);
         await Task.Delay(50, TestContext.Current.CancellationToken);
@@ -127,7 +128,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public async Task WaitApplied_ReportsDisplaced_WhenTheCursorPassedTheEntry()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
 
         // The consumer applied 42 and then more than a window's worth of entries: the result is gone, the apply is
         // provably done (the consumer applies in log order), and the caller must read the store rather than apply.
@@ -142,7 +143,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public async Task WaitApplied_TimesOut_AsNotApplied()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
 
         DurableApplyWaitOutcome outcome = await ledger.WaitAppliedAsync(PartitionId, 42, TimeSpan.FromMilliseconds(50), CancellationToken.None);
 
@@ -157,7 +158,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public async Task WaitApplied_Cancelled_AsNotApplied()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
         using CancellationTokenSource cts = new();
 
         ValueTask<DurableApplyWaitOutcome> wait = ledger.WaitAppliedAsync(PartitionId, 42, Long, cts.Token);
@@ -170,7 +171,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public async Task LeadershipLoss_ReleasesEveryParkedWait_AndAnswersLaterOnesAtOnce()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
 
         ValueTask<DurableApplyWaitOutcome> first = ledger.WaitAppliedAsync(PartitionId, 42, Long, CancellationToken.None);
         ValueTask<DurableApplyWaitOutcome> second = ledger.WaitAppliedAsync(PartitionId, 43, Long, CancellationToken.None);
@@ -211,7 +212,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public async Task WaitApplied_ForAnUnindexedEntry_IsNotApplied()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
 
         DurableApplyWaitOutcome outcome = await ledger.WaitAppliedAsync(PartitionId, 0, Long, CancellationToken.None);
 
@@ -221,7 +222,7 @@ public sealed class TestDurableApplyResultLedger
     [Fact]
     public async Task Shutdown_ReleasesEveryParkedWait_OnEveryPartition_AndAnswersLaterWaitsAtOnce()
     {
-        DurableApplyResultLedger ledger = new();
+        DurableApplyResultLedger ledger = new(NodeClock.System);
 
         // Two partitions, one parked completion each: the entries committed, their applies never came.
         ValueTask<DurableApplyWaitOutcome> first = ledger.WaitAppliedAsync(PartitionId, 5, Long, CancellationToken.None);

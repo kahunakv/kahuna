@@ -2,6 +2,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kommander.Time;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -38,8 +39,8 @@ public sealed class TestRevisionAgeRetentionBoundary : IDisposable
 
         IPersistenceBackend backend = kind switch
         {
-            "rocksdb" => new RocksDbPersistenceBackend(path, "v1"),
-            "sqlite" => new SqlitePersistenceBackend(path, "v1"),
+            "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, path, "v1"),
+            "sqlite" => new SqlitePersistenceBackend(NodeClock.System, path, "v1"),
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "unknown backend kind")
         };
 

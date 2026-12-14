@@ -1,6 +1,5 @@
 
 using System.Collections.Concurrent;
-using System.Diagnostics;
 
 using Kommander;
 using Kommander.Data;
@@ -9,6 +8,7 @@ using Kommander.Time;
 
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Logging;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Ranges;
@@ -73,6 +73,7 @@ internal sealed class RangeSplitTrigger : IDisposable
     /// </summary>
     private const int MaxSampleKeys = 4096;
 
+    private readonly NodeClock clock;
     private readonly IRaft raft;
     private readonly RangeMapStore rangeMapStore;
     private readonly RangeSplitter splitter;
@@ -93,18 +94,18 @@ internal sealed class RangeSplitTrigger : IDisposable
     // Post-split settle window
     private readonly TimeSpan settleWindow;
 
-    // Post-split settle window per range: range → Stopwatch timestamp of the split. Both children of a split are
+    // Post-split settle window per range: range → NodeClock timestamp of the split. Both children of a split are
     // recorded, so neither can split again until settleWindow elapses. The other ranges on the parent's partition
     // are not held. Cleared on leadership loss.
     private readonly ConcurrentDictionary<RangeKey, long> settledAt = new();
 
-    // Load-branch debounce per partition: partitionId → Stopwatch.GetTimestamp() when the load predicate first held.
+    // Load-branch debounce per partition: partitionId → NodeClock.GetTimestamp() when the load predicate first held.
     // The load signals are per partition, so the debounce is too. When the window elapses, the branch chooses one
     // range of the partition. Cleared when the predicate fails, when the window elapses (whatever the attempt does),
     // when a range of the partition splits, and on leadership loss.
     private readonly ConcurrentDictionary<int, long> hotSince = new();
 
-    // Indivisibility refusal cooldown per range: range → Stopwatch timestamp of the last refusal. After a split is
+    // Indivisibility refusal cooldown per range: range → NodeClock timestamp of the last refusal. After a split is
     // refused as indivisible, the count branch skips the range for indivisibleCooldown, so a persistently skewed
     // large range is not walked and logged again every CollectionInterval. The load branch re-attempts a hot range at
     // most once per loadWindow, and it chooses a range in this cooldown only when no other range on the partition has
@@ -188,6 +189,7 @@ internal sealed class RangeSplitTrigger : IDisposable
     {
         this.splitLock              = splitGate ?? new SemaphoreSlim(1, 1);
         this.ownsSplitLock          = splitGate is null;
+        this.clock                  = configuration.Clock;
         this.raft                   = raft;
         this.rangeMapStore          = rangeMapStore;
         this.splitter               = splitter;
@@ -368,7 +370,7 @@ internal sealed class RangeSplitTrigger : IDisposable
         }
 
         RangeMap map = rangeMapStore.Current;
-        long now = Stopwatch.GetTimestamp();
+        long now = clock.GetTimestamp();
         int splitsDone = 0;
 
         // Read once per poll: both answers hold for the whole pass, and the partition-limit check
@@ -398,7 +400,7 @@ internal sealed class RangeSplitTrigger : IDisposable
 
             // Record when this partition first went hot; no-op if already tracked.
             long since = hotSince.GetOrAdd(partitionId, now);
-            double elapsedMs = (now - since) * 1000.0 / Stopwatch.Frequency;
+            double elapsedMs = (now - since) * 1000.0 / clock.TimestampFrequency;
 
             if (elapsedMs < loadWindow.TotalMilliseconds)
                 continue; // debounce window not yet elapsed
@@ -649,7 +651,7 @@ internal sealed class RangeSplitTrigger : IDisposable
         // Record settle-window timestamps for both children: the lower child keeps the parent's
         // partition and ends at the split key; the upper child starts at it on newId. Neither will be
         // re-evaluated until settleWindow elapses. The other ranges on the parent's partition are not held.
-        long splitTick = Stopwatch.GetTimestamp();
+        long splitTick = clock.GetTimestamp();
         settledAt[new RangeKey(descriptor.KeySpace, descriptor.StartKey, splitKey)] = splitTick;
         settledAt[new RangeKey(descriptor.KeySpace, splitKey, descriptor.EndKey)]   = splitTick;
 
@@ -861,7 +863,7 @@ internal sealed class RangeSplitTrigger : IDisposable
             new KeyValuePair<string, object?>("keyspace", keySpace));
 
         PartitionLimitEpisode? previous = Interlocked.Exchange(
-            ref partitionLimitEpisode, new PartitionLimitEpisode(Stopwatch.GetTimestamp(), partitions));
+            ref partitionLimitEpisode, new PartitionLimitEpisode(clock.GetTimestamp(), partitions));
 
         if (previous is null)
             logger.LogRangeSplitTriggerPartitionLimitReached(partitions, keySpace, partitionLimitBackoff.TotalMilliseconds);
@@ -888,7 +890,7 @@ internal sealed class RangeSplitTrigger : IDisposable
             return false;
         }
 
-        double elapsedMs = (Stopwatch.GetTimestamp() - episode.Tick) * 1000.0 / Stopwatch.Frequency;
+        double elapsedMs = (clock.GetTimestamp() - episode.Tick) * 1000.0 / clock.TimestampFrequency;
         return elapsedMs < partitionLimitBackoff.TotalMilliseconds;
     }
 
@@ -1005,7 +1007,7 @@ internal sealed class RangeSplitTrigger : IDisposable
         if (!settledAt.TryGetValue(range, out long splitTick))
             return false;
 
-        double elapsedMs = (Stopwatch.GetTimestamp() - splitTick) * 1000.0 / Stopwatch.Frequency;
+        double elapsedMs = (clock.GetTimestamp() - splitTick) * 1000.0 / clock.TimestampFrequency;
         return elapsedMs < settleWindow.TotalMilliseconds;
     }
 
@@ -1027,7 +1029,7 @@ internal sealed class RangeSplitTrigger : IDisposable
             activePartitions.Add(descriptor.PartitionId);
         }
 
-        long now = Stopwatch.GetTimestamp();
+        long now = clock.GetTimestamp();
         double settleMs      = settleWindow.TotalMilliseconds;
         double cooldownMs    = indivisibleCooldown.TotalMilliseconds;
 
@@ -1035,7 +1037,7 @@ internal sealed class RangeSplitTrigger : IDisposable
         {
             if (!activeRanges.Contains(range) ||
                 (settledAt.TryGetValue(range, out long tick) &&
-                 (now - tick) * 1000.0 / Stopwatch.Frequency >= settleMs))
+                 (now - tick) * 1000.0 / clock.TimestampFrequency >= settleMs))
                 settledAt.TryRemove(range, out _);
         }
 
@@ -1043,7 +1045,7 @@ internal sealed class RangeSplitTrigger : IDisposable
         {
             if (!activeRanges.Contains(range) ||
                 (indivisibleAt.TryGetValue(range, out long tick) &&
-                 (now - tick) * 1000.0 / Stopwatch.Frequency >= cooldownMs))
+                 (now - tick) * 1000.0 / clock.TimestampFrequency >= cooldownMs))
                 indivisibleAt.TryRemove(range, out _);
         }
 
@@ -1088,7 +1090,7 @@ internal sealed class RangeSplitTrigger : IDisposable
         if (!indivisibleAt.TryGetValue(range, out long refusedTick))
             return false;
 
-        double elapsedMs = (Stopwatch.GetTimestamp() - refusedTick) * 1000.0 / Stopwatch.Frequency;
+        double elapsedMs = (clock.GetTimestamp() - refusedTick) * 1000.0 / clock.TimestampFrequency;
         return elapsedMs < indivisibleCooldown.TotalMilliseconds;
     }
 
@@ -1098,7 +1100,7 @@ internal sealed class RangeSplitTrigger : IDisposable
     /// </summary>
     private void RecordDrainRefusal(RangeDescriptor descriptor)
     {
-        long nowTick = Stopwatch.GetTimestamp();
+        long nowTick = clock.GetTimestamp();
         DrainRefusal refusal = drainRefusedAt.AddOrUpdate(
             RangeKey.Of(descriptor),
             _ => new DrainRefusal(nowTick, 1),
@@ -1106,7 +1108,7 @@ internal sealed class RangeSplitTrigger : IDisposable
                 nowTick,
                 NextConsecutive(
                     previous.Consecutive,
-                    (nowTick - previous.Tick) * 1000.0 / Stopwatch.Frequency,
+                    (nowTick - previous.Tick) * 1000.0 / clock.TimestampFrequency,
                     drainRefusalBackoffMax.TotalMilliseconds)));
 
         RangeSplitMetrics.DrainRefusals.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
@@ -1154,7 +1156,7 @@ internal sealed class RangeSplitTrigger : IDisposable
         if (!drainRefusedAt.TryGetValue(range, out DrainRefusal refusal))
             return false;
 
-        double elapsedMs = (Stopwatch.GetTimestamp() - refusal.Tick) * 1000.0 / Stopwatch.Frequency;
+        double elapsedMs = (clock.GetTimestamp() - refusal.Tick) * 1000.0 / clock.TimestampFrequency;
         return elapsedMs < DrainBackoffMsFor(refusal.Consecutive);
     }
 
@@ -1245,7 +1247,7 @@ internal sealed class RangeSplitTrigger : IDisposable
             && RangeSplitPolicy.HasIndivisibleWriteConcentration(sample.Entries, writeFreq, loadImbalanceMax, out double topShare))
         {
             logger.LogRangeSplitTriggerIndivisible(descriptor.KeySpace, descriptor.PartitionId, topShare, loadImbalanceMax);
-            indivisibleAt[RangeKey.Of(descriptor)] = Stopwatch.GetTimestamp();
+            indivisibleAt[RangeKey.Of(descriptor)] = clock.GetTimestamp();
             RangeSplitMetrics.IndivisibleRefusals.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
             return null;
         }
@@ -1267,7 +1269,7 @@ internal sealed class RangeSplitTrigger : IDisposable
         if (loadImbalanceMax > 0 && achievableImbalance > 0 && achievableImbalance >= loadImbalanceMax)
         {
             logger.LogRangeSplitTriggerIndivisible(descriptor.KeySpace, descriptor.PartitionId, achievableImbalance, loadImbalanceMax);
-            indivisibleAt[RangeKey.Of(descriptor)] = Stopwatch.GetTimestamp();
+            indivisibleAt[RangeKey.Of(descriptor)] = clock.GetTimestamp();
             RangeSplitMetrics.IndivisibleRefusals.Add(1, new KeyValuePair<string, object?>("keyspace", descriptor.KeySpace));
             return null;
         }

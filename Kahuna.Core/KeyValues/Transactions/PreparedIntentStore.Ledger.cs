@@ -8,7 +8,9 @@ using Kahuna.Server.Replication.Protos;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander.Data;
+using Kommander.Diagnostics;
 using Kommander.Time;
+using Kahuna.Server.Time;
 using Microsoft.Extensions.Logging;
 
 namespace Kahuna.Server.KeyValues.Transactions;
@@ -136,7 +138,7 @@ internal sealed partial class PreparedIntentStore
     /// <summary>The longest time the last ledger capture held the apply gate in one step. Test and diagnostic
     /// seam; the <c>kahuna.durable_tx.ledger_capture_gate_hold</c> histogram records the same value.</summary>
     internal TimeSpan LastLedgerCaptureLongestGateHold =>
-        Stopwatch.GetElapsedTime(0, Volatile.Read(ref lastLedgerCaptureLongestGateHoldTicks));
+        ValueStopwatch.GetElapsedTime(0, Volatile.Read(ref lastLedgerCaptureLongestGateHoldTicks));
 
     private long lastLedgerCaptureLongestGateHoldTicks;
 
@@ -403,10 +405,10 @@ internal sealed partial class PreparedIntentStore
     /// exhausted budget return it as it stands (<c>NotApplied</c> is never an objection to the caller).
     /// </summary>
     internal async Task<KeyValueStagedBaseVerdictEntry[]> EvaluateReplicaFenceVerdictsAsync(
-        HLCTimestamp transactionId, long epoch, IReadOnlyList<string> keys, int waitMs, CancellationToken cancellationToken,
+        NodeClock clock, HLCTimestamp transactionId, long epoch, IReadOnlyList<string> keys, int waitMs, CancellationToken cancellationToken,
         IReadOnlyList<KeyValueStagedBaseProbe>? probes = null)
     {
-        long deadline = Environment.TickCount64 + waitMs;
+        long deadline = clock.TickCount64 + waitMs;
 
         // With probes every key is attested at once (from the applied intent or from memory), so the wait below
         // is only ever entered for an ask without them.
@@ -428,13 +430,13 @@ internal sealed partial class PreparedIntentStore
                 if (!AnyNotApplied(verdicts))
                     return verdicts;
 
-                long remainingMs = deadline - Environment.TickCount64;
+                long remainingMs = deadline - clock.TickCount64;
                 if (remainingMs <= 0)
                     return verdicts;
 
                 try
                 {
-                    await changed.WaitAsync(TimeSpan.FromMilliseconds(remainingMs), cancellationToken).ConfigureAwait(false);
+                    await clock.WaitAsync(changed, TimeSpan.FromMilliseconds(remainingMs), cancellationToken).ConfigureAwait(false);
                 }
                 catch (TimeoutException)
                 {
@@ -847,8 +849,9 @@ internal sealed partial class PreparedIntentStore
 
         DurableTransactionMetrics.CommittedHeadLedgerSizeFloorRaises.Add(1);
 
-        long nowTicks = Environment.TickCount64;
-        if (logger is not null && nowTicks - Volatile.Read(ref lastLedgerBoundLogTicks) >= LedgerBoundLogIntervalMs)
+        long nowTicks = ValueStopwatch.GetTimestamp();
+        long lastTicks = Volatile.Read(ref lastLedgerBoundLogTicks);
+        if (logger is not null && (lastTicks == 0 || ValueStopwatch.GetElapsedTime(lastTicks, nowTicks).TotalMilliseconds >= LedgerBoundLogIntervalMs))
         {
             Volatile.Write(ref lastLedgerBoundLogTicks, nowTicks);
 
@@ -1225,7 +1228,7 @@ internal sealed partial class PreparedIntentStore
 
                 lock (applyGate)
                 {
-                    long entered = Stopwatch.GetTimestamp();
+                    long entered = ValueStopwatch.GetTimestamp();
 
                     try
                     {
@@ -1254,7 +1257,7 @@ internal sealed partial class PreparedIntentStore
                     }
                     finally
                     {
-                        longestHoldTicks = Math.Max(longestHoldTicks, Stopwatch.GetTimestamp() - entered);
+                        longestHoldTicks = Math.Max(longestHoldTicks, ValueStopwatch.GetTimestamp() - entered);
                     }
                 }
             }
@@ -1265,7 +1268,7 @@ internal sealed partial class PreparedIntentStore
                 ledger.SettledCaptures--;
 
             Volatile.Write(ref lastLedgerCaptureLongestGateHoldTicks, longestHoldTicks);
-            DurableTransactionMetrics.LedgerCaptureGateHold.Record(Stopwatch.GetElapsedTime(0, longestHoldTicks).TotalMilliseconds);
+            DurableTransactionMetrics.LedgerCaptureGateHold.Record(ValueStopwatch.GetElapsedTime(0, longestHoldTicks).TotalMilliseconds);
         }
     }
 
@@ -1287,9 +1290,9 @@ internal sealed partial class PreparedIntentStore
         {
             lock (applyGate)
             {
-                long entered = Stopwatch.GetTimestamp();
+                long entered = ValueStopwatch.GetTimestamp();
                 more = ledger.Settled.CopyNext(ref position, chunk, retainedFromL);
-                longestHoldTicks = Math.Max(longestHoldTicks, Stopwatch.GetTimestamp() - entered);
+                longestHoldTicks = Math.Max(longestHoldTicks, ValueStopwatch.GetTimestamp() - entered);
             }
 
             if (chunk.Count == 0)

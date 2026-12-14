@@ -4,6 +4,7 @@ using Kommander.Time;
 using Kahuna.Server.ScriptParser;
 using Kahuna.Server.KeyValues.Transactions.Functions;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions.Data;
 
@@ -12,7 +13,7 @@ namespace Kahuna.Server.KeyValues.Transactions.Data;
 /// variables, execution flow control, and AST-backed accessors. Only the script executor and
 /// its command/expression helpers depend on this type.
 /// </summary>
-internal sealed class ScriptTransactionContext : TransactionContext
+internal sealed class ScriptTransactionContext(NodeClock clock) : TransactionContext(clock)
 {
     /// <summary>
     /// Controls whether the script executor continues executing statements or stops.

@@ -14,6 +14,7 @@ using Kommander.WAL;
 using Kommander.WAL.IO;
 using Microsoft.Extensions.Logging.Abstractions;
 using Nixie;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -227,7 +228,7 @@ public sealed class TestBackendStorageRecovery
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(dir, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, "v1");
 
             backend.StoreKeyValues([.. Enumerable.Range(0, 64).Select(i => MakeItem($"swap/k{i:D3}", revision: 1))]);
             Assert.True(backend.StoreDurabilityFloors([(0, 41L)]));
@@ -309,7 +310,7 @@ public sealed class TestBackendStorageRecovery
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(dir, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, "v1");
 
             Assert.True(backend.StoreKeyValues([MakeItem("enospc/seed", revision: 1)]));
 

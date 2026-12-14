@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -24,7 +25,7 @@ public sealed class TestReplicaFenceLagTracker
 
     private static long Ticks(double seconds) => (long)(seconds * Stopwatch.Frequency);
 
-    private static ReplicaFenceLagTracker Build() => new(FullWaitMs, FullBudgetMs, LaggingBudgetMs, Probe, Relapse);
+    private static ReplicaFenceLagTracker Build() => new(NodeClock.System, FullWaitMs, FullBudgetMs, LaggingBudgetMs, Probe, Relapse);
 
     /// <summary>Trips the breaker for <paramref name="endpoint"/> at <paramref name="atSeconds"/>.</summary>
     private static void Trip(ReplicaFenceLagTracker tracker, string endpoint, double atSeconds)
@@ -389,7 +390,7 @@ public sealed class TestReplicaFenceLagTracker
     [Fact]
     public void TheBoundIsConfigurable()
     {
-        ReplicaFenceLagTracker tracker = new(FullWaitMs, FullBudgetMs, LaggingBudgetMs, Probe, Relapse, maxEntriesBehind: 10);
+        ReplicaFenceLagTracker tracker = new(NodeClock.System, FullWaitMs, FullBudgetMs, LaggingBudgetMs, Probe, Relapse, maxEntriesBehind: 10);
 
         Assert.False(tracker.IsBehind(Behind(10)));
         Assert.True(tracker.IsBehind(Behind(11)));

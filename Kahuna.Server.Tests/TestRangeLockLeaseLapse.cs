@@ -3,6 +3,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Time;
@@ -235,28 +236,28 @@ public sealed class TestRangeLockLeaseLapse : BaseCluster
             Mode = RangeLockMode.Shared
         };
 
-        RangeLockChecks.StartLease(held, grantedAt, LockExpiresMs, maxLeaseMs: 0);
+        RangeLockChecks.StartLease(NodeClock.System, held, grantedAt, LockExpiresMs, maxLeaseMs: 0);
 
         HLCTimestamp leapt = grantedAt + ClockLeapMs;
         Assert.True(leapt - held.Expires > TimeSpan.Zero, "the leap must pass the deadline recorded at the grant");
-        Assert.True(RangeLockChecks.IsLive(held, leapt, sessionOwnedCeilingMs: 0));
+        Assert.True(RangeLockChecks.IsLive(NodeClock.System, held, leapt, sessionOwnedCeilingMs: 0));
 
-        KeyValueRangeLock carried = RangeLockChecks.DetachedCopy(held, leapt);
+        KeyValueRangeLock carried = RangeLockChecks.DetachedCopy(NodeClock.System, held, leapt);
         Assert.Equal(0, carried.LeaseEndsAtTick);
         Assert.InRange((carried.Expires - leapt).TotalMilliseconds, LockExpiresMs - 10_000, LockExpiresMs);
         Assert.Equal(held.TransactionId, carried.TransactionId);
         Assert.Equal(held.Mode, carried.Mode);
 
         // Nobody holds the copy, so its deadline is all there is to judge it by.
-        Assert.True(RangeLockChecks.IsLive(carried, leapt, sessionOwnedCeilingMs: 0));
-        Assert.False(RangeLockChecks.IsLive(carried, leapt + LockExpiresMs, sessionOwnedCeilingMs: 0));
+        Assert.True(RangeLockChecks.IsLive(NodeClock.System, carried, leapt, sessionOwnedCeilingMs: 0));
+        Assert.False(RangeLockChecks.IsLive(NodeClock.System, carried, leapt + LockExpiresMs, sessionOwnedCeilingMs: 0));
 
-        RangeLockChecks.AdoptLease(carried, leapt);
+        RangeLockChecks.AdoptLease(NodeClock.System, carried, leapt);
         Assert.NotEqual(0, carried.LeaseEndsAtTick);
-        Assert.True(RangeLockChecks.IsLive(carried, leapt + (2 * LockExpiresMs), sessionOwnedCeilingMs: 0));
+        Assert.True(RangeLockChecks.IsLive(NodeClock.System, carried, leapt + (2 * LockExpiresMs), sessionOwnedCeilingMs: 0));
 
         // A session-owned lock has no deadline in either form.
-        RangeLockChecks.StartLease(held, leapt, expiresMs: 0, maxLeaseMs: 0);
+        RangeLockChecks.StartLease(NodeClock.System, held, leapt, expiresMs: 0, maxLeaseMs: 0);
         Assert.Equal(HLCTimestamp.Zero, held.Expires);
         Assert.Equal(0, held.LeaseEndsAtTick);
     }
@@ -265,7 +266,7 @@ public sealed class TestRangeLockLeaseLapse : BaseCluster
     [Fact]
     public void LapsedRangeLockRegistry_AnswersForRecordedHoldersOnly()
     {
-        LapsedRangeLockRegistry registry = new();
+        LapsedRangeLockRegistry registry = new(NodeClock.System);
 
         HLCTimestamp lapsed = new(1, 5_000, 0);
         HLCTimestamp other = new(1, 5_000, 1);

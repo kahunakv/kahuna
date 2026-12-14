@@ -289,7 +289,7 @@ public sealed class TestRangeSplitSampleOnLeader : BaseCluster
         // The meta leader's own store holds none of the range: a local read finds nothing.
         Assert.False(cluster.Rafts[metaIndex].HostsPartition(source));
         KeyValueGetByRangeResult local = await metaLeader.KeyValues.GetByRange(
-            HLCTimestamp.Zero, space, null, true, null, false, 512, HLCTimestamp.Zero, KeyValueDurability.Persistent);
+            HLCTimestamp.Zero, space, null, true, null, false, 512, HLCTimestamp.Zero, KeyValueDurability.Persistent, cancellationToken: ct);
         Assert.Empty(local.Items);
 
         (int splits, int node) = await CountPass(cluster, threshold: 20, minRangeSize: 2, ct);

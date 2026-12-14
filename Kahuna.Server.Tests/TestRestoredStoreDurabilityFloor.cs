@@ -13,6 +13,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -150,6 +151,7 @@ public sealed class TestRestoredStoreDurabilityFloor : IDisposable
             storageRevision: "",
             flushBeforeCheckpoint: () => Task.CompletedTask,
             queryMinInFlight: () => Task.FromResult(HLCTimestamp.Zero),
+            clock: NodeClock.System,
             storageProviders: providers,
             acquireRetentionHold: raft.AcquireRetentionHold);
 
@@ -319,8 +321,8 @@ public sealed class TestRestoredStoreDurabilityFloor : IDisposable
     private static IPersistenceBackend Open(string storage, string path) => storage switch
     {
         "memory" => new MemoryPersistenceBackend(),
-        "sqlite" => new SqlitePersistenceBackend(path, StorageRevision),
-        "rocksdb" => new RocksDbPersistenceBackend(path, StorageRevision),
+        "sqlite" => new SqlitePersistenceBackend(NodeClock.System, path, StorageRevision),
+        "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, path, StorageRevision),
         _ => throw new ArgumentOutOfRangeException(nameof(storage), storage, null)
     };
 

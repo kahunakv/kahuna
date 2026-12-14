@@ -16,6 +16,7 @@ using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Locks.Data;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Locks;
 
@@ -34,6 +35,8 @@ internal sealed class LockManager
     private readonly IRaft raft;
 
     private readonly IRaftReadScheduler backendReadScheduler;
+
+    private readonly NodeClock clock;
 
     private readonly ILogger<IKahuna> logger;
 
@@ -124,6 +127,7 @@ internal sealed class LockManager
         this.backgroundWriter = backgroundWriter;
         this.writeAggregator = writeAggregator;
         this.durabilityTracker = durabilityTracker;
+        clock = configuration.Clock;
         this.logger = logger;
 
         dataPartitionRouter = new(raft);
@@ -369,7 +373,7 @@ internal sealed class LockManager
                 if (response.Type != LockResponseType.WaitingForReplication)
                     return (response.Type, response.FencingToken);
 
-                if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
             }
 
             return (LockResponseType.MustRetry, 0);
@@ -426,7 +430,7 @@ internal sealed class LockManager
                 if (response.Type != LockResponseType.WaitingForReplication)
                     return (response.Type, response.FencingToken);
 
-                if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
             }
 
             return (LockResponseType.MustRetry, 0);
@@ -482,7 +486,7 @@ internal sealed class LockManager
                 if (response.Type != LockResponseType.WaitingForReplication)
                     return response.Type;
 
-                if (retryDelays.TryNext(out TimeSpan delay)) await Task.Delay(delay);
+                if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
             }
 
             return LockResponseType.MustRetry;

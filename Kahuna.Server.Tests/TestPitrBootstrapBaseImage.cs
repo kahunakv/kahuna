@@ -16,6 +16,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -75,8 +76,8 @@ public sealed class TestPitrBootstrapBaseImage : IDisposable
 
     private static IPersistenceBackend OpenBackend(string storage, string path) => storage switch
     {
-        "rocksdb" => new RocksDbPersistenceBackend(path, Revision),
-        "sqlite" => new SqlitePersistenceBackend(path, Revision),
+        "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, path, Revision),
+        "sqlite" => new SqlitePersistenceBackend(NodeClock.System, path, Revision),
         _ => throw new ArgumentOutOfRangeException(nameof(storage))
     };
 
@@ -111,14 +112,14 @@ public sealed class TestPitrBootstrapBaseImage : IDisposable
             IPersistenceBackend source = (IPersistenceBackend)disposable;
             Assert.True(source.StoreKeyValues([Item("base", "from-the-full", 1, timeMs)]));
 
-            full = await BackupDriver.RunFullAsync(wal, [Part(1)], source, artifacts, catalog,
+            full = await BackupDriver.RunFullAsync(NodeClock.System, wal, [Part(1)], source, artifacts, catalog,
                 identity: identity, ct: TestContext.Current.CancellationToken);
         }
 
         for (long id = 6; id <= 8; id++)
             wal.Write([(1, [KvLog(id, timeMs + id, id == 8 ? "incr" : "walincr-" + id, "from-the-incremental", id)])]);
 
-        BackupManifest incremental = await BackupDriver.RunIncrementalAsync(wal, [Part(1)], full.BackupId, artifacts, catalog,
+        BackupManifest incremental = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, [Part(1)], full.BackupId, artifacts, catalog,
             identity: identity, ct: TestContext.Current.CancellationToken);
 
         return new Chain(backupDir, full, incremental);

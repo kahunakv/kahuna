@@ -17,6 +17,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Kommander.WAL.IO;
 using Microsoft.Extensions.Logging;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -156,8 +157,8 @@ public sealed class TestCoordinatedBackupUnderReplicationFactor : BaseCluster, I
 
     private static IPersistenceBackend OpenRestored(string storage, string dir) => storage switch
     {
-        "rocksdb" => new RocksDbPersistenceBackend(dir, Revision),
-        "sqlite" => new SqlitePersistenceBackend(dir, Revision),
+        "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, dir, Revision),
+        "sqlite" => new SqlitePersistenceBackend(NodeClock.System, dir, Revision),
         _ => MemoryPersistenceBackend.OpenCheckpoint(dir)
     };
 
@@ -250,7 +251,7 @@ public sealed class TestCoordinatedBackupUnderReplicationFactor : BaseCluster, I
             // Only the published backups remain: no share ever entered the shared directory.
             Assert.Equal(
                 new[] { full.BackupId, incremental.BackupId }.Order(),
-                (await new LocalDirectoryArtifactStore(backupDir).ListBackupIdsAsync(ct)).Order());
+                (await new LocalDirectoryArtifactStore(backupDir, NodeClock.System).ListBackupIdsAsync(ct)).Order());
 
             if (storage != "memory")
                 await AssertSeedsFromLatest(storage, backupDir, incremental, incrementalManifest, expected);
@@ -273,7 +274,7 @@ public sealed class TestCoordinatedBackupUnderReplicationFactor : BaseCluster, I
 
         PitrBootstrapPlan plan = await BootstrapBaseImage.PrepareAsync(new BootstrapBaseImageRequest(
             storage, storagePath, Revision,
-            new LocalDirectoryStorageTarget(backupDir), new LocalDirectoryArtifactStore(backupDir),
+            new LocalDirectoryStorageTarget(backupDir), new LocalDirectoryArtifactStore(backupDir, NodeClock.System),
             null, HLCTimestamp.Zero, TimeSpan.FromHours(1), TimeSpan.FromMinutes(30), now,
             ManifestMacKey: null, null, false, ThrottleBytesPerSec: 0), ct);
 
@@ -287,7 +288,7 @@ public sealed class TestCoordinatedBackupUnderReplicationFactor : BaseCluster, I
         try
         {
             InMemoryWAL wal = new(raftLogger);
-            await BootstrapHelper.BootstrapNodeAsync(chain, new LocalDirectoryArtifactStore(backupDir), HLCTimestamp.Zero,
+            await BootstrapHelper.BootstrapNodeAsync(chain, new LocalDirectoryArtifactStore(backupDir, NodeClock.System), HLCTimestamp.Zero,
                 backend, wal, TimeSpan.FromHours(1), now, TimeSpan.FromMinutes(30));
 
             AssertRows(backend, expected);
@@ -490,7 +491,7 @@ public sealed class TestCoordinatedBackupUnderReplicationFactor : BaseCluster, I
             Assert.Contains("on node localhost:", ex.Message, StringComparison.Ordinal);
 
             Assert.Empty(await new BackupCatalog(new LocalDirectoryStorageTarget(backupDir)).ListAsync(ct));
-            Assert.Empty(await new LocalDirectoryArtifactStore(backupDir).ListBackupIdsAsync(ct));
+            Assert.Empty(await new LocalDirectoryArtifactStore(backupDir, NodeClock.System).ListBackupIdsAsync(ct));
         }
         finally
         {

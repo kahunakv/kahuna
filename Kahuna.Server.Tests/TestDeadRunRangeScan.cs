@@ -8,6 +8,7 @@ using Kahuna.Server.Persistence.Backend;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -137,7 +138,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
             List<string> live = [], dead = [];
             List<PersistenceRequestItem> batch = [];
@@ -195,7 +196,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
             StoreDeleted(backend, 0, 5_000, HoursAgo(2));
 
@@ -248,7 +249,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
             StoreDeleted(backend, 0, 2_000, HoursAgo(2));
             Assert.True(backend.StoreKeyValues([Value(Key(2_000), 0, HoursAgo(2))]));
@@ -288,7 +289,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
             long deletedAt = HoursAgo(3);
             StoreDeleted(backend, 0, 500, deletedAt);
@@ -338,7 +339,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1", stepOverDeadRuns: false);
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1", stepOverDeadRuns: false);
 
             StoreDeleted(backend, 0, 200, HoursAgo(2));
             Assert.False(backend.StepsOverDeadRuns);
@@ -364,7 +365,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
             // More delete records than one read steps over.
             const int dead = 150_000;
@@ -410,7 +411,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
             Random random = new(seed);
             string[] parts = ["a", "b", "!", "~", "_", "0", "~~", "a~b"];
@@ -522,7 +523,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
             const int total = 6_000;
             StoreDeleted(backend, 0, total, HoursAgo(2));
@@ -622,7 +623,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
             StoreDeleted(backend, 0, 200, HoursAgo(3));
             Assert.True(backend.StoreKeyValues([Value(Key(40), 2, HoursAgo(2))]));
@@ -692,7 +693,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
             StoreDeleted(backend, 0, 1_000, HoursAgo(2));
 
@@ -741,7 +742,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend backend = new(path, "v1");
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, path, "v1");
 
             StoreDeleted(backend, 0, 1_000, HoursAgo(2));
 
@@ -964,7 +965,7 @@ public sealed class TestDeadRunRangeScan
 
         try
         {
-            using RocksDbPersistenceBackend rocks = new(path, "v1");
+            using RocksDbPersistenceBackend rocks = new(NodeClock.System, path, "v1");
             HeadLookupCountingBackend backend = new(rocks);
 
             // Delete records at 0 to 299, and between the rows of the page at 400 to 409.
@@ -1027,7 +1028,7 @@ public sealed class TestDeadRunRangeScan
         try
         {
             UnflushedKeyValueWritesIndex queued = new();
-            using UnflushedOverlayPersistenceBackend backend = new(new RocksDbPersistenceBackend(path, "v1"), queued, new UnflushedLockWritesIndex());
+            using UnflushedOverlayPersistenceBackend backend = new(new RocksDbPersistenceBackend(NodeClock.System, path, "v1"), queued, new UnflushedLockWritesIndex());
 
             long deletedAt = HoursAgo(2);
             StoreDeleted(backend, 0, 400, deletedAt);

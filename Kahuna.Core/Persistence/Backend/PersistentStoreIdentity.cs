@@ -1,6 +1,7 @@
 
 using System.Buffers.Binary;
 using System.Text;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Persistence.Backend;
 
@@ -29,9 +30,9 @@ public sealed record PersistentStoreIdentity(string NodeEndpoint, Guid CreationI
 
     private const int MaxEndpointBytes = ushort.MaxValue;
 
-    /// <summary>A new identity for <paramref name="nodeEndpoint"/>, minted now.</summary>
-    public static PersistentStoreIdentity Create(string nodeEndpoint) =>
-        new(nodeEndpoint, Guid.NewGuid(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    /// <summary>A new identity for <paramref name="nodeEndpoint"/>, minted now on <paramref name="clock"/>.</summary>
+    public static PersistentStoreIdentity Create(string nodeEndpoint, NodeClock clock) =>
+        new(nodeEndpoint, Guid.NewGuid(), clock.UnixTimeMilliseconds);
 
     public byte[] Encode()
     {

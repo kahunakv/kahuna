@@ -269,7 +269,7 @@ public sealed class KeyValueWatch : IAsyncDisposable
             if (Volatile.Read(ref terminal) is not null)
                 return false;
 
-            await Task.Delay(2, cancellationToken).ConfigureAwait(false);
+            await broker.Clock.Delay(2, cancellationToken).ConfigureAwait(false);
         }
 
         if (Volatile.Read(ref terminal) is not null || !broker.TryCharge(this, size))

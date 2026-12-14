@@ -3,6 +3,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Communication.Memory;
@@ -49,8 +50,8 @@ public sealed class TestSnapshotReadBelowPrunedHistory : RaftTrackingTest
 
         return kind switch
         {
-            "rocksdb" => new RocksDbPersistenceBackend(path, "v1"),
-            "sqlite" => new SqlitePersistenceBackend(path, "v1"),
+            "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, path, "v1"),
+            "sqlite" => new SqlitePersistenceBackend(NodeClock.System, path, "v1"),
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "unknown backend kind")
         };
     }
@@ -135,7 +136,7 @@ public sealed class TestSnapshotReadBelowPrunedHistory : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "snapshot-too-old-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             await body(actorRef);
         }

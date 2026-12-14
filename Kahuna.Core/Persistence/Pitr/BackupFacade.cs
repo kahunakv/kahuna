@@ -196,6 +196,7 @@ internal sealed class BackupFacade : IDisposable
             configuration.StorageRevision,
             flushPersistenceAsync,
             keyValues.GetSafeTimestampAsync,
+            configuration.Clock,
             logger,
             clusterId: configuration.BackupClusterId,
             macKeyFile: configuration.BackupMacKeyFile,
@@ -238,7 +239,7 @@ internal sealed class BackupFacade : IDisposable
                     if (answer != KeyValueResponseType.MustRetry || attempt >= SnapshotHoldAttempts)
                         return null;
 
-                    await Task.Delay(SnapshotHoldRetryDelayMs * attempt, holdCt);
+                    await configuration.Clock.Delay(SnapshotHoldRetryDelayMs * attempt, holdCt);
                 }
             },
             releaseSnapshotHold: async (holdId, holdCt) =>
@@ -421,7 +422,7 @@ internal sealed class BackupFacade : IDisposable
             // the WAL is touched, so a refusal leaves the node exactly as it was.
             await flushPersistenceAsync().ConfigureAwait(false);
             await BootstrapHelper.BootstrapNodeAsync(
-                chain, storage.Artifacts, targetTime, persistenceBackend, walAdapter, pitrWindow, DateTime.UtcNow,
+                chain, storage.Artifacts, targetTime, persistenceBackend, walAdapter, pitrWindow, configuration.Clock.UtcNow,
                 baseSnapshotInterval, macKey, configuration.BackupClusterId, recordSeedBoundary).ConfigureAwait(false);
         }
         catch (Exception ex) when (ShouldMap(ex))
@@ -473,7 +474,7 @@ internal sealed class BackupFacade : IDisposable
                 targetTime,
                 pitrWindow,
                 baseSnapshotInterval,
-                DateTime.UtcNow,
+                configuration.Clock.UtcNow,
                 BackupService.LoadMacKey(configuration.BackupMacKeyFile),
                 configuration.BackupClusterId,
                 fallbackToJoin,

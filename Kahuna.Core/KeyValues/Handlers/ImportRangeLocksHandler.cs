@@ -65,7 +65,7 @@ internal sealed class ImportRangeLocksHandler : BaseHandler
 
             if (!duplicate)
             {
-                RangeLockChecks.AdoptLease(entry, currentTime);
+                RangeLockChecks.AdoptLease(context.Configuration.Clock, entry, currentTime);
                 locks.Add(entry);
             }
         }

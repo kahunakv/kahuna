@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Kommander.Diagnostics;
 
 namespace Kahuna.Communication.External.Grpc.KeyValues;
 
@@ -60,10 +60,10 @@ internal static class InterNodeLaneMetrics
     };
 
     /// <summary>Records the wait of one lane request whose turn was given at <paramref name="turnGivenAt"/>
-    /// (a <see cref="Stopwatch.GetTimestamp"/> value).</summary>
+    /// (a <see cref="ValueStopwatch.GetTimestamp"/> value).</summary>
     internal static void LaneWaited(GrpcServerBatchType type, long turnGivenAt)
     {
         if (OrderedLaneWaitMs.Enabled)
-            OrderedLaneWaitMs.Record(Stopwatch.GetElapsedTime(turnGivenAt).TotalMilliseconds, RequestTag(type));
+            OrderedLaneWaitMs.Record(ValueStopwatch.GetElapsedTime(turnGivenAt, ValueStopwatch.GetTimestamp()).TotalMilliseconds, RequestTag(type));
     }
 }

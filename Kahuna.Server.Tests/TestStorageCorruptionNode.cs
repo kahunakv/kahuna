@@ -11,6 +11,7 @@ using Kommander;
 using Kommander.System;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -75,7 +76,7 @@ public sealed class TestStorageCorruptionNode : IDisposable
             }
 
             // Every flushed row to an SST, then one byte of a data block flipped on disk.
-            using (RocksDbPersistenceBackend closed = new(storagePath, Revision))
+            using (RocksDbPersistenceBackend closed = new(NodeClock.System, storagePath, Revision))
                 closed.FlushMemTablesForTesting();
 
             FlipByteAtMiddle(LargestSst(storagePath));

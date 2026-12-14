@@ -2,11 +2,11 @@
 using Nixie;
 
 using Kommander;
+using Kommander.Diagnostics;
 using Kommander.Time;
 using Kommander.WAL.IO;
 
 using Google.Protobuf;
-using System.Diagnostics;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Writes;
@@ -66,7 +66,7 @@ internal sealed class LockActor : IActor<LockRequest, LockResponse>
 
     private readonly ILogger<IKahuna> logger;
     
-    private readonly Stopwatch stopwatch = Stopwatch.StartNew();
+    private ValueStopwatch stopwatch;
 
     private int operations = CollectThreshold;
 
@@ -113,7 +113,7 @@ internal sealed class LockActor : IActor<LockRequest, LockResponse>
     /// <returns></returns>
     public async Task<LockResponse?> Receive(LockRequest message)
     {
-        stopwatch.Restart();
+        stopwatch = ValueStopwatch.StartNew();
         
         try
         {
@@ -170,11 +170,12 @@ internal sealed class LockActor : IActor<LockRequest, LockResponse>
         }
         finally
         {
+            long elapsedMs = stopwatch.GetElapsedMilliseconds();
             logger.LogLocksActorTook(
                 actorContext.Self.Runner.Name,
                 message.Type,
                 message.Resource,
-                stopwatch.ElapsedMilliseconds
+                elapsedMs
             );
 
             // Ownership transfer for pooled fire-and-forget messages: the sender kept no reference

@@ -229,7 +229,7 @@ internal sealed partial class BackupService
 
         try
         {
-            LocalDirectoryArtifactStore store = new(root);
+            LocalDirectoryArtifactStore store = new(root, _clock);
             BackupCatalog catalog = new(new LocalDirectoryStorageTarget(root));
             BackupManifest manifest;
 
@@ -637,7 +637,7 @@ internal sealed partial class BackupService
 
         try
         {
-            LocalDirectoryArtifactStore received = new(workRoot);
+            LocalDirectoryArtifactStore received = new(workRoot, _clock);
             CutRendezvous rendezvous = new(shares.Count);
 
             List<ReceivedShare> parts = await CaptureSharesAsync(
@@ -703,7 +703,7 @@ internal sealed partial class BackupService
 
             List<PartitionBackupRange> ranges = [.. parts.SelectMany(p => p.Manifest.PartitionRanges).OrderBy(r => r.PartitionId)];
 
-            BackupManifest manifest = BackupManifest.CreateFull(ranges);
+            BackupManifest manifest = BackupManifest.CreateFull(_clock.UtcNow, ranges);
             manifest.BackupId = backupId;
             manifest.Checksums = checksums;
             manifest.Sizes = sizes;
@@ -867,7 +867,7 @@ internal sealed partial class BackupService
 
         try
         {
-            LocalDirectoryArtifactStore received = new(workRoot);
+            LocalDirectoryArtifactStore received = new(workRoot, _clock);
 
             List<ReceivedShare> parts = await CaptureSharesAsync(
                 shares,
@@ -901,7 +901,7 @@ internal sealed partial class BackupService
 
             List<PartitionBackupRange> ranges = [.. parts.SelectMany(p => p.Manifest.PartitionRanges).OrderBy(r => r.PartitionId)];
 
-            BackupManifest manifest = BackupManifest.CreateIncremental(parent.BackupId, ranges);
+            BackupManifest manifest = BackupManifest.CreateIncremental(_clock.UtcNow, parent.BackupId, ranges);
             manifest.BackupId = backupId;
             manifest.Checksums = checksums;
             manifest.Sizes = sizes;

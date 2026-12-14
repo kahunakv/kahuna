@@ -16,6 +16,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -120,7 +121,8 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
             storageType: "memory",
             storageRevision: "",
             flushBeforeCheckpoint: () => Task.CompletedTask,
-            queryMinInFlight: () => Task.FromResult(HLCTimestamp.Zero));
+            queryMinInFlight: () => Task.FromResult(HLCTimestamp.Zero),
+            clock: NodeClock.System);
 
     // ── round trip through the real entry points ─────────────────────────────────────────────
 
@@ -135,6 +137,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         FakeObjectArtifactStore artifacts = Artifacts();
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken);
 
         // The checkpoint reached the bucket, keyed under the backup's prefix.
@@ -164,6 +167,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         FakeObjectArtifactStore artifacts = Artifacts();
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken);
 
         // Two later commits, so a restore target can land between them.
@@ -171,6 +175,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         wal.Write([(1, [KvLog(3, 300, "k3", "v3", 1)])]);
 
         BackupManifest inc = await BackupDriver.RunIncrementalAsync(
+            NodeClock.System,
             wal, [Part(1)], full.BackupId, artifacts, catalog, ct: TestContext.Current.CancellationToken);
 
         IReadOnlyList<BackupManifest> chain =
@@ -203,6 +208,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         _bucket.FailUploadNumber = 2;
 
         await Assert.ThrowsAnyAsync<IOException>(() => BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken));
 
         _bucket.ResetFaults();
@@ -235,6 +241,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         _bucket.FailUploadNumber = 2;
         _bucket.FailDeleteNumber = 1;
         await Assert.ThrowsAnyAsync<IOException>(() => BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken));
         _bucket.ResetFaults();
 
@@ -253,6 +260,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         // A backup that completes is a normal entry, not an incomplete one — the flag tracks the missing
         // manifest, not merely the presence of artifacts.
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken);
 
         listed = await svc.ListBackupsAsync(ct: TestContext.Current.CancellationToken);
@@ -279,6 +287,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         _bucket.FailUploadNumber = 2;
         _bucket.FailDeleteNumber = 1;
         await Assert.ThrowsAnyAsync<IOException>(() => BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken));
         _bucket.ResetFaults();
 
@@ -300,6 +309,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         FakeObjectArtifactStore artifacts = Artifacts();
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken);
 
         int artifactCount = _bucket.CountUnder(FakeObjectStore.ArtifactPrefix(full.BackupId));
@@ -336,6 +346,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         FakeObjectManifestTarget manifests = Manifests();
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken);
 
         // Crash exactly between the tombstone and the artifact deletes.
@@ -362,6 +373,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         FakeObjectArtifactStore artifacts = Artifacts();
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken);
 
         int before = _bucket.CountUnder(FakeObjectStore.ArtifactPrefix(full.BackupId));
@@ -388,6 +400,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         FakeObjectArtifactStore artifacts = Artifacts();
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken);
 
         // Corrupt the manifest object: it no longer parses, so it is absent from the valid-id set, but its
@@ -423,6 +436,7 @@ public sealed class TestBackupObjectStoreSemantics : IDisposable
         FakeObjectArtifactStore artifacts = Artifacts();
 
         BackupManifest full = await BackupDriver.RunFullAsync(
+            NodeClock.System,
             wal, [Part(1)], backend, artifacts, catalog, ct: TestContext.Current.CancellationToken);
 
         IReadOnlyList<BackupArtifactEntry> listed =

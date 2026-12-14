@@ -1,10 +1,10 @@
 
 using System.Buffers.Text;
-using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kommander;
 using Kommander.Data;
 using Kommander.System;
@@ -33,16 +33,19 @@ internal sealed class OutOfMemoryExitRecorder : IDisposable
 
     private readonly byte[] line = new byte[LineCapacity];
 
+    private readonly NodeClock clock;
+
     private readonly long armedAt;
 
     private readonly long heapLimitBytes;
 
     private readonly object writeGate = new();
 
-    internal OutOfMemoryExitRecorder(string path, long heapLimitBytes)
+    internal OutOfMemoryExitRecorder(string path, long heapLimitBytes, NodeClock clock)
     {
         handle = File.OpenHandle(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, FileOptions.WriteThrough);
-        armedAt = Stopwatch.GetTimestamp();
+        this.clock = clock;
+        armedAt = clock.GetTimestamp();
         this.heapLimitBytes = heapLimitBytes;
     }
 
@@ -54,11 +57,11 @@ internal sealed class OutOfMemoryExitRecorder : IDisposable
             Span<byte> buffer = line;
             int written = 0;
 
-            Utf8Formatter.TryFormat(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), buffer[written..], out int n);
+            Utf8Formatter.TryFormat(clock.UnixTimeMilliseconds, buffer[written..], out int n);
             written += n;
             buffer[written++] = (byte)' ';
 
-            Utf8Formatter.TryFormat((long)Stopwatch.GetElapsedTime(armedAt).TotalMilliseconds, buffer[written..], out n);
+            Utf8Formatter.TryFormat((long)clock.GetElapsedTime(armedAt).TotalMilliseconds, buffer[written..], out n);
             written += n;
             buffer[written++] = (byte)' ';
 
@@ -118,6 +121,8 @@ internal sealed class OutOfMemoryRestartBreaker
 
     private IRaft? raft;
 
+    private NodeClock? clock;
+
     private ILogger? logger;
 
     private string endpoint = "(unattached)";
@@ -142,9 +147,10 @@ internal sealed class OutOfMemoryRestartBreaker
     /// consecutive recovery exits, rewrites the ledger to the window, and arms the fail-fast recorder. A node
     /// without durable storage, or a threshold of zero, keeps no ledger and never trips. Returns the run length.
     /// </summary>
-    internal int Arm(string? storagePath, int threshold, IRaft raft, ILogger logger)
+    internal int Arm(string? storagePath, int threshold, IRaft raft, NodeClock clock, ILogger logger)
     {
         this.raft = raft;
+        this.clock = clock;
         this.logger = logger;
 
         try
@@ -162,7 +168,7 @@ internal sealed class OutOfMemoryRestartBreaker
         string path = Path.Combine(storagePath, LedgerFileName);
         long heapLimit = HeapLimitBytes();
 
-        LedgerVerdict verdict = EvaluateLedger(path, threshold, heapLimit, DateTimeOffset.UtcNow, logger);
+        LedgerVerdict verdict = EvaluateLedger(path, threshold, heapLimit, clock.UtcNowOffset, logger);
         ConsecutiveRecoveryExits = verdict.Run;
 
         try
@@ -170,7 +176,7 @@ internal sealed class OutOfMemoryRestartBreaker
             Directory.CreateDirectory(storagePath);
             // Owned by the process-wide policy from here on: it must outlive every node and be reachable
             // from the fail-fast path, which has no node in hand.
-            ProcessFaults.ExitRecorder = new OutOfMemoryExitRecorder(path, heapLimit);
+            ProcessFaults.ExitRecorder = new OutOfMemoryExitRecorder(path, heapLimit, clock);
         }
         catch (Exception ex)
         {
@@ -247,7 +253,7 @@ internal sealed class OutOfMemoryRestartBreaker
 
     private async Task ContainAsync()
     {
-        if (raft is null || Interlocked.Exchange(ref containing, 1) == 1)
+        if (raft is null || clock is null || Interlocked.Exchange(ref containing, 1) == 1)
             return;
 
         try
@@ -274,7 +280,7 @@ internal sealed class OutOfMemoryRestartBreaker
                 // campaigns would win the election it just forced.
                 raft.SetCandidacyWithheld(partitionId, true);
 
-                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+                using CancellationTokenSource timeout = clock.CreateCancellationTokenSource(TimeSpan.FromSeconds(10));
 
                 if (!await raft.AmILeaderIfHosted(partitionId, timeout.Token).ConfigureAwait(false))
                     continue;

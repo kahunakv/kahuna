@@ -4,6 +4,7 @@ using Kommander.Time;
 using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
@@ -431,7 +432,8 @@ internal sealed class OperationRegistrar
 
     private async Task RedriveUntilEnded(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload, ParticipantOperationCache.Entry? entry)
     {
-        long startedTicks = Environment.TickCount64;
+        NodeClock clock = runtime.Configuration.Clock;
+        long startedTicks = clock.TickCount64;
         int delayMs = RedriveInitialDelayMs;
         int attempts = 0;
         string ended = "the session lifespan ended";
@@ -455,13 +457,13 @@ internal sealed class OperationRegistrar
                     break;
                 }
 
-                long remainingMs = untilTicks - Environment.TickCount64;
+                long remainingMs = untilTicks - clock.TickCount64;
                 if (remainingMs <= 0)
                     break;
 
                 try
                 {
-                    await Task.Delay((int)Math.Min(delayMs, remainingMs), shutdown).ConfigureAwait(false);
+                    await clock.Delay((int)Math.Min(delayMs, remainingMs), shutdown).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -469,7 +471,7 @@ internal sealed class OperationRegistrar
                     break;
                 }
 
-                int maxDelayMs = Environment.TickCount64 - startedTicks < RedriveSlowAfterMs ? RedriveMaxDelayMs : RedriveSlowMaxDelayMs;
+                int maxDelayMs = clock.TickCount64 - startedTicks < RedriveSlowAfterMs ? RedriveMaxDelayMs : RedriveSlowMaxDelayMs;
                 delayMs = Math.Min(delayMs * 2, maxDelayMs);
 
                 if (entry is { IsSettled: true })
@@ -491,12 +493,12 @@ internal sealed class OperationRegistrar
                 if (outcome == SessionAbsent)
                 {
                     NoteCompletionForAbsentSession(transactionId, operationId, payload);
-                    logger.LogCompletionRetryEndedBySessionGone(operationId, transactionId, attempts, Environment.TickCount64 - startedTicks);
+                    logger.LogCompletionRetryEndedBySessionGone(operationId, transactionId, attempts, clock.TickCount64 - startedTicks);
                     return;
                 }
 
                 DurableTransactionMetrics.CompletionDrivenByRetry();
-                logger.LogCompletionDrivenOnRetry(operationId, transactionId, attempts, Environment.TickCount64 - startedTicks);
+                logger.LogCompletionDrivenOnRetry(operationId, transactionId, attempts, clock.TickCount64 - startedTicks);
                 return;
             }
         }
@@ -507,7 +509,7 @@ internal sealed class OperationRegistrar
         }
 
         DurableTransactionMetrics.CompletionRetryGivenUp();
-        logger.LogCompletionRetryGivenUp(operationId, transactionId, attempts, Environment.TickCount64 - startedTicks, ended);
+        logger.LogCompletionRetryGivenUp(operationId, transactionId, attempts, clock.TickCount64 - startedTicks, ended);
     }
 
     /// <summary>One attempt of a detached retry: <c>Set</c> when the coordinator acknowledged the completion,

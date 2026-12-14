@@ -14,6 +14,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Ranges;
@@ -68,6 +69,8 @@ internal sealed class RangeStateTransferService
     private IRaft raft => runtime.Raft;
 
     private ILogger<IKahuna> logger => runtime.Logger;
+
+    private NodeClock clock => runtime.Configuration.Clock;
 
     private IInterNodeCommunication interNodeCommunication => runtime.InterNodeCommunication;
 
@@ -246,7 +249,7 @@ internal sealed class RangeStateTransferService
     internal async Task<bool> ConfirmRangeQuiesceOnPartitionLeaderAsync(
         int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken)
     {
-        long deadline = Environment.TickCount64 + QuiesceConfirmationDeadlineMs;
+        long deadline = clock.TickCount64 + QuiesceConfirmationDeadlineMs;
         string localEndpoint = raft.GetLocalEndpoint();
         string? asked = null;
 
@@ -259,7 +262,7 @@ internal sealed class RangeStateTransferService
             // One attempt never outlives the budget: a leader that stalls inside its answer costs what is left
             // of it, and the move is refused.
             using CancellationTokenSource attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            attempt.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(1, deadline - Environment.TickCount64)));
+            clock.CancelAfter(attempt, TimeSpan.FromMilliseconds(Math.Max(1, deadline - clock.TickCount64)));
 
             try
             {
@@ -301,7 +304,7 @@ internal sealed class RangeStateTransferService
                 return true;
             }
 
-            if (Environment.TickCount64 >= deadline)
+            if (clock.TickCount64 >= deadline)
             {
                 logger.LogWarning(
                     "The leader of partition {PartitionId} ({Leader}) did not confirm within {DeadlineMs} ms that it enforces the quiesce of {Space} [{Start},{End}); last answer {Answer}",
@@ -310,7 +313,7 @@ internal sealed class RangeStateTransferService
                 return false;
             }
 
-            await Task.Delay(QuiesceConfirmationRetryDelayMs, cancellationToken).ConfigureAwait(false);
+            await clock.Delay(QuiesceConfirmationRetryDelayMs, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -408,14 +411,14 @@ internal sealed class RangeStateTransferService
             return Writes.DurableCompletionAnswer.Unobserved;
 
         KeyValueReplicationDispatcher dispatcher = manager.ReplicationDispatcher;
-        long deadline = Environment.TickCount64 + DispatchedWritesApplyWaitMs;
+        long deadline = clock.TickCount64 + DispatchedWritesApplyWaitMs;
 
         while (dispatcher.AppliedIndex(partitionId) < markerIndex)
         {
-            if (cancellationToken.IsCancellationRequested || Environment.TickCount64 >= deadline)
+            if (cancellationToken.IsCancellationRequested || clock.TickCount64 >= deadline)
                 return Writes.DurableCompletionAnswer.Unobserved;
 
-            await Task.Delay(DispatchedWritesApplyPollMs, CancellationToken.None).ConfigureAwait(false);
+            await clock.Delay(DispatchedWritesApplyPollMs, CancellationToken.None).ConfigureAwait(false);
         }
 
         return Writes.DurableCompletionAnswer.Acknowledged;
@@ -771,7 +774,7 @@ internal sealed class RangeStateTransferService
             KeyValueGetByRangeResult? page = null;
             KeyValueResponseType lastType = KeyValueResponseType.MustRetry;
 
-            long readDeadline = Environment.TickCount64 + pageDeadlineMs;
+            long readDeadline = clock.TickCount64 + pageDeadlineMs;
 
             while (true)
             {
@@ -808,10 +811,10 @@ internal sealed class RangeStateTransferService
                         "Range copy read attempt failed KeySpace={KeySpace}: {Message}", keySpace, ex.Message);
                 }
 
-                if (Environment.TickCount64 >= readDeadline)
+                if (clock.TickCount64 >= readDeadline)
                     break;
 
-                await Task.Delay(RangeCopyRetryDelayMs, cancellationToken).ConfigureAwait(false);
+                await clock.Delay(RangeCopyRetryDelayMs, cancellationToken).ConfigureAwait(false);
             }
 
             if (page is null)
@@ -979,7 +982,7 @@ internal sealed class RangeStateTransferService
     private async Task<RangeHeldHistoryPage?> GetRangeHeldHistoryPageAsync(
         int sourcePartitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp[] pins, HLCTimestamp tombstonesSince, string? cursor, CancellationToken cancellationToken)
     {
-        long deadline = Environment.TickCount64 + RangeCopyOpenDeadlineMs;
+        long deadline = clock.TickCount64 + RangeCopyOpenDeadlineMs;
 
         while (true)
         {
@@ -1007,10 +1010,10 @@ internal sealed class RangeStateTransferService
                     "Range held-history walk attempt failed Partition={Partition}: {Message}", sourcePartitionId, ex.Message);
             }
 
-            if (Environment.TickCount64 >= deadline)
+            if (clock.TickCount64 >= deadline)
                 return null;
 
-            await Task.Delay(RangeCopyRetryDelayMs, cancellationToken).ConfigureAwait(false);
+            await clock.Delay(RangeCopyRetryDelayMs, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1032,7 +1035,7 @@ internal sealed class RangeStateTransferService
     internal async Task<bool> ReplicateKeyValueRangePageToPartitionLeaderAsync(
         int partitionId, byte[] page, CancellationToken cancellationToken, int deadlineMs = RangeCopyOpenDeadlineMs)
     {
-        long deadline = Environment.TickCount64 + deadlineMs;
+        long deadline = clock.TickCount64 + deadlineMs;
         int rotation = 0;
         string? lastFailedTarget = null;
 
@@ -1091,7 +1094,7 @@ internal sealed class RangeStateTransferService
                     partitionId, attemptedTarget ?? "(local)", ex.Message);
             }
 
-            if (Environment.TickCount64 >= deadline)
+            if (clock.TickCount64 >= deadline)
             {
                 logger.LogWarning(
                     "Range-copy page could not be made durable within {Deadline}ms Partition={Partition} LastTarget={Target}",
@@ -1099,7 +1102,7 @@ internal sealed class RangeStateTransferService
                 return false;
             }
 
-            await Task.Delay(RangeCopyRetryDelayMs, cancellationToken).ConfigureAwait(false);
+            await clock.Delay(RangeCopyRetryDelayMs, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1483,7 +1486,7 @@ internal sealed class RangeStateTransferService
     private async Task<(bool Ok, List<CompletionReceiptRecord> Receipts, byte[] TransactionRecords, byte[] PreparedIntents, byte[] CommittedHeads, bool HasMore, string? NextCursor)> GetRangeTransactionStatePageAsync(
         int sourcePartitionId, string? startKey, string? endKey, KeyValueRangeStateKinds kind, string? cursor, CancellationToken cancellationToken)
     {
-        long deadline = Environment.TickCount64 + RangeCopyQuiescedDeadlineMs;
+        long deadline = clock.TickCount64 + RangeCopyQuiescedDeadlineMs;
 
         while (true)
         {
@@ -1513,10 +1516,10 @@ internal sealed class RangeStateTransferService
                     sourcePartitionId, ex.Message);
             }
 
-            if (Environment.TickCount64 >= deadline)
+            if (clock.TickCount64 >= deadline)
                 return (false, [], [], [], [], false, null);
 
-            await Task.Delay(RangeCopyRetryDelayMs, cancellationToken).ConfigureAwait(false);
+            await clock.Delay(RangeCopyRetryDelayMs, cancellationToken).ConfigureAwait(false);
         }
     }
 

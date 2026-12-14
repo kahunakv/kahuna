@@ -7,6 +7,7 @@ using Kommander.Data;
 using Kommander.System;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -33,23 +34,23 @@ public sealed class TestStoreIdentity
         {
             TestBackupService.StubRaft raft = new(new InMemoryWAL(NullLogger<IRaft>.Instance), Partitions);
 
-            using (RocksDbPersistenceBackend backend = new(dir, Revision))
+            using (RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision))
             {
                 Assert.True(backend.SupportsStoreIdentity);
                 Assert.Null(backend.GetStoreIdentity());
                 Assert.False(backend.HoldsDurableState());
 
-                Assert.Null(StoreIdentityGuard.Verify(backend, raft, dir, NullLogger.Instance));
+                Assert.Null(StoreIdentityGuard.Verify(backend, raft, dir, NullLogger.Instance, NodeClock.System));
 
                 PersistentStoreIdentity? identity = backend.GetStoreIdentity();
                 Assert.NotNull(identity);
                 Assert.Equal(raft.GetLocalEndpoint(), identity.NodeEndpoint);
             }
 
-            using (RocksDbPersistenceBackend reopened = new(dir, Revision))
+            using (RocksDbPersistenceBackend reopened = new(NodeClock.System, dir, Revision))
             {
                 PersistentStoreIdentity? before = reopened.GetStoreIdentity();
-                Assert.Null(StoreIdentityGuard.Verify(reopened, raft, dir, NullLogger.Instance));
+                Assert.Null(StoreIdentityGuard.Verify(reopened, raft, dir, NullLogger.Instance, NodeClock.System));
                 Assert.Equal(before, reopened.GetStoreIdentity());
             }
         }
@@ -67,12 +68,12 @@ public sealed class TestStoreIdentity
         {
             TestBackupService.StubRaft raft = new(new InMemoryWAL(NullLogger<IRaft>.Instance), Partitions);
 
-            using RocksDbPersistenceBackend backend = new(dir, Revision);
-            Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("other-host:7000")));
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision);
+            Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("other-host:7000", NodeClock.System)));
             Assert.True(backend.StoreKeyValues([MakeItem("foreign/k", 1)]));
 
             StoreIdentityMismatchException thrown = Assert.Throws<StoreIdentityMismatchException>(
-                () => StoreIdentityGuard.Verify(backend, raft, dir, NullLogger.Instance));
+                () => StoreIdentityGuard.Verify(backend, raft, dir, NullLogger.Instance, NodeClock.System));
 
             Assert.Contains("other-host:7000", thrown.Message, StringComparison.Ordinal);
             Assert.Contains(raft.GetLocalEndpoint(), thrown.Message, StringComparison.Ordinal);
@@ -96,13 +97,13 @@ public sealed class TestStoreIdentity
             WriteHistory(wal);
             TestBackupService.StubRaft raft = new(wal, Partitions);
 
-            using RocksDbPersistenceBackend backend = new(dir, Revision);
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision);
             Assert.True(backend.StoreKeyValues([MakeItem("legacy/k", 1)]));
             Assert.True(backend.StoreDurabilityFloors([(1, 3L)]));
             Assert.True(backend.HoldsDurableState());
 
             // Rows and floors with no stamp: an upgrade, not a wipe, even though the log holds history.
-            Assert.Null(StoreIdentityGuard.Verify(backend, raft, dir, NullLogger.Instance));
+            Assert.Null(StoreIdentityGuard.Verify(backend, raft, dir, NullLogger.Instance, NodeClock.System));
             Assert.Equal(raft.GetLocalEndpoint(), backend.GetStoreIdentity()?.NodeEndpoint);
         }
         finally
@@ -117,7 +118,7 @@ public sealed class TestStoreIdentity
         string dir = CreateTempDir("kahuna-identity-floors-");
         try
         {
-            using RocksDbPersistenceBackend backend = new(dir, Revision);
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision);
             Assert.False(backend.HoldsDurableState());
             Assert.True(backend.StoreDurabilityFloors([(2, 1L)]));
             Assert.True(backend.HoldsDurableState());
@@ -138,9 +139,9 @@ public sealed class TestStoreIdentity
             WriteHistory(wal);
             TestBackupService.StubRaft raft = new(wal, Partitions);
 
-            using RocksDbPersistenceBackend backend = new(dir, Revision);
+            using RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision);
 
-            string? notice = StoreIdentityGuard.Verify(backend, raft, dir, NullLogger.Instance);
+            string? notice = StoreIdentityGuard.Verify(backend, raft, dir, NullLogger.Instance, NodeClock.System);
 
             Assert.NotNull(notice);
             Assert.Contains("lost or replaced", notice, StringComparison.Ordinal);
@@ -162,7 +163,7 @@ public sealed class TestStoreIdentity
             Assert.Equal(42L, new KahunaDurabilityProvider(new PartitionDurabilityTracker(), backend).GetDurablyAppliedIndex(3));
 
             // Once stamped, a restart no longer reports the store as replaced; the floors keep saying it is empty.
-            Assert.Null(StoreIdentityGuard.Verify(backend, raft, dir, NullLogger.Instance));
+            Assert.Null(StoreIdentityGuard.Verify(backend, raft, dir, NullLogger.Instance, NodeClock.System));
         }
         finally
         {
@@ -183,13 +184,13 @@ public sealed class TestStoreIdentity
         // Nothing to check on a backend that keeps no identity: the guard is inert, whatever the log holds.
         InMemoryWAL wal = new(NullLogger<IRaft>.Instance);
         WriteHistory(wal);
-        Assert.Null(StoreIdentityGuard.Verify(backend, new TestBackupService.StubRaft(wal, Partitions), "", NullLogger.Instance));
+        Assert.Null(StoreIdentityGuard.Verify(backend, new TestBackupService.StubRaft(wal, Partitions), "", NullLogger.Instance, NodeClock.System));
     }
 
     [Fact]
     public void Identity_RoundTripsThroughItsEncoding_AndRejectsDamage()
     {
-        PersistentStoreIdentity identity = PersistentStoreIdentity.Create("node-a.example:8084");
+        PersistentStoreIdentity identity = PersistentStoreIdentity.Create("node-a.example:8084", NodeClock.System);
         byte[] encoded = identity.Encode();
 
         Assert.True(PersistentStoreIdentity.TryDecode(encoded, out PersistentStoreIdentity? decoded));
@@ -212,16 +213,16 @@ public sealed class TestStoreIdentity
         string checkpoint = Path.Combine(dir, "image");
         try
         {
-            using (RocksDbPersistenceBackend backend = new(dir, Revision))
+            using (RocksDbPersistenceBackend backend = new(NodeClock.System, dir, Revision))
             {
-                Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1")));
+                Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1", NodeClock.System)));
                 Assert.True(backend.StoreKeyValues([MakeItem("image/k", 1)]));
                 backend.CreateCheckpointAsOf(checkpoint, 10, new Kommander.Time.HLCTimestamp(0, long.MaxValue, 0), TestContext.Current.CancellationToken);
             }
 
             // Opened as a restored store: the rows are there, the source node's stamp is not, so the node that
             // restores it stamps its own instead of refusing it as foreign.
-            using RocksDbPersistenceBackend restored = new(Path.GetDirectoryName(checkpoint)!, Path.GetFileName(checkpoint));
+            using RocksDbPersistenceBackend restored = new(NodeClock.System, Path.GetDirectoryName(checkpoint)!, Path.GetFileName(checkpoint));
             Assert.NotNull(restored.GetKeyValue("image/k"));
             Assert.Null(restored.GetStoreIdentity());
             Assert.True(restored.HoldsDurableState());

@@ -1,6 +1,7 @@
 
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Logging;
+using Kahuna.Server.Time;
 using Kommander;
 using Kommander.System;
 using Kommander.WAL;
@@ -45,7 +46,7 @@ internal static class StoreIdentityGuard
     /// history; null otherwise. Throws <see cref="StoreIdentityMismatchException"/> for a foreign store and
     /// <see cref="StorageCorruptionException"/> for an identity row that cannot be decoded.
     /// </summary>
-    internal static string? Verify(IPersistenceBackend backend, IRaft raft, string storagePath, ILogger logger)
+    internal static string? Verify(IPersistenceBackend backend, IRaft raft, string storagePath, ILogger logger, NodeClock clock)
     {
         if (!backend.SupportsStoreIdentity)
             return null;
@@ -70,7 +71,7 @@ internal static class StoreIdentityGuard
         bool holdsState = backend.HoldsDurableState();
         bool logHoldsHistory = WalHoldsHistory(raft.WalAdapter);
 
-        PersistentStoreIdentity fresh = PersistentStoreIdentity.Create(endpoint);
+        PersistentStoreIdentity fresh = PersistentStoreIdentity.Create(endpoint, clock);
 
         if (!backend.WriteStoreIdentity(fresh))
             throw new IOException($"The store at '{storagePath}' could not record its identity ({fresh}); the node cannot start over a store it cannot write.");

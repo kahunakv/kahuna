@@ -6,6 +6,7 @@ using Kommander.Time;
 
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Ranges;
@@ -48,6 +49,8 @@ internal readonly record struct HistoryHoldLimits(int MaxLeaseMs, int MaxHoldsPe
 /// </summary>
 internal sealed class HistoryHoldStore : IDisposable
 {
+    private readonly NodeClock clock;
+
     private readonly IRaft raft;
 
     private readonly ILogger<IKahuna> logger;
@@ -96,8 +99,9 @@ internal sealed class HistoryHoldStore : IDisposable
     // the answer is right, only this node's registry is behind.
     private static readonly TimeSpan ApplyWaitLimit = TimeSpan.FromSeconds(5);
 
-    public HistoryHoldStore(IRaft raft, string? storagePath, string? storageRevision, ILogger<IKahuna> logger, HistoryHoldLimits limits, TimeSpan startupGraceWindow = default)
+    public HistoryHoldStore(NodeClock clock, IRaft raft, string? storagePath, string? storageRevision, ILogger<IKahuna> logger, HistoryHoldLimits limits, TimeSpan startupGraceWindow = default)
     {
+        this.clock = clock;
         this.raft = raft;
         this.logger = logger;
         this.limits = limits;
@@ -524,7 +528,7 @@ internal sealed class HistoryHoldStore : IDisposable
 
     private async Task WaitForApplyAsync(long logIndex, CancellationToken ct)
     {
-        long deadline = Environment.TickCount64 + (long)ApplyWaitLimit.TotalMilliseconds;
+        long deadline = clock.TickCount64 + (long)ApplyWaitLimit.TotalMilliseconds;
 
         while (Volatile.Read(ref appliedIndex) < logIndex)
         {
@@ -532,7 +536,7 @@ internal sealed class HistoryHoldStore : IDisposable
             if (Volatile.Read(ref appliedIndex) >= logIndex)
                 return;
 
-            long left = deadline - Environment.TickCount64;
+            long left = deadline - clock.TickCount64;
             if (left <= 0)
             {
                 logger.LogWarning("History hold entry {LogIndex} committed but did not apply on this node within {Limit}", logIndex, ApplyWaitLimit);
@@ -541,7 +545,7 @@ internal sealed class HistoryHoldStore : IDisposable
 
             try
             {
-                await signal.WaitAsync(TimeSpan.FromMilliseconds(left), ct).ConfigureAwait(false);
+                await clock.WaitAsync(signal, TimeSpan.FromMilliseconds(left), ct).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -636,7 +640,7 @@ internal sealed class HistoryHoldStore : IDisposable
 
     private IEnumerable<Measurement<long>> ObserveLowestTimestampAges()
     {
-        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        long nowMs = clock.UnixTimeMilliseconds;
 
         foreach (KeyValuePair<int, HLCTimestamp> entry in LowestTimestamps())
             yield return new Measurement<long>(Math.Max(0, nowMs - entry.Value.L), new KeyValuePair<string, object?>("partition", entry.Key));

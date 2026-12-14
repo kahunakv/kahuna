@@ -7,6 +7,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Shared.KeyValue;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -59,8 +60,8 @@ public sealed class TestInstalledHistoryExport : IDisposable
         IPersistenceBackend backend = kind switch
         {
             "memory" => new MemoryPersistenceBackend(),
-            "sqlite" => new SqlitePersistenceBackend(path, "v1"),
-            "rocksdb" => new RocksDbPersistenceBackend(path, "v1"),
+            "sqlite" => new SqlitePersistenceBackend(NodeClock.System, path, "v1"),
+            "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, path, "v1"),
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         };
 

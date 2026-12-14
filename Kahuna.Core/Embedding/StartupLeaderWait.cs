@@ -1,4 +1,5 @@
 
+using Kahuna.Server.Time;
 using Kommander;
 using Microsoft.Extensions.Logging;
 
@@ -41,18 +42,21 @@ internal static class StartupLeaderWait
     /// names the partition and the time spent.
     /// </param>
     /// <param name="logger">Receives a warning per undecided round and a line when a late leader appears.</param>
+    /// <param name="clock">The clock of the node: it measures the budget and the pause between rounds.</param>
     /// <param name="cancellationToken">Ends the wait (the caller's shutdown or the node's disposal).</param>
     internal static async ValueTask<string> WaitAsync(
         Func<CancellationToken, ValueTask<string>> waitForLeader,
         int partitionId,
         TimeSpan budget,
         ILogger logger,
+        NodeClock clock,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(waitForLeader);
         ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(clock);
 
-        long startedTicks = Environment.TickCount64;
+        long startedTicks = clock.TickCount64;
         int undecidedRounds = 0;
 
         while (true)
@@ -66,14 +70,14 @@ internal static class StartupLeaderWait
                 if (undecidedRounds > 0 && logger.IsEnabled(LogLevel.Information))
                     logger.LogInformation(
                         "Startup: partition {PartitionId} has leader {Leader} after {ElapsedMs} ms and {Rounds} undecided round(s)",
-                        partitionId, leader, Environment.TickCount64 - startedTicks, undecidedRounds);
+                        partitionId, leader, clock.TickCount64 - startedTicks, undecidedRounds);
 
                 return leader;
             }
             catch (RaftException ex) when (IsUndecided(ex))
             {
                 undecidedRounds++;
-                long elapsedMs = Environment.TickCount64 - startedTicks;
+                long elapsedMs = clock.TickCount64 - startedTicks;
 
                 if (budget != Timeout.InfiniteTimeSpan && elapsedMs >= budget.TotalMilliseconds)
                     throw new RaftException(
@@ -85,7 +89,7 @@ internal static class StartupLeaderWait
                     partitionId, elapsedMs, undecidedRounds, ex.Message);
             }
 
-            await Task.Delay(RetryPause, cancellationToken).ConfigureAwait(false);
+            await clock.Delay(RetryPause, cancellationToken).ConfigureAwait(false);
         }
     }
 

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Nixie;
@@ -390,7 +389,7 @@ internal sealed class PartitionWriteWakeTimer : IDisposable
             {
                 long fired = clock.GetTimestamp();
                 PartitionWriteAggregatorMetrics.WakeFired((fired - due) / (double)stampsPerMs, precise: true, fire.Flush);
-                fire.Lane.Send(PartitionWriteMessage.TimerWake(fire.PartitionId, Stopwatch.GetTimestamp(), fireId));
+                fire.Lane.Send(PartitionWriteMessage.TimerWake(fire.PartitionId, fired, fireId));
                 continue;
             }
 

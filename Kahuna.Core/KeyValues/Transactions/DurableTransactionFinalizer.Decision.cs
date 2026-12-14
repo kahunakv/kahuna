@@ -5,6 +5,7 @@ using Kahuna.Shared.KeyValue;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
 using Kommander.Data;
+using Kommander.Diagnostics;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
 
@@ -99,7 +100,7 @@ internal sealed partial class DurableTransactionFinalizer
         // projecting the losing delta into this node's store would diverge it from the canonical record.
         // The two halves of the decision stage are timed apart: the replication round trip, and the canonical
         // read-back that names the winner (one inter-node call when the anchor is remote).
-        long replicateStart = Stopwatch.GetTimestamp();
+        ValueStopwatch replicateWatch = ValueStopwatch.StartNew();
         bool replicated;
         Writes.DurableDecisionReply? typed = null;
         (int PartitionId, IReadOnlyList<RangeFence> Fence) anchor = AnchorRouteNow(input);
@@ -116,7 +117,7 @@ internal sealed partial class DurableTransactionFinalizer
                 ? await replicateDecision(anchor.PartitionId, delta, anchor.Fence, cancellationToken).ConfigureAwait(false)
                 : await ReplicateRecordAsync(anchor.PartitionId, delta, anchor.Fence, Writes.WriteAdmissionClass.Terminal, Writes.WriteSubmissionStage.Decision, cancellationToken).ConfigureAwait(false);
         }
-        DurableTransactionMetrics.FinalizeDecisionReplicateMs.Record(Stopwatch.GetElapsedTime(replicateStart).TotalMilliseconds);
+        DurableTransactionMetrics.FinalizeDecisionReplicateMs.Record(replicateWatch.GetElapsedTime().TotalMilliseconds);
 
         if (!replicated)
             return Retry();
@@ -135,9 +136,9 @@ internal sealed partial class DurableTransactionFinalizer
         }
         else
         {
-            long lookupStart = Stopwatch.GetTimestamp();
+            ValueStopwatch lookupWatch = ValueStopwatch.StartNew();
             TransactionRecord? record = await ReadCanonicalRecordAsync(input, cancellationToken).ConfigureAwait(false);
-            DurableTransactionMetrics.FinalizeDecisionLookupMs.Record(Stopwatch.GetElapsedTime(lookupStart).TotalMilliseconds);
+            DurableTransactionMetrics.FinalizeDecisionLookupMs.Record(lookupWatch.GetElapsedTime().TotalMilliseconds);
             if (record is null)
                 return Retry();
 

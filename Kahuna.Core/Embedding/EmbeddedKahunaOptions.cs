@@ -23,6 +23,14 @@ public sealed class EmbeddedKahunaOptions
     /// </summary>
     internal Func<Server.Persistence.Backend.IPersistenceBackend, Server.Persistence.Backend.IPersistenceBackend>? PersistenceBackendDecorator { get; set; }
 
+    /// <summary>
+    /// The parts that a deterministic simulation replaces: the clock, the timers, the Raft scheduling threads,
+    /// the actor system, the persistence backend and the Raft write-ahead log. Null (the default) builds a
+    /// production node. <see cref="Copy"/> shares the object, and each factory in it receives the options of the
+    /// node that it builds.
+    /// </summary>
+    internal EmbeddedSimulationHooks? Simulation { get; set; }
+
     public string NodeName { get; set; } = "embedded-1";
 
     public int NodeId { get; set; } = 1;

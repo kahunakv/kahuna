@@ -1,4 +1,5 @@
 using Kahuna.Server.Configuration;
+using Kahuna.Server.Time;
 using Microsoft.Extensions.Logging;
 using Nixie;
 
@@ -33,7 +34,7 @@ internal sealed class BackupGcReaperActor : IActor<BackupGcReaperRequest>
         this.backupService = backupService;
         this.logger = logger;
 
-        context.ActorSystem.StartPeriodicTimer(
+        NodeTicker.For(context.ActorSystem).StartPeriodic(
             context.Self,
             "backup-gc",
             new(),

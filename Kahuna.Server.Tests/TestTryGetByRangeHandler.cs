@@ -10,6 +10,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander;
@@ -56,7 +57,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-single-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeRangeScan("doc/", limit: 10), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -96,7 +97,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-multi-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeRangeScan("doc/", limit: 2), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
@@ -132,7 +133,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-merge-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Seed two in-memory entries via ephemeral writes (no Raft proposal needed in tests).
             // Ephemeral and persistent keys share the same in-memory BTree, so the stage-1
@@ -197,7 +198,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-interleave-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Issue the scan; it will detach after stage 1 and block in stage 2.
             Task<KeyValueResponse?> scanTask = actorRef.Ask(
@@ -259,7 +260,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-shadow-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Write the in-memory version of kv/x via ephemeral TrySet (no Raft proposal).
             // Ephemeral and persistent keys share the same BTree, so the stage-1 snapshot
@@ -316,7 +317,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-acct-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Drain one message so the actor is fully initialised before we snapshot bytes.
             await actorRef.Ask(MakeRangeScan("warmup/", limit: 1), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -388,7 +389,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-routing-actor", null!, null!, backend, decoratedRaft,
-                    decoratedRaft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(decoratedRaft, null, null, logger), config, logger);
+                    decoratedRaft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, decoratedRaft, null, null, logger), config, logger);
 
             // Point the request's PartitionId at a value that is deliberately NOT the owning data
             // partition. The pre-fix code enqueued on message.PartitionId, so every page would land
@@ -445,7 +446,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-backpressure-actor", null!, null!, backend, decoratedRaft,
-                    decoratedRaft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(decoratedRaft, null, null, logger), config, logger);
+                    decoratedRaft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, decoratedRaft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeRangeScan("doc/", limit: 10), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -488,7 +489,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-inline-page-actor", null!, null!, backend, raft,
-                    recording, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    recording, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             await actorRef.Ask(MakeSet("doc/bb", Encoding.UTF8.GetBytes("bb-val")), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
@@ -535,7 +536,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-cursor-pages-actor", null!, null!, backend, raft,
-                    recording, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    recording, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             foreach (string key in residentKeys)
                 await actorRef.Ask(MakeSet(key, Encoding.UTF8.GetBytes(key + "-mem")), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -585,7 +586,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-inline-budget-actor", null!, null!, backend, raft,
-                    recording, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    recording, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeRangeScan("doc/", limit), TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
@@ -639,7 +640,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-inline-overlay-actor", null!, null!, overlay, raft,
-                    recording, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    recording, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             await actorRef.Ask(MakeSet("doc/d", Encoding.UTF8.GetBytes("d-mem")), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
@@ -716,7 +717,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     nodeName + "-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeBoundedRangeScan("doc/", limit, startKey, startInclusive, endKey, endInclusive),
@@ -842,7 +843,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-bound-differential-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             foreach (string key in residentKeys)
                 await actorRef.Ask(MakeSet(key, Encoding.UTF8.GetBytes(key + "-mem")), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -929,7 +930,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-queued-history-fence-actor", null!, null!, overlay, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? fenced = await actorRef.Ask(
                 MakeSnapshotRangeScan("doc/", limit: 10, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -1095,7 +1096,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-queued-history-flushed-projection-actor", null!, null!, overlay, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             ((KeyValueActor)actorRef.Runner.Actor!).GetContext().InsertStoreEntry("doc/b", ResidentWithQueuedRevisions(thirdTs, fourthTs, fifthTs));
 
@@ -1167,7 +1168,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-queued-history-moved-ceiling-actor", null!, null!, overlay, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             ((KeyValueActor)actorRef.Runner.Actor!).GetContext().InsertStoreEntry("doc/b", ResidentWithQueuedRevisions(thirdTs, fourthTs, fifthTs));
 
@@ -1289,7 +1290,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
             actorRef = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                 "range-fenced-key-resident-after-stage-one-actor-" + deletedBefore, null!, null!, overlay, raft,
-                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? served = await actorRef.Ask(
                 MakeSnapshotRangeScan("doc/", limit: 10, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -1368,7 +1369,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
             actorRef = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                 "range-fenced-key-at-page-end-actor", null!, null!, overlay, raft,
-                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? served = await actorRef.Ask(
                 MakeSnapshotRangeScan("doc/", limit: 3, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -1447,7 +1448,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
             actorRef = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                 "range-fenced-key-served-before-actor", null!, null!, overlay, raft,
-                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? served = await actorRef.Ask(
                 MakeSnapshotRangeScan("doc/", limit: 3, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -1523,7 +1524,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
             actorRef = actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                 "range-fenced-key-walked-later-actor", null!, null!, overlay, raft,
-                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? moved = await actorRef.Ask(
                 MakeSnapshotRangeScan("doc/", limit: 2, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -1860,7 +1861,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
         KahunaConfiguration config, ILogger<IKahuna> logger, PreparedIntentStore intents) =>
         actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
             name, null!, null!, backend, raft, raft.ReadScheduler, new KeySpaceRegistry(),
-            new RangeMapStore(raft, null, null, logger), config, logger,
+            new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger,
             null!, null!, intents, null!);
 
     /// <summary>
@@ -2065,7 +2066,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "snap-disk-proj-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueRequest scan = MakeSnapshotRangeScan("snap/", limit: 10, snapshotTs);
             KeyValueResponse? resp = await actorRef.Ask(scan, TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -2113,7 +2114,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "snap-disk-del-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueRequest scan = MakeSnapshotRangeScan("snap/", limit: 10, snapshotTs);
             KeyValueResponse? resp = await actorRef.Ask(scan, TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -2154,7 +2155,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "snap-pagination-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // limit=10: first raw page has 11 entries (limit+1), all post-snapshot and projected
             // away. Without the fix diskHasMore=false (derived from projected.Count) and the scan
@@ -2227,7 +2228,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-collision-disk-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             await actorRef.Ask(
                 MakeSet("doc/x", Encoding.UTF8.GetBytes("mem-stale")),
@@ -2284,7 +2285,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-collision-mem-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             await actorRef.Ask(
                 MakeSet("doc/y", Encoding.UTF8.GetBytes("mem-1")),
@@ -2328,7 +2329,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-collision-snap-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? written = await actorRef.Ask(
                 MakeSet("doc/z", Encoding.UTF8.GetBytes("mem-as-of")),
@@ -2564,7 +2565,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "range-hot-key-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Resident before the scan starts, so the stage-1 memory snapshot captures it.
             KeyValueResponse? seeded = await actorRef.Ask(

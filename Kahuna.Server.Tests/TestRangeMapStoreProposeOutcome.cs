@@ -1,5 +1,6 @@
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Replication;
+using Kahuna.Server.Time;
 using Kommander.Data;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -16,7 +17,7 @@ public sealed class TestRangeMapStoreProposeOutcome
     private static readonly TimeSpan SettleBudget = TimeSpan.FromMilliseconds(300);
 
     private static RangeMapStore NewStore(ProposeOutcomeStubRaft raft) =>
-        new(raft, null, null, NullLogger<IKahuna>.Instance, checkpointEveryMutations: 0, indeterminateOutcomeBudget: SettleBudget);
+        new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance, checkpointEveryMutations: 0, indeterminateOutcomeBudget: SettleBudget);
 
     private static RangeDescriptor FullRange(string keySpace, int partitionId) => new()
     {
@@ -203,7 +204,7 @@ public sealed class TestRangeMapStoreProposeOutcome
         ProposeOutcomeStubRaft encoder = new();
         encoder.ProposeStatuses.Enqueue(RaftOperationStatus.Success);
 
-        using RangeMapStore store = new(encoder, null, null, NullLogger<IKahuna>.Instance, checkpointEveryMutations: 0);
+        using RangeMapStore store = new(NodeClock.System, encoder, null, null, NullLogger<IKahuna>.Instance, checkpointEveryMutations: 0);
         Assert.True(store.MutateAsync(_ => descriptors).GetAwaiter().GetResult());
 
         return encoder.ProposedPayloads[0];

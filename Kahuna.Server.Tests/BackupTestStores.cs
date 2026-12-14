@@ -1,5 +1,6 @@
 
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -11,7 +12,7 @@ namespace Kahuna.Server.Tests;
 internal static class BackupTestStores
 {
     /// <summary>A local artifact store rooted at <paramref name="root"/>.</summary>
-    internal static LocalDirectoryArtifactStore Artifacts(string root) => new(root);
+    internal static LocalDirectoryArtifactStore Artifacts(string root) => new(root, NodeClock.System);
 
     /// <summary>The local manifest target rooted at <paramref name="root"/>.</summary>
     internal static LocalDirectoryStorageTarget Manifests(string root) => new(root);

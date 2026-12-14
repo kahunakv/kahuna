@@ -100,7 +100,7 @@ need to know about the engine's files:
 | --- | --- | --- |
 | `Open(context)` | node start | opens the backend at `context.StoragePath` under `context.StorageRevision` |
 | `KeepsDataOnDisk` | node start, embedded clusters, PITR bootstrap, restore | the data lives in files under the storage path: the node creates the path, puts snapshot staging under it, and can install a base image into it. False only for an engine that holds everything in memory. |
-| `OpenAt(directory, revision, logger)` | restore | opens a backend over a restore's staging copy of a checkpoint |
+| `OpenAt(directory, revision, logger, clock)` | restore | opens a backend over a restore's staging copy of a checkpoint; `clock` is the node's clock, for an engine that reads the time |
 | `DataDirectory(root, revision)` | restore, PITR bootstrap, live checkpoint staging | where the store's files live under a storage root: the root itself (SQLite, whose file names carry the revision) or a directory under it (RocksDB's `{root}/{revision}`) |
 | `HasData(root, revision)` | PITR bootstrap | the files the engine would open exist already, so the store belongs to a node that ran and is never overwritten |
 | `MergeCheckpointInto(target, revision, source, ct)` | coordinated backups | adds every row of one node's checkpoint share to another's; the shares hold disjoint keys |

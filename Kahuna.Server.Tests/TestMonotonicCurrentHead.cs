@@ -3,6 +3,7 @@ using Kommander.Time;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -47,8 +48,8 @@ public class TestMonotonicCurrentHead
     private static IPersistenceBackend CreateBackend(string kind, string? path = null) => kind switch
     {
         "memory" => new MemoryPersistenceBackend(),
-        "sqlite" => new SqlitePersistenceBackend(path ?? TempPath(kind), "v1"),
-        "rocksdb" => new RocksDbPersistenceBackend(path ?? TempPath(kind), "v1"),
+        "sqlite" => new SqlitePersistenceBackend(NodeClock.System, path ?? TempPath(kind), "v1"),
+        "rocksdb" => new RocksDbPersistenceBackend(NodeClock.System, path ?? TempPath(kind), "v1"),
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 

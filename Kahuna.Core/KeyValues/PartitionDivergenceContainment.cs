@@ -3,6 +3,7 @@ using Kommander;
 using Kommander.Data;
 
 using Kahuna.Server.KeyValues.Logging;
+using Kahuna.Server.Time;
 using Kommander.Time;
 
 namespace Kahuna.Server.KeyValues;
@@ -50,6 +51,8 @@ internal sealed class PartitionDivergenceContainment
 
     private readonly ILogger<IKahuna> logger;
 
+    private readonly NodeClock clock;
+
     // Partitions whose projection this node must not serve, with the evidence that gated them.
     private readonly ConcurrentDictionary<int, GatedPartition> gated = new();
 
@@ -68,10 +71,11 @@ internal sealed class PartitionDivergenceContainment
     /// </param>
     private sealed record GatedPartition(string FullerPeer, string Evidence, DateTime SinceUtc, CancellationTokenSource Lifetime, bool RelinquishesLeadership);
 
-    public PartitionDivergenceContainment(IRaft raft, ILogger<IKahuna> logger)
+    public PartitionDivergenceContainment(IRaft raft, ILogger<IKahuna> logger, NodeClock clock)
     {
         this.raft = raft;
         this.logger = logger;
+        this.clock = clock;
     }
 
     /// <summary>Whether this node must refuse to serve <paramref name="partitionId"/> from its own projection.</summary>
@@ -96,7 +100,7 @@ internal sealed class PartitionDivergenceContainment
     /// </summary>
     internal IDisposable GateForTests(int partitionId)
     {
-        GatedPartition state = new(string.Empty, "gated by a test", DateTime.UtcNow, new CancellationTokenSource(), RelinquishesLeadership: false);
+        GatedPartition state = new(string.Empty, "gated by a test", clock.UtcNow, new CancellationTokenSource(), RelinquishesLeadership: false);
 
         if (!gated.TryAdd(partitionId, state))
         {
@@ -132,7 +136,7 @@ internal sealed class PartitionDivergenceContainment
     /// <param name="moment">Where it was detected (promotion, recovery, restart, apply), for the log line.</param>
     internal async Task ContainAsync(int partitionId, string fullerPeer, string evidence, string moment)
     {
-        GatedPartition state = new(fullerPeer, evidence, DateTime.UtcNow, new CancellationTokenSource(), RelinquishesLeadership: true);
+        GatedPartition state = new(fullerPeer, evidence, clock.UtcNow, new CancellationTokenSource(), RelinquishesLeadership: true);
 
         if (gated.TryAdd(partitionId, state))
         {
@@ -218,7 +222,7 @@ internal sealed class PartitionDivergenceContainment
             while (!lifetime.IsCancellationRequested && gated.ContainsKey(partitionId))
             {
                 // Give the relinquish a moment to land before the first request; a leader cannot be re-seeded.
-                await Task.Delay(attempt == 0 ? 500 : ReseedRenewalMs, lifetime).ConfigureAwait(false);
+                await clock.Delay(attempt == 0 ? 500 : ReseedRenewalMs, lifetime).ConfigureAwait(false);
                 attempt++;
 
                 if (!gated.ContainsKey(partitionId))
@@ -229,7 +233,7 @@ internal sealed class PartitionDivergenceContainment
                 try
                 {
                     using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
-                    timeout.CancelAfter(RelinquishTimeoutMs);
+                    clock.CancelAfter(timeout, RelinquishTimeoutMs);
                     status = await raft.RequestReseedAsync(partitionId, timeout.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
@@ -281,7 +285,7 @@ internal sealed class PartitionDivergenceContainment
 
         try
         {
-            using CancellationTokenSource timeout = new(RelinquishTimeoutMs);
+            using CancellationTokenSource timeout = clock.CreateCancellationTokenSource(RelinquishTimeoutMs);
 
             if (!await raft.AmILeaderIfHosted(partitionId, timeout.Token).ConfigureAwait(false))
                 return;
@@ -340,7 +344,7 @@ internal sealed class PartitionDivergenceContainment
             return true;
 
         // The notification reaches every replica; only the gated node that now leads has anything to do.
-        using CancellationTokenSource timeout = new(RelinquishTimeoutMs);
+        using CancellationTokenSource timeout = clock.CreateCancellationTokenSource(RelinquishTimeoutMs);
         if (!await raft.AmILeaderIfHosted(partitionId, timeout.Token).ConfigureAwait(false))
             return true;
 
@@ -372,7 +376,7 @@ internal sealed class PartitionDivergenceContainment
             raft.SetCandidacyWithheld(partitionId, false);
 
             KeyValueApplyMetrics.DivergenceRepaired.Add(1);
-            logger.LogApplyDivergenceRepaired(partitionId, raft.GetLocalEndpoint(), (long)(DateTime.UtcNow - state.SinceUtc).TotalMilliseconds);
+            logger.LogApplyDivergenceRepaired(partitionId, raft.GetLocalEndpoint(), (long)(clock.UtcNow - state.SinceUtc).TotalMilliseconds);
         }
 
         return Task.CompletedTask;

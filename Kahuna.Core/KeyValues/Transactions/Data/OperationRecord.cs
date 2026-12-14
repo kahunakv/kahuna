@@ -28,7 +28,7 @@ internal sealed class OperationRecord
     /// </summary>
     public int Reserved { get; init; }
 
-    /// <summary>When the operation registered, in <see cref="Environment.TickCount64"/> milliseconds. A finalize that
+    /// <summary>When the operation registered, in <see cref="Kahuna.Server.Time.NodeClock.TickCount64"/> milliseconds. A finalize that
     /// waits on pending operations logs their age from it.</summary>
     public long RegisteredTicks { get; init; }
 }

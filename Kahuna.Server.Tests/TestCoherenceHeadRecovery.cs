@@ -5,6 +5,7 @@ using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.Time;
 using Kommander;
 using Kommander.Communication.Memory;
 using Kommander.Discovery;
@@ -119,7 +120,7 @@ public sealed class TestCoherenceHeadRecovery : RaftTrackingTest
             // re-promotion already happened; that failure is caught and logged, and the refusal
             // streak owns re-arming — the durable half under test here must complete regardless.
             KeyValueReplicator replicator = new(
-                writer, null!, raft, null!, null!, null!, NullLogger<IKahuna>.Instance,
+                writer, null!, raft, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System,
                 unflushedWrites: overlay,
                 hydrateFromBackend: (_, _) => Task.FromResult<ReadOnlyKeyValueEntry?>(staleCurrentRow?.ToRow()),
                 hydrateRevisionFromBackend: (_, _, revision) =>
@@ -162,7 +163,7 @@ public sealed class TestCoherenceHeadRecovery : RaftTrackingTest
         int historyReads = 0;
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance,
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System,
             unflushedWrites: overlay,
             hydrateFromBackend: (_, _) => Task.FromResult<ReadOnlyKeyValueEntry?>(staleCurrentRow?.ToRow()),
             hydrateRevisionFromBackend: (_, _, _) =>
@@ -190,7 +191,7 @@ public sealed class TestCoherenceHeadRecovery : RaftTrackingTest
         int historyReads = 0;
 
         KeyValueReplicator replicator = new(
-            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance,
+            null!, null!, null!, null!, null!, null!, NullLogger<IKahuna>.Instance, NodeClock.System,
             hydrateFromBackend: (_, _) =>
             {
                 Interlocked.Increment(ref currentReads);

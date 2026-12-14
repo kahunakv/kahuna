@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Kommander.Diagnostics;
 
 namespace Kahuna.Server.KeyValues;
 
@@ -17,7 +17,7 @@ namespace Kahuna.Server.KeyValues;
 /// leader's applied frontier under a fresh lease, which a read keeps only while an undelivered entry can change its
 /// key, or an executor read-index round when the lease had lapsed.</para>
 ///
-/// <para>The clock is <see cref="Stopwatch"/>, so a sample is wall time on the serving node and includes
+/// <para>The clock is <see cref="ValueStopwatch"/>, so a sample is wall time on the serving node and includes
 /// any wait inside the step (a mailbox queue, a lease miss waiting for its ack round). Forwarded reads
 /// record nothing here: their time is spent on the node that serves them, where it is recorded.</para>
 /// </summary>
@@ -108,8 +108,8 @@ internal static class KeyValueReadMetrics
         _ => "none"
     };
 
-    /// <summary>Elapsed milliseconds between two <see cref="Stopwatch.GetTimestamp"/> readings.</summary>
-    internal static double ElapsedMs(long start, long end) => (end - start) * 1000.0 / Stopwatch.Frequency;
+    /// <summary>Elapsed milliseconds between two <see cref="ValueStopwatch.GetTimestamp"/> readings.</summary>
+    internal static double ElapsedMs(long start, long end) => ValueStopwatch.GetElapsedTime(start, end).TotalMilliseconds;
 
     /// <summary>One read of named keys that kept the wait for the applied frontier.</summary>
     internal static void UndeliveredKey() => UndeliveredKeyReads.Add(1);

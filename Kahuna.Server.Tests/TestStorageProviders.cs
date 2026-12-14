@@ -10,6 +10,7 @@ using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -159,6 +160,7 @@ public sealed class TestStorageProviders : IDisposable
             storageRevision: "",
             flushBeforeCheckpoint: () => Task.CompletedTask,
             queryMinInFlight: () => Task.FromResult(HLCTimestamp.Zero),
+            clock: NodeClock.System,
             storageProviders: providers,
             acquireRetentionHold: raft.AcquireRetentionHold);
     }

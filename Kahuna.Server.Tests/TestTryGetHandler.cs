@@ -7,6 +7,7 @@ using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander;
@@ -282,7 +283,7 @@ public sealed class TestTryGetHandler : RaftTrackingTest
                     raft,
                     raft.ReadScheduler,
                     new KeySpaceRegistry(),
-                    new RangeMapStore(raft, null, null, logger),
+                    new RangeMapStore(NodeClock.System, raft, null, null, logger),
                     config,
                     logger
                 );
@@ -370,7 +371,7 @@ public sealed class TestTryGetHandler : RaftTrackingTest
                     raft,
                     raft.ReadScheduler,
                     new KeySpaceRegistry(),
-                    new RangeMapStore(raft, null, null, logger),
+                    new RangeMapStore(NodeClock.System, raft, null, null, logger),
                     config,
                     logger
                 );
@@ -473,7 +474,7 @@ public sealed class TestTryGetHandler : RaftTrackingTest
                     raft,
                     raft.ReadScheduler,
                     new KeySpaceRegistry(),
-                    new RangeMapStore(raft, null, null, logger),
+                    new RangeMapStore(NodeClock.System, raft, null, null, logger),
                     config,
                     logger
                 );
@@ -600,7 +601,7 @@ public sealed class TestTryGetHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "byrev-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Key is not in cache; revision 5 is only on disk.
             KeyValueResponse? resp = await actorRef.Ask(
@@ -631,7 +632,7 @@ public sealed class TestTryGetHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "byrev-notfound-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             KeyValueResponse? resp = await actorRef.Ask(
                 MakeGet("hist-key", KeyValueDurability.Persistent, compareRevision: 99),
@@ -669,7 +670,7 @@ public sealed class TestTryGetHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "cross-resolve-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             // Both Asks for the same key — one is a latest read, one is a by-revision read.
             Task<KeyValueResponse?> latestAsk = actorRef.Ask(
@@ -731,7 +732,7 @@ public sealed class TestTryGetHandler : RaftTrackingTest
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
                     "shape-actor", null!, null!, backend, raft,
-                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(raft, null, null, logger), config, logger);
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
             Task<KeyValueResponse?> getAsk = actorRef.Ask(
                 MakeGet("shape-key", KeyValueDurability.Persistent, compareRevision: 3),
@@ -1103,7 +1104,7 @@ public sealed class TestTryGetHandler : RaftTrackingTest
             raft,
             raft.ReadScheduler,
             new KeySpaceRegistry(),
-            new RangeMapStore(raft, null, null, logger),
+            new RangeMapStore(NodeClock.System, raft, null, null, logger),
             config,
             logger
         );
