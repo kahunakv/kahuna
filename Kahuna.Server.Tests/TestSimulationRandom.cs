@@ -1,0 +1,180 @@
+using System.Diagnostics;
+using System.Globalization;
+using Kahuna.Server.Tests.Simulation.Plans;
+using Kommander.Simulation.Plans;
+using Kommander.Simulation.Shrinking;
+using Microsoft.Extensions.Logging;
+
+namespace Kahuna.Server.Tests;
+
+/// <summary>
+/// The seed search of the nightly job. Each seed generates a plan and runs it. A failed seed writes its plan and the
+/// journal of the failed run, measures how often the plan fails again on replay, shrinks the plan, and writes the
+/// shrunk plan beside it in <c>TestResults/dst</c>.
+/// <para>
+/// The search runs only when <c>KAHUNA_DST_SEEDS</c> names how many seeds to run. <c>KAHUNA_DST_FIRST_SEED</c> sets the
+/// first seed (default 1) and <c>KAHUNA_DST_ACTIONS</c> the actions of each plan (default 80). With
+/// <c>KAHUNA_DST_SWARM=1</c>, each seed also draws its mix (<see cref="KahunaPlanMix.Swarm"/>) in place of the default
+/// mix, which has every workload and every fault on.
+/// </para>
+/// <para>
+/// <c>KAHUNA_DST_STALL_MINUTES</c> sets how long a run can go without a step or an action before the search cancels
+/// it (default 10). A cancelled run is a failed seed, and the search goes on with the next seed. While a seed runs,
+/// its plan up to the action that started last is in <c>TestResults/dst/inflight-seed-N.plan.txt</c>. The search
+/// deletes the file when the run returns without a stall, so a file that stays names the seed and the actions of a
+/// run that stalled, failed with an exception or was killed with the job.
+/// </para>
+/// <para>
+/// <c>KAHUNA_DST_PLAN</c> names one plan file, such as a plan or a shrunk plan of the nightly job, for
+/// <see cref="ReplayPlanFile_Passes"/> to run with the journal and the error written to the test output.
+/// <c>KAHUNA_DST_LOG</c> adds the logs of the nodes from that level up, such as <c>Warning</c>.
+/// </para>
+/// </summary>
+[Trait("Category", "DSTRandom")]
+public sealed class TestSimulationRandom
+{
+    private const int ReplayAttempts = 3;
+
+    private readonly ITestOutputHelper output;
+
+    public TestSimulationRandom(ITestOutputHelper output) => this.output = output;
+
+    private static int Setting(string name, int fallback) =>
+        int.TryParse(Environment.GetEnvironmentVariable(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : fallback;
+
+    [Fact]
+    public async Task SeedSearch_EveryGeneratedPlanPasses()
+    {
+        int seeds = Setting("KAHUNA_DST_SEEDS", 0);
+        Assert.SkipWhen(seeds <= 0, "The seed search runs when KAHUNA_DST_SEEDS names how many seeds to run.");
+
+        int firstSeed = Setting("KAHUNA_DST_FIRST_SEED", 1);
+        int actions = Setting("KAHUNA_DST_ACTIONS", 80);
+        bool swarm = Setting("KAHUNA_DST_SWARM", 0) == 1;
+        List<string> failures = [];
+
+        for (int seed = firstSeed; seed < firstSeed + seeds; seed++)
+        {
+            KahunaPlanMix mix = swarm ? KahunaPlanMix.Swarm(seed) : KahunaPlanMix.Default;
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            Stopwatch real = Stopwatch.StartNew();
+
+            (KahunaPlanResult result, string? stalled) = await RunWatchedAsync(
+                seed, mix, (progress, token) => KahunaPlanRunner.RunGeneratedAsync(seed, actions, mix, null, token, progress), ct);
+            TestSimulationPlans.Report(output, seed, mix, result, real.Elapsed);
+
+            if (stalled is not null)
+            {
+                failures.Add(stalled);
+                continue;
+            }
+
+            if (result.Passed)
+                continue;
+
+            string planPath = TestSimulationPlans.WritePlan(seed, mix, result, "random");
+            output.WriteLine($"  plan: {planPath}");
+            output.WriteLine($"  error: {result.Error?.Message}");
+
+            // A replay can take another path, so the journal of this run can be the only record of the failure.
+            string journalPath = Path.ChangeExtension(Path.ChangeExtension(planPath, null), ".journal.txt");
+            File.WriteAllLines(journalPath, [$"error: {result.Error}", "calls: " + result.Calls, "histories: " + result.Histories, .. result.Journal]);
+            output.WriteLine($"  journal: {journalPath}");
+
+            // A run is deterministic only at step boundaries, so a replay can take another path.
+            int reproduced = 0;
+
+            for (int attempt = 0; attempt < ReplayAttempts; attempt++)
+            {
+                (KahunaPlanResult replay, string? replayStalled) = await RunWatchedAsync(
+                    seed, mix, (progress, token) => KahunaPlanRunner.RunPlanAsync(seed, result.Actions, mix, null, token, progress), ct);
+
+                if (replayStalled is not null)
+                    output.WriteLine("  replay " + replayStalled);
+                else if (replay.Signature == result.Signature)
+                    reproduced++;
+            }
+
+            output.WriteLine($"  replay: {reproduced} of {ReplayAttempts} replays failed with {result.Signature}");
+
+            string shrunkPath = "not shrunk: no replay reproduced the failure";
+
+            if (reproduced > 0)
+            {
+                int seedOfRun = seed;
+
+                PlanShrinker<KahunaActionKind> shrinker = new(
+                    KahunaPlanVocabulary.Instance,
+                    async (candidate, token) =>
+                    {
+                        (KahunaPlanResult attempt, string? attemptStalled) = await RunWatchedAsync(
+                            seedOfRun, mix, (progress, attemptToken) => KahunaPlanRunner.RunPlanAsync(seedOfRun, candidate, mix, null, attemptToken, progress), token);
+
+                        // A stalled candidate does not reproduce the failure.
+                        return attemptStalled is not null
+                            ? new ShrinkAttempt("stalled", attemptStalled)
+                            : new ShrinkAttempt(attempt.Signature, attempt.Error?.Message);
+                    },
+                    new ShrinkOptions<KahunaActionKind>
+                    {
+                        MaxCandidates = 40,
+                        MaxDuration = TimeSpan.FromMinutes(15),
+                        AttemptsPerCandidate = ReproductionRate.RequiredAttempts((double)reproduced / ReplayAttempts, ceiling: 4),
+                    });
+
+                ShrinkResult<KahunaActionKind> shrunk = await shrinker.ShrinkAsync(result.Actions, result.Signature, ct);
+                // The shrink result writes the signature and the step count of its own run.
+                shrunk = shrunk with { Header = KahunaPlanRunner.Header(seed, mix).ToDictionary(pair => pair.Key, pair => pair.Value) };
+
+                shrunkPath = Path.GetFullPath(shrunk.WriteArtifact(TestSimulationPlans.ArtifactDirectory, $"random-seed-{seed}"));
+                output.WriteLine($"  shrunk {shrunk.Original.Count} actions to {shrunk.Shrunk.Count}: {shrunkPath}");
+            }
+
+            failures.Add($"seed {seed}: {result.Signature} ({reproduced} of {ReplayAttempts} replays failed); plan {planPath}; shrunk {shrunkPath}");
+        }
+
+        Assert.True(failures.Count == 0, "Failed seeds:\n" + string.Join('\n', failures));
+    }
+
+    /// <summary>Runs one plan under the watchdog of the search, with the in-flight plan in the artifact directory.</summary>
+    private static async Task<(KahunaPlanResult Result, string? Stalled)> RunWatchedAsync(
+        int seed, KahunaPlanMix mix, Func<KahunaPlanProgress, CancellationToken, Task<KahunaPlanResult>> run, CancellationToken cancellationToken)
+    {
+        KahunaPlanWatchdog watchdog = new() { StallAfter = TimeSpan.FromMinutes(Setting("KAHUNA_DST_STALL_MINUTES", 10)) };
+        KahunaWatchedRun watched = await watchdog.RunAsync(seed, mix, TestSimulationPlans.ArtifactDirectory, run, cancellationToken);
+        return (watched.Result, watched.Stalled);
+    }
+
+    [Fact]
+    public async Task ReplayPlanFile_Passes()
+    {
+        string? path = Environment.GetEnvironmentVariable("KAHUNA_DST_PLAN");
+        Assert.SkipWhen(string.IsNullOrEmpty(path), "The replay runs when KAHUNA_DST_PLAN names a plan file.");
+
+        PlanFile<KahunaActionKind> plan = PlanCorpus.Read<KahunaActionKind>(path);
+        KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+
+        // KAHUNA_DST_LOG names the lowest log level of the nodes to write to the test output, such as Warning.
+        using ILoggerFactory? loggerFactory = Enum.TryParse(Environment.GetEnvironmentVariable("KAHUNA_DST_LOG"), out LogLevel level)
+            ? LoggerFactory.Create(builder => builder.AddXUnit(output).SetMinimumLevel(level))
+            : null;
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, loggerFactory, TestContext.Current.CancellationToken);
+        TestSimulationPlans.Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+        // The journal of a passed run shows where its steps went, such as a slow convergence.
+        output.WriteLine("calls: " + result.Calls);
+
+        if (!result.Passed)
+            output.WriteLine("error: " + result.Error);
+
+        foreach (string line in result.Journal)
+        {
+            if (!line.Contains("] tick ", StringComparison.Ordinal))
+                output.WriteLine(line);
+        }
+
+        Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error?.Message}");
+    }
+}

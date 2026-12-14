@@ -1,0 +1,222 @@
+using System.Diagnostics;
+using Kahuna.Server.Tests.Simulation.History;
+using Kahuna.Server.Tests.Simulation.Plans;
+using Kommander.Simulation.Plans;
+using Kommander.Simulation.Shrinking;
+
+namespace Kahuna.Server.Tests;
+
+/// <summary>
+/// Simulation plans on each push: one plan generated from a fixed seed, and every plan of the regression corpus.
+/// A failed run writes its plan to <c>TestResults/dst</c>, so it can be replayed and shrunk.
+/// </summary>
+[Trait("Category", "DSTSmoke")]
+public sealed class TestSimulationPlans
+{
+    /// <summary>The folder of the regression corpus, copied beside the test binary.</summary>
+    internal static readonly string CorpusDirectory = Path.Combine(AppContext.BaseDirectory, "Simulation", "Regressions");
+
+    /// <summary>Where a failed run writes its plan and its shrunk plan.</summary>
+    internal static readonly string ArtifactDirectory = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "TestResults", "dst");
+
+    private readonly ITestOutputHelper output;
+
+    public TestSimulationPlans(ITestOutputHelper output) => this.output = output;
+
+    [Fact]
+    public async Task GeneratedPlan_FixedSeed_PassesEveryCheck()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        const int seed = 101;
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunGeneratedAsync(seed, 40, KahunaPlanMix.Default, null, deadline.Token);
+
+        Report(output, seed, KahunaPlanMix.Default, result, real.Elapsed);
+
+        if (!result.Passed)
+            Assert.Fail($"Seed {seed} failed with {result.Signature}: {result.Error}\nPlan: {WritePlan(seed, KahunaPlanMix.Default, result, "smoke")}");
+    }
+
+    [Fact]
+    public async Task RegressionCorpus_EveryPlanReplays()
+    {
+        IReadOnlyList<PlanFile<KahunaActionKind>> corpus = PlanCorpus.Load<KahunaActionKind>(CorpusDirectory);
+        Assert.NotEmpty(corpus);
+
+        foreach (PlanFile<KahunaActionKind> plan in corpus)
+        {
+            using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+            KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+            Stopwatch real = Stopwatch.StartNew();
+            KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, null, deadline.Token);
+
+            output.WriteLine($"{plan.Name}:");
+            Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+            if (!result.Passed)
+                Assert.Fail($"Regression plan {plan.Name} failed with {result.Signature}: {result.Error}");
+        }
+    }
+
+    [Fact]
+    public async Task CoordinatorCrashPlan_CrashesTheCoordinatorAtItsDecisionBarrier_AndEveryCheckPasses()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        PlanFile<KahunaActionKind> plan = PlanCorpus.Read<KahunaActionKind>(Path.Combine(CorpusDirectory, "coordinator-crash-under-skew.plan.txt"));
+        KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, null, deadline.Token);
+        Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+        foreach (string line in result.Journal.Where(line => line.Contains("transfer leader", StringComparison.Ordinal)
+            || line.Contains("snapshot hold", StringComparison.Ordinal)
+            || line.Contains("crash", StringComparison.Ordinal)))
+            output.WriteLine(line);
+
+        output.WriteLine("calls: " + result.Calls);
+        Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error}");
+
+        // A client node forwards an interactive commit to the node of the session, so the coordinator is the leader of
+        // the session partition. The leader transfers put the two data partitions on nodes 1 and 2, so each transfer
+        // has participants on two partitions and finalizes in two phases. Both nodes are armed, because the partition
+        // that holds a session is not fixed. The crashed transaction reaches one outcome on every node.
+        Assert.Contains(result.Journal, line => line.Contains("prepared and undecided", StringComparison.Ordinal));
+        Assert.Contains(result.Journal, line => line.Contains("after its coordinator crash", StringComparison.Ordinal));
+        Assert.Contains(result.Journal, line => line.Contains("snapshot hold through node 0", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task BankWithTheSameWrongBalanceOnEveryReplica_FailsTheBankCheck_WithoutABankReadAction()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        // The plan has no bank read action. The final read of the run must see the balance that the test writes.
+        ScenarioAction<KahunaActionKind>[] plan =
+        [
+            new(0, KahunaActionKind.Write, "n0", null, 0),
+            new(1, KahunaActionKind.Steps, null, null, 8),
+        ];
+
+        KahunaPlanMix mix = KahunaPlanMix.Default with { Appends = false, Snapshots = false, Locks = false, Sequences = false, Accounts = 2 };
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync(7, plan, mix, null, deadline.Token,
+            beforeFinalReads: async (cluster, client, ct) =>
+            {
+                // A committed write, so every replica holds the same wrong total.
+                OpOutcome written = await cluster.DriveAsync(client.OverwriteAsync(0, client.Accounts[0], "0"), ct);
+                Assert.Equal(OpOutcome.Ok, written);
+            });
+
+        Report(output, 7, mix, result, real.Elapsed);
+
+        Assert.False(result.Passed);
+        Assert.Equal("invariant:" + BankChecker.Name, result.Signature);
+        Assert.Contains("saw a total of 100, not 200", result.Error?.Message);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Generator_WithNoNodeCallOrStorageFaults_StillDrawsClockSkewsAndSnapshotHolds(bool clockSkew, bool snapshots)
+    {
+        KahunaPlanMix mix = KahunaPlanMix.Default with { NodeFaults = false, CallFaults = false, StorageFaults = false, ClockSkew = clockSkew, Snapshots = snapshots };
+        KahunaScenarioGenerator generator = new(new Kommander.Simulation.Random.SimulationRandom(123), 3, 3, mix);
+
+        int skews = 0;
+        int holds = 0;
+
+        for (int i = 0; i < 10_000; i++)
+        {
+            ScenarioAction<KahunaActionKind> action = generator.Next(new KahunaObservation(0));
+            skews += action.Kind == KahunaActionKind.SkewClock ? 1 : 0;
+            holds += action.Kind == KahunaActionKind.HoldSnapshot ? 1 : 0;
+        }
+
+        output.WriteLine($"skews {skews}, holds {holds}");
+        Assert.Equal(clockSkew, skews > 0);
+        Assert.Equal(snapshots, holds > 0);
+    }
+
+    [Fact]
+    public async Task ShrunkPlanOfAFailedSeed_ReadsBackAsACorpusPlanWithItsHeader()
+    {
+        // A fake oracle: a plan fails while it holds a crash of n1. The shrinker must remove every other action.
+        ScenarioAction<KahunaActionKind>[] plan =
+        [
+            new(0, KahunaActionKind.Write, "n0", null, 1),
+            new(1, KahunaActionKind.Read, "n2", null, 1),
+            new(2, KahunaActionKind.Crash, "n1"),
+            new(3, KahunaActionKind.Steps, null, null, 8),
+            new(4, KahunaActionKind.Restart, "n1"),
+            new(5, KahunaActionKind.Append, "n0", null, 2),
+        ];
+
+        const string signature = "invariant:replicas-agree";
+        PlanShrinker<KahunaActionKind> shrinker = new(
+            KahunaPlanVocabulary.Instance,
+            (candidate, _) => Task.FromResult(new ShrinkAttempt(
+                candidate.Any(action => action.Kind == KahunaActionKind.Crash && action.Target == "n1") ? signature : "none")),
+            new ShrinkOptions<KahunaActionKind> { MaxCandidates = 40 });
+
+        ShrinkResult<KahunaActionKind> shrunk = await shrinker.ShrinkAsync(plan, signature, TestContext.Current.CancellationToken);
+
+        KahunaPlanMix mix = KahunaPlanMix.Default with { Locks = false };
+        shrunk = shrunk with { Header = KahunaPlanRunner.Header(4242, mix).ToDictionary(pair => pair.Key, pair => pair.Value) };
+
+        string directory = Path.Combine(Path.GetTempPath(), "kahuna-dst-" + Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            string path = shrunk.WriteArtifact(directory, "seed-4242");
+            PlanFile<KahunaActionKind> read = PlanCorpus.Read<KahunaActionKind>(path);
+
+            Assert.Equal(4242UL, read.Seed);
+            Assert.Equal(KahunaActionKind.Crash, Assert.Single(read.Actions).Kind);
+            Assert.False(KahunaPlanMix.FromHeader(read.Header).Locks);
+            Assert.Single(PlanCorpus.Load<KahunaActionKind>(directory));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>Writes the outcome of a run, the verdict of each checker and the history sizes to the test output.</summary>
+    internal static void Report(ITestOutputHelper output, int seed, KahunaPlanMix mix, KahunaPlanResult result, TimeSpan real)
+    {
+        output.WriteLine(
+            $"seed {seed}: {result.Signature} after {result.Actions.Count} actions, {result.Steps} steps, {real.TotalSeconds:F1} s real, " +
+            $"{result.BusySettles} busy settles, {result.InconclusiveSettles} inconclusive");
+
+        output.WriteLine("  mix: " + mix.Describe());
+        output.WriteLine("  actions: " + string.Join(", ", result.Actions
+            .GroupBy(action => action.Kind)
+            .OrderBy(group => group.Key)
+            .Select(group => $"{group.Key} {group.Count()}")));
+        output.WriteLine("  histories: " + result.Histories);
+
+        foreach (HistoryCheckResult check in result.Checks)
+            output.WriteLine("  " + check);
+    }
+
+    /// <summary>Writes the plan of a run to <see cref="ArtifactDirectory"/> and answers its path.</summary>
+    internal static string WritePlan(int seed, KahunaPlanMix mix, KahunaPlanResult result, string name)
+    {
+        Directory.CreateDirectory(ArtifactDirectory);
+
+        string path = Path.GetFullPath(Path.Combine(ArtifactDirectory, $"{name}-seed-{seed}{PlanCorpus.FilePattern.TrimStart('*')}"));
+        File.WriteAllText(path, ScenarioPlan.Format(KahunaPlanRunner.Header(seed, mix, result), result.Actions, KahunaPlanVocabulary.Instance));
+
+        return path;
+    }
+}

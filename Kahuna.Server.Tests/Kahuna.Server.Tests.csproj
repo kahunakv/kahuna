@@ -53,6 +53,10 @@
       <None Update="xunit.runner.json">
         <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       </None>
+      <!-- The regression corpus of the simulation: every plan in it replays on each run. -->
+      <None Include="Simulation\Regressions\*.plan.txt">
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </None>
     </ItemGroup>
 
 </Project>

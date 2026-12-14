@@ -1,0 +1,40 @@
+seed=13
+registers=True
+appends=True
+bank=True
+snapshots=True
+locks=False
+sequences=False
+node-faults=True
+call-faults=False
+storage-faults=False
+clock-skew=True
+keys=3
+accounts=4
+
+000 TransferLeader n1 value=1
+001 TransferLeader n2 value=2
+002 Steps value=8
+003 SkewClock n1 value=-200
+004 SnapshotWrite n0
+005 Steps value=4
+006 HoldSnapshot n0
+007 CrashCoordinator n1
+008 CrashCoordinator n2
+009 Transfer n0 value=1
+010 Transfer n0 value=35
+011 Transfer n0 value=18
+012 Transfer n0 value=48
+013 Steps value=8
+014 PinnedRead n0
+015 Write n0 value=0
+016 Steps value=8
+017 Restart n1
+018 Restart n2
+019 UnskewClock n1
+020 ReleaseSnapshot n0
+021 Steps value=4
+022 BankRead n0
+023 SnapshotRead n0
+024 PinnedRead n2
+025 Read n2 value=0

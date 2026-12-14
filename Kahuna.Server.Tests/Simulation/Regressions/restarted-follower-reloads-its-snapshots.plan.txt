@@ -1,0 +1,36 @@
+seed=900
+registers=True
+appends=True
+bank=True
+snapshots=True
+locks=True
+sequences=True
+node-faults=True
+call-faults=True
+storage-faults=True
+clock-skew=True
+keys=3
+accounts=4
+
+000 Crash n2
+001 Read n1 value=2
+002 Read n2 value=2
+003 Transfer n2 value=17
+004 Append n2 value=2
+005 Restart n2
+006 Write n0 value=1
+007 SnapshotWrite n1
+008 Write n1 value=2
+009 Steps value=3
+010 BankRead n2
+011 Crash n2
+012 Steps value=4
+013 Transfer n2 value=17
+014 Restart n2
+015 Steps value=2
+016 Crash n1
+017 Write n2
+018 Read n1 value=1
+019 Acquire n0
+020 Restart n1
+021 Transfer n1 value=48

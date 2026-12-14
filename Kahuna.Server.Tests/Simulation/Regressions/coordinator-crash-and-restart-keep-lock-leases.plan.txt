@@ -1,0 +1,21 @@
+seed=2026
+registers=True
+appends=True
+bank=True
+snapshots=True
+locks=True
+sequences=True
+node-faults=True
+call-faults=True
+storage-faults=True
+clock-skew=True
+keys=3
+accounts=4
+
+000 CrashCoordinator n2
+001 Acquire n2 value=1
+002 ReserveRange n2 value=7
+003 Append n1 value=2
+004 Append n1
+005 Restart n2
+006 Acquire n1

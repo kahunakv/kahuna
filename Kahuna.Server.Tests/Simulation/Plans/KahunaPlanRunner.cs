@@ -1,0 +1,914 @@
+using System.Globalization;
+using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.Tests.Simulation.History;
+using Kahuna.Shared.KeyValue;
+using Kommander.Time;
+using Kommander.Simulation;
+using Kommander.Simulation.Plans;
+using Kommander.Simulation.Random;
+using Kommander.Simulation.Shrinking;
+using Microsoft.Extensions.Logging;
+
+namespace Kahuna.Server.Tests.Simulation.Plans;
+
+/// <summary>The result of one plan run.</summary>
+internal sealed record KahunaPlanResult(
+    IReadOnlyList<ScenarioAction<KahunaActionKind>> Actions,
+    string Signature,
+    Exception? Error,
+    IReadOnlyList<string> Journal,
+    IReadOnlyList<HistoryCheckResult> Checks,
+    int Steps,
+    long BusySettles,
+    long InconclusiveSettles,
+    string Histories,
+    string Calls)
+{
+    public bool Passed => Signature == FailureSignature.None;
+}
+
+/// <summary>
+/// How far a run has come, for a watchdog on another thread: the plan, the actions applied so far and the last step.
+/// Every member is safe to read while the run goes on.
+/// </summary>
+internal sealed class KahunaPlanProgress
+{
+    private readonly Lock gate = new();
+
+    private readonly List<ScenarioAction<KahunaActionKind>> applied = [];
+
+    private long lastProgressTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+
+    private int step;
+
+    /// <summary>The step of the cluster at the last progress.</summary>
+    public int Step => Volatile.Read(ref step);
+
+    /// <summary>Real time since the last progress: a step, an action, or the start of the run.</summary>
+    public TimeSpan SinceLastProgress => System.Diagnostics.Stopwatch.GetElapsedTime(Interlocked.Read(ref lastProgressTimestamp));
+
+    /// <summary>The actions that the run started, in order.</summary>
+    public IReadOnlyList<ScenarioAction<KahunaActionKind>> Applied
+    {
+        get
+        {
+            lock (gate)
+                return applied.ToArray();
+        }
+    }
+
+    /// <summary>Called when the run starts an action.</summary>
+    public event Action<IReadOnlyList<ScenarioAction<KahunaActionKind>>>? ActionStarted;
+
+    internal void OnAction(ScenarioAction<KahunaActionKind> action)
+    {
+        ScenarioAction<KahunaActionKind>[] snapshot;
+
+        lock (gate)
+        {
+            applied.Add(action);
+            snapshot = applied.ToArray();
+        }
+
+        Touch();
+        ActionStarted?.Invoke(snapshot);
+    }
+
+    internal void OnStep(int stepNumber)
+    {
+        Volatile.Write(ref step, stepNumber);
+        Touch();
+    }
+
+    private void Touch() => Interlocked.Exchange(ref lastProgressTimestamp, System.Diagnostics.Stopwatch.GetTimestamp());
+}
+
+/// <summary>
+/// Runs a plan against a fresh <see cref="KahunaSimulationCluster"/>, then checks the histories.
+/// <para>
+/// <b>Run.</b> Each workload action starts one client operation that runs while the harness steps. Each fault
+/// action changes the cluster at once. After each action the runner steps once, and <see cref="KahunaActionKind.Steps"/>
+/// steps more. After the last action the runner repairs every fault that is still open, steps until the cluster is
+/// quiet, waits for every client operation, and waits until the cluster converges
+/// (<see cref="KahunaSimulationCluster.WaitForConvergenceAsync"/>). Then it reads the final state: every register
+/// and every list through every node, and the bank in one transaction. A key that gives no successful read in
+/// <see cref="FinalReadRounds"/> rounds fails the run with <see cref="FinalObservation"/>, apart from a clean run.
+/// </para>
+/// <para>
+/// <b>Checks.</b> The per-step invariants of the cluster run at every step. At the end, each checker reads the history
+/// of its workload. A failed check throws <see cref="InvariantViolationException"/> named by the checker, so the
+/// failure signature of a run names the rule that broke.
+/// </para>
+/// </summary>
+internal static class KahunaPlanRunner
+{
+    public const string LockResource = "lock0/r";
+
+    /// <summary>The most steps that the cluster gets to converge after the repairs.</summary>
+    public const int ConvergenceSteps = 1_600;
+
+    public const string SequenceName = "seq0/s";
+
+    public const int LockLeaseMilliseconds = 2_000;
+
+    /// <summary>The lease of a snapshot hold. A hold that a plan never releases lapses within the convergence wait.</summary>
+    public const int SnapshotHoldLeaseMilliseconds = 20_000;
+
+    /// <summary>The failure of a run whose final state could not be read, so no checker saw it.</summary>
+    public const string FinalObservation = "final-observation";
+
+    /// <summary>
+    /// The rule that a transaction whose coordinator crashed at its decision barrier reaches one decision, the same on
+    /// every node, and leaves no prepared intent.
+    /// </summary>
+    public const string CoordinatorCrashOutcome = "coordinator-crash-outcome";
+
+    /// <summary>The rounds of final reads before a key without a successful read fails the run.</summary>
+    public const int FinalReadRounds = 5;
+
+    /// <summary>The steps between two rounds of final reads: one simulated second.</summary>
+    public const int StepsBetweenFinalReadRounds = 40;
+
+    /// <summary>Generates a plan from <paramref name="seed"/> and runs it while it draws.</summary>
+    public static async Task<KahunaPlanResult> RunGeneratedAsync(
+        int seed,
+        int actionCount,
+        KahunaPlanMix mix,
+        ILoggerFactory? loggerFactory,
+        CancellationToken cancellationToken,
+        KahunaPlanProgress? progress = null)
+    {
+        KahunaSimulationOptions options = new() { Seed = seed, LoggerFactory = loggerFactory };
+        KahunaScenarioGenerator generator = new(new SimulationRandom((ulong)seed), options.NodeCount, options.InitialPartitions + 1, mix);
+
+        List<ScenarioAction<KahunaActionKind>> drawn = new(actionCount + 8);
+
+        return await RunAsync(options, mix, drawn, async (cluster, client, apply) =>
+        {
+            for (int i = 0; i < actionCount; i++)
+            {
+                ScenarioAction<KahunaActionKind> action = generator.Next(new KahunaObservation(client.OutstandingCount));
+                drawn.Add(action);
+                await apply(action).ConfigureAwait(false);
+            }
+
+            foreach (ScenarioAction<KahunaActionKind> heal in generator.HealAll())
+            {
+                drawn.Add(heal);
+                await apply(heal).ConfigureAwait(false);
+            }
+        }, null, progress, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs a fixed plan. <paramref name="beforeFinalReads"/> runs after the cluster converged and before the final
+    /// reads, so a test can change the state that the checkers see.
+    /// </summary>
+    public static Task<KahunaPlanResult> RunPlanAsync(
+        int seed,
+        IReadOnlyList<ScenarioAction<KahunaActionKind>> plan,
+        KahunaPlanMix mix,
+        ILoggerFactory? loggerFactory,
+        CancellationToken cancellationToken,
+        KahunaPlanProgress? progress = null,
+        Func<KahunaSimulationCluster, SimulationClient, CancellationToken, Task>? beforeFinalReads = null)
+    {
+        KahunaSimulationOptions options = new() { Seed = seed, LoggerFactory = loggerFactory };
+
+        return RunAsync(options, mix, plan, async (_, _, apply) =>
+        {
+            foreach (ScenarioAction<KahunaActionKind> action in plan)
+                await apply(action).ConfigureAwait(false);
+        }, beforeFinalReads, progress, cancellationToken);
+    }
+
+    /// <summary>The header lines of a plan artifact for a run.</summary>
+    public static IEnumerable<KeyValuePair<string, string>> Header(int seed, KahunaPlanMix mix, KahunaPlanResult? result = null)
+    {
+        yield return new("seed", seed.ToString(CultureInfo.InvariantCulture));
+
+        foreach (KeyValuePair<string, string> line in mix.ToHeader())
+            yield return line;
+
+        if (result is not null)
+        {
+            yield return new("signature", result.Signature);
+            yield return new("steps", result.Steps.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    private static async Task<KahunaPlanResult> RunAsync(
+        KahunaSimulationOptions options,
+        KahunaPlanMix mix,
+        IReadOnlyList<ScenarioAction<KahunaActionKind>> actions,
+        Func<KahunaSimulationCluster, SimulationClient, Func<ScenarioAction<KahunaActionKind>, Task>, Task> body,
+        Func<KahunaSimulationCluster, SimulationClient, CancellationToken, Task>? beforeFinalReads,
+        KahunaPlanProgress? progress,
+        CancellationToken cancellationToken)
+    {
+        KahunaSimulationCluster? cluster = null;
+        SimulationClient? client = null;
+        List<HistoryCheckResult> checks = [];
+        Exception? error = null;
+        RunState state = new();
+
+        try
+        {
+            cluster = await KahunaSimulationCluster.StartAsync(options, cancellationToken).ConfigureAwait(false);
+            client = new(cluster);
+            cluster.AddStepCheck((running, stepNumber) =>
+            {
+                progress?.OnStep(stepNumber);
+                return state.CrashParkedCoordinatorsAsync(running);
+            });
+
+            if (mix.Bank)
+                await client.SetUpBankAsync(mix.Accounts, 100, cancellationToken).ConfigureAwait(false);
+
+            if (mix.Sequences)
+                await client.CreateSequenceAsync(SequenceName, cancellationToken).ConfigureAwait(false);
+
+            SimulationClient started = client;
+            await body(cluster, started, action =>
+            {
+                progress?.OnAction(action);
+                return ApplyAsync(cluster, started, mix, state, action, cancellationToken);
+            }).ConfigureAwait(false);
+
+            await RepairAllAsync(cluster, started, state, cancellationToken).ConfigureAwait(false);
+            await cluster.RunStepsAsync(40, cancellationToken).ConfigureAwait(false);
+            await client.DrainAsync(cancellationToken).ConfigureAwait(false);
+
+            // 40 s of simulated time: a transaction timeout, a decision deadline and a maintenance tick fit in it.
+            await cluster.WaitForConvergenceAsync(ConvergenceSteps, cancellationToken).ConfigureAwait(false);
+            state.CheckCrashedTransactions(cluster);
+
+            if (beforeFinalReads is not null)
+                await beforeFinalReads(cluster, started, cancellationToken).ConfigureAwait(false);
+
+            await ReadFinalStateAsync(cluster, started, mix, cancellationToken).ConfigureAwait(false);
+
+            if (mix.Registers)
+                checks.Add(RegisterChecker.Check(client.Registers));
+
+            if (mix.Appends)
+                checks.Add(AppendChecker.Check(client.Appends));
+
+            if (mix.Bank)
+                checks.Add(BankChecker.Check(client.BankReads, client.Accounts, client.BankTotal));
+
+            if (mix.Snapshots)
+                checks.Add(SnapshotChecker.Check(client.SnapshotWrites, client.SnapshotReads));
+
+            if (mix.Locks)
+                checks.Add(LockChecker.Check(client.Locks, state.MaxClockAheadMilliseconds));
+
+            if (mix.Sequences)
+                checks.Add(SequencerChecker.Check(client.Sequences));
+
+            foreach (HistoryCheckResult check in checks)
+            {
+                if (!check.IsValid)
+                    throw new InvariantViolationException(check.Checker, check.ToString(), cluster.StepNumber, null, null, null);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            error = ex;
+            cluster?.Record("state at the failure: " + cluster.DescribeState() + "\n" + cluster.Fingerprint() + DescribeLogs(cluster) + "storage files: " + cluster.DescribeStorageFiles());
+
+            if (cluster is not null && client is not null && ex is InvariantViolationException { InvariantName: SimulationInvariants.ReplicasAgree })
+                await RecordLocalReadsAsync(cluster, client.Accounts, cancellationToken).ConfigureAwait(false);
+        }
+
+        int steps = cluster?.StepNumber ?? 0;
+        long busySettles = cluster?.BusySettles ?? 0;
+        long inconclusiveSettles = cluster?.InconclusiveSettles ?? 0;
+        string calls = cluster is null ? "" : DescribeCalls(cluster.CallGate.Journal);
+
+        if (cluster is not null)
+        {
+            try
+            {
+                await cluster.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                // The failure of the run, if any, stays the result; a failed disposal is the result only of a clean run.
+                cluster.Record("disposal failed: " + ex);
+                error ??= ex;
+            }
+        }
+
+        IReadOnlyList<string> journal = cluster?.Journal ?? [];
+
+        string histories = client is null ? "no client" : DescribeHistories(client);
+
+        return new KahunaPlanResult(actions.ToArray(), FailureSignature.Of(error), error, journal, checks, steps, busySettles, inconclusiveSettles, histories, calls);
+    }
+
+    /// <summary>
+    /// Reads the final state that the checkers judge: each register and each list through every node, and the bank in
+    /// one transaction. A round reads what no earlier round read; the run steps between rounds. Throws
+    /// <see cref="FinalObservation"/> when a key has no successful read after <see cref="FinalReadRounds"/> rounds, so
+    /// a run whose final state nobody saw does not pass as clean.
+    /// </summary>
+    private static async Task ReadFinalStateAsync(KahunaSimulationCluster cluster, SimulationClient client, KahunaPlanMix mix, CancellationToken cancellationToken)
+    {
+        client.Label = "final read";
+
+        HashSet<string> registers = mix.Registers ? Enumerable.Range(0, mix.Keys).Select(RegisterKey).ToHashSet(StringComparer.Ordinal) : [];
+        HashSet<string> lists = mix.Appends ? Enumerable.Range(0, mix.Keys).Select(ListKey).ToHashSet(StringComparer.Ordinal) : [];
+        bool bank = mix.Bank && client.Accounts.Count > 0;
+
+        for (int round = 0; round < FinalReadRounds && (registers.Count > 0 || lists.Count > 0 || bank); round++)
+        {
+            if (round > 0)
+                await cluster.RunStepsAsync(StepsBetweenFinalReadRounds, cancellationToken).ConfigureAwait(false);
+
+            List<(HashSet<string> Pending, string Key, Task<bool> Read)> reads = [];
+
+            for (int node = 0; node < cluster.NodeCount; node++)
+            {
+                int reader = node;
+
+                foreach (string key in registers)
+                    reads.Add((registers, key, Task.Run(() => client.RegisterReadAsync(reader, key), cancellationToken)));
+
+                foreach (string key in lists)
+                    reads.Add((lists, key, Task.Run(() => client.FinalListReadAsync(reader, key), cancellationToken)));
+            }
+
+            Task<bool>? bankRead = bank ? Task.Run(() => client.BankReadAsync(round % cluster.NodeCount), cancellationToken) : null;
+
+            List<Task> all = [.. reads.Select(r => (Task)r.Read)];
+            if (bankRead is not null)
+                all.Add(bankRead);
+
+            await cluster.DriveAsync(Task.WhenAll(all), cancellationToken).ConfigureAwait(false);
+
+            foreach ((HashSet<string> pending, string key, Task<bool> read) in reads)
+            {
+                if (read.Result)
+                    pending.Remove(key);
+            }
+
+            if (bankRead is not null && bankRead.Result)
+                bank = false;
+        }
+
+        List<string> missing = [.. registers.Order(StringComparer.Ordinal), .. lists.Order(StringComparer.Ordinal)];
+
+        if (bank)
+            missing.Add("the bank accounts");
+
+        if (missing.Count > 0)
+            throw new InvariantViolationException(
+                FinalObservation,
+                $"no successful final read of {string.Join(", ", missing)} in {FinalReadRounds} rounds",
+                cluster.StepNumber, null, null, null);
+    }
+
+    /// <summary>
+    /// Reads each key through the local actor of each node, without a route to the leader, and writes the answers to
+    /// the journal: the memory of a node can hold a row that its store does not.
+    /// </summary>
+    private static async Task RecordLocalReadsAsync(KahunaSimulationCluster cluster, IReadOnlyList<string> keys, CancellationToken cancellationToken)
+    {
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            if (!node.IsRunning)
+                continue;
+
+            KahunaManager manager = (KahunaManager)node.Node!.Kahuna;
+
+            foreach (string key in keys)
+            {
+                try
+                {
+                    (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await cluster.RunAsync(
+                        _ => manager.KeyValues.TryGetValue(HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent),
+                        cancellationToken).ConfigureAwait(false);
+
+                    string value = entry?.Value is null ? "null" : System.Text.Encoding.UTF8.GetString(entry.Value);
+                    cluster.Record($"local read node {node.Index} {key}: {type} rev {entry?.Revision} '{value}'");
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    cluster.Record($"local read node {node.Index} {key}: {ex.GetType().Name}");
+                }
+            }
+        }
+    }
+
+    /// <summary>The log entries of each partition on each node, as index, term, type and checkpoint mark.</summary>
+    private static string DescribeLogs(KahunaSimulationCluster cluster)
+    {
+        System.Text.StringBuilder text = new();
+
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            for (int partitionId = 0; partitionId < cluster.PartitionCount; partitionId++)
+            {
+                text.Append("node ").Append(node.Index).Append(" p").Append(partitionId)
+                    .Append(" floor=").Append(node.Wal.GetCompactionFloor(partitionId))
+                    .Append(" checkpoint=").Append(node.Wal.GetLastCheckpoint(partitionId)).Append(':');
+
+                foreach (Kommander.Data.RaftLog log in node.Wal.ReadLogs(partitionId))
+                    text.Append(' ').Append(log.Id).Append('/').Append(log.Term).Append('/').Append(log.LogType).Append('/').Append(log.Type);
+
+                text.AppendLine();
+            }
+        }
+
+        return text.ToString();
+    }
+
+    /// <summary>The inter-node calls of a run: how many each sender made of each operation.</summary>
+    private static string DescribeCalls(IReadOnlyList<CallGateEvent> events) =>
+        string.Join("; ", events
+            .Where(e => e.Action == "admitted")
+            .GroupBy(e => (e.From, e.Operation))
+            .OrderBy(group => group.Key.From, StringComparer.Ordinal)
+            .ThenBy(group => group.Key.Operation, StringComparer.Ordinal)
+            .Select(group => $"{group.Key.From} {group.Key.Operation} {group.Count()}"));
+
+    /// <summary>The size of each history and how many of its operations took effect, failed or stayed unknown.</summary>
+    private static string DescribeHistories(SimulationClient client)
+    {
+        static string Count<T>(string name, IReadOnlyCollection<T> ops, Func<T, OpOutcome> outcome) =>
+            $"{name} {ops.Count} (ok {ops.Count(op => outcome(op) == OpOutcome.Ok)}, fail {ops.Count(op => outcome(op) == OpOutcome.Fail)}, unknown {ops.Count(op => outcome(op) == OpOutcome.Unknown)})";
+
+        return string.Join("; ",
+            Count("registers", client.Registers, op => op.Outcome),
+            Count("appends", client.Appends, op => op.Outcome),
+            Count("bank reads", client.BankReads, op => op.Outcome),
+            Count("transfers", client.Transfers, op => op.Outcome),
+            Count("snapshot writes", client.SnapshotWrites, op => op.Outcome),
+            Count("snapshot reads", client.SnapshotReads, op => op.Outcome),
+            Count("locks", client.Locks, op => op.Outcome),
+            Count("sequences", client.Sequences, op => op.Outcome));
+    }
+
+    // Placement hashes the key space of a key (the prefix before its last '/'), so each key has a key space of its
+    // own and the keys of one workload spread over the partitions.
+    public static string RegisterKey(int key) => "reg" + key.ToString(CultureInfo.InvariantCulture) + "/v";
+
+    public static string ListKey(int key) => "list" + key.ToString(CultureInfo.InvariantCulture) + "/v";
+
+    private static async Task ApplyAsync(
+        KahunaSimulationCluster cluster,
+        SimulationClient client,
+        KahunaPlanMix mix,
+        RunState state,
+        ScenarioAction<KahunaActionKind> action,
+        CancellationToken cancellationToken)
+    {
+        string described = action.Describe(KahunaPlanVocabulary.Instance);
+        cluster.Record("action " + described);
+        client.Label = described;
+
+        int target = action.Target is null ? 0 : KahunaPlanVocabulary.NodeIndex(action.Target);
+        int secondary = action.Secondary is null ? -1 : KahunaPlanVocabulary.NodeIndex(action.Secondary);
+        KahunaSimulationNode node = cluster.GetNode(target);
+        int value = (int)action.Value;
+
+        switch (action.Kind)
+        {
+            case KahunaActionKind.Idle:
+                break;
+
+            case KahunaActionKind.Steps:
+                await cluster.RunStepsAsync(Math.Max(0, value - 1), cancellationToken).ConfigureAwait(false);
+                break;
+
+            case KahunaActionKind.Write:
+                {
+                    string written = client.NextValue().ToString(CultureInfo.InvariantCulture);
+                    client.Start(() => client.RegisterWriteAsync(target, RegisterKey(value), written));
+                    break;
+                }
+
+            case KahunaActionKind.Read:
+                client.Start(() => client.RegisterReadAsync(target, RegisterKey(value)));
+                break;
+
+            case KahunaActionKind.Append:
+                client.Start(() => client.AppendAsync(target, ListKey((value + 1) % Math.Max(1, mix.Keys)), ListKey(value)));
+                break;
+
+            case KahunaActionKind.Transfer:
+                if (client.Accounts.Count > 0)
+                    client.Start(() => client.TransferAsync(target, (value / 16) % client.Accounts.Count, (value % 16) % client.Accounts.Count, 10));
+                break;
+
+            case KahunaActionKind.BankRead:
+                if (client.Accounts.Count > 0)
+                    client.Start(() => client.BankReadAsync(target));
+                break;
+
+            case KahunaActionKind.SnapshotWrite:
+                client.Start(() => client.SnapshotWriteAsync(target));
+                break;
+
+            case KahunaActionKind.SnapshotRead:
+                client.Start(() => client.SnapshotReadAsync(target));
+                break;
+
+            case KahunaActionKind.PinnedRead:
+                client.Start(() => client.PinnedSnapshotReadAsync(target));
+                break;
+
+            case KahunaActionKind.ReserveRange:
+                client.Start(() => client.ReserveSequenceRangeAsync(target, SequenceName, Math.Max(1, value)));
+                break;
+
+            case KahunaActionKind.Acquire:
+                client.Start(() => client.AcquireLockAsync(target, LockResource, "o" + value.ToString(CultureInfo.InvariantCulture), LockLeaseMilliseconds));
+                break;
+
+            case KahunaActionKind.Release:
+                client.Start(() => client.ReleaseLockAsync(target, LockResource, "o" + value.ToString(CultureInfo.InvariantCulture)));
+                break;
+
+            case KahunaActionKind.NextValue:
+                client.Start(() => client.NextSequenceValueAsync(target, SequenceName));
+                break;
+
+            case KahunaActionKind.Crash:
+                if (node.IsRunning)
+                    cluster.Crash(target);
+                break;
+
+            case KahunaActionKind.Restart:
+                if (!node.IsRunning)
+                    await cluster.RestartAsync(target, cancellationToken).ConfigureAwait(false);
+                else
+                    state.Disarm(cluster, target);
+                break;
+
+            case KahunaActionKind.Pause:
+                cluster.Pause(target);
+                break;
+
+            case KahunaActionKind.Resume:
+                cluster.Resume(target);
+                break;
+
+            case KahunaActionKind.Isolate:
+                cluster.Isolate(target);
+                break;
+
+            case KahunaActionKind.Heal:
+                cluster.Heal(target);
+                break;
+
+            case KahunaActionKind.BlockLink:
+                cluster.RaftTransport.BlockLink(node.Endpoint, cluster.GetNode(secondary).Endpoint);
+                cluster.InterNode.BlockDirection(node.Endpoint, cluster.GetNode(secondary).Endpoint);
+                break;
+
+            case KahunaActionKind.UnblockLink:
+                cluster.RaftTransport.UnblockLink(node.Endpoint, cluster.GetNode(secondary).Endpoint);
+                cluster.InterNode.UnblockDirection(node.Endpoint, cluster.GetNode(secondary).Endpoint);
+                break;
+
+            case KahunaActionKind.LoseReplies:
+                cluster.CallGate.AddRule(CallFault.LoseReply, node.Endpoint, cluster.GetNode(secondary).Endpoint, count: value);
+                break;
+
+            case KahunaActionKind.DuplicateRequests:
+                cluster.CallGate.AddRule(CallFault.Duplicate, node.Endpoint, cluster.GetNode(secondary).Endpoint, count: value);
+                break;
+
+            case KahunaActionKind.SlowDisk:
+                node.Storage.WriteLatencyMilliseconds = value;
+                break;
+
+            case KahunaActionKind.FastDisk:
+                node.Storage.WriteLatencyMilliseconds = 0;
+                break;
+
+            case KahunaActionKind.FailDiskWrites:
+                node.Storage.FailNextWrites(value);
+                break;
+
+            case KahunaActionKind.DiskFull:
+                node.Storage.SetOutOfSpace(true);
+                break;
+
+            case KahunaActionKind.DiskFree:
+                node.Storage.SetOutOfSpace(false);
+                break;
+
+            case KahunaActionKind.SlowWal:
+                node.Wal.WriteLatencyMilliseconds = value;
+                break;
+
+            case KahunaActionKind.FastWal:
+                node.Wal.WriteLatencyMilliseconds = 0;
+                break;
+
+            case KahunaActionKind.SkewClock:
+                node.Clock.WallClockOffsetMilliseconds = action.Value;
+                state.MaxClockAheadMilliseconds = Math.Max(state.MaxClockAheadMilliseconds, action.Value);
+                break;
+
+            case KahunaActionKind.UnskewClock:
+                node.Clock.WallClockOffsetMilliseconds = 0;
+                break;
+
+            case KahunaActionKind.TransferLeader:
+                client.Start(() => client.TransferLeaderAsync(target, value));
+                break;
+
+            case KahunaActionKind.HoldSnapshot:
+                if (!state.Holds.ContainsKey(target))
+                {
+                    Task<string?> hold = Task.Run(() => client.AcquireSnapshotHoldAsync(target, SnapshotHoldLeaseMilliseconds));
+                    state.Holds[target] = hold;
+                    client.Start(() => hold);
+                }
+                break;
+
+            case KahunaActionKind.ReleaseSnapshot:
+                if (state.Holds.Remove(target, out Task<string?>? held))
+                    client.Start(() => client.ReleaseSnapshotHoldAsync(target, held));
+                break;
+
+            case KahunaActionKind.CrashCoordinator:
+                if (node.IsRunning)
+                    state.ArmCoordinatorCrash(cluster, target);
+                break;
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(action), action.Kind, "Unknown action.");
+        }
+
+        await cluster.StepAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Repairs every fault that is still open, so the end of a run checks a healthy cluster.</summary>
+    private static async Task RepairAllAsync(KahunaSimulationCluster cluster, SimulationClient client, RunState state, CancellationToken cancellationToken)
+    {
+        cluster.Record("repair every open fault");
+        state.DisarmAll(cluster);
+        cluster.CallGate.ClearRules();
+        cluster.CallGate.DeliverAll();
+
+        foreach ((int holder, Task<string?> hold) in state.Holds)
+            client.Start(() => client.ReleaseSnapshotHoldAsync(holder, hold));
+
+        state.Holds.Clear();
+
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            node.Storage.ClearFaults();
+            node.Storage.WriteLatencyMilliseconds = 0;
+            node.Wal.ClearFaults();
+            node.Wal.WriteLatencyMilliseconds = 0;
+            node.Clock.WallClockOffsetMilliseconds = 0;
+
+            if (node.Paused)
+                cluster.Resume(node.Index);
+        }
+
+        cluster.RaftTransport.ClearLinkFaults();
+        cluster.InterNode.UnblockAllLinks();
+
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            cluster.Heal(node.Index);
+
+            if (!node.IsRunning)
+                await cluster.RestartAsync(node.Index, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The state of one run that outlives a single action: the snapshot holds and the armed coordinator crashes.</summary>
+    private sealed class RunState
+    {
+        private readonly Lock gate = new();
+
+        /// <summary>The armed nodes, each with the transaction it stopped at its decision barrier, or null. Guarded by <see cref="gate"/>.</summary>
+        private readonly Dictionary<int, ParkedFinalize?> armed = [];
+
+        /// <summary>The transactions whose coordinator crashed at their barrier. Used by the plan thread and the step check, one at a time.</summary>
+        private readonly List<DurableFinalizeInput> crashed = [];
+
+        /// <summary>A transaction that an armed node stopped at its commit decision barrier.</summary>
+        private sealed record ParkedFinalize(DurableFinalizeInput Input, TaskCompletionSource Release);
+
+        /// <summary>The snapshot hold that each node took, by node index. Used by the plan thread only.</summary>
+        public Dictionary<int, Task<string?>> Holds { get; } = [];
+
+        /// <summary>
+        /// The most milliseconds that the wall clock of any node ran ahead of the simulated wall time during the run.
+        /// Used by the plan thread only.
+        /// </summary>
+        public long MaxClockAheadMilliseconds { get; set; }
+
+        /// <summary>
+        /// Arms the node: the first transaction that its finalizer brings to the commit decision barrier, with every
+        /// prepare durable and nothing decided, stops there, and the next step crashes the node.
+        /// </summary>
+        public void ArmCoordinatorCrash(KahunaSimulationCluster cluster, int index)
+        {
+            lock (gate)
+            {
+                if (!armed.TryAdd(index, null))
+                    return;
+            }
+
+            Finalizer(cluster.GetNode(index)).TestBeforeCommitDecisionHook = (input, cancellationToken) => Park(index, input, cancellationToken);
+        }
+
+        private Task Park(int index, DurableFinalizeInput input, CancellationToken cancellationToken)
+        {
+            TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            lock (gate)
+            {
+                if (!armed.TryGetValue(index, out ParkedFinalize? parked) || parked is not null)
+                    return Task.CompletedTask;
+
+                armed[index] = new ParkedFinalize(input, release);
+            }
+
+            return release.Task.WaitAsync(cancellationToken);
+        }
+
+        /// <summary>
+        /// Runs after each step. An armed node with a transaction stopped at its decision barrier crashes, and the
+        /// journal names the transaction, its anchor and the state at the crash. An armed node that another action
+        /// crashed is disarmed.
+        /// </summary>
+        public async Task CrashParkedCoordinatorsAsync(KahunaSimulationCluster cluster)
+        {
+            List<(int Index, ParkedFinalize? Parked)> due;
+
+            lock (gate)
+            {
+                if (armed.Count == 0)
+                    return;
+
+                due = [];
+
+                foreach ((int index, ParkedFinalize? parked) in armed)
+                {
+                    if (parked is not null || !cluster.GetNode(index).IsRunning)
+                        due.Add((index, parked));
+                }
+
+                foreach ((int index, _) in due)
+                    armed.Remove(index);
+            }
+
+            foreach ((int index, ParkedFinalize? parked) in due)
+            {
+                KahunaSimulationNode node = cluster.GetNode(index);
+
+                if (parked is null)
+                    continue;
+
+                if (node.IsRunning)
+                {
+                    Finalizer(node).TestBeforeCommitDecisionHook = null;
+
+                    DurableFinalizeInput input = parked.Input;
+                    int anchorLeader = await cluster.GetLeaderIndexAsync(input.AnchorPartitionId).ConfigureAwait(false);
+                    (int intents, string record) = DescribeTransaction(cluster, input);
+
+                    cluster.Record(
+                        $"crash coordinator node {index} with transaction {input.TransactionId} prepared and undecided: " +
+                        $"anchor partition {input.AnchorPartitionId} led by node {anchorLeader} ({(anchorLeader == index ? "local" : "remote")} anchor), " +
+                        $"{intents} prepared intents, record {record}");
+
+                    cluster.Crash(index);
+                    crashed.Add(input);
+                }
+
+                parked.Release.TrySetException(new OperationCanceledException("The coordinator crashed at its decision barrier."));
+            }
+        }
+
+        /// <summary>
+        /// Checks each transaction whose coordinator crashed at its barrier, after the cluster converged: no node holds
+        /// one of its prepared intents or an undecided record, and every node that keeps its record has one decision.
+        /// </summary>
+        public void CheckCrashedTransactions(KahunaSimulationCluster cluster)
+        {
+            foreach (DurableFinalizeInput input in crashed)
+            {
+                TransactionDecision? decided = null;
+                List<string> seen = [];
+
+                foreach (KahunaSimulationNode node in cluster.Nodes)
+                {
+                    if (!node.IsRunning)
+                        continue;
+
+                    KeyValuesManager keyValues = ((KahunaManager)node.Node!.Kahuna).KeyValues;
+                    TransactionRecord? record = keyValues.DurableTransactionRecordStore.Get(input.TransactionId, input.Epoch);
+                    int intents = CountIntents(keyValues, input.TransactionId);
+                    seen.Add($"node {node.Index}: {(record is null ? "no record" : record.Decision.ToString())}, {intents} intents");
+
+                    if (intents > 0 || record is { Decision: TransactionDecision.Undecided })
+                        throw Violation(cluster, input, seen);
+
+                    if (record is null)
+                        continue;
+
+                    decided ??= record.Decision;
+
+                    if (decided != record.Decision)
+                        throw Violation(cluster, input, seen);
+                }
+
+                cluster.Record($"transaction {input.TransactionId} after its coordinator crash: {string.Join("; ", seen)}");
+            }
+        }
+
+        private static InvariantViolationException Violation(KahunaSimulationCluster cluster, DurableFinalizeInput input, List<string> seen) =>
+            new(CoordinatorCrashOutcome,
+                $"Transaction {input.TransactionId}, whose coordinator crashed at its decision barrier, has no single outcome after convergence: {string.Join("; ", seen)}",
+                cluster.StepNumber, null, null, null);
+
+        private static (int Intents, string Record) DescribeTransaction(KahunaSimulationCluster cluster, DurableFinalizeInput input)
+        {
+            int intents = 0;
+            List<string> records = [];
+
+            foreach (KahunaSimulationNode node in cluster.Nodes)
+            {
+                if (!node.IsRunning)
+                    continue;
+
+                KeyValuesManager keyValues = ((KahunaManager)node.Node!.Kahuna).KeyValues;
+                intents += CountIntents(keyValues, input.TransactionId);
+
+                if (keyValues.DurableTransactionRecordStore.Get(input.TransactionId, input.Epoch) is { } record)
+                    records.Add($"{record.Decision} on node {node.Index}");
+            }
+
+            return (intents, records.Count == 0 ? "absent" : string.Join(", ", records));
+        }
+
+        private static int CountIntents(KeyValuesManager keyValues, HLCTimestamp transactionId)
+        {
+            int count = 0;
+
+            foreach (PreparedIntent intent in keyValues.DurablePreparedIntentStore.Snapshot())
+            {
+                if (intent.TransactionId == transactionId)
+                    count++;
+            }
+
+            return count;
+        }
+
+        private static DurableTransactionFinalizer Finalizer(KahunaSimulationNode node) =>
+            ((KahunaManager)node.Node!.Kahuna).TransactionCoordinator.DurableFinalizerForTests;
+
+        /// <summary>Disarms a node that did not crash. A transaction that it stopped goes on to its decision.</summary>
+        public void Disarm(KahunaSimulationCluster cluster, int index)
+        {
+            ParkedFinalize? parked;
+
+            lock (gate)
+            {
+                if (!armed.Remove(index, out parked))
+                    return;
+            }
+
+            Release(cluster, index, parked);
+        }
+
+        /// <summary>Disarms every node. A transaction that a node stopped goes on to its decision.</summary>
+        public void DisarmAll(KahunaSimulationCluster cluster)
+        {
+            List<(int Index, ParkedFinalize? Parked)> all;
+
+            lock (gate)
+            {
+                all = [.. armed.Select(pair => (pair.Key, pair.Value))];
+                armed.Clear();
+            }
+
+            foreach ((int index, ParkedFinalize? parked) in all)
+                Release(cluster, index, parked);
+        }
+
+        private static void Release(KahunaSimulationCluster cluster, int index, ParkedFinalize? parked)
+        {
+            KahunaSimulationNode node = cluster.GetNode(index);
+
+            if (node.IsRunning)
+                Finalizer(node).TestBeforeCommitDecisionHook = null;
+
+            parked?.Release.TrySetResult();
+        }
+    }
+}

@@ -1,0 +1,23 @@
+seed=2039
+registers=True
+appends=True
+bank=True
+snapshots=True
+locks=True
+sequences=True
+node-faults=True
+call-faults=True
+storage-faults=True
+clock-skew=True
+keys=3
+accounts=4
+
+000 DuplicateRequests n0 -> n2 value=3
+001 Acquire n1 value=2
+002 Steps value=2
+003 Crash n2
+004 Restart n2
+005 SnapshotRead n1
+006 TransferLeader n2 value=1
+007 NextValue n0
+008 Acquire n1

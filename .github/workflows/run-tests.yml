@@ -56,7 +56,8 @@ jobs:
         if: always()
         run: docker compose -f docker/local.yml down -v
       - name: Run Server Tests
-        run: (cd Kahuna.Server.Tests && dotnet test -l "console;verbosity=normal" --blame-hang --blame-hang-timeout 10m --blame-hang-dump-type none)
+        # The simulation seed search (DSTRandom) runs in the nightly workflow, not on each push.
+        run: (cd Kahuna.Server.Tests && dotnet test --filter "Category!=DSTRandom" -l "console;verbosity=normal" --blame-hang --blame-hang-timeout 10m --blame-hang-dump-type none)
   Kahuna-Server-Tests-Net11:
     # The in-process server suite against the net11.0 target of the libraries. The job has its own
     # runner, so its clusters do not share a machine with the suite in the other job. Only .NET 11 is
@@ -75,4 +76,4 @@ jobs:
       - name: Run Server Tests (net11.0)
         # KahunaTestFramework builds the test project, Kahuna.Server and the extension fixtures for
         # net11.0. The test project references the libraries, so the tests use their net11.0 build.
-        run: (cd Kahuna.Server.Tests && dotnet test -p:KahunaTestFramework=net11.0 -l "console;verbosity=normal" --blame-hang --blame-hang-timeout 10m --blame-hang-dump-type none)
+        run: (cd Kahuna.Server.Tests && dotnet test -p:KahunaTestFramework=net11.0 --filter "Category!=DSTRandom" -l "console;verbosity=normal" --blame-hang --blame-hang-timeout 10m --blame-hang-dump-type none)

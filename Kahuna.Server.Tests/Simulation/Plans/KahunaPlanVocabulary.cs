@@ -1,0 +1,182 @@
+using System.Globalization;
+using Kommander.Simulation.Plans;
+
+namespace Kahuna.Server.Tests.Simulation.Plans;
+
+/// <summary>
+/// The actions of a Kahuna simulation plan. A target is a node name, <c>n0</c> to <c>n{count-1}</c>.
+/// </summary>
+internal enum KahunaActionKind
+{
+    /// <summary>Does nothing. The runner steps once.</summary>
+    Idle,
+
+    /// <summary>Runs <c>value</c> steps.</summary>
+    Steps,
+
+    /// <summary>Writes a new value to register <c>value</c> through the target.</summary>
+    Write,
+
+    /// <summary>Reads register <c>value</c> through the target.</summary>
+    Read,
+
+    /// <summary>Appends a new value to list <c>value</c> and reads the next list, through the target.</summary>
+    Append,
+
+    /// <summary>Moves money between two accounts through the target. <c>value</c> is <c>from * 16 + to</c>.</summary>
+    Transfer,
+
+    /// <summary>Reads every account through the target.</summary>
+    BankRead,
+
+    /// <summary>Writes one new value to every snapshot key through the target.</summary>
+    SnapshotWrite,
+
+    /// <summary>Reads every snapshot key through the target.</summary>
+    SnapshotRead,
+
+    /// <summary>Reads every snapshot key at the commit timestamp of the latest snapshot write, through the target.</summary>
+    PinnedRead,
+
+    /// <summary>Asks for the lock as owner <c>value</c> through the target.</summary>
+    Acquire,
+
+    /// <summary>Releases the lock as owner <c>value</c> through the target.</summary>
+    Release,
+
+    /// <summary>Takes the next value of the sequence through the target.</summary>
+    NextValue,
+
+    /// <summary>Reserves <c>value</c> values of the sequence through the target.</summary>
+    ReserveRange,
+
+    /// <summary>Crashes the target. <see cref="Restart"/> repairs it.</summary>
+    Crash,
+
+    Restart,
+
+    /// <summary>Stops the ticks and the links of the target. <see cref="Resume"/> repairs it.</summary>
+    Pause,
+
+    Resume,
+
+    /// <summary>Blocks every link of the target. <see cref="Heal"/> repairs it.</summary>
+    Isolate,
+
+    Heal,
+
+    /// <summary>
+    /// Blocks one direction, from the target to the secondary node. The Raft messages of the target to the secondary
+    /// are lost. An inter-node call of the target to the secondary fails before it runs, and a call of the secondary
+    /// to the target runs and loses its reply. <see cref="UnblockLink"/> and <see cref="Heal"/> repair it.
+    /// </summary>
+    BlockLink,
+
+    UnblockLink,
+
+    /// <summary>Loses the replies of the next <c>value</c> inter-node calls from the target to the secondary node.</summary>
+    LoseReplies,
+
+    /// <summary>Runs the next <c>value</c> inter-node calls from the target to the secondary node twice.</summary>
+    DuplicateRequests,
+
+    /// <summary>Makes each synced store write of the target wait <c>value</c> simulated milliseconds in its disk queue.</summary>
+    SlowDisk,
+
+    FastDisk,
+
+    /// <summary>Fails the next <c>value</c> store writes of the target.</summary>
+    FailDiskWrites,
+
+    /// <summary>Fails every store write of the target as a full disk. <see cref="DiskFree"/> repairs it.</summary>
+    DiskFull,
+
+    DiskFree,
+
+    /// <summary>
+    /// Makes each sync Raft log write of the target wait <c>value</c> simulated milliseconds before it applies. The
+    /// write is durable when it returns, so a crash fails only a write that still waits. <see cref="FastWal"/> repairs
+    /// it.
+    /// </summary>
+    SlowWal,
+
+    FastWal,
+
+    /// <summary>
+    /// Moves the wall clock of the target by <c>value</c> milliseconds; a negative value moves it back. The HLC, the
+    /// TTLs and the lease expiries of the node read that clock. <see cref="UnskewClock"/> repairs it.
+    /// </summary>
+    SkewClock,
+
+    UnskewClock,
+
+    /// <summary>Asks the leader of partition <c>value</c> to hand its leadership to the target.</summary>
+    TransferLeader,
+
+    /// <summary>
+    /// Takes a snapshot hold through the target at the commit time of the latest snapshot write.
+    /// <see cref="ReleaseSnapshot"/> releases it.
+    /// </summary>
+    HoldSnapshot,
+
+    ReleaseSnapshot,
+
+    /// <summary>
+    /// Crashes the target at the commit decision barrier of the next two-phase transaction that it finalizes: every
+    /// prepare is durable and nothing is decided. The step after the transaction reaches the barrier crashes the
+    /// node. <see cref="Restart"/> repairs it.
+    /// </summary>
+    CrashCoordinator,
+}
+
+/// <summary>How the plan machinery reads <see cref="KahunaActionKind"/>: which actions open a fault and which repair one.</summary>
+internal sealed class KahunaPlanVocabulary : ScenarioVocabulary<KahunaActionKind>
+{
+    public static KahunaPlanVocabulary Instance { get; } = new();
+
+    public static string NodeName(int index) => "n" + index.ToString(CultureInfo.InvariantCulture);
+
+    public static int NodeIndex(string? name)
+    {
+        if (name is null || name.Length < 2 || name[0] != 'n'
+            || !int.TryParse(name.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out int index))
+            throw new FormatException($"'{name}' is not a node name.");
+
+        return index;
+    }
+
+    public override string? FaultKeyOf(ScenarioAction<KahunaActionKind> action) => action.Kind switch
+    {
+        KahunaActionKind.Crash or KahunaActionKind.CrashCoordinator => "down:" + action.Target,
+        KahunaActionKind.Pause => "pause:" + action.Target,
+        KahunaActionKind.Isolate => "isolate:" + action.Target,
+        KahunaActionKind.BlockLink => $"link:{action.Target}>{action.Secondary}",
+        KahunaActionKind.SlowDisk => "slow-disk:" + action.Target,
+        KahunaActionKind.DiskFull => "disk-full:" + action.Target,
+        KahunaActionKind.SlowWal => "slow-wal:" + action.Target,
+        KahunaActionKind.SkewClock => "skew:" + action.Target,
+        KahunaActionKind.HoldSnapshot => "hold:" + action.Target,
+        _ => null,
+    };
+
+    public override string? RepairKeyOf(ScenarioAction<KahunaActionKind> action) => action.Kind switch
+    {
+        KahunaActionKind.Restart => "down:" + action.Target,
+        KahunaActionKind.Resume => "pause:" + action.Target,
+        KahunaActionKind.Heal => "isolate:" + action.Target,
+        KahunaActionKind.UnblockLink => $"link:{action.Target}>{action.Secondary}",
+        KahunaActionKind.FastDisk => "slow-disk:" + action.Target,
+        KahunaActionKind.DiskFree => "disk-full:" + action.Target,
+        KahunaActionKind.FastWal => "slow-wal:" + action.Target,
+        KahunaActionKind.UnskewClock => "skew:" + action.Target,
+        KahunaActionKind.ReleaseSnapshot => "hold:" + action.Target,
+        _ => null,
+    };
+
+    public override long? MinimumValueOf(ScenarioAction<KahunaActionKind> action) => action.Kind switch
+    {
+        KahunaActionKind.Steps or KahunaActionKind.LoseReplies or KahunaActionKind.DuplicateRequests or KahunaActionKind.FailDiskWrites => 1,
+        KahunaActionKind.SlowDisk or KahunaActionKind.SlowWal => 1,
+        _ => null,
+    };
+}

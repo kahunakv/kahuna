@@ -1,0 +1,56 @@
+seed=906
+registers=True
+appends=True
+bank=True
+snapshots=True
+locks=True
+sequences=True
+node-faults=True
+call-faults=True
+storage-faults=True
+clock-skew=True
+keys=3
+accounts=4
+
+000 Release n0 value=1
+001 Write n0 value=1
+002 Append n0 value=2
+003 TransferLeader n0
+004 SkewClock n1 value=50
+005 Release n2 value=1
+006 Append n1 value=1
+007 Pause n0
+008 SlowDisk n2 value=200
+009 Steps value=7
+010 Idle
+011 SnapshotWrite n1
+012 FailDiskWrites n1 value=1
+013 FailDiskWrites n0 value=3
+014 Resume n0
+015 Steps value=7
+016 UnskewClock n1
+017 Write n2
+018 BankRead n0
+019 SnapshotRead n1
+020 FastDisk n2
+021 Pause n2
+022 Resume n2
+023 Steps value=2
+024 Transfer n0
+025 Write n0 value=1
+026 Transfer n1 value=16
+027 Pause n0
+028 Steps value=7
+029 DuplicateRequests n2 -> n0 value=1
+030 Append n0 value=2
+031 Transfer n1 value=2
+032 Write n2 value=1
+033 SkewClock n0 value=200
+034 Steps value=8
+035 PinnedRead n2
+036 Steps value=7
+037 Resume n0
+038 Read n0 value=1
+039 UnskewClock n0
+040 SkewClock n1 value=25
+041 SlowWal n0 value=75

@@ -1,0 +1,71 @@
+name: Simulation Seed Search
+on:
+  schedule:
+    # Every night at 03:00 UTC.
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: 'How many seeds to run'
+        required: false
+        default: '40'
+      first_seed:
+        description: 'The first seed (default: 1000 times the run number)'
+        required: false
+        default: ''
+      actions:
+        description: 'The actions of each generated plan'
+        required: false
+        default: '80'
+      swarm:
+        description: 'Draw a mix for each seed (1), use the mix with every feature on (0), or alternate by run number (empty)'
+        required: false
+        default: ''
+jobs:
+  DST-Random:
+    # Runs generated simulation plans, one per seed. A failed seed writes its plan and, when a replay
+    # fails again, its shrunk plan to Kahuna.Server.Tests/TestResults/dst. The job uploads that folder.
+    # To keep a plan as a regression, copy it into Kahuna.Server.Tests/Simulation/Regressions.
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      KAHUNA_TEST_LOG_LEVEL: Error
+      KAHUNA_DST_SEEDS: ${{ github.event.inputs.seeds || '40' }}
+      KAHUNA_DST_ACTIONS: ${{ github.event.inputs.actions || '80' }}
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v5
+      - name: Install .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Choose the first seed
+        # Each night starts at a new seed, so the nights do not repeat one another.
+        run: |
+          FIRST_SEED="${{ github.event.inputs.first_seed }}"
+          if [ -z "$FIRST_SEED" ]; then FIRST_SEED=$(( ${{ github.run_number }} * 1000 )); fi
+          echo "KAHUNA_DST_FIRST_SEED=$FIRST_SEED" >> "$GITHUB_ENV"
+          echo "Seeds $FIRST_SEED to $(( FIRST_SEED + KAHUNA_DST_SEEDS - 1 ))"
+      - name: Choose the mix
+        # Odd runs draw a mix for each seed, which turns a random set of workloads and faults off. Even runs keep
+        # every workload and fault on.
+        run: |
+          SWARM="${{ github.event.inputs.swarm }}"
+          if [ -z "$SWARM" ]; then SWARM=$(( ${{ github.run_number }} % 2 )); fi
+          echo "KAHUNA_DST_SWARM=$SWARM" >> "$GITHUB_ENV"
+          echo "Swarm mixes: $SWARM"
+      - name: Run the seed search
+        # The search is one test. Its watchdog cancels a run that makes no progress and keeps that run's in-flight
+        # plan, so the hang timeout covers only the whole search and stays under the job timeout.
+        run: (cd Kahuna.Server.Tests && dotnet test --filter "Category=DSTRandom" --logger "trx;LogFileName=dst-random.trx" -l "console;verbosity=normal" --blame-hang --blame-hang-timeout 170m --blame-hang-dump-type none)
+      - name: Upload the plans of the failed seeds
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dst-plans-${{ github.run_number }}
+          path: |
+            Kahuna.Server.Tests/TestResults/dst/
+            Kahuna.Server.Tests/TestResults/dst-random.trx
+          if-no-files-found: ignore
