@@ -1,0 +1,54 @@
+seed=909
+registers=True
+appends=True
+bank=True
+snapshots=True
+locks=True
+sequences=True
+node-faults=True
+call-faults=True
+storage-faults=True
+clock-skew=True
+keys=3
+accounts=4
+
+000 Isolate n1
+001 Acquire n1 value=2
+002 Steps value=4
+003 ReserveRange n1 value=9
+004 Read n0 value=2
+005 Acquire n2 value=2
+006 Steps value=2
+007 SlowWal n2 value=25
+008 LoseReplies n1 -> n0 value=3
+009 Steps value=2
+010 Write n0
+011 Read n1 value=2
+012 Heal n1
+013 Append n0 value=1
+014 ReserveRange n1 value=4
+015 BankRead n1
+016 Release n2 value=2
+017 SnapshotWrite n2
+018 Write n1
+019 FastWal n2
+020 NextValue n0
+021 Release n0 value=2
+022 Acquire n1
+023 Release n2 value=2
+024 Acquire n1 value=2
+025 Append n0 value=2
+026 Transfer n2
+027 Release n2 value=2
+028 Acquire n0
+029 NextValue n0
+030 SkewClock n1 value=-225
+031 UnskewClock n1
+032 Steps value=3
+033 Transfer n0 value=2
+034 LoseReplies n2 -> n0 value=2
+035 SnapshotRead n0
+036 SnapshotWrite n2
+037 Steps value=4
+038 Transfer n2 value=32
+039 PinnedRead n1

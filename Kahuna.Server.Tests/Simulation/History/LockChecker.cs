@@ -11,7 +11,7 @@ internal enum LockOpKind
 /// the lease. <see cref="LeaseMilliseconds"/> is the lease that an acquire asked for. <see cref="FencingToken"/> is
 /// the token that a successful acquire returned. <see cref="InvokeOrder"/> and <see cref="CompleteOrder"/> are
 /// positions on one counter that every client shares, so they order two calls in one simulated millisecond; zero
-/// when the history does not record them.
+/// when the history does not record them. <see cref="Node"/> is the index of the node that took the call, or -1.
 /// </summary>
 internal sealed record LockOp(
     int Id,
@@ -24,7 +24,15 @@ internal sealed record LockOp(
     long LeaseMilliseconds = 0,
     long FencingToken = 0,
     long InvokeOrder = 0,
-    long CompleteOrder = 0);
+    long CompleteOrder = 0,
+    int Node = -1)
+{
+    /// <summary>One line for a journal: the call, its node, its times and its answer.</summary>
+    public string Describe() =>
+        $"lock op {Id} {Kind} '{Resource}' by '{Owner}' through node {Node}: [{Invoke},{Complete}) {Outcome}" +
+        (Kind == LockOpKind.Acquire ? $" lease {LeaseMilliseconds} token {FencingToken}" : "") +
+        $" order {InvokeOrder}..{CompleteOrder}";
+}
 
 /// <summary>
 /// Checks that a lock never had two holders at once, and that each new grant of a lock gets a higher fencing token
@@ -36,10 +44,19 @@ internal sealed record LockOp(
 /// </para>
 /// <para>
 /// <b>Mutual exclusion.</b> A grant certainly holds the lock from the first completion of its acquires until the
-/// earlier of two moments: the start of the next release of its owner, and the end of its lease counted from the
-/// invocation of its first acquire. The server grants the lease after the invocation, so the lease of the holder
-/// ends no earlier than that. Two certain holds of two owners on one resource must not overlap.
+/// earlier of two moments. Two certain holds of two owners on one resource must not overlap.
 /// </para>
+/// <list type="bullet">
+/// <item>The end of its lease. The acquire that created the grant is the first acquire that answered with its token,
+/// or an earlier acquire of the same owner whose answer the client did not get: the server answers a repeated acquire
+/// of the holder with the token and the lease of the grant it holds. The lease starts after the invocation of that
+/// acquire, and after the start of every acquire that saw a lower token, because a grant with a lower token was live
+/// then.</item>
+/// <item>The earliest moment at which a release of its owner can take effect after the grant was last seen live.
+/// This includes a release that overlaps an acquire of the grant, and a release whose answer the client did not get,
+/// which can take effect late. A successful release that completed before the last acquire of the grant started
+/// did not end it.</item>
+/// </list>
 /// <para>
 /// <b>Fencing.</b> Checked over the grants themselves, not over the certain holds, so a grant whose certain hold is
 /// empty (released at once, or answered after its lease) still counts. Two grants of two owners never share a
@@ -80,6 +97,8 @@ internal static class LockChecker
         ArgumentOutOfRangeException.ThrowIfNegative(clockAheadMilliseconds);
 
         List<string> anomalies = [];
+        int grantCount = 0;
+        int holdCount = 0;
 
         foreach (IGrouping<string, LockOp> resource in history.GroupBy(op => op.Resource, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
         {
@@ -110,29 +129,22 @@ internal static class LockChecker
                 grants.Add(new Grant(acquire));
             }
 
-            CheckMutualExclusion(resource, grants, clockAheadMilliseconds, anomalies);
+            grantCount += grants.Count;
+            holdCount += CheckMutualExclusion(resource, grants, clockAheadMilliseconds, anomalies);
             CheckFencing(resource.Key, grants, anomalies);
         }
 
-        return new HistoryCheckResult(Name, anomalies);
+        return new HistoryCheckResult(Name, anomalies, $"{holdCount} of {grantCount} grants with a certain hold");
     }
 
-    private static void CheckMutualExclusion(IGrouping<string, LockOp> resource, List<Grant> grants, long clockAheadMilliseconds, List<string> anomalies)
+    /// <summary>Reports two certain holds of two owners that overlap. Gives the number of grants with a certain hold.</summary>
+    private static int CheckMutualExclusion(IGrouping<string, LockOp> resource, List<Grant> grants, long clockAheadMilliseconds, List<string> anomalies)
     {
         List<(LockOp Acquire, long From, long To)> holds = [];
 
         foreach (Grant grant in grants)
         {
-            long leaseEnd = grant.First.Invoke + grant.First.LeaseMilliseconds - clockAheadMilliseconds;
-
-            LockOp? release = resource
-                .Where(op => op.Kind == LockOpKind.Release
-                             && string.Equals(op.Owner, grant.First.Owner, StringComparison.Ordinal)
-                             && op.Invoke >= grant.From)
-                .OrderBy(op => op.Invoke)
-                .FirstOrDefault();
-
-            long to = release is null ? leaseEnd : Math.Min(leaseEnd, release.Invoke);
+            long to = Math.Min(LeaseEnd(resource, grant, grants, clockAheadMilliseconds), ReleaseEnd(resource, grant));
 
             if (to > grant.From)
                 holds.Add((grant.First, grant.From, to));
@@ -156,6 +168,68 @@ internal static class LockChecker
                         $"'{b.Owner}' (op {b.Id}) during [{bFrom},{bTo})");
             }
         }
+
+        return holds.Count;
+    }
+
+    private static bool SameOwner(LockOp a, LockOp b) => string.Equals(a.Owner, b.Owner, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The earliest end of the lease of <paramref name="grant"/> on the simulated clock, less the largest clock offset
+    /// of the run.
+    /// </summary>
+    private static long LeaseEnd(IEnumerable<LockOp> resource, Grant grant, List<Grant> grants, long clockAheadMilliseconds)
+    {
+        LockOp first = grant.First;
+        long start = first.Invoke;
+        long lease = first.LeaseMilliseconds;
+
+        // An acquire of the owner with no answer that can have taken effect before the first acquire of the grant was
+        // answered can have created the grant.
+        foreach (LockOp op in resource)
+        {
+            if (op.Kind != LockOpKind.Acquire || op.Outcome != OpOutcome.Unknown || !SameOwner(op, first) || Precedes(first, op))
+                continue;
+
+            start = Math.Min(start, op.Invoke);
+
+            if (op.LeaseMilliseconds > 0)
+                lease = Math.Min(lease, op.LeaseMilliseconds);
+        }
+
+        // The grant was created after each grant with a lower token ended, so after each acquire of such a grant
+        // started. A grant with a lower token that an acquire saw only after this grant was answered is a fencing
+        // anomaly, reported by the fencing check, and gives no bound.
+        foreach (Grant other in grants)
+        {
+            if (other.First.FencingToken < first.FencingToken && !Precedes(first, other.Last))
+                start = Math.Max(start, other.Last.Invoke);
+        }
+
+        return start + lease - clockAheadMilliseconds;
+    }
+
+    /// <summary>
+    /// The earliest moment at which a release of the owner of <paramref name="grant"/> can have ended it, or
+    /// <see cref="long.MaxValue"/> when no release can have ended it. The grant was live when its last acquire took
+    /// effect, so a release ends it no earlier than the start of that acquire.
+    /// </summary>
+    private static long ReleaseEnd(IEnumerable<LockOp> resource, Grant grant)
+    {
+        long end = long.MaxValue;
+
+        foreach (LockOp op in resource)
+        {
+            if (op.Kind != LockOpKind.Release || op.Outcome == OpOutcome.Fail || !SameOwner(op, grant.First))
+                continue;
+
+            if (op.Outcome == OpOutcome.Ok && Precedes(op, grant.Last))
+                continue;
+
+            end = Math.Min(end, Math.Max(op.Invoke, grant.Last.Invoke));
+        }
+
+        return end;
     }
 
     private static void CheckFencing(string resource, List<Grant> grants, List<string> anomalies)

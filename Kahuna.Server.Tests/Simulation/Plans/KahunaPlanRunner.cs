@@ -268,7 +268,19 @@ internal static class KahunaPlanRunner
                 checks.Add(SnapshotChecker.Check(client.SnapshotWrites, client.SnapshotReads));
 
             if (mix.Locks)
-                checks.Add(LockChecker.Check(client.Locks, state.MaxClockAheadMilliseconds));
+            {
+                HistoryCheckResult locks = LockChecker.Check(client.Locks, state.MaxClockAheadMilliseconds);
+                checks.Add(locks);
+
+                // The lock calls in the order of their start, so a failed check can be read against the node logs.
+                if (!locks.IsValid)
+                {
+                    cluster.Record($"largest clock offset ahead: {state.MaxClockAheadMilliseconds} ms");
+
+                    foreach (LockOp op in client.Locks.OrderBy(op => op.InvokeOrder).ThenBy(op => op.Id))
+                        cluster.Record(op.Describe());
+                }
+            }
 
             if (mix.Sequences)
                 checks.Add(SequencerChecker.Check(client.Sequences));

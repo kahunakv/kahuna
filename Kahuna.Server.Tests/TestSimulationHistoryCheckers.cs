@@ -186,6 +186,107 @@ public sealed class TestSimulationHistoryCheckers
     }
 
     [Fact]
+    public void Lock_ReleaseThatOverlapsTheAcquire_CanEndTheGrantAfterItsAnswer()
+    {
+        // The release of 'a' starts before the acquire of 'a' and ends after it, so it can take effect after the
+        // acquire answered. The server can then grant 'b'.
+        LockOp[] overlapping =
+        [
+            new(1, "r", "a", LockOpKind.Release, 275, 975, OpOutcome.Ok),
+            new(2, "r", "b", LockOpKind.Acquire, 425, 1_025, OpOutcome.Ok, LeaseMilliseconds: 2_000, FencingToken: 1),
+            new(3, "r", "a", LockOpKind.Acquire, 450, 950, OpOutcome.Ok, LeaseMilliseconds: 2_000, FencingToken: 0),
+        ];
+
+        // The release completes before the acquire of 'a' starts, so the grant of 'a' stays.
+        LockOp[] before =
+        [
+            new(1, "r", "a", LockOpKind.Release, 275, 400, OpOutcome.Ok),
+            new(2, "r", "b", LockOpKind.Acquire, 425, 1_025, OpOutcome.Ok, LeaseMilliseconds: 2_000, FencingToken: 1),
+            new(3, "r", "a", LockOpKind.Acquire, 450, 950, OpOutcome.Ok, LeaseMilliseconds: 2_000, FencingToken: 0),
+        ];
+
+        Assert.True(LockChecker.Check(overlapping).IsValid);
+
+        HistoryCheckResult result = LockChecker.Check(before);
+        Assert.False(result.IsValid);
+        Assert.Contains("two holders", result.Anomalies[0]);
+    }
+
+    [Fact]
+    public void Lock_ReleaseWithNoAnswer_CanTakeEffectAfterALaterAcquireOfItsOwner()
+    {
+        // 'a' sees its grant again at 200, after a release with no answer. That release can take effect later.
+        LockOp[] history =
+        [
+            new(1, "r", "a", LockOpKind.Acquire, 0, 10, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 0),
+            new(2, "r", "a", LockOpKind.Release, 100, 150, OpOutcome.Unknown),
+            new(3, "r", "a", LockOpKind.Acquire, 200, 210, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 0),
+            new(4, "r", "b", LockOpKind.Acquire, 300, 310, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 1),
+        ];
+
+        // The grant of 'a' was live when its second acquire took effect, so 'b' cannot hold the lock before 200.
+        LockOp[] early =
+        [
+            new(1, "r", "a", LockOpKind.Acquire, 0, 10, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 0),
+            new(2, "r", "a", LockOpKind.Release, 100, 150, OpOutcome.Unknown),
+            new(3, "r", "a", LockOpKind.Acquire, 300, 310, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 0),
+            new(4, "r", "b", LockOpKind.Acquire, 160, 170, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 1),
+        ];
+
+        Assert.True(LockChecker.Check(history).IsValid);
+
+        HistoryCheckResult result = LockChecker.Check(early);
+        Assert.False(result.IsValid);
+        Assert.Contains("two holders", result.Anomalies[0]);
+    }
+
+    [Fact]
+    public void Lock_RepeatedAnswerOfAGrantWithNoAnswer_KeepsTheLeaseOfThatGrant()
+    {
+        // The first acquire of 'a' has no answer, but it created the grant: the acquire at 700 gets the same token
+        // and the lease from 0. 'b' takes the lock after that lease ended.
+        LockOp[] unknownFirst =
+        [
+            new(1, "r", "a", LockOpKind.Acquire, 0, 250, OpOutcome.Unknown, LeaseMilliseconds: 1_000),
+            new(2, "r", "a", LockOpKind.Acquire, 700, 710, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 0),
+            new(3, "r", "b", LockOpKind.Acquire, 1_050, 1_060, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 1),
+        ];
+
+        // The first acquire of 'a' failed, so the acquire at 700 created the grant, and its lease ends at 1700.
+        LockOp[] failedFirst =
+        [
+            new(1, "r", "a", LockOpKind.Acquire, 0, 250, OpOutcome.Fail, LeaseMilliseconds: 1_000),
+            new(2, "r", "a", LockOpKind.Acquire, 700, 710, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 0),
+            new(3, "r", "b", LockOpKind.Acquire, 1_050, 1_060, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 1),
+        ];
+
+        Assert.True(LockChecker.Check(unknownFirst).IsValid);
+
+        HistoryCheckResult result = LockChecker.Check(failedFirst);
+        Assert.False(result.IsValid);
+        Assert.Contains("two holders", result.Anomalies[0]);
+    }
+
+    [Fact]
+    public void Lock_GrantWithAHigherToken_StartsItsLeaseAfterTheGrantWithTheLowerToken()
+    {
+        // 'a' has an acquire with no answer at 0. Its grant with token 1 came after 'b' held token 0 at 900, so its
+        // lease ends no earlier than 1900, and 'c' at 1500 is a second holder.
+        LockOp[] history =
+        [
+            new(1, "r", "a", LockOpKind.Acquire, 0, 10, OpOutcome.Unknown, LeaseMilliseconds: 1_000),
+            new(2, "r", "b", LockOpKind.Acquire, 900, 910, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 0),
+            new(3, "r", "b", LockOpKind.Release, 920, 930, OpOutcome.Ok),
+            new(4, "r", "a", LockOpKind.Acquire, 940, 950, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 1),
+            new(5, "r", "c", LockOpKind.Acquire, 1_500, 1_510, OpOutcome.Ok, LeaseMilliseconds: 1_000, FencingToken: 2),
+        ];
+
+        HistoryCheckResult result = LockChecker.Check(history);
+        Assert.False(result.IsValid);
+        Assert.Contains("'a' (op 4)", result.Anomalies[0]);
+    }
+
+    [Fact]
     public void Lock_RepeatedAcquireByTheHolder_KeepsTheLeaseOfTheFirstGrant()
     {
         // 'a' acquires again at 800 and gets the same token, so its lease still ends at 1000.

@@ -13,8 +13,11 @@ internal enum OpOutcome
     Unknown,
 }
 
-/// <summary>The verdict of a history checker: valid, or the anomalies it found.</summary>
-internal sealed record HistoryCheckResult(string Checker, IReadOnlyList<string> Anomalies)
+/// <summary>
+/// The verdict of a history checker: valid, or the anomalies it found. <see cref="Detail"/> is an optional note on
+/// what the check covered.
+/// </summary>
+internal sealed record HistoryCheckResult(string Checker, IReadOnlyList<string> Anomalies, string? Detail = null)
 {
     public bool IsValid => Anomalies.Count == 0;
 
@@ -29,7 +32,8 @@ internal sealed record HistoryCheckResult(string Checker, IReadOnlyList<string> 
     }
 
     public override string ToString() =>
-        IsValid ? $"{Checker}: valid" : $"{Checker}: {Anomalies.Count} anomaly(ies): {string.Join(" | ", Anomalies)}";
+        (IsValid ? $"{Checker}: valid" : $"{Checker}: {Anomalies.Count} anomaly(ies): {string.Join(" | ", Anomalies)}")
+        + (Detail is null ? "" : $" ({Detail})");
 }
 
 /// <summary>A history checker found an anomaly.</summary>

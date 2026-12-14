@@ -587,7 +587,7 @@ internal sealed class SimulationClient
         long completeOrder = Tick();
 
         lock (gate)
-            Locks.Add(new LockOp(id, resource, owner, LockOpKind.Acquire, invoke, complete, outcome, leaseMilliseconds, token, invokeOrder, completeOrder));
+            Locks.Add(new LockOp(id, resource, owner, LockOpKind.Acquire, invoke, complete, outcome, leaseMilliseconds, token, invokeOrder, completeOrder, nodeIndex));
     }
 
     /// <summary>Releases a lock.</summary>
@@ -619,7 +619,7 @@ internal sealed class SimulationClient
         long completeOrder = Tick();
 
         lock (gate)
-            Locks.Add(new LockOp(id, resource, owner, LockOpKind.Release, invoke, complete, outcome, InvokeOrder: invokeOrder, CompleteOrder: completeOrder));
+            Locks.Add(new LockOp(id, resource, owner, LockOpKind.Release, invoke, complete, outcome, InvokeOrder: invokeOrder, CompleteOrder: completeOrder, Node: nodeIndex));
     }
 
     /// <summary>Creates a sequence, and drives the run until the create answers.</summary>
