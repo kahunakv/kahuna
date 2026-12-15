@@ -33,6 +33,22 @@ public sealed class KeyValueRangeLock
     /// lock that stays in the table is recorded once and not on every write that steps over it.</summary>
     public bool          LapseRecorded  { get; set; }
 
+    /// <summary>
+    /// True when an acquire registered on the session of the owning transaction planted or renewed this lock, and
+    /// the granting leader recorded the term of the grant for the commit-time lock proof. Only such a lock is
+    /// checked against its session (<see cref="KeyValueOrphanedRangeLock"/>). Sticky: a renewal or an upgrade
+    /// without the mark keeps it. A copy for a split or a merge does not carry it, so a moved lock keeps its lease.
+    /// </summary>
+    internal bool        SessionRegistered { get; set; }
+
+    /// <summary>The <see cref="Kahuna.Server.Time.NodeClock.TickCount64"/> of this node when its actor planted the
+    /// lock. Zero for a lock that arrived by a split or a merge.</summary>
+    internal long        PlantedAtTick  { get; set; }
+
+    /// <summary>The <see cref="Kahuna.Server.Time.NodeClock.TickCount64"/> of the last refusal that started a check of
+    /// the owner's session (<see cref="KeyValueOrphanedRangeLock.TryClaimCheck"/>). Zero when none ran.</summary>
+    internal long        SessionCheckedAtTick { get; set; }
+
     public string?       StartKey       { get; set; }
     public bool          StartInclusive { get; set; }
     public string?       EndKey         { get; set; }

@@ -288,6 +288,7 @@ public partial class GrpcInterNodeCommunication
             ExpiresMs             = expiresMs,
             Durability            = (GrpcKeyValueDurability)durability,
             Mode                  = (GrpcRangeLockMode)mode,
+            SessionRegistered     = SessionRegisteredScope.IsActive,
         };
 
         if (startKey is not null) request.StartKey = startKey;

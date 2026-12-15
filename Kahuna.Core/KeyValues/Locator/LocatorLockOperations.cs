@@ -634,8 +634,14 @@ internal sealed class LocatorLockOperations
 
         if (!raft.Joined || await ConfirmRangeLockGrant(partitionId, startKey, startInclusive, endKey, endInclusive, durability, mode, cancellationToken))
         {
-            (KeyValueResponseType, HLCTimestamp) granted =
-                await manager.TryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode);
+            (KeyValueResponseType, HLCTimestamp) granted;
+
+            // The lock keeps the session mark only when this grant reports its term: the check of a lock whose
+            // session is lost relies on the commit-time lock proof, which covers only the grants that reported one.
+            using (SessionRegisteredScope.Enter(SessionRegisteredScope.IsActive
+                       && LockGrantScope.Current is not null
+                       && routing.RangeLockRoutingKey(partitionId, prefix, startKey, endKey) is not null))
+                granted = await manager.TryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode);
 
             if (granted.Item1 == KeyValueResponseType.Locked && LockGrantScope.Current is not null)
             {

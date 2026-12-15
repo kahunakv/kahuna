@@ -79,7 +79,7 @@ internal sealed class TryFinalizeMutationHandler : BaseHandler
         // the same place in the order — after the prepare, before the commit — as the separate probe.
         HLCTimestamp currentTime = context.Raft.HybridLogicalClock.TrySendOrLocalEvent(context.Raft.GetLocalNodeId());
 
-        if (RangeLockChecks.KeyCoveredByForeignRangeLock(context, message.Key, GetBucket(message.Key), message.TransactionId, currentTime))
+        if (RangeLockChecks.KeyCoveredByForeignRangeLock(context, message.Key, GetBucket(message.Key), message.Durability, message.TransactionId, currentTime))
             return Answer(KeyValueResponseType.Aborted, KeyValueFinalizeStage.RangeLock);
 
         KeyValueResponse committed = await commitHandler.Execute(message);

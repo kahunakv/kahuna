@@ -880,7 +880,10 @@ range-lock leader and can re-establish the lock if the session remains reachable
 Renewal is **best-effort**, not continuous exclusion across failover. Scheduling delays, denied
 re-acquires, transport failures or a participant leader change can leave an unlocked interval.
 Losing the original coordinator process loses the in-memory session and stops renewal; locks then
-lapse or are purged on leadership loss. Finalize read-set validation, point-lock base validation and
+lapse or are purged on leadership loss. The leader of the range drops a lock that the session marked before its
+lease ends, when the lock refuses another transaction and no node holds the session. The rules are in the
+transaction lifecycle guide, [§6.10](transaction-lifecycle-guide.md#610-locks-of-an-ended-session), *Range locks
+of a lost session*. Finalize read-set validation, point-lock base validation and
 staging-continuity checks remain the backstops. Depending on the failure, operations can answer
 `MustRetry`, or finalize can return a terminal `Aborted` conflict / `Lost staging`; a missing lock
 alone is not a promise of one particular outcome. Replicated prepares and canonical decisions remain

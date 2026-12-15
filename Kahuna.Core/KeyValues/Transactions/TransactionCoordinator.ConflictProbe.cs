@@ -110,6 +110,15 @@ internal sealed partial class TransactionCoordinator
         if (context.SnapshotLockGrantTerms() is not { } grants)
             return null;
 
+        // A transaction that holds a range lock asks each leader to record that its lock proof reached it, with
+        // the record anchor. A range lock whose session is lost is then dropped only on the record at that anchor,
+        // because the commit that passed this proof can still be in flight (see KeyValueOrphanedRangeLock).
+        bool holdsRangeLock = context.HoldsRangeLock;
+        KeyValueConflictChecks proofChecks = holdsRangeLock
+            ? KeyValueConflictChecks.LeaderTerm | KeyValueConflictChecks.RangeLockProof
+            : KeyValueConflictChecks.LeaderTerm;
+        string? proofAnchor = holdsRangeLock ? context.RecordAnchorKey : null;
+
         List<KeyValueConflictProbe> probes = new(grants.Count);
 
         foreach (LockGrantTerm grant in grants)
@@ -130,7 +139,7 @@ internal sealed partial class TransactionCoordinator
                     LostLockDetection.RangeMoved,
                     $"a lock was granted on partition {grant.PartitionId} in term {grant.Term}, and its key now routes to partition {routedPartition}");
 
-            probes.Add(new(grant.RoutingKey, KeyValueDurability.Persistent, KeyValueConflictChecks.LeaderTerm, grant.Term));
+            probes.Add(new(grant.RoutingKey, KeyValueDurability.Persistent, proofChecks, grant.Term, proofAnchor));
         }
 
         Dictionary<string, KeyValueResponseType> byKey = new(probes.Count, StringComparer.Ordinal);

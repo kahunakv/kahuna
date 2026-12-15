@@ -647,6 +647,7 @@ internal sealed class RoutedLockOperations
 
         try
         {
+            using (SessionRegisteredScope.Enter())
             using (LockGrantScope.Begin(out grants))
                 (type, holder) = await locator.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, afterSnapshot, cancellationToken);
         }

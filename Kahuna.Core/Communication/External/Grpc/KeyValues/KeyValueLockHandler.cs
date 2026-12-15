@@ -260,6 +260,7 @@ internal sealed class KeyValueLockHandler
         string? startKey = request.HasStartKey ? request.StartKey : null;
         string? endKey   = request.HasEndKey   ? request.EndKey   : null;
 
+        using SessionRegisteredScope.Scope rangeLockSessionScope = SessionRegisteredScope.Enter(request.SessionRegistered);
         using LockGrantScope.Scope grantScope = LockGrantScope.Begin(out LockGrantCapture grants);
         (KeyValueResponseType type, HLCTimestamp holder) = await keyValues.LocateAndTryAcquireRangeLock(
             new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),

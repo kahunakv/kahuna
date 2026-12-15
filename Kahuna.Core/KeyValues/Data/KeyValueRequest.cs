@@ -276,6 +276,14 @@ public sealed class KeyValueRequest : IConsistentHashable
     internal string? OrphanedIntentRecordAnchorKey { get; set; }
 
     /// <summary>
+    /// On a range lock release: the rule under which the check of a lost session drops the range locks of
+    /// <see cref="TransactionId"/> in the key space (<see cref="KeyValueOrphanedRangeLock"/>). The release then drops
+    /// every lock of the transaction there that carries the session mark, whatever its bounds. <see cref="OrphanedRangeLockRule.None"/>
+    /// on every other release.
+    /// </summary>
+    internal OrphanedRangeLockRule OrphanedRangeLockRule { get; set; }
+
+    /// <summary>
     /// Creates a type-only request (e.g. periodic cache collection).
     /// </summary>
     public KeyValueRequest(KeyValueRequestType type)
@@ -418,6 +426,7 @@ public sealed class KeyValueRequest : IConsistentHashable
         SessionRegistered = false;
         OrphanedIntentPlantedAt = HLCTimestamp.Zero;
         OrphanedIntentRecordAnchorKey = null;
+        OrphanedRangeLockRule = OrphanedRangeLockRule.None;
     }
 
     public int GetHash()

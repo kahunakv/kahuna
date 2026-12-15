@@ -90,5 +90,15 @@ public enum KeyValueConflictChecks
     /// <see cref="OwnStagedIntent"/> without this check answers <see cref="KeyValueResponseType.Unlocked"/>:
     /// the caller cannot honour a floor it does not ask for.
     /// </summary>
-    CommitFloor = 1 << 6
+    CommitFloor = 1 << 6,
+
+    /// <summary>
+    /// Asked together with <see cref="LeaderTerm"/> by the commit of a transaction that holds a range lock. The
+    /// leader records that the lock proof of the transaction reached it, with the record anchor that the probe
+    /// carries (<c>KeyValueConflictProbe.RecordAnchorKey</c>), before it confirms its leadership. The check of a
+    /// range lock whose session is lost reads that record: a lock that a commit proof passed is dropped only on
+    /// the record at the anchor, because the commit can still be in flight. A leader that predates the check
+    /// ignores it.
+    /// </summary>
+    RangeLockProof = 1 << 7
 }

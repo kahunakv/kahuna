@@ -20,6 +20,9 @@ namespace Kahuna.Server.KeyValues;
 /// only after the inter-node request deadline, and neither the actor nor the requester waits for that. The
 /// requester's next attempt finds the key free. At most <see cref="MaxConcurrentChecks"/> run at once;
 /// a check past the limit is not started, and the intent is due again one check interval later.</para>
+///
+/// <para>It also runs the check of a range lock whose session can be lost (<see cref="KeyValueOrphanedRangeLock"/>),
+/// under the same limit (<see cref="StartRangeLock"/>).</para>
 /// </summary>
 internal sealed class OrphanedIntentChecker
 {
@@ -33,6 +36,9 @@ internal sealed class OrphanedIntentChecker
 
     /// <summary>The checks this node has finished, by <see cref="OrphanedIntentCheckResult"/>.</summary>
     private readonly long[] endedByResult = new long[Enum.GetValues<OrphanedIntentCheckResult>().Length];
+
+    /// <summary>The range lock checks this node has finished, by <see cref="OrphanedRangeLockCheckResult"/>.</summary>
+    private readonly long[] rangeLockEndedByResult = new long[Enum.GetValues<OrphanedRangeLockCheckResult>().Length];
 
     /// <param name="runtime">The node's key-value runtime. Its locator and actor rings are wired after this
     /// object is built and are read only when a check runs.</param>
@@ -56,6 +62,9 @@ internal sealed class OrphanedIntentChecker
     /// <summary>The intents this node has dropped, by either rule. Test access.</summary>
     internal long IntentsReleased =>
         Ended(OrphanedIntentCheckResult.Released) + Ended(OrphanedIntentCheckResult.ReleasedAfterAbortRecord);
+
+    /// <summary>The range lock checks this node has finished with <paramref name="result"/>. Test access.</summary>
+    internal long RangeLockChecksEnded(OrphanedRangeLockCheckResult result) => Interlocked.Read(ref rangeLockEndedByResult[(int)result]);
 
     /// <summary>
     /// Starts the detached check of the session of <paramref name="holder"/>, whose intent planted at
@@ -196,6 +205,186 @@ internal sealed class OrphanedIntentChecker
             Interlocked.Decrement(ref checksInFlight);
         }
     }
+
+    /// <summary>
+    /// Starts the detached check of the session of <paramref name="holder"/>, whose range lock in
+    /// <paramref name="keySpace"/> refuses a request of another transaction (<see cref="KeyValueOrphanedRangeLock"/>).
+    /// Called in the turn of the actor that holds the lock, and returns at once, as <see cref="Start"/> does.
+    /// </summary>
+    internal void StartRangeLock(string keySpace, KeyValueDurability durability, HLCTimestamp holder)
+    {
+        if (Interlocked.Increment(ref checksInFlight) > MaxConcurrentChecks)
+        {
+            Interlocked.Decrement(ref checksInFlight);
+            Interlocked.Increment(ref rangeLockEndedByResult[(int)OrphanedRangeLockCheckResult.NotStarted]);
+            DurableTransactionMetrics.OrphanedRangeLockCheckEnded(OrphanedRangeLockCheckResult.NotStarted);
+            return;
+        }
+
+        if (ExecutionContext.IsFlowSuppressed())
+        {
+            _ = Task.Run(() => CheckRangeLock(keySpace, durability, holder));
+            return;
+        }
+
+        using (ExecutionContext.SuppressFlow())
+            _ = Task.Run(() => CheckRangeLock(keySpace, durability, holder));
+    }
+
+    /// <summary>
+    /// Asks the actor of <paramref name="keySpace"/> on this node to drop the range locks of
+    /// <paramref name="transactionId"/> there under <paramref name="rule"/>
+    /// (<see cref="KeyValueRequest.OrphanedRangeLockRule"/>). Answers <c>Unlocked</c> when they were dropped.
+    /// </summary>
+    private async Task<KeyValueResponseType> ReleaseRangeLocks(HLCTimestamp transactionId, string keySpace, KeyValueDurability durability, OrphanedRangeLockRule rule)
+    {
+        // The trailing slash routes the request to the actor that owns the key space, as an acquire does.
+        KeyValueRequest request = KeyValueRequestPool.Rent(
+            KeyValueRequestType.TryReleaseExclusiveRangeLock,
+            transactionId,
+            HLCTimestamp.Zero,
+            keySpace + "/",
+            null,
+            null,
+            -1,
+            KeyValueFlags.None,
+            0,
+            HLCTimestamp.Zero,
+            durability,
+            0,
+            0,
+            default
+        );
+
+        request.OrphanedRangeLockRule = rule;
+
+        try
+        {
+            KeyValueActorRing ring = durability == KeyValueDurability.Ephemeral ? runtime.Routers.Ephemeral : runtime.Routers.Persistent;
+
+            KeyValueResponse? response = await KeyValueActorRouters.AskKeyValueActor(ring, request).ConfigureAwait(false);
+
+            return response?.Type ?? KeyValueResponseType.Errored;
+        }
+        finally
+        {
+            KeyValueRequestPool.Return(request);
+        }
+    }
+
+    /// <summary>One check of a range lock. Never throws.</summary>
+    private async Task CheckRangeLock(string keySpace, KeyValueDurability durability, HLCTimestamp holder)
+    {
+        OrphanedRangeLockCheckResult result = OrphanedRangeLockCheckResult.Unknown;
+
+        try
+        {
+            SessionPresence presence = await runtime.Locator.LocateSessionAsync(holder, runtime.Shutdown.Token).ConfigureAwait(false);
+
+            if (presence != SessionPresence.Absent)
+            {
+                result = presence == SessionPresence.Present ? OrphanedRangeLockCheckResult.SessionPresent : OrphanedRangeLockCheckResult.Unknown;
+                return;
+            }
+
+            LapsedRangeLockRegistry proofs = runtime.LapsedRangeLocks;
+
+            if (!proofs.TryGetCommitProof(holder, out string? anchorKey))
+            {
+                KeyValueResponseType dropped = await ReleaseRangeLocks(holder, keySpace, durability, OrphanedRangeLockRule.NoCommitProof).ConfigureAwait(false);
+
+                if (dropped == KeyValueResponseType.Unlocked)
+                {
+                    result = OrphanedRangeLockCheckResult.Released;
+                    runtime.Logger.LogOrphanedRangeLocksReleased(keySpace, holder);
+                    return;
+                }
+
+                if (dropped != KeyValueResponseType.Locked)
+                {
+                    result = OrphanedRangeLockCheckResult.LockGone;
+                    return;
+                }
+
+                // A lock proof of the commit reached this node while the actor recorded the lapse. A release of a
+                // range lock of the transaction can have removed its record since; the next check sees the result.
+                if (!proofs.TryGetCommitProof(holder, out anchorKey))
+                    return;
+            }
+
+            // The commit proved its locks here and can still be in flight: only its record decides.
+            if (anchorKey is null)
+            {
+                result = OrphanedRangeLockCheckResult.LeftForRecord;
+                runtime.Logger.LogOrphanedRangeLocksLeftWithoutAnchor(keySpace, holder);
+                return;
+            }
+
+            LostSessionRecord record = await runtime.Coordinator.ConcludeLostSessionRecord(holder, anchorKey).ConfigureAwait(false);
+
+            if (record.State == LostSessionRecordState.Unknown)
+                return;
+
+            if (record.State is not (LostSessionRecordState.Aborted or LostSessionRecordState.Committed))
+            {
+                result = OrphanedRangeLockCheckResult.LeftForRecord;
+                runtime.Logger.LogOrphanedRangeLocksLeftForRecord(keySpace, holder, anchorKey, record.State);
+                return;
+            }
+
+            OrphanedRangeLockRule rule = record.State == LostSessionRecordState.Aborted
+                ? OrphanedRangeLockRule.AbortRecord
+                : OrphanedRangeLockRule.CommitRecord;
+
+            if (await ReleaseRangeLocks(holder, keySpace, durability, rule).ConfigureAwait(false) != KeyValueResponseType.Unlocked)
+            {
+                result = OrphanedRangeLockCheckResult.LockGone;
+                return;
+            }
+
+            result = OrphanedRangeLockCheckResult.ReleasedAfterRecord;
+            runtime.Logger.LogOrphanedRangeLocksReleasedAfterRecord(keySpace, holder, anchorKey, record.State);
+        }
+        catch (Exception ex)
+        {
+            runtime.Logger.LogOrphanedIntentCheckFailed(keySpace, holder, ex.GetType().Name, ex.Message);
+        }
+        finally
+        {
+            Interlocked.Increment(ref rangeLockEndedByResult[(int)result]);
+            DurableTransactionMetrics.OrphanedRangeLockCheckEnded(result);
+            Interlocked.Decrement(ref checksInFlight);
+        }
+    }
+}
+
+/// <summary>How a check of a range lock by <see cref="OrphanedIntentChecker.StartRangeLock"/> ended.</summary>
+internal enum OrphanedRangeLockCheckResult
+{
+    /// <summary>A node could not be asked, a record could not be read, or the check failed. The locks stay and are
+    /// due again later.</summary>
+    Unknown,
+
+    /// <summary>A node holds the session. The locks stay.</summary>
+    SessionPresent,
+
+    /// <summary>No node holds the session, no commit of the transaction proved its locks on this node, and the locks
+    /// were dropped.</summary>
+    Released,
+
+    /// <summary>No node holds the session, its commit proved its locks on this node, the record at the anchor is an
+    /// abort or a commit, and the locks were dropped.</summary>
+    ReleasedAfterRecord,
+
+    /// <summary>No node holds the session, its commit proved its locks on this node, and the record does not allow
+    /// the drop: no anchor, an undecided record, or no record that this node may abort. The locks stay.</summary>
+    LeftForRecord,
+
+    /// <summary>The transaction held no range lock with the session mark in the key space when the drop arrived.</summary>
+    LockGone,
+
+    /// <summary>The node already ran the most checks it runs at once.</summary>
+    NotStarted
 }
 
 /// <summary>How a check of <see cref="OrphanedIntentChecker"/> ended.</summary>

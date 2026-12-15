@@ -298,6 +298,16 @@ internal class TransactionContext
     /// </summary>
     public Dictionary<RangeLockKey, RangeLockMode>? RangeLocksAcquired { get; set; }
 
+    /// <summary>Whether the transaction holds a range lock now, as its registered operations recorded them.</summary>
+    internal bool HoldsRangeLock
+    {
+        get
+        {
+            lock (registryLock)
+                return RangeLocksAcquired is { Count: > 0 };
+        }
+    }
+
     /// <summary>
     /// The latest moment, in <see cref="NodeClock.TickCount64"/> milliseconds of this node, at which a lock
     /// this transaction was granted lapses on its own: the greatest grant time plus lease over every grant

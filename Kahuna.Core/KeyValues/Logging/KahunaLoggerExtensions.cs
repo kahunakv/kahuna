@@ -228,6 +228,18 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Information, Message = "Claimed write intent on {Key} of TxId={TransactionId} stays: no node holds a session for the transaction, and its record at {Anchor} is {Record}")]
     internal static partial void LogClaimedIntentLeftForRecord(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, string anchor, LostSessionRecordState record);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Range locks in {KeySpace} of TxId={TransactionId} were dropped: no node holds a session for the transaction, and no commit of it proved its locks on this node")]
+    internal static partial void LogOrphanedRangeLocksReleased(this ILogger<IKahuna> logger, string keySpace, HLCTimestamp transactionId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Range locks in {KeySpace} of TxId={TransactionId} were dropped: no node holds a session for the transaction, and its record at {Anchor} is {Record}")]
+    internal static partial void LogOrphanedRangeLocksReleasedAfterRecord(this ILogger<IKahuna> logger, string keySpace, HLCTimestamp transactionId, string anchor, LostSessionRecordState record);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Range locks in {KeySpace} of TxId={TransactionId} stay: no node holds a session for the transaction, its commit proved its locks on this node, and its record at {Anchor} is {Record}")]
+    internal static partial void LogOrphanedRangeLocksLeftForRecord(this ILogger<IKahuna> logger, string keySpace, HLCTimestamp transactionId, string anchor, LostSessionRecordState record);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Range locks in {KeySpace} of TxId={TransactionId} stay until their lease ends: no node holds a session for the transaction, and its commit proved its locks on this node with no record anchor")]
+    internal static partial void LogOrphanedRangeLocksLeftWithoutAnchor(this ILogger<IKahuna> logger, string keySpace, HLCTimestamp transactionId);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "Checking the session of TxId={TransactionId}, which holds {Key}, failed: {ExceptionType} {Reason}")]
     public static partial void LogOrphanedIntentCheckFailed(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, string exceptionType, string reason);
 

@@ -509,8 +509,9 @@ internal sealed class KeyValueReadHandler
 
     /// <summary>
     /// The probes of a grouped conflict probe request. The request carries the record anchor once, and it belongs
-    /// to the probes that claim the own staged intent (<see cref="KeyValueConflictChecks.OwnStagedIntent"/>). A
-    /// request from a sender that does not send the anchor gives no anchor.
+    /// to the probes that claim the own staged intent (<see cref="KeyValueConflictChecks.OwnStagedIntent"/>) and to
+    /// those that record a range lock proof (<see cref="KeyValueConflictChecks.RangeLockProof"/>). A request from a
+    /// sender that does not send the anchor gives no anchor.
     /// </summary>
     internal static List<KeyValueConflictProbe> DecodeTryCheckManyWriteIntents(GrpcTryCheckManyWriteIntentsRequest request)
     {
@@ -526,7 +527,7 @@ internal sealed class KeyValueReadHandler
                 (KeyValueDurability)item.Durability,
                 checks,
                 item.BaseRevision,
-                (checks & KeyValueConflictChecks.OwnStagedIntent) != 0 ? recordAnchorKey : null));
+                (checks & (KeyValueConflictChecks.OwnStagedIntent | KeyValueConflictChecks.RangeLockProof)) != 0 ? recordAnchorKey : null));
         }
 
         return keys;

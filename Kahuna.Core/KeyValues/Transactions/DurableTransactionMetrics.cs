@@ -1452,6 +1452,35 @@ internal static class DurableTransactionMetrics
     }
 
     /// <summary>
+    /// Checks of the session of a transaction whose range lock refused a request of another transaction, by result.
+    /// A firing of <c>released</c> or <c>released_after_record</c> marks the range locks of a transaction whose
+    /// coordinator session was lost, which would otherwise have refused the range until their lease ended.
+    /// </summary>
+    internal static readonly Counter<long> OrphanedRangeLockChecks =
+        Meter.CreateCounter<long>(
+            "kahuna.kv.orphaned_range_lock_checks",
+            description: "Checks of the session of a transaction that holds a contended range lock, by result.");
+
+    private static readonly KeyValuePair<string, object?> OrphanedRangeLockCheckReleasedAfterRecord = new("result", "released_after_record");
+
+    private static readonly KeyValuePair<string, object?> OrphanedRangeLockCheckLockGone = new("result", "lock_gone");
+
+    /// <summary>Counts one ended check of <see cref="OrphanedRangeLockChecks"/>.</summary>
+    internal static void OrphanedRangeLockCheckEnded(OrphanedRangeLockCheckResult result)
+    {
+        OrphanedRangeLockChecks.Add(1, result switch
+        {
+            OrphanedRangeLockCheckResult.Released => OrphanedIntentCheckReleased,
+            OrphanedRangeLockCheckResult.ReleasedAfterRecord => OrphanedRangeLockCheckReleasedAfterRecord,
+            OrphanedRangeLockCheckResult.SessionPresent => OrphanedIntentCheckSessionPresent,
+            OrphanedRangeLockCheckResult.LeftForRecord => OrphanedIntentCheckLeftForRecord,
+            OrphanedRangeLockCheckResult.LockGone => OrphanedRangeLockCheckLockGone,
+            OrphanedRangeLockCheckResult.NotStarted => OrphanedIntentCheckNotStarted,
+            _ => OrphanedIntentCheckUnknown
+        });
+    }
+
+    /// <summary>
     /// Point-key write intents a foreground writer took over from a yielding transaction, tagged by the
     /// operation that took them (lock, set, delete, extend). A firing marks maintenance work stepping aside for
     /// foreground work, exactly as the yield contract intends; a sustained rate against one owner marks a

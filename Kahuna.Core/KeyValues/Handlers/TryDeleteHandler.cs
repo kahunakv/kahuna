@@ -192,7 +192,7 @@ internal sealed class TryDeleteHandler : BaseHandler
         }
 
         // Validate if the key falls within any active range lock from another transaction
-        if (RangeLockChecks.KeyCoveredByForeignRangeLock(context, message.Key, entry.Bucket, message.TransactionId, currentTime))
+        if (RangeLockChecks.KeyCoveredByForeignRangeLock(context, message.Key, entry.Bucket, message.Durability, message.TransactionId, currentTime))
             return (new(KeyValueResponseType.MustRetry, 0), entry, currentTime, readFromBackend);
 
         return (null, entry, currentTime, readFromBackend);

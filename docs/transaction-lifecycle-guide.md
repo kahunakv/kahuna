@@ -891,7 +891,7 @@ The rule covers the intents of point locks taken one at a time or many at a time
 
 - An intent without the mark: a lock taken by a script transaction or directly through the lock API, and a
   lock request forwarded by a node that predates the mark.
-- A prefix lock and a range lock. Each has a lease.
+- A prefix lock. It has a lease. A range lock has its own rule (*Range locks of a lost session*, below).
 - A staged write that arrives after its session ended.
 
 `kahuna.kv.orphaned_intent_checks{result}` counts the checks: `released`, `session_present`, `unknown`
@@ -901,6 +901,49 @@ intents only: `released_after_abort_record` (the record at the anchor is an abor
 and `left_for_record` (the record is a commit, is undecided, or cannot prove an abort). One warning line names
 the key, the owner and the age of each lock removed. For a claimed intent, the warning line also names the
 anchor and the class of the abort, and an information line names the record state of an intent that stays.
+
+**Range locks of a lost session.** A range lock is a lease in the memory of the leader of its range. The session
+renews it on each reaper tick and releases it at the commit or the rollback. When the node of the session is
+lost, nothing renews or releases the lock. Until its lease ends, it refuses every write into its range and every
+range lock that conflicts with it.
+
+An acquire that the session registered marks the lock, when the leader also reported the term of the grant for
+the lock proof of the commit. A node that forwards the acquire sends the mark in the `SessionRegistered` field of
+the request. A renewal keeps the mark. The leader checks the session of the owner when a marked lock refuses a
+request of another transaction: a write, a delete, a lease extension, the conflict check of a commit, or a range
+lock that conflicts. The check starts when the lock has stood on this node for 2 seconds, and at most once every
+5 seconds for each lock. It asks every node for the session, as for an intent. When no node holds the session,
+the record of the lock proof on this node decides:
+
+| Lock proof of the commit on this node | Result |
+|---|---|
+| None | The leader records the lapse of the lock and drops it. A lock proof that arrives later finds the lapse, and the commit answers `Aborted` |
+| With the record anchor | The leader reads the record at the anchor, with the same aborts as for a claimed intent. It drops the lock on an abort or a commit. An undecided record, or a record that the node cannot conclude, keeps the lock |
+| Without a record anchor | The lock stays until its lease ends |
+
+A commit whose transaction holds a range lock asks each leader to record its lock proof
+(`KeyValueConflictChecks.RangeLockProof`, sent with `LeaderTerm`), with the record anchor. The leader writes the
+record of the proof before it confirms its leadership and reads the lapses. The drop writes the lapse before it
+reads the records again. A full fence sits between the write and the read on each side, so a commit and a drop
+cannot both pass. A commit whose proof passed can still be in flight, so only the record at its anchor allows the
+drop of its locks. The release of a range lock of the transaction removes the record of its proof. Otherwise the
+record stays for the session liveness ceiling.
+
+The drop removes every marked lock of the transaction in the key space. In the range of each lock, it also
+removes the write intents of the transaction that are not claimed and not prepared, with their staged writes.
+After a commit record, the staged writes stay, and the settlement of the commit resolves them.
+
+These range locks are left alone:
+
+- A lock without the mark: a lock taken outside a session, a lock that a batched probe takes, a lock that
+  arrived by a split or a merge, and a lock request forwarded by a node that predates the mark.
+- A lock whose commit proved it without a record anchor: the commit of a transaction with no persistent write.
+
+`kahuna.kv.orphaned_range_lock_checks{result}` counts the checks: `released`, `released_after_record`,
+`session_present`, `left_for_record`, `lock_gone` (the transaction held no marked lock in the key space when the
+drop arrived), `unknown` and `not_started`. The range lock checks share the limit of 16 checks at a time with the
+intent checks. A warning line names the key space and the owner of each drop, and an information line names the
+record state of a lock that stays.
 
 ---
 
@@ -1188,7 +1231,7 @@ The time of a commit call and its stages are in §6.8.
 | Durable stores | `Transactions/TransactionRecordStore.cs`, `PreparedIntentStore.cs` (+ their state machines) |
 | Deferred-window visibility | `Handlers/DurableReadVisibility.cs`, `PreparedIntentVisibility.cs`, `ForeignIntentWriteResolver.cs` |
 | Commit or rollback of a lost session | `Transactions/TransactionCoordinator.LostSession.cs` |
-| Locks of an ended session | `KeyValues/OrphanedIntentChecker.cs`, `KeyValues/Data/KeyValueWriteIntent.cs` (`KeyValueOrphanedIntent`), `KeyValues/SessionRegisteredScope.cs`, `Locator/LocatorTransactionOperations.cs` (`LocateSessionAsync`) |
+| Locks of an ended session | `KeyValues/OrphanedIntentChecker.cs`, `KeyValues/Data/KeyValueWriteIntent.cs` (`KeyValueOrphanedIntent`), `KeyValues/Data/KeyValueOrphanedRangeLock.cs`, `KeyValues/LapsedRangeLockRegistry.cs`, `KeyValues/SessionRegisteredScope.cs`, `Locator/LocatorTransactionOperations.cs` (`LocateSessionAsync`) |
 | Recovery | `Transactions/DurableTransactionRecovery.cs` |
 | Aggregator | `KeyValues/Writes/` (`PartitionWriteAggregator`, `DurableProposalSubmission`, `IPartitionBatchExecutor`) |
 | Replication | `Replication/` (`ReplicationTypes`, `ReplicationSerializer`, restorers) |

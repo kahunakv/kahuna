@@ -15,8 +15,9 @@ namespace Kahuna.Shared.KeyValue;
 /// Ignored by every other check.</param>
 /// <param name="RecordAnchorKey">For <see cref="KeyValueConflictChecks.OwnStagedIntent"/>: the record anchor of the
 /// probing transaction, the key whose partition holds its transaction record. The key's leader stores it on the intent
-/// that the probe claims, so that a later check can read the record of a claimed intent whose session was lost. Null
-/// when the transaction has no anchor or the sender does not send one. Ignored by every other check.</param>
+/// that the probe claims, so that a later check can read the record of a claimed intent whose session was lost. For
+/// <see cref="KeyValueConflictChecks.RangeLockProof"/>: the same anchor, which the leader records with the lock proof.
+/// Null when the transaction has no anchor or the sender does not send one. Ignored by every other check.</param>
 public readonly record struct KeyValueConflictProbe(
     string Key,
     KeyValueDurability Durability,

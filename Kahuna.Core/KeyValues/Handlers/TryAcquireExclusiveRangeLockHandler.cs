@@ -111,7 +111,10 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
                             continue;
                         if (RangeLockChecks.RangesOverlap(message.StartKey, message.StartInclusive, message.EndKey, message.EndInclusive,
                                 other.StartKey, other.StartInclusive, other.EndKey, other.EndInclusive))
+                        {
+                            KeyValueOrphanedRangeLock.StartCheckIfDue(context, keySpace, message.Durability, other);
                             return KeyValueResponse.Denied(KeyValueResponseType.AlreadyLocked, other.TransactionId);
+                        }
                     }
 
                     // PlaceWriteIntents is atomic: a mid-loop conflict rolls back every intent it wrote, so a
@@ -125,6 +128,9 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
                 // X → S downgrade or same-mode re-entry: refresh the expiry from *now* so the
                 // caller can extend the lock beyond its original TTL (heartbeat / lease-renewal).
                 RangeLockChecks.StartLease(context.Configuration.Clock, existing, currentTime, message.ExpiresMs, context.SessionOwnedIntentCeilingMs);
+
+                // The coordinator's own renewal is not registered on the session; it keeps the mark.
+                existing.SessionRegistered |= message.SessionRegistered;
                 return KeyValueStaticResponses.LockedResponse;
             }
 
@@ -151,7 +157,10 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
 
                 if (RangeLockChecks.RangesOverlap(message.StartKey, message.StartInclusive, message.EndKey, message.EndInclusive,
                         existing.StartKey, existing.StartInclusive, existing.EndKey, existing.EndInclusive))
+                {
+                    KeyValueOrphanedRangeLock.StartCheckIfDue(context, keySpace, message.Durability, existing);
                     return KeyValueResponse.Denied(KeyValueResponseType.AlreadyLocked, existing.TransactionId);
+                }
             }
         }
 
@@ -190,6 +199,8 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
             EndKey         = message.EndKey,
             EndInclusive   = message.EndInclusive,
             Mode           = message.RangeLockMode,
+            SessionRegistered = message.SessionRegistered,
+            PlantedAtTick  = context.Configuration.Clock.TickCount64,
         };
 
         RangeLockChecks.StartLease(context.Configuration.Clock, rangeLock, currentTime, message.ExpiresMs, context.SessionOwnedIntentCeilingMs);

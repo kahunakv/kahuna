@@ -272,7 +272,7 @@ internal sealed class TrySetHandler : BaseHandler
         }
 
         // Validate if the key falls within any active range lock from another transaction
-        if (RangeLockChecks.KeyCoveredByForeignRangeLock(context, message.Key, entry.Bucket, message.TransactionId, currentTime, out HLCTimestamp rangeLockHolder))
+        if (RangeLockChecks.KeyCoveredByForeignRangeLock(context, message.Key, entry.Bucket, message.Durability, message.TransactionId, currentTime, out HLCTimestamp rangeLockHolder))
             return (KeyValueResponse.Denied(KeyValueResponseType.MustRetry, rangeLockHolder), entry, exists, readFromBackend);
 
         return (null, entry, exists, readFromBackend);

@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Time;
 using Kommander.Time;
+using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Handlers;
 
@@ -19,18 +20,21 @@ internal static class RangeLockChecks
 
     /// <summary>
     /// Returns true when <paramref name="key"/> falls within the bounds of an active range lock
-    /// held by a transaction other than <paramref name="txId"/>.
+    /// held by a transaction other than <paramref name="txId"/>. The caller refuses its request then, so a lock that
+    /// is due for a check of its owner's session starts one (<see cref="KeyValueOrphanedRangeLock"/>).
+    /// <paramref name="durability"/> is that of the request, which is that of the actor that holds the lock.
     /// </summary>
     internal static bool KeyCoveredByForeignRangeLock(
         KeyValueContext context,
         string key,
         string? bucket,
+        KeyValueDurability durability,
         HLCTimestamp txId,
         HLCTimestamp currentTime)
-        => KeyCoveredByForeignRangeLock(context, key, bucket, txId, currentTime, out _);
+        => KeyCoveredByForeignRangeLock(context, key, bucket, durability, txId, currentTime, out _);
 
     /// <summary>
-    /// Same as <see cref="KeyCoveredByForeignRangeLock(KeyValueContext, string, string?, HLCTimestamp, HLCTimestamp)"/>,
+    /// Same as <see cref="KeyCoveredByForeignRangeLock(KeyValueContext, string, string?, KeyValueDurability, HLCTimestamp, HLCTimestamp)"/>,
     /// and also names the covering lock's owner in <paramref name="holder"/> so the caller can report who
     /// it is waiting behind. Zero when no foreign range lock covers the key.
     /// </summary>
@@ -38,6 +42,7 @@ internal static class RangeLockChecks
         KeyValueContext context,
         string key,
         string? bucket,
+        KeyValueDurability durability,
         HLCTimestamp txId,
         HLCTimestamp currentTime,
         out HLCTimestamp holder)
@@ -60,6 +65,7 @@ internal static class RangeLockChecks
 
             if (KeyInRange(key, rangeLock))
             {
+                KeyValueOrphanedRangeLock.StartCheckIfDue(context, bucket, durability, rangeLock);
                 holder = rangeLock.TransactionId;
                 return true;
             }

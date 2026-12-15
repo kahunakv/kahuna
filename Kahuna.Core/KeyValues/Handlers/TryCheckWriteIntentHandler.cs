@@ -115,7 +115,7 @@ internal sealed class TryCheckWriteIntentHandler : BaseHandler
         // entry-derived bucket would answer "no lock" for a phantom insert or a key that is not resident, exactly
         // the cases a range lock exists to cover.
         if ((message.ConflictChecks & KeyValueConflictChecks.ForeignRangeLock) != 0
-            && RangeLockChecks.KeyCoveredByForeignRangeLock(context, message.Key, GetBucket(message.Key), message.TransactionId, currentTime))
+            && RangeLockChecks.KeyCoveredByForeignRangeLock(context, message.Key, GetBucket(message.Key), message.Durability, message.TransactionId, currentTime))
             return KeyValueStaticResponses.AbortedResponse;
 
         HLCTimestamp commitFloor = HLCTimestamp.Zero;

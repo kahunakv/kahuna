@@ -487,6 +487,7 @@ internal sealed class LocalLockOperations
         request.EndKey         = endKey;
         request.EndInclusive   = endInclusive;
         request.RangeLockMode  = mode;
+        request.SessionRegistered = SessionRegisteredScope.IsActive;
 
         try
         {

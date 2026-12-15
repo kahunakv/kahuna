@@ -66,6 +66,13 @@ internal sealed class LocalKeyValueReadOperations
 
     private NodeClock clock => runtime.Configuration.Clock;
 
+    /// <summary>The longest a session can live, which bounds how long this node keeps the record of a lock proof
+    /// (see <see cref="KeyValueContext.SessionOwnedIntentCeilingMs"/>, the same value on an actor).</summary>
+    private int SessionOwnedCeilingMs =>
+        runtime.Configuration.SessionOwnedIntentCeilingMs > 0
+            ? runtime.Configuration.SessionOwnedIntentCeilingMs
+            : Transactions.TransactionCoordinator.SessionMaxLifespanMs(runtime.Configuration);
+
     private ILogger<IKahuna> logger => runtime.Logger;
 
     private KeyValueLocator locator => runtime.Locator;
@@ -1108,6 +1115,12 @@ internal sealed class LocalKeyValueReadOperations
         // node leads the partition.
         if ((checks & KeyValueConflictChecks.LeaderTerm) != 0)
         {
+            // The record of the proof is written before the lapses are read below: a range lock check of a lost
+            // session that drops a lock records the lapse first and reads this record after it, so one of the two
+            // sees the other (LapsedRangeLockRegistry.TryRecordLapseWithoutCommitProof).
+            if ((checks & KeyValueConflictChecks.RangeLockProof) != 0)
+                runtime.LapsedRangeLocks.RecordCommitProof(transactionId, probe.RecordAnchorKey, SessionOwnedCeilingMs);
+
             KeyValueResponseType leadership = await locator.CheckLeaderTerm(key, baseRevision, CancellationToken.None);
 
             // An unbroken leadership proves that no leader change dropped the transaction's locks. It does not
