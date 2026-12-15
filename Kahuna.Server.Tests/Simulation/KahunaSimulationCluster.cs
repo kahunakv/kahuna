@@ -84,6 +84,11 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
 
     private long nextUpdateNodesAt;
 
+    private long nextPlacementPassAt;
+
+    /// <summary>The replica sets that the journal holds last. Used by the stepping thread only.</summary>
+    private string? recordedReplicaSets;
+
     private int activeSteppers;
 
     private bool disposed;
@@ -175,8 +180,53 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
 
     public int NodeCount => nodes.Length;
 
-    /// <summary>The partitions of the cluster: the meta partition and the data partitions.</summary>
+    /// <summary>The partitions that the cluster starts with: the meta partition and the data partitions.</summary>
     public int PartitionCount => options.InitialPartitions + 1;
+
+    /// <summary>Every partition that <see cref="PartitionIds"/> found during the run, removed partitions included.</summary>
+    private readonly SortedSet<int> seenPartitions = [];
+
+    /// <summary>
+    /// The partitions of the start, and every partition that the partition map of a running node holds now. A range
+    /// split adds a partition and a range merge removes one, so the set changes during a run. In ascending order.
+    /// </summary>
+    public int[] PartitionIds()
+    {
+        SortedSet<int> ids = [];
+
+        for (int partitionId = 0; partitionId < PartitionCount; partitionId++)
+            ids.Add(partitionId);
+
+        foreach (KahunaSimulationNode node in nodes)
+        {
+            if (!node.IsRunning)
+                continue;
+
+            try
+            {
+                foreach (Kommander.System.RaftPartitionRange range in node.Raft!.GetPartitionMap())
+                    ids.Add(range.PartitionId);
+            }
+            catch (ObjectDisposedException)
+            {
+                // A node that a crash stopped in the meantime has no map to read.
+            }
+        }
+
+        lock (seenPartitions)
+            seenPartitions.UnionWith(ids);
+
+        return [.. ids];
+    }
+
+    /// <summary>Every partition that the run found so far, removed partitions included. In ascending order.</summary>
+    public int[] SeenPartitionIds()
+    {
+        PartitionIds();
+
+        lock (seenPartitions)
+            return [.. seenPartitions];
+    }
 
     /// <summary>Steps run so far.</summary>
     public int StepNumber { get; private set; }
@@ -438,6 +488,19 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
                 node.Raft!.TimerService.TriggerCheckLeader();
         }
 
+        // The placement pass acts only on the leader of the meta partition; each node gets the call, as the
+        // production timer gives it.
+        if (options.PlacementPassIntervalMilliseconds > 0 && Clock.LogicalMilliseconds >= nextPlacementPassAt)
+        {
+            nextPlacementPassAt = Clock.LogicalMilliseconds + options.PlacementPassIntervalMilliseconds;
+
+            foreach (KahunaSimulationNode node in nodes)
+            {
+                if (node.IsRunning && !node.Paused)
+                    node.Raft!.TimerService.TriggerPlacement();
+            }
+        }
+
         foreach (KahunaSimulationNode node in nodes)
         {
             if (!node.IsRunning || node.Paused)
@@ -449,6 +512,9 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
 
         await RaftTransport.DeliverAll().ConfigureAwait(false);
         await SettleAsync(cancellationToken).ConfigureAwait(false);
+
+        if (options.PlacementPassIntervalMilliseconds > 0)
+            RecordReplicaSets();
 
         if (RecordFingerprints)
         {
@@ -611,6 +677,75 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Writes the replica sets of the data partitions to the journal when they change, as the partition map of the first
+    /// running node that is not paused holds them.
+    /// </summary>
+    private void RecordReplicaSets()
+    {
+        KahunaSimulationNode? reader = null;
+
+        foreach (KahunaSimulationNode node in nodes)
+        {
+            if (node.IsRunning && !node.Paused)
+            {
+                reader = node;
+                break;
+            }
+        }
+
+        if (reader is null)
+            return;
+
+        StringBuilder text = new();
+
+        try
+        {
+            foreach (Kommander.System.RaftPartitionRange range in reader.Raft!.GetPartitionMap().OrderBy(range => range.PartitionId))
+            {
+                if (range.State != Kommander.System.RaftPartitionState.Active || range.Replicas.Count == 0)
+                    continue;
+
+                text.Append(" p").Append(range.PartitionId).Append(" [");
+
+                for (int i = 0; i < range.Replicas.Count; i++)
+                {
+                    Kommander.System.RaftReplica replica = range.Replicas[i];
+
+                    if (i > 0)
+                        text.Append(", ");
+
+                    text.Append(NodeNameOf(replica.Endpoint)).Append(' ').Append(replica.Role);
+                }
+
+                text.Append(']');
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        string described = text.ToString();
+
+        if (string.Equals(described, recordedReplicaSets, StringComparison.Ordinal))
+            return;
+
+        recordedReplicaSets = described;
+        Record($"replica sets as node {reader.Index} sees them:{described}");
+    }
+
+    private string NodeNameOf(string endpoint)
+    {
+        foreach (KahunaSimulationNode node in nodes)
+        {
+            if (string.Equals(node.Endpoint, endpoint, StringComparison.Ordinal))
+                return "n" + node.Index;
+        }
+
+        return endpoint;
+    }
+
     /// <summary>True when a simulated wait, a held inter-node call or a held Raft message can explain a busy actor.</summary>
     private bool ExternallyBlocked() =>
         Clock.PendingDelayCount > 0 || CallGate.Held.Count > 0 || RaftTransport.PendingCount > 0;
@@ -633,7 +768,8 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
 
     private long[] ReadCounters()
     {
-        long[] counters = new long[8 + nodes.Length * (3 + 2 * PartitionCount)];
+        int[] partitionIds = PartitionIds();
+        long[] counters = new long[8 + nodes.Length * (3 + 2 * partitionIds.Length)];
         int i = 0;
 
         counters[i++] = RaftTransport.DeliveredCount;
@@ -652,7 +788,7 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
             counters[i++] = node.Storage.Writes + node.Storage.FailedWrites;
             counters[i++] = node.Storage.PendingWrites;
 
-            for (int partitionId = 0; partitionId < PartitionCount; partitionId++)
+            foreach (int partitionId in partitionIds)
             {
                 counters[i++] = node.IsRunning ? node.Raft!.GetCommitIndex(partitionId) : -1;
                 counters[i++] = node.Wal.GetMaxLog(partitionId);
@@ -995,6 +1131,11 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
             raftConfiguration.ApplicationDurabilityProvider = wrap(node.Index, raftConfiguration.ApplicationDurabilityProvider);
         }
 
+        // Kommander promotes a learner after it stayed caught up for this window, measured on the wall clock. A window
+        // of 0 promotes it at the next pass that finds it caught up, so the simulated time alone sets when that is.
+        if (options.PlacementPassIntervalMilliseconds > 0)
+            ((RaftManager)built.Raft).Configuration.LearnerPromotionStableWindow = TimeSpan.Zero;
+
         node.IncarnationWal = incarnationWal;
         node.View = view;
         node.Node = built;
@@ -1081,12 +1222,13 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
     public string Fingerprint()
     {
         StringBuilder text = new();
+        int[] partitionIds = PartitionIds();
 
         foreach (KahunaSimulationNode node in nodes)
         {
             text.Append("node ").Append(node.Index).Append(' ').Append(node.State);
 
-            for (int partitionId = 0; partitionId < PartitionCount; partitionId++)
+            foreach (int partitionId in partitionIds)
             {
                 bool leads = false;
 
@@ -1153,6 +1295,7 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
     public string DescribeState()
     {
         StringBuilder text = new();
+        int[] partitionIds = PartitionIds();
         text.Append("Raft messages pending: ").Append(RaftTransport.PendingCount)
             .Append("; inter-node calls held: ").Append(CallGate.Held.Count)
             .Append("; virtual delays pending: ").Append(Clock.PendingDelayCount).Append(". ");
@@ -1168,7 +1311,7 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
             {
                 text.Append(" leads [");
 
-                for (int partitionId = 0; partitionId < PartitionCount; partitionId++)
+                foreach (int partitionId in partitionIds)
                 {
                     try
                     {
@@ -1184,8 +1327,8 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
 
                 text.Append("] commit [");
 
-                for (int partitionId = 0; partitionId < PartitionCount; partitionId++)
-                    text.Append(node.Raft!.GetCommitIndex(partitionId)).Append(' ');
+                foreach (int partitionId in partitionIds)
+                    text.Append(partitionId).Append(':').Append(node.Raft!.GetCommitIndex(partitionId)).Append(' ');
 
                 text.Append(']');
             }

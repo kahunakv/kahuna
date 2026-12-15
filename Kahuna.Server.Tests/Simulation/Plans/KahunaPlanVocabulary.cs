@@ -134,12 +134,52 @@ internal enum KahunaActionKind
     /// the transaction reaches the claim crashes the node. <see cref="Restart"/> repairs it.
     /// </summary>
     CrashAfterClaim,
+
+    /// <summary>
+    /// Splits the range of the ranged key space at one of the keys that the workloads write: key <c>value</c> modulo
+    /// their count, in ordinal order. The leader of the meta partition runs the split. Only a mix with range moves
+    /// draws it.
+    /// </summary>
+    SplitRange,
+
+    /// <summary>
+    /// Runs one merge pass on the leader of the meta partition. The pass merges one pair of adjacent ranges of the
+    /// ranged key space, whatever their size. Only a mix with range moves draws it.
+    /// </summary>
+    MergeRanges,
+
+    /// <summary>
+    /// Sets the replication factor of one data partition through the leader of the meta partition. <c>value</c> holds
+    /// a replica slot and the factor (see <see cref="KahunaPlanVocabulary.TrimValue"/>). The slot picks the partition
+    /// when the action runs: the data partitions of the map of that leader, in id order, at the slot modulo their
+    /// count. The placement pass then removes replicas down to the factor. <see cref="RestoreReplicas"/> repairs it.
+    /// Only a mix with replica moves draws it.
+    /// </summary>
+    TrimReplicas,
+
+    /// <summary>
+    /// Clears the replication factor that <see cref="TrimReplicas"/> set through replica slot <c>value</c>, so the
+    /// placement pass adds the replicas back.
+    /// </summary>
+    RestoreReplicas,
 }
 
 /// <summary>How the plan machinery reads <see cref="KahunaActionKind"/>: which actions open a fault and which repair one.</summary>
 internal sealed class KahunaPlanVocabulary : ScenarioVocabulary<KahunaActionKind>
 {
     public static KahunaPlanVocabulary Instance { get; } = new();
+
+    /// <summary>The replica slots of <see cref="KahunaActionKind.TrimReplicas"/>: at most this many partitions run with fewer replicas at once.</summary>
+    public const int ReplicaSlots = 3;
+
+    /// <summary>The value of a <see cref="KahunaActionKind.TrimReplicas"/> action: the slot times 2, plus the replication factor minus 1.</summary>
+    public static long TrimValue(int slot, int replicationFactor) => slot * 2L + (replicationFactor - 1);
+
+    /// <summary>The replica slot of a <see cref="KahunaActionKind.TrimReplicas"/> value.</summary>
+    public static int TrimSlot(long value) => (int)(Math.Max(0, value) / 2 % ReplicaSlots);
+
+    /// <summary>The replication factor of a <see cref="KahunaActionKind.TrimReplicas"/> value: 1 or 2.</summary>
+    public static int TrimReplicationFactor(long value) => 1 + (int)(Math.Max(0, value) % 2);
 
     public static string NodeName(int index) => "n" + index.ToString(CultureInfo.InvariantCulture);
 
@@ -163,6 +203,7 @@ internal sealed class KahunaPlanVocabulary : ScenarioVocabulary<KahunaActionKind
         KahunaActionKind.SlowWal => "slow-wal:" + action.Target,
         KahunaActionKind.SkewClock => "skew:" + action.Target,
         KahunaActionKind.HoldSnapshot => "hold:" + action.Target,
+        KahunaActionKind.TrimReplicas => "replicas:" + TrimSlot(action.Value).ToString(CultureInfo.InvariantCulture),
         _ => null,
     };
 
@@ -177,6 +218,7 @@ internal sealed class KahunaPlanVocabulary : ScenarioVocabulary<KahunaActionKind
         KahunaActionKind.FastWal => "slow-wal:" + action.Target,
         KahunaActionKind.UnskewClock => "skew:" + action.Target,
         KahunaActionKind.ReleaseSnapshot => "hold:" + action.Target,
+        KahunaActionKind.RestoreReplicas => "replicas:" + (Math.Max(0, action.Value) % ReplicaSlots).ToString(CultureInfo.InvariantCulture),
         _ => null,
     };
 

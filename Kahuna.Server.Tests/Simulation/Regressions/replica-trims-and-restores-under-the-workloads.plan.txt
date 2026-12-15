@@ -1,0 +1,42 @@
+seed=12
+registers=True
+appends=True
+bank=True
+snapshots=True
+locks=True
+sequences=True
+node-faults=False
+call-faults=False
+storage-faults=False
+clock-skew=False
+range-moves=False
+replica-moves=True
+keys=3
+accounts=4
+
+000 Write n0 value=0
+001 Transfer n1 value=1
+002 Append n2 value=1
+003 Acquire n0 value=0
+004 NextValue n1
+005 TrimReplicas value=0
+006 Steps value=40
+007 Write n1 value=1
+008 SnapshotWrite n2
+009 Transfer n0 value=35
+010 Read n2 value=0
+011 Release n0 value=0
+012 Steps value=40
+013 TrimReplicas value=3
+014 Append n0 value=0
+015 BankRead n1
+016 NextValue n2
+017 Steps value=60
+018 RestoreReplicas value=0
+019 Write n2 value=2
+020 SnapshotRead n0
+021 Steps value=60
+022 RestoreReplicas value=1
+023 BankRead n0
+024 Read n1 value=1
+025 Steps value=60

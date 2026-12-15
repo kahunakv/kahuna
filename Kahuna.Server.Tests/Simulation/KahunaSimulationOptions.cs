@@ -34,6 +34,13 @@ internal sealed class KahunaSimulationOptions
     public long UpdateNodesIntervalMilliseconds { get; init; } = 250;
 
     /// <summary>
+    /// The simulated time between two replica placement passes of each node, or 0 for none. The nodes run no Raft
+    /// timer of their own, so with 0 a replica moves only when a test calls the placement pass. When it is above 0, the
+    /// learner promotion window of each node is 0, because Kommander measures that window on the wall clock.
+    /// </summary>
+    public long PlacementPassIntervalMilliseconds { get; init; }
+
+    /// <summary>
     /// The step at which the start ends at the earliest. A start that elects every leader earlier keeps stepping
     /// until this step, so the runs of one plan begin their actions at the same simulated time.
     /// </summary>

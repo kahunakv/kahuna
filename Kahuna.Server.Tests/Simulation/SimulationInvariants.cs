@@ -28,8 +28,14 @@ namespace Kahuna.Server.Tests.Simulation;
 /// <item><see cref="RangeMapValid"/>: the range map of each node covers each key space with no gap and no
 /// overlap.</item>
 /// </list>
-/// After a heal and a settle, <see cref="CheckConverged"/> adds two rules: no prepared intent stays unresolved
-/// (<see cref="NoUnresolvedIntents"/>), and the stores of the replicas agree (<see cref="ReplicasAgree"/>).
+/// After a heal and a settle, <see cref="CheckConverged"/> adds four rules: each data partition that has a replica set
+/// has a voter on each node and no replication factor of its own (<see cref="ReplicaSetsFull"/>), no prepared intent
+/// stays unresolved (<see cref="NoUnresolvedIntents"/>), the stores of the replicas agree (<see cref="ReplicasAgree"/>),
+/// and the range maps of the nodes agree and route each range to a partition that the node knows
+/// (<see cref="RangeMapsAgree"/>).
+/// <para>A node that stops being a replica of a partition deletes its copy, and a copy that it gets later starts again
+/// from the first entry. The checks thus forget the commit index and the entry cursor of a node for a partition that
+/// it does not host.</para>
 /// </summary>
 internal sealed class SimulationInvariants
 {
@@ -47,6 +53,18 @@ internal sealed class SimulationInvariants
 
     /// <summary>Two replicas whose stores differ after a heal and a settle.</summary>
     public const string ReplicasAgree = "replicas-agree";
+
+    /// <summary>
+    /// Two nodes whose range maps differ after a heal and a settle, or a range that routes to a partition that is not
+    /// in the partition map of its node.
+    /// </summary>
+    public const string RangeMapsAgree = "range-maps-agree";
+
+    /// <summary>
+    /// A data partition with a replica set that lacks a voter on a node, holds a replica that is not a voter, or keeps a
+    /// replication factor of its own, after a heal and a settle.
+    /// </summary>
+    public const string ReplicaSetsFull = "replica-sets-full";
 
     private readonly KahunaSimulationCluster cluster;
 
@@ -85,14 +103,14 @@ internal sealed class SimulationInvariants
         lockTokens.Remove((node.Index, node.Incarnation));
         ResetCommittedEntryCursor(node.Index);
 
-        for (int partitionId = 0; partitionId < cluster.PartitionCount; partitionId++)
+        foreach (int partitionId in cluster.SeenPartitionIds())
             highestCommit.Remove(CommitKey(node, partitionId));
     }
 
     /// <summary>Makes the next step read the committed entries of a node again from the first one.</summary>
     public void ResetCommittedEntryCursor(int nodeIndex)
     {
-        for (int partitionId = 0; partitionId < cluster.PartitionCount; partitionId++)
+        foreach (int partitionId in cluster.SeenPartitionIds())
             nextCommittedRead.Remove((nodeIndex, partitionId));
     }
 
@@ -102,7 +120,7 @@ internal sealed class SimulationInvariants
     /// <summary>Runs every check against the settled state of the cluster.</summary>
     public Task CheckStepAsync(int stepNumber)
     {
-        for (int partitionId = 0; partitionId < cluster.PartitionCount; partitionId++)
+        foreach (int partitionId in cluster.PartitionIds())
         {
             IReadOnlyList<RaftPartitionView> views = ReadViews(partitionId);
 
@@ -202,6 +220,9 @@ internal sealed class SimulationInvariants
     /// </summary>
     public InvariantViolationException? CheckConverged(int stepNumber)
     {
+        if (CheckReplicaSetsFull(stepNumber) is { } partial)
+            return partial;
+
         string? digest = null;
         int digestNode = -1;
 
@@ -210,11 +231,14 @@ internal sealed class SimulationInvariants
             if (!node.IsRunning)
                 continue;
 
-            int intents = ((KahunaManager)node.Node!.Kahuna).KeyValues.DurablePreparedIntentStore.Count;
+            KeyValuesManager keyValues = ((KahunaManager)node.Node!.Kahuna).KeyValues;
+            int intents = keyValues.DurablePreparedIntentStore.Count;
 
             if (intents > 0)
                 return new InvariantViolationException(
-                    NoUnresolvedIntents, $"Step {stepNumber}: node {node.Index} holds {intents} prepared intent(s) after the heal.", stepNumber, null, null, null);
+                    NoUnresolvedIntents,
+                    $"Step {stepNumber}: node {node.Index} holds {intents} prepared intent(s) after the heal: {DescribeIntents(keyValues)}",
+                    stepNumber, null, null, null);
 
             string nodeDigest = KahunaSimulationCluster.StoreDigest(node);
 
@@ -233,8 +257,98 @@ internal sealed class SimulationInvariants
             }
         }
 
+        return CheckRangeMapsAgree(stepNumber);
+    }
+
+    /// <summary>
+    /// Checks that each active data partition with a replica set has a voter on each node of the cluster and no
+    /// replication factor of its own, in the partition map of each running node. A partition with no replica set runs
+    /// on each node.
+    /// </summary>
+    private InvariantViolationException? CheckReplicaSetsFull(int stepNumber)
+    {
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            if (!node.IsRunning)
+                continue;
+
+            foreach (Kommander.System.RaftPartitionRange range in node.Raft!.GetPartitionMap())
+            {
+                if (range.State != Kommander.System.RaftPartitionState.Active || range.Replicas.Count == 0)
+                    continue;
+
+                int voters = range.Replicas.Count(replica => replica.Role == Kommander.System.RaftReplicaRole.Voter);
+
+                if (range.ReplicationFactor == 0 && voters == cluster.NodeCount && range.Replicas.Count == cluster.NodeCount)
+                    continue;
+
+                return new InvariantViolationException(
+                    ReplicaSetsFull,
+                    $"Step {stepNumber}: in the partition map of node {node.Index}, partition {range.PartitionId} has replication factor " +
+                    $"{range.ReplicationFactor} and replicas [{string.Join(", ", range.Replicas.Select(replica => $"{replica.Endpoint} {replica.Role}"))}].",
+                    stepNumber, null, null, null);
+            }
+        }
+
         return null;
     }
+
+    private InvariantViolationException? CheckRangeMapsAgree(int stepNumber)
+    {
+        string? described = null;
+        int describedNode = -1;
+
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            if (!node.IsRunning)
+                continue;
+
+            RangeMap map = ((KahunaManager)node.Node!.Kahuna).KeyValues.RangeMapStore.Current;
+            HashSet<int> partitions = [];
+
+            foreach (Kommander.System.RaftPartitionRange range in node.Raft!.GetPartitionMap())
+                partitions.Add(range.PartitionId);
+
+            foreach (RangeDescriptor descriptor in map.Descriptors)
+            {
+                if (!partitions.Contains(descriptor.PartitionId))
+                    return new InvariantViolationException(
+                        RangeMapsAgree,
+                        $"Step {stepNumber}: node {node.Index} routes {Describe(descriptor)} to partition {descriptor.PartitionId}, " +
+                        $"which its partition map does not hold ({string.Join(", ", partitions.Order())}).",
+                        stepNumber, null, null, null);
+            }
+
+            string text = string.Join("; ", map.Descriptors.Select(Describe)) + " retired [" + string.Join(", ", map.RetiredPartitionIds) + "]";
+
+            if (described is null)
+            {
+                described = text;
+                describedNode = node.Index;
+            }
+            else if (!string.Equals(described, text, StringComparison.Ordinal))
+            {
+                return new InvariantViolationException(
+                    RangeMapsAgree,
+                    $"Step {stepNumber}: the range map of node {node.Index} ({text}) differs from the range map of node {describedNode} ({described}).",
+                    stepNumber, null, null, null);
+            }
+        }
+
+        return null;
+
+        static string Describe(RangeDescriptor descriptor) =>
+            $"{descriptor.KeySpace} [{descriptor.StartKey ?? "-inf"}, {descriptor.EndKey ?? "+inf"}) p{descriptor.PartitionId} g{descriptor.Generation}";
+    }
+
+    /// <summary>The first prepared intents of a node: key, transaction, epoch, resolution, record anchor and deadlines.</summary>
+    private static string DescribeIntents(KeyValuesManager keyValues) =>
+        string.Join("; ", keyValues.DurablePreparedIntentStore.Snapshot()
+            .OrderBy(intent => intent.Key, StringComparer.Ordinal)
+            .Take(8)
+            .Select(intent =>
+                $"{intent.Key} tx {intent.TransactionId} epoch {intent.Epoch} {intent.Resolution} anchor {intent.RecordAnchorKey} " +
+                $"commit {intent.CommitTimestamp} recovery {intent.RecoveryDeadline} origin {intent.Origin ?? "none"}"));
 
     /// <summary>The keys whose rows differ between the stores of two nodes, with the row of each node.</summary>
     private static string DescribeStoreDifference(KahunaSimulationNode first, KahunaSimulationNode second)
@@ -345,7 +459,12 @@ internal sealed class SimulationInvariants
                 // -1: the node does not host the partition now, for example while it builds it at start-up.
                 long commitIndex = raft.GetCommitIndex(partitionId);
                 if (commitIndex < 0)
+                {
+                    if (!raft.HostsPartition(partitionId))
+                        ForgetReplica(node, partitionId);
+
                     continue;
+                }
 
                 ValueTask<bool> quick = raft.AmILeaderQuick(partitionId);
                 bool leads = quick.IsCompletedSuccessfully && quick.Result;
@@ -369,6 +488,13 @@ internal sealed class SimulationInvariants
         }
 
         return views;
+    }
+
+    /// <summary>Forgets the commit index and the entry cursor of a node for a partition whose copy it deleted.</summary>
+    private void ForgetReplica(KahunaSimulationNode node, int partitionId)
+    {
+        highestCommit.Remove(CommitKey(node, partitionId));
+        nextCommittedRead.Remove((node.Index, partitionId));
     }
 
     private void CheckCommittedEntries(int stepNumber, int partitionId)

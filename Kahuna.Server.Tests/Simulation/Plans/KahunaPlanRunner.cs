@@ -1,9 +1,11 @@
 using System.Globalization;
 using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Tests.Simulation.History;
 using Kahuna.Shared.KeyValue;
+using Kommander;
 using Kommander.Time;
 using Kommander.Simulation;
 using Kommander.Simulation.Plans;
@@ -111,6 +113,12 @@ internal static class KahunaPlanRunner
 
     public const string SequenceName = "seq0/s";
 
+    /// <summary>The key space that routes by key range, in a run with range moves.</summary>
+    public const string RangedKeySpace = "kv";
+
+    /// <summary>The simulated time between two placement passes of each node in a run with replica moves.</summary>
+    public const long PlacementPassIntervalMilliseconds = 500;
+
     public const int LockLeaseMilliseconds = 2_000;
 
     /// <summary>The lease of a snapshot hold. A hold that a plan never releases lapses within the convergence wait.</summary>
@@ -145,7 +153,7 @@ internal static class KahunaPlanRunner
         CancellationToken cancellationToken,
         KahunaPlanProgress? progress = null)
     {
-        KahunaSimulationOptions options = new() { Seed = seed, LoggerFactory = loggerFactory };
+        KahunaSimulationOptions options = OptionsFor(seed, mix, loggerFactory);
         KahunaScenarioGenerator generator = new(new SimulationRandom((ulong)seed), options.NodeCount, options.InitialPartitions + 1, mix);
 
         List<ScenarioAction<KahunaActionKind>> drawn = new(actionCount + 8);
@@ -180,13 +188,49 @@ internal static class KahunaPlanRunner
         KahunaPlanProgress? progress = null,
         Func<KahunaSimulationCluster, SimulationClient, CancellationToken, Task>? beforeFinalReads = null)
     {
-        KahunaSimulationOptions options = new() { Seed = seed, LoggerFactory = loggerFactory };
+        KahunaSimulationOptions options = OptionsFor(seed, mix, loggerFactory);
 
         return RunAsync(options, mix, plan, async (_, _, apply) =>
         {
             foreach (ScenarioAction<KahunaActionKind> action in plan)
                 await apply(action).ConfigureAwait(false);
         }, beforeFinalReads, progress, cancellationToken);
+    }
+
+    /// <summary>
+    /// The cluster of a run. With range moves, the periodic split and merge checks of each node do nothing, so only the
+    /// actions of the plan split and merge ranges, and a shrunk plan keeps the moves that its failure needs. With
+    /// replica moves, each partition has a replica on each node, and the placement pass runs every half second of
+    /// simulated time, so a replication factor that a plan sets moves replicas.
+    /// </summary>
+    private static KahunaSimulationOptions OptionsFor(int seed, KahunaPlanMix mix, ILoggerFactory? loggerFactory)
+    {
+        const int nodeCount = 3;
+
+        return new KahunaSimulationOptions
+        {
+            Seed = seed,
+            NodeCount = nodeCount,
+            LoggerFactory = loggerFactory,
+            PlacementPassIntervalMilliseconds = mix.ReplicaMoves ? PlacementPassIntervalMilliseconds : 0,
+            ConfigureNode = mix.RangeMoves || mix.ReplicaMoves
+                ? node =>
+                {
+                    if (mix.RangeMoves)
+                    {
+                        node.RangeSplitThreshold = 0;
+                        node.RangeSplitLoadThreshold = 0;
+                        node.RangeMergeMinSize = 0;
+                    }
+
+                    if (mix.ReplicaMoves)
+                    {
+                        node.ReplicationFactor = nodeCount;
+                        node.EnablePlacementRebalancer = true;
+                    }
+                }
+                : null,
+        };
     }
 
     /// <summary>The header lines of a plan artifact for a run.</summary>
@@ -222,12 +266,23 @@ internal static class KahunaPlanRunner
         try
         {
             cluster = await KahunaSimulationCluster.StartAsync(options, cancellationToken).ConfigureAwait(false);
-            client = new(cluster);
+            client = new(cluster, mix.RangeMoves ? SimulationKeys.Ranged(RangedKeySpace) : SimulationKeys.Hashed);
             cluster.AddStepCheck((running, stepNumber) =>
             {
                 progress?.OnStep(stepNumber);
                 return state.CrashParkedCoordinatorsAsync(running);
             });
+
+            if (mix.RangeMoves)
+            {
+                await RegisterRangedKeySpaceAsync(cluster, RangedKeySpace, cancellationToken).ConfigureAwait(false);
+
+                string[] written = client.Keys.Written(
+                    mix.Registers ? mix.Keys : 0, mix.Appends ? mix.Keys : 0, mix.Bank ? mix.Accounts : 0, mix.Snapshots);
+
+                // With no key-value workload a split still moves the empty range.
+                state.SplitPoints = written.Length > 0 ? written : [RangedKeySpace + "/m"];
+            }
 
             if (mix.Bank)
                 await client.SetUpBankAsync(mix.Accounts, 100, cancellationToken).ConfigureAwait(false);
@@ -245,6 +300,10 @@ internal static class KahunaPlanRunner
             await RepairAllAsync(cluster, started, state, cancellationToken).ConfigureAwait(false);
             await cluster.RunStepsAsync(40, cancellationToken).ConfigureAwait(false);
             await client.DrainAsync(cancellationToken).ConfigureAwait(false);
+
+            // After the drain, so no trim of the plan that is still running sets a factor after this.
+            if (mix.ReplicaMoves)
+                await ClearReplicationFactorsAsync(cluster, cancellationToken).ConfigureAwait(false);
 
             // 40 s of simulated time: a transaction timeout, a decision deadline and a maintenance tick fit in it.
             await cluster.WaitForConvergenceAsync(ConvergenceSteps, cancellationToken).ConfigureAwait(false);
@@ -336,8 +395,8 @@ internal static class KahunaPlanRunner
     {
         client.Label = "final read";
 
-        HashSet<string> registers = mix.Registers ? Enumerable.Range(0, mix.Keys).Select(RegisterKey).ToHashSet(StringComparer.Ordinal) : [];
-        HashSet<string> lists = mix.Appends ? Enumerable.Range(0, mix.Keys).Select(ListKey).ToHashSet(StringComparer.Ordinal) : [];
+        HashSet<string> registers = mix.Registers ? Enumerable.Range(0, mix.Keys).Select(client.Keys.Register).ToHashSet(StringComparer.Ordinal) : [];
+        HashSet<string> lists = mix.Appends ? Enumerable.Range(0, mix.Keys).Select(client.Keys.List).ToHashSet(StringComparer.Ordinal) : [];
         bool bank = mix.Bank && client.Accounts.Count > 0;
 
         for (int round = 0; round < FinalReadRounds && (registers.Count > 0 || lists.Count > 0 || bank); round++)
@@ -427,7 +486,7 @@ internal static class KahunaPlanRunner
 
         foreach (KahunaSimulationNode node in cluster.Nodes)
         {
-            for (int partitionId = 0; partitionId < cluster.PartitionCount; partitionId++)
+            foreach (int partitionId in cluster.SeenPartitionIds())
             {
                 text.Append("node ").Append(node.Index).Append(" p").Append(partitionId)
                     .Append(" floor=").Append(node.Wal.GetCompactionFloor(partitionId))
@@ -466,14 +525,122 @@ internal static class KahunaPlanRunner
             Count("snapshot writes", client.SnapshotWrites, op => op.Outcome),
             Count("snapshot reads", client.SnapshotReads, op => op.Outcome),
             Count("locks", client.Locks, op => op.Outcome),
-            Count("sequences", client.Sequences, op => op.Outcome));
+            Count("sequences", client.Sequences, op => op.Outcome),
+            Moves(MoveKind.Split, "splits"),
+            Moves(MoveKind.Merge, "merge passes"),
+            Moves(MoveKind.TrimReplicas, "replica trims"),
+            Moves(MoveKind.RestoreReplicas, "replica restores"));
+
+        string Moves(MoveKind kind, string name)
+        {
+            List<ClusterMove> moves = client.Moves.Where(move => move.Kind == kind).ToList();
+
+            string answers = string.Join(", ", moves
+                .GroupBy(move => move.Answer, StringComparer.Ordinal)
+                .OrderBy(group => group.Key, StringComparer.Ordinal)
+                .Select(group => $"{group.Key} {group.Count()}"));
+
+            return $"{name} {moves.Count} (took effect {moves.Count(move => move.TookEffect)}{(answers.Length > 0 ? "; " + answers : "")})";
+        }
     }
 
-    // Placement hashes the key space of a key (the prefix before its last '/'), so each key has a key space of its
-    // own and the keys of one workload spread over the partitions.
-    public static string RegisterKey(int key) => "reg" + key.ToString(CultureInfo.InvariantCulture) + "/v";
+    /// <summary>
+    /// Clears every replication factor that is left on a data partition, through the node that leads the meta
+    /// partition, and steps until its map holds none. The placement pass then adds the replicas back before the
+    /// cluster can converge.
+    /// </summary>
+    private static async Task ClearReplicationFactorsAsync(KahunaSimulationCluster cluster, CancellationToken cancellationToken)
+    {
+        const int attempts = 20;
 
-    public static string ListKey(int key) => "list" + key.ToString(CultureInfo.InvariantCulture) + "/v";
+        for (int attempt = 0; attempt < attempts; attempt++)
+        {
+            int leader = await cluster.GetLeaderIndexAsync(RangeMapStore.MetaPartitionId).ConfigureAwait(false);
+            RaftManager? raft = leader < 0 ? null : cluster.GetNode(leader).Raft;
+
+            if (raft is not null)
+            {
+                List<int> overridden = [];
+
+                foreach (Kommander.System.RaftPartitionRange range in raft.GetPartitionMap())
+                {
+                    if (range.PartitionId != RangeMapStore.MetaPartitionId
+                        && range.State == Kommander.System.RaftPartitionState.Active
+                        && range.ReplicationFactor != 0)
+                        overridden.Add(range.PartitionId);
+                }
+
+                if (overridden.Count == 0)
+                    return;
+
+                foreach (int partitionId in overridden)
+                {
+                    string described = $"clear the replication factor of partition {partitionId} through node {leader}";
+
+                    try
+                    {
+                        Kommander.Data.RaftPartitionLifecycleResult answer = await cluster.RunAsync(
+                            token => raft.SetReplicationFactorAsync(partitionId, 0, token), cancellationToken).ConfigureAwait(false);
+
+                        cluster.Record($"{described}: {answer.Status}");
+                    }
+                    catch (RaftException ex)
+                    {
+                        // The node lost the leadership of the meta partition; the next attempt asks the new leader.
+                        cluster.Record($"{described}: {ex.Message}");
+                        break;
+                    }
+                }
+            }
+
+            await cluster.RunStepsAsync(4, cancellationToken).ConfigureAwait(false);
+        }
+
+        throw new InvalidOperationException($"A replication factor is still set on a data partition after {attempts} attempts to clear it.");
+    }
+
+    /// <summary>
+    /// Seeds <paramref name="keySpace"/> as a key space that routes by key range, through node 0, and steps until every
+    /// node routes it by key range. The workloads write to it only after that, so no node ever writes one of its keys
+    /// by hash.
+    /// </summary>
+    private static async Task RegisterRangedKeySpaceAsync(KahunaSimulationCluster cluster, string keySpace, CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            try
+            {
+                bool seeded = await cluster.RunAsync(
+                    token => cluster.GetNode(0).Node!.Kahuna.RegisterKeyRangeAsync(keySpace, token), cancellationToken).ConfigureAwait(false);
+
+                cluster.Record($"register key range {keySpace}: seeded {seeded}");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                cluster.Record($"register key range {keySpace}: {ex.GetType().Name}: {ex.Message}");
+            }
+
+            if (EveryNodeRoutesByRange(cluster, keySpace))
+                return;
+
+            await cluster.RunStepsAsync(4, cancellationToken).ConfigureAwait(false);
+        }
+
+        throw new InvalidOperationException($"Not every node routes key space '{keySpace}' by key range after 20 attempts. {cluster.DescribeState()}");
+    }
+
+    private static bool EveryNodeRoutesByRange(KahunaSimulationCluster cluster, string keySpace)
+    {
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            KeyValuesManager keyValues = ((KahunaManager)node.Node!.Kahuna).KeyValues;
+
+            if (keyValues.KeySpaceRegistry.GetMode(keySpace) != RoutingMode.KeyRange || keyValues.RangeMapStore.Current.FindAll(keySpace).Count == 0)
+                return false;
+        }
+
+        return true;
+    }
 
     private static async Task ApplyAsync(
         KahunaSimulationCluster cluster,
@@ -504,16 +671,16 @@ internal static class KahunaPlanRunner
             case KahunaActionKind.Write:
                 {
                     string written = client.NextValue().ToString(CultureInfo.InvariantCulture);
-                    client.Start(() => client.RegisterWriteAsync(target, RegisterKey(value), written));
+                    client.Start(() => client.RegisterWriteAsync(target, client.Keys.Register(value), written));
                     break;
                 }
 
             case KahunaActionKind.Read:
-                client.Start(() => client.RegisterReadAsync(target, RegisterKey(value)));
+                client.Start(() => client.RegisterReadAsync(target, client.Keys.Register(value)));
                 break;
 
             case KahunaActionKind.Append:
-                client.Start(() => client.AppendAsync(target, ListKey((value + 1) % Math.Max(1, mix.Keys)), ListKey(value)));
+                client.Start(() => client.AppendAsync(target, client.Keys.List((value + 1) % Math.Max(1, mix.Keys)), client.Keys.List(value)));
                 break;
 
             case KahunaActionKind.Transfer:
@@ -665,6 +832,36 @@ internal static class KahunaPlanRunner
                     state.ArmCoordinatorCrash(cluster, target, CoordinatorCrashStage.AfterClaim);
                 break;
 
+            case KahunaActionKind.SplitRange:
+                if (client.Keys.KeySpace is { } splitSpace && state.SplitPoints.Length > 0)
+                {
+                    string splitKey = state.SplitPoints[value % state.SplitPoints.Length];
+                    client.Start(() => client.SplitRangeAsync(splitSpace, splitKey));
+                }
+                break;
+
+            case KahunaActionKind.MergeRanges:
+                if (client.Keys.KeySpace is not null)
+                    client.Start(client.MergeRangesAsync);
+                break;
+
+            case KahunaActionKind.TrimReplicas:
+                if (mix.ReplicaMoves)
+                {
+                    int slot = KahunaPlanVocabulary.TrimSlot(action.Value);
+                    int replicationFactor = KahunaPlanVocabulary.TrimReplicationFactor(action.Value);
+                    client.Start(() => client.TrimReplicasAsync(slot, replicationFactor));
+                }
+                break;
+
+            case KahunaActionKind.RestoreReplicas:
+                if (mix.ReplicaMoves)
+                {
+                    int slot = (int)(Math.Max(0, action.Value) % KahunaPlanVocabulary.ReplicaSlots);
+                    client.Start(() => client.RestoreReplicasAsync(slot));
+                }
+                break;
+
             default:
                 throw new ArgumentOutOfRangeException(nameof(action), action.Kind, "Unknown action.");
         }
@@ -727,6 +924,9 @@ internal static class KahunaPlanRunner
 
         /// <summary>The snapshot hold that each node took, by node index. Used by the plan thread only.</summary>
         public Dictionary<int, Task<string?>> Holds { get; } = [];
+
+        /// <summary>The keys at which a split can cut the ranged key space, in ordinal order. Empty without range moves.</summary>
+        public string[] SplitPoints { get; set; } = [];
 
         /// <summary>
         /// The most milliseconds that the wall clock of any node ran ahead of the simulated wall time during the run.

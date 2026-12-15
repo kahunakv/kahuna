@@ -1,0 +1,37 @@
+seed=11
+registers=True
+appends=True
+bank=True
+snapshots=True
+locks=False
+sequences=False
+node-faults=False
+call-faults=False
+storage-faults=False
+clock-skew=False
+range-moves=True
+keys=3
+accounts=4
+
+000 Write n0 value=0
+001 Transfer n1 value=1
+002 Append n2 value=1
+003 SplitRange value=2
+004 Write n1 value=1
+005 SnapshotWrite n2
+006 Transfer n0 value=35
+007 Steps value=40
+008 SplitRange value=7
+009 Append n0 value=0
+010 Read n2 value=0
+011 BankRead n1
+012 Steps value=40
+013 MergeRanges
+014 Write n2 value=2
+015 Transfer n1 value=50
+016 SnapshotRead n0
+017 Steps value=40
+018 MergeRanges
+019 BankRead n0
+020 Read n1 value=1
+021 Steps value=40

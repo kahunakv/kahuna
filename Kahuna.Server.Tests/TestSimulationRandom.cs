@@ -25,6 +25,10 @@ namespace Kahuna.Server.Tests;
 /// run that stalled, failed with an exception or was killed with the job.
 /// </para>
 /// <para>
+/// <c>KAHUNA_DST_KEEP_PLANS=1</c> also writes the plan and the journal of each seed that passes, as
+/// <c>passed-seed-N.plan.txt</c> and <c>passed-seed-N.journal.txt</c>, so the path of a clean run can be read.
+/// </para>
+/// <para>
 /// <c>KAHUNA_DST_PLAN</c> names one plan file, such as a plan or a shrunk plan of the nightly job, for
 /// <see cref="ReplayPlanFile_Passes"/> to run with the journal and the error written to the test output.
 /// <c>KAHUNA_DST_LOG</c> adds the logs of the nodes from that level up, such as <c>Warning</c>.
@@ -51,6 +55,7 @@ public sealed class TestSimulationRandom
         int firstSeed = Setting("KAHUNA_DST_FIRST_SEED", 1);
         int actions = Setting("KAHUNA_DST_ACTIONS", 80);
         bool swarm = Setting("KAHUNA_DST_SWARM", 0) == 1;
+        bool keepPlans = Setting("KAHUNA_DST_KEEP_PLANS", 0) == 1;
         List<string> failures = [];
 
         for (int seed = firstSeed; seed < firstSeed + seeds; seed++)
@@ -70,15 +75,17 @@ public sealed class TestSimulationRandom
             }
 
             if (result.Passed)
-                continue;
+            {
+                if (keepPlans)
+                    output.WriteLine($"  kept: {WritePlanAndJournal(seed, mix, result, "passed").PlanPath}");
 
-            string planPath = TestSimulationPlans.WritePlan(seed, mix, result, "random");
-            output.WriteLine($"  plan: {planPath}");
-            output.WriteLine($"  error: {result.Error?.Message}");
+                continue;
+            }
 
             // A replay can take another path, so the journal of this run can be the only record of the failure.
-            string journalPath = Path.ChangeExtension(Path.ChangeExtension(planPath, null), ".journal.txt");
-            File.WriteAllLines(journalPath, [$"error: {result.Error}", "calls: " + result.Calls, "histories: " + result.Histories, .. result.Journal]);
+            (string planPath, string journalPath) = WritePlanAndJournal(seed, mix, result, "random");
+            output.WriteLine($"  plan: {planPath}");
+            output.WriteLine($"  error: {result.Error?.Message}");
             output.WriteLine($"  journal: {journalPath}");
 
             // A run is deterministic only at step boundaries, so a replay can take another path.
@@ -134,6 +141,15 @@ public sealed class TestSimulationRandom
         }
 
         Assert.True(failures.Count == 0, "Failed seeds:\n" + string.Join('\n', failures));
+    }
+
+    /// <summary>Writes the plan of a run and, beside it, its error, its calls, its histories and its journal.</summary>
+    private static (string PlanPath, string JournalPath) WritePlanAndJournal(int seed, KahunaPlanMix mix, KahunaPlanResult result, string name)
+    {
+        string planPath = TestSimulationPlans.WritePlan(seed, mix, result, name);
+        string journalPath = Path.ChangeExtension(Path.ChangeExtension(planPath, null), ".journal.txt");
+        File.WriteAllLines(journalPath, [$"error: {result.Error}", "calls: " + result.Calls, "histories: " + result.Histories, .. result.Journal]);
+        return (planPath, journalPath);
     }
 
     /// <summary>Runs one plan under the watchdog of the search, with the in-flight plan in the artifact directory.</summary>

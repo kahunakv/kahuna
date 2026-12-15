@@ -34,6 +34,19 @@ internal sealed record KahunaPlanMix
     /// <summary>A wall clock of one node that runs ahead of or behind the others.</summary>
     public bool ClockSkew { get; init; } = true;
 
+    /// <summary>
+    /// Range splits and range merges. The key-value workloads then write to one key space that routes by key range
+    /// (<see cref="SimulationKeys.Ranged"/>), so a split or a merge moves their keys between partitions.
+    /// </summary>
+    public bool RangeMoves { get; init; } = true;
+
+    /// <summary>
+    /// Replica moves. Each node then runs with a replication factor of 3 and the placement rebalancer on, and a fault
+    /// action sets a replication factor of 1 or 2 on one data partition, so the placement pass removes replicas of it
+    /// and its repair adds them back.
+    /// </summary>
+    public bool ReplicaMoves { get; init; } = true;
+
     /// <summary>Register keys, list keys and lock owners.</summary>
     public int Keys { get; init; } = 3;
 
@@ -72,6 +85,11 @@ internal sealed record KahunaPlanMix
             Accounts = accountCounts[random.NextInt("swarm-accounts", 0, accountCounts.Length)],
         };
 
+        // Drawn after the other choices, in the order the features came, so a seed keeps the choices that it drew
+        // before a feature came.
+        mix = mix with { RangeMoves = On("swarm-range-moves") };
+        mix = mix with { ReplicaMoves = On("swarm-replica-moves") };
+
         if (!mix.Registers && !mix.Appends && !mix.Bank && !mix.Snapshots && !mix.Locks && !mix.Sequences)
             mix = mix with { Registers = true };
 
@@ -107,11 +125,16 @@ internal sealed record KahunaPlanMix
         yield return new("call-faults", CallFaults.ToString());
         yield return new("storage-faults", StorageFaults.ToString());
         yield return new("clock-skew", ClockSkew.ToString());
+        yield return new("range-moves", RangeMoves.ToString());
+        yield return new("replica-moves", ReplicaMoves.ToString());
         yield return new("keys", Keys.ToString(System.Globalization.CultureInfo.InvariantCulture));
         yield return new("accounts", Accounts.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 
-    /// <summary>Reads the mix back from plan header lines. A missing line keeps its default.</summary>
+    /// <summary>
+    /// Reads the mix back from plan header lines. A missing line keeps its default, apart from range moves and replica
+    /// moves: a plan written before they were features has no line for them and ran without them.
+    /// </summary>
     public static KahunaPlanMix FromHeader(IReadOnlyDictionary<string, string> header)
     {
         KahunaPlanMix mix = new();
@@ -131,6 +154,8 @@ internal sealed record KahunaPlanMix
             CallFaults = Flag("call-faults", mix.CallFaults),
             StorageFaults = Flag("storage-faults", mix.StorageFaults),
             ClockSkew = Flag("clock-skew", mix.ClockSkew),
+            RangeMoves = Flag("range-moves", false),
+            ReplicaMoves = Flag("replica-moves", false),
             Keys = Number("keys", mix.Keys),
             Accounts = Number("accounts", mix.Accounts),
         };
@@ -156,6 +181,12 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
     private readonly int partitionCount;
 
     private readonly KahunaPlanMix mix;
+
+    /// <summary>
+    /// Splits drawn and not yet followed by a merge pass. A merge pass is drawn only after a split, because a pass
+    /// before any split finds one range and merges nothing.
+    /// </summary>
+    private int splitsToMerge;
 
     public KahunaScenarioGenerator(SimulationRandom random, int nodeCount, int partitionCount, KahunaPlanMix mix)
         : base(random, KahunaActionKind.Idle, maxFaultAgeInActions: 12, maxImpairedFaults: 1)
@@ -206,6 +237,8 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
             (mix.Sequences ? 2 : 0, (int)KahunaActionKind.NextValue),
             (mix.Sequences ? 1 : 0, (int)KahunaActionKind.ReserveRange),
             (mix.NodeFaults ? 1 : 0, (int)KahunaActionKind.TransferLeader),
+            (mix.RangeMoves ? 2 : 0, (int)KahunaActionKind.SplitRange),
+            (mix.RangeMoves && splitsToMerge > 0 ? 2 : 0, (int)KahunaActionKind.MergeRanges),
         ];
 
         int? drawn = DrawCategory(offers, "workload");
@@ -214,6 +247,20 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
             return Idle(index);
 
         KahunaActionKind kind = (KahunaActionKind)drawn.Value;
+
+        // The leader of the meta partition runs a split or a merge, so neither has a target.
+        if (kind == KahunaActionKind.MergeRanges)
+        {
+            splitsToMerge--;
+            return new ScenarioAction<KahunaActionKind>(index, kind);
+        }
+
+        if (kind == KahunaActionKind.SplitRange)
+        {
+            splitsToMerge++;
+            return new ScenarioAction<KahunaActionKind>(index, kind, Value: Random.NextInt("split-key", 0, 64));
+        }
+
         string target = Node("client-node");
 
         long value = kind switch
@@ -222,7 +269,8 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
             KahunaActionKind.Acquire or KahunaActionKind.Release => Random.NextInt("owner", 0, mix.Keys),
             KahunaActionKind.Transfer => Random.NextInt("from", 0, mix.Accounts) * 16 + Random.NextInt("to", 0, mix.Accounts),
             KahunaActionKind.ReserveRange => 2 + Random.NextInt("range", 0, 8),
-            KahunaActionKind.TransferLeader => Random.NextInt("partition", 0, partitionCount),
+            // A split adds partitions after the ones of the start. An id that no partition has yet makes no transfer.
+            KahunaActionKind.TransferLeader => Random.NextInt("partition", 0, partitionCount + (mix.RangeMoves ? 3 : 0)),
             _ => 0,
         };
 
@@ -246,6 +294,7 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
             (mix.StorageFaults ? 2 : 0, (int)KahunaActionKind.SlowWal),
             (mix.ClockSkew ? 2 : 0, (int)KahunaActionKind.SkewClock),
             (mix.Snapshots ? 1 : 0, (int)KahunaActionKind.HoldSnapshot),
+            (mix.ReplicaMoves ? 2 : 0, (int)KahunaActionKind.TrimReplicas),
         ];
 
     private ScenarioAction<KahunaActionKind> DrawFault(int index)
@@ -313,6 +362,16 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
                 {
                     ScenarioAction<KahunaActionKind> action = new(index, kind, target);
                     return Start(action, KahunaPlanVocabulary.Instance.FaultKeyOf(action)!, new ScenarioAction<KahunaActionKind>(0, KahunaActionKind.ReleaseSnapshot, target), costsQuorum: false, index);
+                }
+
+            // The leader of the meta partition sets the replication factor, so the action has no target. A node stays
+            // up when its replicas go, so the fault does not count against the quorum.
+            case KahunaActionKind.TrimReplicas:
+                {
+                    int slot = Random.NextInt("replica-slot", 0, KahunaPlanVocabulary.ReplicaSlots);
+                    int replicationFactor = 1 + Random.NextInt("replication-factor", 0, 2);
+                    ScenarioAction<KahunaActionKind> action = new(index, kind, Value: KahunaPlanVocabulary.TrimValue(slot, replicationFactor));
+                    return Start(action, KahunaPlanVocabulary.Instance.FaultKeyOf(action)!, new ScenarioAction<KahunaActionKind>(0, KahunaActionKind.RestoreReplicas, Value: slot), costsQuorum: false, index);
                 }
 
             default:

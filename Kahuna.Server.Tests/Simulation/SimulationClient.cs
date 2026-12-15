@@ -2,11 +2,16 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Tests.Simulation.History;
+using Kahuna.Shared.Communication.Rest;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Locks;
 using Kahuna.Shared.Sequences;
+using Kommander;
+using Kommander.Data;
+using Kommander.System;
 using Kommander.Time;
 
 namespace Kahuna.Server.Tests.Simulation;
@@ -43,11 +48,23 @@ internal sealed class SimulationClient
     /// <summary>The wait before the first commit retry, in simulated milliseconds. It doubles for each retry.</summary>
     public const int CommitRetryDelayMilliseconds = 100;
 
+    /// <summary>
+    /// The time a client gives a range split or a merge pass, in simulated milliseconds. A move can hold its quiesce
+    /// for 30 simulated seconds, and the copy and the cutover run in that time.
+    /// </summary>
+    public const int RangeMoveTimeoutMilliseconds = 60_000;
+
+    /// <summary>The size under which a merge pass of this client merges two ranges: larger than any range of a run.</summary>
+    public const int MergeAnySize = 1_000;
+
+    /// <summary>The time a client gives one change of a replication factor, in simulated milliseconds.</summary>
+    public const int ReplicationFactorTimeoutMilliseconds = 10_000;
+
     private readonly KahunaSimulationCluster cluster;
 
     private readonly Lock gate = new();
 
-    private readonly List<Task> outstanding = [];
+    private readonly List<(Task Task, string? Label)> outstanding = [];
 
     /// <summary>
     /// The record anchor that a transactional write answered, by transaction, until the commit or the rollback of the
@@ -67,11 +84,15 @@ internal sealed class SimulationClient
     /// <summary>Operations that <see cref="Start"/> started and that did not run yet.</summary>
     private int queuedStarts;
 
-    public SimulationClient(KahunaSimulationCluster cluster)
+    public SimulationClient(KahunaSimulationCluster cluster, SimulationKeys? keys = null)
     {
         this.cluster = cluster;
+        Keys = keys ?? SimulationKeys.Hashed;
         cluster.TrackQueuedWork(() => Volatile.Read(ref queuedStarts));
     }
+
+    /// <summary>The names of the keys that the workloads write.</summary>
+    public SimulationKeys Keys { get; }
 
     /// <summary>
     /// Runs the body of each operation that <see cref="Start"/> starts. The default queues it to the thread pool. A
@@ -95,6 +116,12 @@ internal sealed class SimulationClient
 
     public List<SnapshotRead> SnapshotReads { get; } = [];
 
+    /// <summary>The range splits, the merge passes and the replication factor changes of the run, with what each did.</summary>
+    public List<ClusterMove> Moves { get; } = [];
+
+    /// <summary>The data partition on which each replica slot set a replication factor, by slot. Guarded by <see cref="gate"/>.</summary>
+    private readonly Dictionary<int, int> trimmedPartitions = [];
+
     /// <summary>The accounts of the bank workload, after <see cref="SetUpBankAsync"/>.</summary>
     public IReadOnlyList<string> Accounts { get; private set; } = [];
 
@@ -102,7 +129,7 @@ internal sealed class SimulationClient
     public long BankTotal { get; private set; }
 
     /// <summary>The keys that the snapshot workload writes together.</summary>
-    public IReadOnlyList<string> SnapshotKeys { get; } = ["snapa/v", "snapb/v", "snapc/v"];
+    public IReadOnlyList<string> SnapshotKeys => Keys.SnapshotKeys;
 
     /// <summary>The operations that have not finished.</summary>
     public int OutstandingCount
@@ -110,7 +137,7 @@ internal sealed class SimulationClient
         get
         {
             lock (gate)
-                return outstanding.Count(task => !task.IsCompleted);
+                return outstanding.Count(operation => !operation.Task.IsCompleted);
         }
     }
 
@@ -151,18 +178,35 @@ internal sealed class SimulationClient
         });
 
         lock (gate)
-            outstanding.Add(task);
+            outstanding.Add((task, label));
     }
 
     /// <summary>Drives the run until every started operation finished.</summary>
     public async Task DrainAsync(CancellationToken cancellationToken)
     {
-        Task[] tasks;
+        (Task Task, string? Label)[] operations;
 
         lock (gate)
-            tasks = outstanding.ToArray();
+            operations = outstanding.ToArray();
 
-        await cluster.DriveAsync(Task.WhenAll(tasks), cancellationToken).ConfigureAwait(false);
+        Task[] tasks = new Task[operations.Length];
+
+        for (int i = 0; i < operations.Length; i++)
+            tasks[i] = operations[i].Task;
+
+        try
+        {
+            await cluster.DriveAsync(Task.WhenAll(tasks), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            IEnumerable<string> running = operations
+                .Where(operation => !operation.Task.IsCompleted)
+                .Select(operation => operation.Label ?? "unlabeled");
+
+            cluster.Record("operations still running at the end of the drain: " + string.Join("; ", running));
+            throw;
+        }
     }
 
     private long Tick() => Interlocked.Increment(ref sequence);
@@ -344,7 +388,7 @@ internal sealed class SimulationClient
 
         for (int i = 0; i < accounts; i++)
         {
-            string name = $"bank{i}/v";
+            string name = Keys.Account(i);
             names.Add(name);
             writes.Add((name, balance.ToString(CultureInfo.InvariantCulture)));
         }
@@ -962,6 +1006,193 @@ internal sealed class SimulationClient
     }
 
     /// <summary>
+    /// Splits the range of <paramref name="keySpace"/> that holds <paramref name="splitKey"/> at that key, through the
+    /// node that leads the meta partition, and writes the answer to the journal. Nothing happens when no node leads it.
+    /// </summary>
+    public async Task SplitRangeAsync(string keySpace, string splitKey)
+    {
+        int leader = await cluster.GetLeaderIndexAsync(RangeMapStore.MetaPartitionId).ConfigureAwait(false);
+        IKahuna? kahuna = leader < 0 ? null : Through(leader);
+        string described = $"split {keySpace} at {splitKey}";
+
+        if (kahuna is null)
+        {
+            cluster.Record(described + ": skipped, no leader of the meta partition");
+            AddMove(MoveKind.Split, "NoLeader", false);
+            return;
+        }
+
+        using CancellationTokenSource timeout = cluster.GetNode(leader).Clock.CreateCancellationTokenSource(RangeMoveTimeoutMilliseconds);
+
+        try
+        {
+            KahunaSplitRangeResponse answer = await kahuna.SplitRangeAtKeyWithOutcomeAsync(keySpace, splitKey, timeout.Token)
+                .WaitAsync(timeout.Token).ConfigureAwait(false);
+
+            string partition = answer.Success ? $", partition {answer.NewPartitionId}, generation {answer.NewGeneration}" : "";
+            string reason = answer.Reason is null ? "" : $" ({answer.Reason})";
+            cluster.Record($"{described} through node {leader}: {answer.Status}{partition}{reason}");
+            AddMove(MoveKind.Split, answer.Status, answer.Success);
+        }
+        catch (Exception ex) when (IsMoveFailure(ex))
+        {
+            cluster.Record($"{described} through node {leader}: {ex.GetType().Name}: {ex.Message}");
+            AddMove(MoveKind.Split, ex.GetType().Name, false);
+        }
+    }
+
+    /// <summary>
+    /// Runs one merge pass on the node that leads the meta partition, with a size limit that every range meets, and
+    /// writes the count of merges to the journal. The pass merges at most one pair of ranges of each key space.
+    /// Nothing happens when no node leads the meta partition.
+    /// </summary>
+    public async Task MergeRangesAsync()
+    {
+        int leader = await cluster.GetLeaderIndexAsync(RangeMapStore.MetaPartitionId).ConfigureAwait(false);
+
+        if (leader < 0 || Through(leader) is not KahunaManager manager)
+        {
+            cluster.Record("merge pass: skipped, no leader of the meta partition");
+            AddMove(MoveKind.Merge, "NoLeader", false);
+            return;
+        }
+
+        using CancellationTokenSource timeout = cluster.GetNode(leader).Clock.CreateCancellationTokenSource(RangeMoveTimeoutMilliseconds);
+
+        // The ranges before the pass tell a pass that had no pair to merge from a pass whose merge was refused.
+        int ranges = manager.KeyValues.RangeMapStore.Current.Descriptors.Count;
+
+        try
+        {
+            int merges = await manager.KeyValues.TriggerAutoMergeAsync(MergeAnySize, timeout.Token)
+                .WaitAsync(timeout.Token).ConfigureAwait(false);
+            cluster.Record($"merge pass through node {leader} over {ranges} range(s): {merges} merge(s)");
+            AddMove(MoveKind.Merge, merges > 0 ? "Merged" : ranges < 2 ? "NoPair" : "NothingMerged", merges > 0);
+        }
+        catch (Exception ex) when (IsMoveFailure(ex))
+        {
+            cluster.Record($"merge pass through node {leader}: {ex.GetType().Name}: {ex.Message}");
+            AddMove(MoveKind.Merge, ex.GetType().Name, false);
+        }
+    }
+
+    /// <summary>
+    /// Sets replication factor <paramref name="replicationFactor"/> on one data partition through the node that leads
+    /// the meta partition, and writes the answer to the journal. The partition is the data partition at
+    /// <paramref name="slot"/> modulo their count, in id order, in the map of that node. Nothing happens when no node
+    /// leads the meta partition.
+    /// </summary>
+    public async Task TrimReplicasAsync(int slot, int replicationFactor)
+    {
+        int leader = await cluster.GetLeaderIndexAsync(RangeMapStore.MetaPartitionId).ConfigureAwait(false);
+        RaftManager? raft = leader < 0 ? null : cluster.GetNode(leader).Raft;
+        string described = $"replicas of slot {slot} to {replicationFactor}";
+
+        if (raft is null)
+        {
+            cluster.Record(described + ": skipped, no leader of the meta partition");
+            AddMove(MoveKind.TrimReplicas, "NoLeader", false);
+            return;
+        }
+
+        int[] partitions = DataPartitions(raft);
+
+        if (partitions.Length == 0)
+        {
+            cluster.Record(described + $": skipped, node {leader} holds no data partition");
+            AddMove(MoveKind.TrimReplicas, "NoPartition", false);
+            return;
+        }
+
+        int partitionId = partitions[slot % partitions.Length];
+
+        lock (gate)
+            trimmedPartitions[slot] = partitionId;
+
+        await SetReplicationFactorAsync(MoveKind.TrimReplicas, leader, raft, partitionId, replicationFactor).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Clears the replication factor that <see cref="TrimReplicasAsync"/> set through <paramref name="slot"/>, through
+    /// the node that leads the meta partition. Nothing happens when the slot set none or no node leads the meta partition.
+    /// </summary>
+    public async Task RestoreReplicasAsync(int slot)
+    {
+        int partitionId;
+
+        lock (gate)
+        {
+            if (!trimmedPartitions.Remove(slot, out partitionId))
+            {
+                cluster.Record($"restore replicas of slot {slot}: skipped, the slot set no replication factor");
+                Moves.Add(new ClusterMove(MoveKind.RestoreReplicas, "NoTrim", false));
+                return;
+            }
+        }
+
+        int leader = await cluster.GetLeaderIndexAsync(RangeMapStore.MetaPartitionId).ConfigureAwait(false);
+        RaftManager? raft = leader < 0 ? null : cluster.GetNode(leader).Raft;
+
+        if (raft is null)
+        {
+            cluster.Record($"restore replicas of partition {partitionId}: skipped, no leader of the meta partition");
+            AddMove(MoveKind.RestoreReplicas, "NoLeader", false);
+            return;
+        }
+
+        await SetReplicationFactorAsync(MoveKind.RestoreReplicas, leader, raft, partitionId, 0).ConfigureAwait(false);
+    }
+
+    /// <summary>The partitions of the map of <paramref name="raft"/> that hold data and are active, in id order.</summary>
+    public static int[] DataPartitions(IRaft raft)
+    {
+        List<int> partitions = [];
+
+        foreach (RaftPartitionRange range in raft.GetPartitionMap())
+        {
+            if (range.PartitionId != RangeMapStore.MetaPartitionId && range.State == RaftPartitionState.Active)
+                partitions.Add(range.PartitionId);
+        }
+
+        partitions.Sort();
+        return partitions.ToArray();
+    }
+
+    private async Task SetReplicationFactorAsync(MoveKind kind, int leader, RaftManager raft, int partitionId, int replicationFactor)
+    {
+        string described = $"replication factor of partition {partitionId} to {replicationFactor} through node {leader}";
+        using CancellationTokenSource timeout = cluster.GetNode(leader).Clock.CreateCancellationTokenSource(ReplicationFactorTimeoutMilliseconds);
+
+        try
+        {
+            RaftPartitionLifecycleResult answer = await raft.SetReplicationFactorAsync(partitionId, replicationFactor, timeout.Token)
+                .WaitAsync(timeout.Token).ConfigureAwait(false);
+            cluster.Record($"{described}: {answer.Status}");
+            AddMove(kind, answer.Status.ToString(), answer.Success);
+        }
+        catch (Exception ex) when (IsMoveFailure(ex))
+        {
+            cluster.Record($"{described}: {ex.GetType().Name}: {ex.Message}");
+            AddMove(kind, ex.GetType().Name, false);
+        }
+    }
+
+    private void AddMove(MoveKind kind, string answer, bool tookEffect)
+    {
+        lock (gate)
+            Moves.Add(new ClusterMove(kind, answer, tookEffect));
+    }
+
+    /// <summary>
+    /// An exception that a range move or a replication factor change can end with when its node crashes, loses its
+    /// leadership or runs out of time. An exception that only a defect throws, such as a null reference, fails the run.
+    /// <para>Each move call also stops waiting at its timeout, as a remote client stops at its deadline. The tasks of a
+    /// crashed incarnation keep running in the process and can wait for an object that the crash disposed.</para>
+    /// </summary>
+    private static bool IsMoveFailure(Exception ex) =>
+        ex is not (NullReferenceException or InvalidCastException or IndexOutOfRangeException or ArgumentException or KeyNotFoundException);
+
+    /// <summary>
     /// Takes a snapshot hold through the node <paramref name="nodeIndex"/> at the commit time of the latest snapshot
     /// write, or at the wall time of the node before the first one. Answers the hold id, or null when the node refused.
     /// </summary>
@@ -1035,3 +1266,17 @@ internal sealed class SimulationClient
         return false;
     }
 }
+
+internal enum MoveKind
+{
+    Split,
+    Merge,
+    TrimReplicas,
+    RestoreReplicas,
+}
+
+/// <summary>
+/// A range split, a merge pass or a replication factor change of a run: its answer, and whether it changed the range
+/// map or the partition map.
+/// </summary>
+internal sealed record ClusterMove(MoveKind Kind, string Answer, bool TookEffect);

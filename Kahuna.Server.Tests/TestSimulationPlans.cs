@@ -122,6 +122,97 @@ public sealed class TestSimulationPlans
         Assert.Contains(result.Journal, line => line.Contains("after its coordinator crash", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// Every key-value workload writes to one key space that routes by key range. The plan splits that space twice
+    /// while registers, lists, transfers and snapshot writes run, so their keys move to new partitions, and then
+    /// merges it back twice. Each split and each merge must take effect: a run in which every move failed would check
+    /// nothing about the moves.
+    /// </summary>
+    [Fact]
+    public async Task RangeMovesPlan_SplitsAndMergesTheRangedKeySpaceUnderTheWorkloads_AndEveryCheckPasses()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        PlanFile<KahunaActionKind> plan = PlanCorpus.Read<KahunaActionKind>(Path.Combine(CorpusDirectory, "range-splits-and-merges-under-the-workloads.plan.txt"));
+        KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+        Assert.True(mix.RangeMoves);
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, null, deadline.Token);
+        Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+        foreach (string line in result.Journal.Where(line => line.Contains("split ", StringComparison.Ordinal)
+            || line.Contains("merge pass", StringComparison.Ordinal)
+            || line.Contains("register key range", StringComparison.Ordinal)))
+            output.WriteLine(line);
+
+        Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error}");
+
+        // The split points in ordinal order are the bank, list, register and snapshot keys, so value 2 is kv/bank2 and
+        // value 7 is kv/reg0. A split refuses a cut that leaves a half with no key, so both cuts fall between keys that
+        // the setup of the bank and the first register write wrote.
+        Assert.Contains(result.Journal, line => line.Contains("split kv at kv/bank2 through node", StringComparison.Ordinal) && line.Contains(": Succeeded", StringComparison.Ordinal));
+        Assert.Contains(result.Journal, line => line.Contains("split kv at kv/reg0 through node", StringComparison.Ordinal) && line.Contains(": Succeeded", StringComparison.Ordinal));
+        Assert.Equal(2, result.Journal.Count(line => line.Contains("merge pass through node", StringComparison.Ordinal) && line.EndsWith(": 1 merge(s)", StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// Each partition starts with a replica on each node. The plan sets a replication factor of 1 on partition 1 and of
+    /// 2 on partition 2 while every workload runs, so the placement pass removes replicas from both, and then clears
+    /// both factors, so it adds the replicas back. Each factor must reach the partition map: a run in which no replica
+    /// moved would check nothing about the moves.
+    /// </summary>
+    [Fact]
+    public async Task ReplicaMovesPlan_TrimsAndRestoresTheReplicasOfTwoPartitionsUnderTheWorkloads_AndEveryCheckPasses()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        PlanFile<KahunaActionKind> plan = PlanCorpus.Read<KahunaActionKind>(Path.Combine(CorpusDirectory, "replica-trims-and-restores-under-the-workloads.plan.txt"));
+        KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+        Assert.True(mix.ReplicaMoves);
+        Assert.False(mix.RangeMoves);
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, null, deadline.Token);
+        Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+        foreach (string line in result.Journal.Where(line => line.Contains("replication factor", StringComparison.Ordinal)
+            || line.Contains("replica sets", StringComparison.Ordinal)
+            || line.Contains("replicas of slot", StringComparison.Ordinal)))
+            output.WriteLine(line);
+
+        Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error}");
+
+        // Slot 0 picks partition 1 and slot 1 picks partition 2: the data partitions in id order.
+        Assert.Contains(result.Journal, line => line.Contains("replication factor of partition 1 to 1 through node", StringComparison.Ordinal) && line.EndsWith(": Success", StringComparison.Ordinal));
+        Assert.Contains(result.Journal, line => line.Contains("replication factor of partition 2 to 2 through node", StringComparison.Ordinal) && line.EndsWith(": Success", StringComparison.Ordinal));
+        Assert.Contains(result.Journal, line => line.Contains("replication factor of partition 1 to 0 through node", StringComparison.Ordinal) && line.EndsWith(": Success", StringComparison.Ordinal));
+        Assert.Contains(result.Journal, line => line.Contains("replication factor of partition 2 to 0 through node", StringComparison.Ordinal) && line.EndsWith(": Success", StringComparison.Ordinal));
+
+        // The placement pass moved the replicas: partition 1 had one voter, and partition 2 had two at the same time.
+        Assert.Contains(result.Journal, line => line.Contains("replica sets as node", StringComparison.Ordinal)
+            && VotersOnly(line, 1) == 1
+            && VotersOnly(line, 2) == 2);
+
+        // The replicas of a partition in a "replica sets" journal line when each one is a voter, or -1.
+        static int VotersOnly(string line, int partitionId)
+        {
+            string marker = $" p{partitionId} [";
+            int start = line.IndexOf(marker, StringComparison.Ordinal);
+
+            if (start < 0)
+                return -1;
+
+            start += marker.Length;
+            int end = line.IndexOf(']', start);
+            string[] replicas = line[start..end].Split(", ");
+
+            return replicas.All(replica => replica.EndsWith(" Voter", StringComparison.Ordinal)) ? replicas.Length : -1;
+        }
+    }
+
     [Fact]
     public async Task BankWithTheSameWrongBalanceOnEveryReplica_FailsTheBankCheck_WithoutABankReadAction()
     {
