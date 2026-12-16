@@ -1,0 +1,52 @@
+seed=6014
+registers=True
+appends=True
+bank=True
+snapshots=True
+locks=True
+sequences=True
+node-faults=True
+call-faults=True
+storage-faults=True
+clock-skew=True
+range-moves=True
+keys=3
+accounts=4
+signature=invariant:no-unresolved-intents
+originalActions=82
+shrunkActions=29
+candidatesRun=40
+removalsAccepted=3
+parametersReduced=0
+budgetExhausted=True
+durationExhausted=False
+
+000 NextValue n2
+001 SnapshotWrite n2
+002 Steps value=2
+003 NextValue n1
+004 SplitRange value=5
+005 NextValue n2
+006 Steps value=4
+007 Steps value=2
+008 Read n1 value=2
+009 Steps value=6
+010 NextValue n1
+011 Steps value=4
+012 Steps value=8
+013 Pause n2
+014 Steps value=4
+015 Transfer n0 value=1
+016 Resume n2
+017 Write n1 value=2
+018 Read n1 value=1
+019 Steps value=5
+020 DuplicateRequests n0 -> n2 value=1
+021 FailDiskWrites n2 value=2
+022 Append n0 value=1
+023 MergeRanges
+024 BankRead n0
+025 Pause n2
+026 Read n2
+027 Write n2 value=2
+028 SlowWal n2 value=125

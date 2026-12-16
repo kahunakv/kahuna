@@ -209,6 +209,115 @@ public sealed class TestSimulationInvariants
     }
 
     [Fact]
+    public async Task CopyThatANodeDeletes_IsForgotten_AndTheRowsOfItsOtherPartitionsAreStillCompared()
+    {
+        using CancellationTokenSource deadline = Deadline();
+        CancellationToken ct = deadline.Token;
+
+        await using KahunaSimulationCluster cluster = await KahunaSimulationCluster.StartAsync(new KahunaSimulationOptions { Seed = 71 }, ct);
+
+        string[] keys = TestSimulatedInterNodeTransport.PickKeysOnEveryDataPartition(cluster, "inject-copy");
+        const int deletedPartition = 1;
+        string deletedKey = keys[deletedPartition - 1];
+        string keptKey = keys[deletedPartition];
+        string deletedLock = deletedKey[..deletedKey.LastIndexOf('/')] + "/lock";
+
+        await WriteTwiceAsync(cluster, [deletedKey, keptKey], ct);
+
+        KahunaSimulationNode victim = cluster.GetNode(Victim);
+        IPersistenceBackend store = victim.Storage.Backend!.Written;
+
+        await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () =>
+            store.GetKeyValue(deletedKey) is { Revision: >= 1 } && store.GetKeyValue(keptKey) is { Revision: >= 1 } ? store : null, ct);
+
+        Assert.True(store.StoreLocks([LockRowOf(deletedLock, "owner-a", 7)]));
+
+        // The step before the change records the revisions, the fencing token and the commit index.
+        await cluster.StepAsync(ct);
+
+        // The node deletes its copy of the partition and gets a new one between two steps. The new copy starts again
+        // from the first entry, so its commit index, its rows and its locks can be below what the old copy held.
+        cluster.Invariants.NoteCopiesDeleted(Victim, victim.Incarnation, new HashSet<int> { deletedPartition });
+        cluster.Invariants.AlterViews = (partitionId, views) => partitionId != deletedPartition
+            ? views
+            : [.. views.Select(view => view.Endpoint.StartsWith(victim.Endpoint + "#", StringComparison.Ordinal) ? view with { CommitIndex = 0 } : view)];
+
+        LowerRevision(store, deletedKey);
+        Assert.True(store.DeleteLocks([deletedLock]));
+        Assert.True(store.StoreLocks([LockRowOf(deletedLock, "owner-a", 3)]));
+
+        await cluster.StepAsync(ct);
+        cluster.Invariants.AlterViews = null;
+
+        // A row of a partition that the node still hosts stays compared.
+        LowerRevision(store, keptKey);
+        await AssertNextStepFailsAsync(cluster, SimulationInvariants.StoreRevisionsMonotonic, ct);
+    }
+
+    [Fact]
+    public async Task RowOfAPartitionThatTheNodeStoppedHosting_IsNotCompared()
+    {
+        using CancellationTokenSource deadline = Deadline();
+        CancellationToken ct = deadline.Token;
+
+        const int nodeCount = 3;
+        await using KahunaSimulationCluster cluster = await KahunaSimulationCluster.StartAsync(new KahunaSimulationOptions
+        {
+            Seed = 73,
+            NodeCount = nodeCount,
+            PlacementPassIntervalMilliseconds = 500,
+            ConfigureNode = node =>
+            {
+                node.ReplicationFactor = nodeCount;
+                node.EnablePlacementRebalancer = true;
+            },
+        }, ct);
+
+        string[] keys = TestSimulatedInterNodeTransport.PickKeysOnEveryDataPartition(cluster, "inject-trim");
+        const int trimmedPartition = 1;
+        string trimmedKey = keys[trimmedPartition - 1];
+        string keptKey = keys[trimmedPartition];
+
+        await WriteTwiceAsync(cluster, [trimmedKey, keptKey], ct);
+
+        // The placement pass gives each partition a replica on each node.
+        await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () =>
+            cluster.Nodes.All(node => node.Raft!.GetPartitionReplicas(trimmedPartition).Count == nodeCount) ? cluster : null, ct);
+
+        // Each node stores both keys, and the step after that records their revisions.
+        await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () => cluster.Nodes.All(node =>
+            node.Storage.Backend!.Written.GetKeyValue(trimmedKey) is { Revision: >= 1 }
+            && node.Storage.Backend!.Written.GetKeyValue(keptKey) is { Revision: >= 1 }) ? cluster : null, ct);
+        await cluster.StepAsync(ct);
+
+        int leader = await cluster.GetLeaderIndexAsync(RangeMapStore.MetaPartitionId);
+        Assert.True(leader >= 0);
+
+        RaftPartitionLifecycleResult trimmed = await cluster.RunAsync(
+            token => cluster.GetNode(leader).Raft!.SetReplicationFactorAsync(trimmedPartition, nodeCount - 1, token), ct);
+        Assert.True(trimmed.Success, trimmed.Status.ToString());
+
+        KahunaSimulationNode victim = await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () =>
+            cluster.Nodes.FirstOrDefault(node => !node.Raft!.HostsPartition(trimmedPartition)), ct);
+        IPersistenceBackend store = victim.Storage.Backend!.Written;
+
+        // The purge of the copy deletes its rows.
+        ReadOnlyKeyValueEntry head = store.GetKeyValue(keptKey)!;
+        await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () => store.GetKeyValue(trimmedKey) is null ? store : null, ct);
+
+        string stopped = $"node {victim.Index} incarnation {victim.Incarnation} stopped hosting partition(s) {trimmedPartition}";
+        Assert.Contains(cluster.Journal, line => line.EndsWith(stopped, StringComparison.Ordinal));
+
+        // A copy of another partition writes the key at a lower revision, as the bulk copy of a split can.
+        Assert.True(store.StoreKeyValues([Row(trimmedKey, head.Value, 0, (int)head.State)]));
+        await cluster.StepAsync(ct);
+
+        // A row of a partition that the node hosts stays compared.
+        LowerRevision(store, keptKey);
+        await AssertNextStepFailsAsync(cluster, SimulationInvariants.StoreRevisionsMonotonic, ct);
+    }
+
+    [Fact]
     public async Task RangeMapWithOverlap_FailsTheNextStep()
     {
         using CancellationTokenSource deadline = Deadline();
@@ -275,6 +384,30 @@ public sealed class TestSimulationInvariants
 
         Assert.Equal(KeyValueResponseType.Committed, await cluster.DriveAsync(commit, ct));
         await cluster.WaitForConvergenceAsync(200, ct);
+    }
+
+    /// <summary>Writes each key twice through node 0, so each key has revision 1.</summary>
+    private static async Task WriteTwiceAsync(KahunaSimulationCluster cluster, string[] keys, CancellationToken ct)
+    {
+        IKahuna kahuna = cluster.GetNode(0).Node!.Kahuna;
+
+        foreach (string key in keys)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                KeyValueWriteAnswer written = await cluster.RunAsync(token => kahuna.LocateAndTrySetKeyValue(
+                    HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes("v" + i), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, token), ct);
+                Assert.Equal(KeyValueResponseType.Set, written.Type);
+            }
+        }
+    }
+
+    /// <summary>Replaces the row of <paramref name="key"/> in <paramref name="store"/> with the revision before it.</summary>
+    private static void LowerRevision(IPersistenceBackend store, string key)
+    {
+        ReadOnlyKeyValueEntry head = store.GetKeyValue(key)!;
+        Assert.True(store.DeleteKeyValues([key]));
+        Assert.True(store.StoreKeyValues([Row(key, head.Value, head.Revision - 1, (int)head.State)]));
     }
 
     private static PersistenceRequestItem Row(string key, byte[]? value, long revision, int state) =>

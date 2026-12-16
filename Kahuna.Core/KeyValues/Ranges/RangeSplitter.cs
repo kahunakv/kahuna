@@ -321,7 +321,7 @@ internal sealed class RangeSplitter
             // still in flight for the first few seconds.
             if (!await manager.CopyRangeToPartitionAsync(
                     keySpace, splitKey, descriptor.EndKey, snapshotTs, descriptor.PartitionId, newPartitionId,
-                    HLCTimestamp.Zero, ct))
+                    HLCTimestamp.Zero, throughDestinationLog: false, ct))
             {
                 logger.LogError("RangeSplitter: bulk copy failed for {Space} [{Key},{End})",
                     keySpace, splitKey, descriptor.EndKey ?? "+inf");
@@ -461,7 +461,7 @@ internal sealed class RangeSplitter
                 // destination's leader is established by now (it accepted the bulk copy).
                 if (!await manager.CopyRangeToPartitionAsync(
                         keySpace, splitKey, descriptor.EndKey, catchupTs, descriptor.PartitionId, newPartitionId,
-                        splitTxId, windowCt, RangeStateTransferService.RangeCopyQuiescedDeadlineMs))
+                        splitTxId, throughDestinationLog: false, windowCt, RangeStateTransferService.RangeCopyQuiescedDeadlineMs))
                 {
                     logger.LogError("RangeSplitter: catch-up copy failed for {Space} [{Key},{End})",
                         keySpace, splitKey, descriptor.EndKey ?? "+inf");

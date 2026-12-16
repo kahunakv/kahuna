@@ -152,7 +152,8 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
     /// blocked by then. A request that the gate loses, or whose target is gone, gives the caller
     /// <paramref name="unanswered"/>. A duplicated request runs twice, and the caller sees the reply of the first copy.
     /// The reply then waits for the gate, and a lost reply gives the caller <paramref name="unanswered"/> although the
-    /// call ran on the target.
+    /// call ran on the target. With a gate, the caller also gets <paramref name="unanswered"/> when its token fires or
+    /// the target stops before the call ends (see <see cref="IInterNodeCallGate.Abandon"/>).
     /// <para>
     /// After the call ran, the reply is lost when the direction from the target to this view's node is blocked (see
     /// <see cref="BlockDirection"/>). With a gate, the reply is also lost when the link between the two nodes was
@@ -202,26 +203,26 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
             return unanswered();
         }
 
+        // The caller stops waiting when its token fires or when the target stops, as a gRPC call ends at its deadline
+        // or when the process of the peer dies. The call can go on running on the target.
+        CancellationToken connection = gate.ConnectionOf(current);
         Task<T> first = Start(call, current);
 
-        try
+        if (!await EndsInTimeAsync(first, cancellationToken, connection))
         {
-            await first;
-        }
-        catch (Exception)
-        {
-            // Observed here and rethrown below by the await of the completed task, unless the reply is lost.
+            gate.Abandon(ticket, first, connection);
+            return unanswered();
         }
 
         if (ticket.Fate == InterNodeCallFate.Duplicate)
         {
-            try
+            // The caller sees the reply of the first copy only.
+            Task<T> second = Start(call, current);
+
+            if (!await EndsInTimeAsync(second, cancellationToken, connection))
             {
-                await Start(call, current);
-            }
-            catch (Exception)
-            {
-                // The caller sees the reply of the first copy only.
+                gate.Abandon(ticket, second, connection);
+                return unanswered();
             }
         }
 
@@ -245,6 +246,36 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
                 return Task.FromException<T>(ex);
             }
         }
+    }
+
+    /// <summary>
+    /// Waits for <paramref name="call"/> to end. True when it ended, with its result or its failure, which the caller
+    /// then reads from the task. False when <paramref name="caller"/> fired or <paramref name="connection"/> closed
+    /// first.
+    /// </summary>
+    private static async Task<bool> EndsInTimeAsync(Task call, CancellationToken caller, CancellationToken connection)
+    {
+        try
+        {
+            if (call.IsCompleted || (!caller.CanBeCanceled && !connection.CanBeCanceled))
+            {
+                await call;
+                return true;
+            }
+
+            using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(caller, connection);
+            await call.WaitAsync(stop.Token);
+        }
+        catch (Exception) when (!call.IsCompleted)
+        {
+            return false;
+        }
+        catch (Exception)
+        {
+            // The failure of the call. The caller reads it from the task.
+        }
+
+        return true;
     }
 
     /// <summary>

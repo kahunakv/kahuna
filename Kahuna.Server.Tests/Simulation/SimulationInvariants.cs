@@ -28,14 +28,22 @@ namespace Kahuna.Server.Tests.Simulation;
 /// <item><see cref="RangeMapValid"/>: the range map of each node covers each key space with no gap and no
 /// overlap.</item>
 /// </list>
-/// After a heal and a settle, <see cref="CheckConverged"/> adds four rules: each data partition that has a replica set
+/// After a heal and a settle, <see cref="CheckConverged"/> adds five rules: each data partition that has a replica set
 /// has a voter on each node and no replication factor of its own (<see cref="ReplicaSetsFull"/>), no prepared intent
 /// stays unresolved (<see cref="NoUnresolvedIntents"/>), the stores of the replicas agree (<see cref="ReplicasAgree"/>),
-/// and the range maps of the nodes agree and route each range to a partition that the node knows
-/// (<see cref="RangeMapsAgree"/>).
+/// the range maps of the nodes agree and route each range to a partition that the node knows
+/// (<see cref="RangeMapsAgree"/>), and each call that its caller stopped waiting for ended, unless its incarnation
+/// stopped (<see cref="AbandonedCallsEnd"/>).
 /// <para>A node that stops being a replica of a partition deletes its copy, and a copy that it gets later starts again
-/// from the first entry. The checks thus forget the commit index and the entry cursor of a node for a partition that
-/// it does not host.</para>
+/// from the first entry. The node can lose and get back a partition between two steps. The checks thus forget the
+/// commit index and the entry cursor of a node for a partition that it does not host, and for a partition whose copy it
+/// deleted since the last step (<see cref="NoteCopiesDeleted"/>).</para>
+/// <para>The store of a node holds the rows of every partition that it hosts. When the node deletes its copy of a
+/// partition, it purges the rows of that partition in the background. Another copy can then write a row of the same key
+/// at a lower revision, for example the copy of a split destination, which starts from a snapshot of the source. So the
+/// store checks compare a row only while the node hosts the partition that owns it, and they forget the rows that a
+/// deleted copy owns. A row whose key moved into a partition that the node hosts stays checked: the purge must not
+/// delete it.</para>
 /// </summary>
 internal sealed class SimulationInvariants
 {
@@ -66,6 +74,12 @@ internal sealed class SimulationInvariants
     /// </summary>
     public const string ReplicaSetsFull = "replica-sets-full";
 
+    /// <summary>
+    /// A call that its caller stopped waiting for, at the caller's token, still runs after a heal and a settle on the
+    /// node incarnation that took it. See <see cref="AbandonedCalls"/>.
+    /// </summary>
+    public const string AbandonedCallsEnd = "abandoned-calls-end";
+
     private readonly KahunaSimulationCluster cluster;
 
     private readonly Dictionary<string, long> highestCommit = new(StringComparer.Ordinal);
@@ -81,6 +95,12 @@ internal sealed class SimulationInvariants
 
     /// <summary>The fencing token of each lock in the store of each running incarnation, as of the last step.</summary>
     private readonly Dictionary<(int Node, int Incarnation), Dictionary<string, long>> lockTokens = [];
+
+    /// <summary>Guards <see cref="deletedCopies"/>, which the map thread of a node writes.</summary>
+    private readonly Lock deletedCopiesLock = new();
+
+    /// <summary>The copies of a partition that a node incarnation deleted since the last step.</summary>
+    private readonly List<(int Node, int Incarnation, int Partition)> deletedCopies = [];
 
     public SimulationInvariants(KahunaSimulationCluster cluster) => this.cluster = cluster;
 
@@ -107,6 +127,70 @@ internal sealed class SimulationInvariants
             highestCommit.Remove(CommitKey(node, partitionId));
     }
 
+    /// <summary>
+    /// Records that an incarnation of a node stopped hosting <paramref name="partitionIds"/> and deleted its copies.
+    /// The next step forgets what the checks recorded for those copies. Called on the map thread of the node.
+    /// </summary>
+    public void NoteCopiesDeleted(int nodeIndex, int incarnation, IReadOnlySet<int> partitionIds)
+    {
+        lock (deletedCopiesLock)
+        {
+            foreach (int partitionId in partitionIds)
+                deletedCopies.Add((nodeIndex, incarnation, partitionId));
+        }
+    }
+
+    /// <summary>
+    /// Forgets the commit index and the entry cursor of each copy deleted since the last step, and the rows and locks
+    /// that the deleted copy owns by the current range map of its node. A copy of an incarnation that stopped is
+    /// skipped: <see cref="ForgetIncarnation"/> forgot it.
+    /// </summary>
+    private void ForgetDeletedCopies()
+    {
+        (int Node, int Incarnation, int Partition)[] deleted;
+
+        lock (deletedCopiesLock)
+        {
+            if (deletedCopies.Count == 0)
+                return;
+
+            deleted = [.. deletedCopies];
+            deletedCopies.Clear();
+        }
+
+        foreach ((int nodeIndex, int incarnation, int partitionId) in deleted)
+        {
+            KahunaSimulationNode node = cluster.GetNode(nodeIndex);
+
+            if (!node.IsRunning || node.Incarnation != incarnation)
+                continue;
+
+            ForgetReplica(node, partitionId);
+
+            HostedOwners owners = HostedOwners.Of(node);
+
+            if (storeRevisions.TryGetValue((nodeIndex, incarnation), out Dictionary<string, long>? revisions))
+                ForgetOwned(revisions, key => owners.OwnerOfKey(key) == partitionId);
+
+            if (lockTokens.TryGetValue((nodeIndex, incarnation), out Dictionary<string, long>? tokens))
+                ForgetOwned(tokens, resource => owners.OwnerOfLock(resource) == partitionId);
+        }
+    }
+
+    private static void ForgetOwned(Dictionary<string, long> recorded, Func<string, bool> owned)
+    {
+        List<string> forgotten = [];
+
+        foreach (string key in recorded.Keys)
+        {
+            if (owned(key))
+                forgotten.Add(key);
+        }
+
+        foreach (string key in forgotten)
+            recorded.Remove(key);
+    }
+
     /// <summary>Makes the next step read the committed entries of a node again from the first one.</summary>
     public void ResetCommittedEntryCursor(int nodeIndex)
     {
@@ -120,6 +204,8 @@ internal sealed class SimulationInvariants
     /// <summary>Runs every check against the settled state of the cluster.</summary>
     public Task CheckStepAsync(int stepNumber)
     {
+        ForgetDeletedCopies();
+
         foreach (int partitionId in cluster.PartitionIds())
         {
             IReadOnlyList<RaftPartitionView> views = ReadViews(partitionId);
@@ -164,11 +250,13 @@ internal sealed class SimulationInvariants
 
     /// <summary>
     /// Checks the locks in <paramref name="store"/> against the other stores read at this step
-    /// (<paramref name="owners"/>) and against the same incarnation at the step before.
+    /// (<paramref name="owners"/>) and against the same incarnation at the step before. The fencing token of a lock is
+    /// compared with the step before only while the node hosts the partition that owns the lock.
     /// </summary>
     public void CheckLocks(int stepNumber, KahunaSimulationNode node, IPersistenceBackend store, Dictionary<(string Resource, long Token), (string Owner, int Node)> owners)
     {
         (int, int) incarnation = (node.Index, node.Incarnation);
+        HostedOwners hosted = HostedOwners.Of(node);
 
         if (!lockTokens.TryGetValue(incarnation, out Dictionary<string, long>? previous))
         {
@@ -184,14 +272,16 @@ internal sealed class SimulationInvariants
 
             foreach ((string resource, LockRow row) in page.Items)
             {
-                if (previous.TryGetValue(resource, out long token) && row.FencingToken < token)
+                if (!hosted.HostsLock(resource))
+                    previous.Remove(resource);
+                else if (previous.TryGetValue(resource, out long token) && row.FencingToken < token)
                     throw new InvariantViolationException(
                         OneLockOwner,
                         $"Step {stepNumber}: the store of node {node.Index} (incarnation {node.Incarnation}) holds fencing token " +
                         $"{row.FencingToken} of lock '{resource}' after it held {token}.",
                         stepNumber, null, null, null);
-
-                previous[resource] = row.FencingToken;
+                else
+                    previous[resource] = row.FencingToken;
 
                 if (row.State != LockState.Locked || row.Owner is null)
                     continue;
@@ -257,7 +347,24 @@ internal sealed class SimulationInvariants
             }
         }
 
-        return CheckRangeMapsAgree(stepNumber);
+        return CheckRangeMapsAgree(stepNumber) ?? CheckAbandonedCallsEnd(stepNumber);
+    }
+
+    /// <summary>
+    /// Checks that each call that its caller stopped waiting for ended, unless the incarnation that runs it stopped.
+    /// </summary>
+    private InvariantViolationException? CheckAbandonedCallsEnd(int stepNumber)
+    {
+        IReadOnlyList<AbandonedCall> running = cluster.AbandonedCalls.StillRunning();
+
+        if (running.Count == 0)
+            return null;
+
+        return new InvariantViolationException(
+            AbandonedCallsEnd,
+            $"Step {stepNumber}: {running.Count} call(s) that the caller stopped waiting for still run on an incarnation that did not stop: "
+                + string.Join("; ", running.Select(call => $"{call.Description} (abandoned at step {call.Step})")),
+            stepNumber, null, null, null);
     }
 
     /// <summary>
@@ -405,11 +512,13 @@ internal sealed class SimulationInvariants
 
     /// <summary>
     /// Checks that the revision of no key in <paramref name="store"/> is below the revision that the same
-    /// incarnation held at the step before.
+    /// incarnation held at the step before. A row is compared only while the node hosts the partition that owns its
+    /// key.
     /// </summary>
     public void CheckStoreRevisions(int stepNumber, KahunaSimulationNode node, IPersistenceBackend store)
     {
         (int, int) key = (node.Index, node.Incarnation);
+        HostedOwners hosted = HostedOwners.Of(node);
 
         if (!storeRevisions.TryGetValue(key, out Dictionary<string, long>? previous))
         {
@@ -425,6 +534,12 @@ internal sealed class SimulationInvariants
 
             foreach ((string name, ReadOnlyKeyValueEntry entry) in page.Items)
             {
+                if (!hosted.HostsKey(name))
+                {
+                    previous.Remove(name);
+                    continue;
+                }
+
                 if (previous.TryGetValue(name, out long revision) && entry.Revision < revision)
                     throw new InvariantViolationException(
                         StoreRevisionsMonotonic,
@@ -548,4 +663,47 @@ internal sealed class SimulationInvariants
     }
 
     private static string CommitKey(KahunaSimulationNode node, int partitionId) => $"{node.Endpoint}#{node.Incarnation}/p{partitionId}";
+
+    /// <summary>
+    /// Gives the partition that owns a key or a lock on a running node, by the same rules as the purge of a partition:
+    /// the range map of the node for a key, and the hash partition of its key space for a lock. Before the node applied
+    /// its first partition map, no partition owns a row and every row counts as hosted.
+    /// </summary>
+    private readonly struct HostedOwners
+    {
+        private const int NoOwner = -1;
+
+        private readonly RaftManager? raft;
+
+        private readonly RangeMap? map;
+
+        private readonly int hashPoolSize;
+
+        private HostedOwners(RaftManager raft, RangeMap map, int hashPoolSize)
+        {
+            this.raft = raft;
+            this.map = map;
+            this.hashPoolSize = hashPoolSize;
+        }
+
+        public static HostedOwners Of(KahunaSimulationNode node)
+        {
+            RaftManager raft = node.Raft!;
+            int hashPoolSize = DataPartitionRouter.HashPoolSizeOf(raft.GetPartitionMap());
+
+            return hashPoolSize == 0
+                ? default
+                : new HostedOwners(raft, ((KahunaManager)node.Node!.Kahuna).KeyValues.RangeMapStore.Current, hashPoolSize);
+        }
+
+        public int OwnerOfKey(string key) =>
+            raft is null ? NoOwner : PartitionDataEnumerator.OwnerOfKey(map!, key, hashPoolSize);
+
+        public int OwnerOfLock(string resource) =>
+            raft is null ? NoOwner : PartitionDataEnumerator.HashPartitionOfKeySpace(KeySpaceRegistry.ExtractKeySpace(resource), hashPoolSize);
+
+        public bool HostsKey(string key) => raft is null || raft.HostsPartition(OwnerOfKey(key));
+
+        public bool HostsLock(string resource) => raft is null || raft.HostsPartition(OwnerOfLock(resource));
+    }
 }

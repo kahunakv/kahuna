@@ -604,7 +604,7 @@ internal static class KahunaPlanRunner
     /// node routes it by key range. The workloads write to it only after that, so no node ever writes one of its keys
     /// by hash.
     /// </summary>
-    private static async Task RegisterRangedKeySpaceAsync(KahunaSimulationCluster cluster, string keySpace, CancellationToken cancellationToken)
+    internal static async Task RegisterRangedKeySpaceAsync(KahunaSimulationCluster cluster, string keySpace, CancellationToken cancellationToken)
     {
         for (int attempt = 0; attempt < 20; attempt++)
         {

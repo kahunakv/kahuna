@@ -103,16 +103,17 @@ internal sealed class NodeMaintenanceService
     /// state transfer, serialized against a concurrent seeding install) and then the actor-resident
     /// entries. Memory eviction runs strictly after the durable purge: the purge drains the
     /// background writer first, so by eviction time no evicted entry has an unflushed write that
-    /// could land afterwards and resurrect rows. Returns false when aborted (the partition was
-    /// re-gained) or a durable step could not complete; the startup re-derivation converges it.
+    /// could land afterwards and resurrect rows. The eviction runs only after a completed durable
+    /// purge; the result says what the purge kept for a later pass.
     /// </summary>
-    internal async Task<bool> PurgeUnhostedPartitionDataAsync(int partitionId, Func<bool> stillUnhosted, CancellationToken cancellationToken)
+    internal async Task<UnhostedPurgeResult> PurgeUnhostedPartitionDataAsync(int partitionId, Func<bool> stillUnhosted, CancellationToken cancellationToken)
     {
-        if (!await partitionStateTransfer.PurgeUnhostedPartitionAsync(partitionId, stillUnhosted, cancellationToken).ConfigureAwait(false))
-            return false;
+        UnhostedPurgeResult result = await partitionStateTransfer.PurgeUnhostedPartitionAsync(partitionId, stillUnhosted, cancellationToken).ConfigureAwait(false);
 
-        await EvictPartitionEntriesAsync(partitionId).ConfigureAwait(false);
-        return true;
+        if (result.Status == UnhostedPurgeStatus.Completed)
+            await EvictPartitionEntriesAsync(partitionId).ConfigureAwait(false);
+
+        return result;
     }
 
     /// <summary>

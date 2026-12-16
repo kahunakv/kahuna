@@ -531,7 +531,7 @@ internal sealed partial class KeyValuesManager
     internal Transactions.PreparedIntentCommitObservation BeginCommitObservation() =>
         nodeMaintenance.BeginCommitObservation();
 
-    internal Task<bool> PurgeUnhostedPartitionDataAsync(int partitionId, Func<bool> stillUnhosted, CancellationToken cancellationToken) =>
+    internal Task<UnhostedPurgeResult> PurgeUnhostedPartitionDataAsync(int partitionId, Func<bool> stillUnhosted, CancellationToken cancellationToken) =>
         nodeMaintenance.PurgeUnhostedPartitionDataAsync(partitionId, stillUnhosted, cancellationToken);
 
     internal Task EvictPartitionEntriesAsync(int partitionId) =>

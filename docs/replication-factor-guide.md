@@ -208,8 +208,14 @@ in-flight moves from the committed map.
    (out of quorum, still serving), then dropped from the set by a second commit.
 5. **Purge** — the dropped node stops hosting the partition: the consensus layer reclaims its
    write-ahead log, and Kahuna purges the partition's key-value rows, resident lock leases,
-   transaction bookkeeping, and durability floors. A crash mid-purge is repaired on the next
-   startup from the committed map.
+   transaction bookkeeping, and durability floors. The durability floor goes first: a node that
+   hosts the partition again during the purge then replays its log from the start, or installs a
+   snapshot, and gets back the rows that the purge deleted. A crash mid-purge is repaired on the next
+   startup from the committed map. The purge keeps the rows of a range that a split or merge is
+   moving: the copy into a destination partition that the node hosts writes the same rows. A later
+   pass purges them when the move's quiesce ends without the range moving to a partition that the
+   node hosts. A purge that cannot confirm its range map against the meta partition stops, and a
+   later pass runs it again.
 
 Client-visible effect: operations on a range whose leadership or hosting changes mid-flight answer
 the retryable `MustRetry`; clients that follow the documented retry contract see latency, not

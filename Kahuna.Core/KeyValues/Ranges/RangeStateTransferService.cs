@@ -739,6 +739,12 @@ internal sealed class RangeStateTransferService
     /// MustRetry forever, so the catch-up must read as the lock's owner. Zero for reads outside a
     /// quiesce window (the bulk copy, the merge).
     /// </para>
+    /// <para>
+    /// <paramref name="throughDestinationLog"/> selects the paged copy through the destination's log under
+    /// full replication too. A merge needs it: the local copy counts on every replica to hold the source's
+    /// rows already, and a replica that did not apply the end of a retired source's log gets them from no
+    /// other log.
+    /// </para>
     /// </summary>
     internal async Task<bool> CopyRangeToPartitionAsync(
         string keySpace,
@@ -748,10 +754,11 @@ internal sealed class RangeStateTransferService
         int sourcePartitionId,
         int destinationPartitionId,
         HLCTimestamp readerTransactionId,
+        bool throughDestinationLog,
         CancellationToken cancellationToken,
         int pageDeadlineMs = RangeCopyOpenDeadlineMs)
     {
-        if (!IsPlacedPartition(sourcePartitionId) && !IsPlacedPartition(destinationPartitionId))
+        if (!throughDestinationLog && !IsPlacedPartition(sourcePartitionId) && !IsPlacedPartition(destinationPartitionId))
         {
             // The reader identity matters here exactly as on the paged path below: a split's catch-up
             // export runs under its own quiesce range lock, and a tx-zero read meeting the lock's

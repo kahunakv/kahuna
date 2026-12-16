@@ -245,7 +245,9 @@ internal sealed class KeyValuesManagerBuilder
             // A node that applies the extended bundled commit gate must not install a partition snapshot that
             // lacks the committed-head ledger (an exporter that predates it): its gate would then judge with an
             // empty slice where the exporter's peers hold heads.
-            requireLedgerOnInstall: configuration.OnePhaseApplyTimeValidation);
+            requireLedgerOnInstall: configuration.OnePhaseApplyTimeValidation,
+            // A quiesce stamp holds its range for one stamp lifetime after its deadline, against a cutover that commits late.
+            purgeMapAccess: UnhostedPurgeMapAccess.ForNode(raft, configuration.Clock, TimeSpan.FromMilliseconds(RangeMoveQuiesce.TtlMsOf(configuration))));
 
         // Mutations below a snapshot boundary reach this node only through the whole-partition
         // install — the replicators never see them, so no cache-coherence apply advances a resident

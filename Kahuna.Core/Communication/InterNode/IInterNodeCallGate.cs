@@ -12,6 +12,11 @@ namespace Kahuna.Server.Communication.Internode;
 /// two-phase commit, the redrive and the completion receipts must survive.
 /// </para>
 /// <para>
+/// A caller stops waiting for the target when the caller's token fires or when the target stops, as a gRPC call ends
+/// at its deadline or when the process of the peer dies. The caller then gets the answer of an unreachable peer, and
+/// the gate learns of it through <see cref="Abandon"/>. The call can go on running on the target.
+/// </para>
+/// <para>
 /// Only calls through a view from <see cref="MemoryInterNodeCommmunication.ForNode"/> pass the gate: the gate needs
 /// to know the caller.
 /// </para>
@@ -36,6 +41,23 @@ internal interface IInterNodeCallGate
     /// <param name="ticket">The ticket that <see cref="AdmitAsync"/> gave for the call.</param>
     /// <param name="cancellationToken">The caller's token.</param>
     ValueTask<bool> ReleaseReplyAsync(InterNodeCallTicket ticket, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The connection of <paramref name="target"/>: the token fires when that node stops, because a crash or a stop
+    /// closes the connections of a server. <see cref="CancellationToken.None"/> when the gate does not know the node.
+    /// </summary>
+    /// <param name="target">The node that runs the call.</param>
+    CancellationToken ConnectionOf(IKahuna target);
+
+    /// <summary>
+    /// Ends a call whose caller stopped waiting before the target answered: the caller's token fired, or the
+    /// connection of the target closed. The caller gets the answer of an unreachable peer, and the transport does not
+    /// call <see cref="ReleaseReplyAsync"/> for the call.
+    /// </summary>
+    /// <param name="ticket">The ticket that <see cref="AdmitAsync"/> gave for the call.</param>
+    /// <param name="call">The call on the target. It can still run.</param>
+    /// <param name="connection">The connection of the target, from <see cref="ConnectionOf"/>.</param>
+    void Abandon(InterNodeCallTicket ticket, Task call, CancellationToken connection);
 }
 
 /// <summary>What happens to the request of one call that a gate admitted.</summary>

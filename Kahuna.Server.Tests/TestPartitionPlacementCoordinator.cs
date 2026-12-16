@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 
 using Kommander;
 using Kommander.Communication;
@@ -47,7 +48,7 @@ public sealed class TestPartitionPlacementCoordinator
     private static PartitionPlacementCoordinator Build(MapStubRaft raft, CapturingKahunaLogger logger) =>
         new(raft, null!, null!,
             new KahunaDurabilityProvider(new PartitionDurabilityTracker(), new MemoryPersistenceBackend()),
-            null!, logger);
+            null!, NodeClock.System, TimeSpan.FromSeconds(1), logger);
 
     [Fact]
     public void Dispose_ReleasesBothMapSubscriptions()

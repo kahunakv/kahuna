@@ -13,8 +13,8 @@ namespace Kahuna.Server.Tests;
 
 /// <summary>
 /// An <see cref="IRaft"/> stub for the peer guard of the one-phase bundle entry: the replica set, the nodes, the members,
-/// the term of a partition and the two change events can be set or raised; everything else is as in
-/// <see cref="LeadershipStubRaft"/>.
+/// the term of a partition, the partition map, the next partition id, the initialized flag and the two change events can
+/// be set or raised; everything else is as in <see cref="LeadershipStubRaft"/>.
 /// </summary>
 internal sealed class PeerGuardStubRaft : IRaft
 {
@@ -29,6 +29,12 @@ internal sealed class PeerGuardStubRaft : IRaft
     public string? LeaderHint { get; set; }
 
     public List<RaftReplica> Replicas { get; set; } = [];
+
+    /// <summary>The committed partition map that <see cref="GetPartitionMap"/> answers; null throws.</summary>
+    public List<RaftPartitionRange>? PartitionMap { get; set; }
+
+    /// <summary>The id that <see cref="GetNextAvailablePartitionId"/> answers; null computes it from the map.</summary>
+    public int? NextPartitionId { get; set; }
 
     public Exception? Failure { get; set; }
 
@@ -54,7 +60,7 @@ internal sealed class PeerGuardStubRaft : IRaft
 
     public ValueTask<string> WaitForLeader(int partitionId, CancellationToken cancellationToken) => new(Raw(LeaderEndpoint));
 
-    public bool IsInitialized => true;
+    public bool IsInitialized { get; set; } = true;
     public bool Joined => true;
     public ClusterMemberRole LocalRole => ClusterMemberRole.Voter;
     public RaftConfiguration Configuration { get; } = new();
@@ -125,7 +131,8 @@ internal sealed class PeerGuardStubRaft : IRaft
 
     public string? GetPartitionLeaderHint(int partitionId) => LeaderHint;
     public long GetCommitIndex(int partitionId) => throw new NotImplementedException();
-    public IReadOnlyList<RaftPartitionRange> GetPartitionMap() => throw new NotImplementedException();
+    public IReadOnlyList<RaftPartitionRange> GetPartitionMap() => PartitionMap ?? throw new NotImplementedException();
+    public int GetNextAvailablePartitionId() => NextPartitionId ?? RaftPartitionMap.NextAvailablePartitionId(GetPartitionMap());
     public int GetPartitionKey(string partitionKey) => throw new NotImplementedException();
     public int GetPrefixPartitionKey(string prefixPartitionKey) => throw new NotImplementedException();
     public void RegisterStateMachineTransfer(IRaftStateMachineTransfer? transfer) => throw new NotImplementedException();

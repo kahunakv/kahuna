@@ -1,4 +1,5 @@
 using Kahuna.Server.Communication.Internode;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Time;
 using Kommander;
 using Kommander.Simulation.WAL;
@@ -21,9 +22,9 @@ internal enum SimulationNodeState
 
 /// <summary>
 /// One node of a <see cref="KahunaSimulationCluster"/>: its disk and log, which outlive a crash, and the
-/// incarnation that runs on them now.
+/// incarnation that runs on them now. The cluster disposes it at the end of the run.
 /// </summary>
-internal sealed class KahunaSimulationNode
+internal sealed class KahunaSimulationNode : IDisposable
 {
     private Task? actorWait;
 
@@ -75,6 +76,32 @@ internal sealed class KahunaSimulationNode
 
     public bool IsRunning => State == SimulationNodeState.Running && Node is not null;
 
+    private static readonly CancellationToken NoConnection = new(canceled: true);
+
+    private CancellationTokenSource? connection;
+
+    /// <summary>
+    /// The connection of the current incarnation. The token fires when the incarnation stops, because a crash or a stop
+    /// closes the connections of a server, and a call that runs on the incarnation then ends for its caller.
+    /// </summary>
+    public CancellationToken Connection => connection?.Token ?? NoConnection;
+
+    /// <summary>
+    /// Opens the connection of a new incarnation. The connection of the last incarnation closed when it stopped, and
+    /// its token still reports that after the disposal.
+    /// </summary>
+    internal void OpenConnection()
+    {
+        connection?.Dispose();
+        connection = new CancellationTokenSource();
+    }
+
+    /// <summary>
+    /// Closes the connection of the current incarnation. The callers that wait on it continue on the pool, not on the
+    /// thread that closes it.
+    /// </summary>
+    internal void CloseConnection() => _ = connection?.CancelAsync();
+
     /// <summary>
     /// True when every actor of the running incarnation is idle. <see cref="ActorSystem.Wait"/> scans the actors
     /// before its first await, so a wait that completes at once found no actor with a queued message or a message
@@ -95,4 +122,30 @@ internal sealed class KahunaSimulationNode
     }
 
     internal void ForgetActorWait() => actorWait = null;
+
+    /// <summary>
+    /// The partitions that the current incarnation hosts, by its committed partition map. The cluster watches it to
+    /// learn when the incarnation deletes its copy of a partition. Null while no incarnation runs.
+    /// </summary>
+    internal PartitionPlacementView? Placement { get; private set; }
+
+    /// <summary>Starts to watch the placement of a new incarnation.</summary>
+    internal void WatchPlacement(PartitionPlacementView placement)
+    {
+        Placement?.Dispose();
+        Placement = placement;
+    }
+
+    /// <summary>Stops the watch of the placement of the current incarnation, which stops.</summary>
+    internal void StopWatchingPlacement()
+    {
+        Placement?.Dispose();
+        Placement = null;
+    }
+
+    public void Dispose()
+    {
+        connection?.Dispose();
+        Placement?.Dispose();
+    }
 }

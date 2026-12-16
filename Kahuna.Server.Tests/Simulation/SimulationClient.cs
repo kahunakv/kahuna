@@ -150,6 +150,9 @@ internal sealed class SimulationClient
     /// </summary>
     public string? Label { get; set; }
 
+    /// <summary>The label of the operation that runs on this flow, for the record of a call that a client abandons.</summary>
+    private static readonly AsyncLocal<string?> operationLabel = new();
+
     /// <summary>Starts an operation in the background and keeps it until <see cref="DrainAsync"/>.</summary>
     public void Start(Func<Task> operation)
     {
@@ -163,6 +166,7 @@ internal sealed class SimulationClient
         Task task = StartQueue(async () =>
         {
             Interlocked.Decrement(ref queuedStarts);
+            operationLabel.Value = label;
 
             try
             {
@@ -216,10 +220,14 @@ internal sealed class SimulationClient
     /// <summary>A value that no other operation of this client writes.</summary>
     public int NextValue() => Interlocked.Increment(ref nextValue);
 
-    private IKahuna? Through(int nodeIndex)
+    /// <summary>
+    /// The connection to the incarnation of the node that runs now, or null when the node does not run. The calls of an
+    /// operation go to that incarnation only, as the calls of a client go over one connection.
+    /// </summary>
+    private SimulatedNodeConnection? Through(int nodeIndex)
     {
         KahunaSimulationNode node = cluster.GetNode(nodeIndex);
-        return node.IsRunning ? node.Node!.Kahuna : null;
+        return node.IsRunning ? new SimulatedNodeConnection(node, cluster.AbandonedCalls, operationLabel.Value) : null;
     }
 
     private CancellationTokenSource Timeout(int nodeIndex) =>
@@ -249,16 +257,19 @@ internal sealed class SimulationClient
         OpOutcome outcome = OpOutcome.Unknown;
         string? value = null;
 
-        IKahuna? kahuna = Through(nodeIndex);
+        SimulatedNodeConnection? connection = Through(nodeIndex);
 
-        if (kahuna is not null)
+        if (connection is not null)
         {
             using CancellationTokenSource timeout = Timeout(nodeIndex);
 
             try
             {
-                (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(
-                    HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, timeout.Token).ConfigureAwait(false);
+                (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await connection.CallAsync(
+                    nameof(IKahuna.LocateAndTryGetValue),
+                    kahuna => kahuna.LocateAndTryGetValue(
+                        HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, timeout.Token),
+                    timeout.Token).ConfigureAwait(false);
 
                 if (type == KeyValueResponseType.Get)
                 {
@@ -292,9 +303,9 @@ internal sealed class SimulationClient
     {
         int id = NextId();
         long invoke = Tick();
-        IKahuna? kahuna = Through(nodeIndex);
+        SimulatedNodeConnection? connection = Through(nodeIndex);
 
-        if (kahuna is null)
+        if (connection is null)
             return false;
 
         using CancellationTokenSource timeout = Timeout(nodeIndex);
@@ -302,8 +313,11 @@ internal sealed class SimulationClient
 
         try
         {
-            (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(
-                HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, timeout.Token).ConfigureAwait(false);
+            (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await connection.CallAsync(
+                nameof(IKahuna.LocateAndTryGetValue),
+                kahuna => kahuna.LocateAndTryGetValue(
+                    HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, timeout.Token),
+                timeout.Token).ConfigureAwait(false);
 
             if (type == KeyValueResponseType.Get)
                 text = Decode(entry);
@@ -336,18 +350,18 @@ internal sealed class SimulationClient
         long invoke = Tick();
         List<AppendMop> mops = [];
 
-        OpOutcome outcome = await InTransactionAsync(nodeIndex, "append", KeyValueTransactionLocking.Optimistic, async (kahuna, handle, ct) =>
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "append", KeyValueTransactionLocking.Optimistic, async (connection, handle, ct) =>
         {
             if (!string.Equals(readKey, appendKey, StringComparison.Ordinal))
             {
-                (bool readOk, string? readText) = await TransactionalReadAsync(kahuna, handle, readKey, ct).ConfigureAwait(false);
+                (bool readOk, string? readText) = await TransactionalReadAsync(connection, handle, readKey, ct).ConfigureAwait(false);
                 if (!readOk)
                     return false;
 
                 mops.Add(new AppendMop(false, readKey, Read: ParseList(readText)));
             }
 
-            (bool ok, string? current) = await TransactionalReadAsync(kahuna, handle, appendKey, ct).ConfigureAwait(false);
+            (bool ok, string? current) = await TransactionalReadAsync(connection, handle, appendKey, ct).ConfigureAwait(false);
             if (!ok)
                 return false;
 
@@ -357,7 +371,7 @@ internal sealed class SimulationClient
             list.Add(value);
             mops.Add(AppendMop.Append(appendKey, value));
 
-            return await TransactionalWriteAsync(kahuna, handle, appendKey, string.Join(',', list), ct).ConfigureAwait(false);
+            return await TransactionalWriteAsync(connection, handle, appendKey, string.Join(',', list), ct).ConfigureAwait(false);
         }).ConfigureAwait(false);
 
         long complete = outcome == OpOutcome.Unknown ? long.MaxValue : Tick();
@@ -423,10 +437,10 @@ internal sealed class SimulationClient
         int id = NextId();
         long invoke = Tick();
 
-        OpOutcome outcome = await InTransactionAsync(nodeIndex, "transfer", KeyValueTransactionLocking.Optimistic, async (kahuna, handle, ct) =>
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "transfer", KeyValueTransactionLocking.Optimistic, async (connection, handle, ct) =>
         {
-            (bool fromOk, string? fromText) = await TransactionalReadAsync(kahuna, handle, Accounts[from], ct).ConfigureAwait(false);
-            (bool toOk, string? toText) = await TransactionalReadAsync(kahuna, handle, Accounts[to], ct).ConfigureAwait(false);
+            (bool fromOk, string? fromText) = await TransactionalReadAsync(connection, handle, Accounts[from], ct).ConfigureAwait(false);
+            (bool toOk, string? toText) = await TransactionalReadAsync(connection, handle, Accounts[to], ct).ConfigureAwait(false);
 
             if (!fromOk || !toOk)
                 return false;
@@ -437,8 +451,8 @@ internal sealed class SimulationClient
             if (fromBalance < amount)
                 return false;
 
-            return await TransactionalWriteAsync(kahuna, handle, Accounts[from], (fromBalance - amount).ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false)
-                   && await TransactionalWriteAsync(kahuna, handle, Accounts[to], (toBalance + amount).ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false);
+            return await TransactionalWriteAsync(connection, handle, Accounts[from], (fromBalance - amount).ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false)
+                   && await TransactionalWriteAsync(connection, handle, Accounts[to], (toBalance + amount).ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false);
         }).ConfigureAwait(false);
 
         long complete = outcome == OpOutcome.Unknown ? long.MaxValue : Tick();
@@ -456,11 +470,11 @@ internal sealed class SimulationClient
         int id = NextId();
         Dictionary<string, long> balances = new(StringComparer.Ordinal);
 
-        OpOutcome outcome = await InTransactionAsync(nodeIndex, "bank read", KeyValueTransactionLocking.Optimistic, async (kahuna, handle, ct) =>
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "bank read", KeyValueTransactionLocking.Optimistic, async (connection, handle, ct) =>
         {
             foreach (string account in Accounts)
             {
-                (bool ok, string? text) = await TransactionalReadAsync(kahuna, handle, account, ct).ConfigureAwait(false);
+                (bool ok, string? text) = await TransactionalReadAsync(connection, handle, account, ct).ConfigureAwait(false);
                 if (!ok)
                     return false;
 
@@ -495,11 +509,11 @@ internal sealed class SimulationClient
 
         HLCTimestamp commit = default;
 
-        OpOutcome outcome = await InTransactionAsync(nodeIndex, "snapshot write", KeyValueTransactionLocking.Pessimistic, async (kahuna, handle, ct) =>
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "snapshot write", KeyValueTransactionLocking.Pessimistic, async (connection, handle, ct) =>
         {
             foreach (string key in SnapshotKeys)
             {
-                if (!await TransactionalWriteAsync(kahuna, handle, key, value, ct).ConfigureAwait(false))
+                if (!await TransactionalWriteAsync(connection, handle, key, value, ct).ConfigureAwait(false))
                     return false;
             }
 
@@ -524,11 +538,11 @@ internal sealed class SimulationClient
         int id = NextId();
         Dictionary<string, string?> values = new(StringComparer.Ordinal);
 
-        OpOutcome outcome = await InTransactionAsync(nodeIndex, "snapshot read", KeyValueTransactionLocking.Optimistic, async (kahuna, handle, ct) =>
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "snapshot read", KeyValueTransactionLocking.Optimistic, async (connection, handle, ct) =>
         {
             foreach (string key in SnapshotKeys)
             {
-                (bool ok, string? text) = await TransactionalReadAsync(kahuna, handle, key, ct).ConfigureAwait(false);
+                (bool ok, string? text) = await TransactionalReadAsync(connection, handle, key, ct).ConfigureAwait(false);
                 if (!ok)
                     return false;
 
@@ -553,9 +567,9 @@ internal sealed class SimulationClient
         lock (gate)
             pin = latestSnapshotCommit;
 
-        IKahuna? kahuna = Through(nodeIndex);
+        SimulatedNodeConnection? connection = Through(nodeIndex);
 
-        if (pin == HLCTimestamp.Zero || kahuna is null)
+        if (pin == HLCTimestamp.Zero || connection is null)
             return;
 
         int id = NextId();
@@ -568,8 +582,11 @@ internal sealed class SimulationClient
         {
             foreach (string key in SnapshotKeys)
             {
-                (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(
-                    HLCTimestamp.Zero, key, -1, pin, KeyValueDurability.Persistent, timeout.Token).ConfigureAwait(false);
+                (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await connection.CallAsync(
+                    nameof(IKahuna.LocateAndTryGetValue),
+                    kahuna => kahuna.LocateAndTryGetValue(
+                        HLCTimestamp.Zero, key, -1, pin, KeyValueDurability.Persistent, timeout.Token),
+                    timeout.Token).ConfigureAwait(false);
 
                 if (type == KeyValueResponseType.Get)
                     values[key] = Decode(entry);
@@ -597,9 +614,9 @@ internal sealed class SimulationClient
         OpOutcome outcome = OpOutcome.Unknown;
         long token = 0;
 
-        IKahuna? kahuna = Through(nodeIndex);
+        SimulatedNodeConnection? connection = Through(nodeIndex);
 
-        if (kahuna is null)
+        if (connection is null)
         {
             outcome = OpOutcome.Fail;
         }
@@ -609,8 +626,11 @@ internal sealed class SimulationClient
 
             try
             {
-                (LockResponseType type, long fencingToken) = await kahuna.LocateAndTryLock(
-                    resource, Encode(owner), leaseMilliseconds, LockDurability.Persistent, timeout.Token).ConfigureAwait(false);
+                (LockResponseType type, long fencingToken) = await connection.CallAsync(
+                    nameof(IKahuna.LocateAndTryLock),
+                    kahuna => kahuna.LocateAndTryLock(
+                        resource, Encode(owner), leaseMilliseconds, LockDurability.Persistent, timeout.Token),
+                    timeout.Token).ConfigureAwait(false);
 
                 outcome = type switch
                 {
@@ -642,15 +662,18 @@ internal sealed class SimulationClient
         long invoke = cluster.Clock.LogicalMilliseconds;
         OpOutcome outcome = OpOutcome.Unknown;
 
-        IKahuna? kahuna = Through(nodeIndex);
+        SimulatedNodeConnection? connection = Through(nodeIndex);
 
-        if (kahuna is not null)
+        if (connection is not null)
         {
             using CancellationTokenSource timeout = Timeout(nodeIndex);
 
             try
             {
-                LockResponseType type = await kahuna.LocateAndTryUnlock(resource, Encode(owner), LockDurability.Persistent, timeout.Token).ConfigureAwait(false);
+                LockResponseType type = await connection.CallAsync(
+                    nameof(IKahuna.LocateAndTryUnlock),
+                    kahuna => kahuna.LocateAndTryUnlock(resource, Encode(owner), LockDurability.Persistent, timeout.Token),
+                    timeout.Token).ConfigureAwait(false);
                 outcome = type == LockResponseType.Unlocked ? OpOutcome.Ok : OpOutcome.Unknown;
             }
             catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
@@ -692,9 +715,9 @@ internal sealed class SimulationClient
         OpOutcome outcome = OpOutcome.Unknown;
         SequenceAllocation allocation = default;
 
-        IKahuna? kahuna = Through(nodeIndex);
+        SimulatedNodeConnection? connection = Through(nodeIndex);
 
-        if (kahuna is null)
+        if (connection is null)
         {
             outcome = OpOutcome.Fail;
         }
@@ -704,8 +727,11 @@ internal sealed class SimulationClient
 
             try
             {
-                (SequenceResponseType type, allocation) = await kahuna.LocateAndNextSequenceValue(
-                    name, null, SequenceDurability.Persistent, timeout.Token).ConfigureAwait(false);
+                (SequenceResponseType type, allocation) = await connection.CallAsync(
+                    nameof(IKahuna.LocateAndNextSequenceValue),
+                    kahuna => kahuna.LocateAndNextSequenceValue(
+                        name, null, SequenceDurability.Persistent, timeout.Token),
+                    timeout.Token).ConfigureAwait(false);
 
                 if (type == SequenceResponseType.Success)
                     outcome = OpOutcome.Ok;
@@ -734,9 +760,9 @@ internal sealed class SimulationClient
         OpOutcome outcome = OpOutcome.Unknown;
         SequenceAllocation allocation = default;
 
-        IKahuna? kahuna = Through(nodeIndex);
+        SimulatedNodeConnection? connection = Through(nodeIndex);
 
-        if (kahuna is null)
+        if (connection is null)
         {
             outcome = OpOutcome.Fail;
         }
@@ -746,8 +772,11 @@ internal sealed class SimulationClient
 
             try
             {
-                (SequenceResponseType type, allocation) = await kahuna.LocateAndReserveSequenceRange(
-                    name, count, null, SequenceDurability.Persistent, timeout.Token).ConfigureAwait(false);
+                (SequenceResponseType type, allocation) = await connection.CallAsync(
+                    nameof(IKahuna.LocateAndReserveSequenceRange),
+                    kahuna => kahuna.LocateAndReserveSequenceRange(
+                        name, count, null, SequenceDurability.Persistent, timeout.Token),
+                    timeout.Token).ConfigureAwait(false);
 
                 if (type == SequenceResponseType.Success)
                     outcome = OpOutcome.Ok;
@@ -774,11 +803,11 @@ internal sealed class SimulationClient
 
     /// <summary>Writes every pair in one transaction.</summary>
     private Task<OpOutcome> CommitWritesAsync(int nodeIndex, IReadOnlyList<(string Key, string Value)> writes, KeyValueTransactionLocking locking) =>
-        InTransactionAsync(nodeIndex, "write", locking, async (kahuna, handle, ct) =>
+        InTransactionAsync(nodeIndex, "write", locking, async (connection, handle, ct) =>
         {
             foreach ((string key, string value) in writes)
             {
-                if (!await TransactionalWriteAsync(kahuna, handle, key, value, ct).ConfigureAwait(false))
+                if (!await TransactionalWriteAsync(connection, handle, key, value, ct).ConfigureAwait(false))
                     return false;
             }
 
@@ -794,12 +823,12 @@ internal sealed class SimulationClient
         int nodeIndex,
         string operation,
         KeyValueTransactionLocking locking,
-        Func<IKahuna, TransactionHandle, CancellationToken, Task<bool>> body,
+        Func<SimulatedNodeConnection, TransactionHandle, CancellationToken, Task<bool>> body,
         Action<TransactionCommitAnswer>? onCommitted = null)
     {
-        IKahuna? kahuna = Through(nodeIndex);
+        SimulatedNodeConnection? connection = Through(nodeIndex);
 
-        if (kahuna is null)
+        if (connection is null)
             return OpOutcome.Fail;
 
         using CancellationTokenSource timeout = Timeout(nodeIndex);
@@ -808,8 +837,11 @@ internal sealed class SimulationClient
 
         try
         {
-            (KeyValueResponseType started, handle) = await kahuna.LocateAndStartTransaction(
-                new KeyValueTransactionOptions { Locking = locking, Timeout = 5_000 }, ct).ConfigureAwait(false);
+            (KeyValueResponseType started, handle) = await connection.CallAsync(
+                nameof(IKahuna.LocateAndStartTransaction),
+                kahuna => kahuna.LocateAndStartTransaction(
+                    new KeyValueTransactionOptions { Locking = locking, Timeout = 5_000 }, ct),
+                ct).ConfigureAwait(false);
 
             if (started != KeyValueResponseType.Set)
             {
@@ -828,7 +860,7 @@ internal sealed class SimulationClient
 
         try
         {
-            proceed = await body(kahuna, handle, ct).ConfigureAwait(false);
+            proceed = await body(connection, handle, ct).ConfigureAwait(false);
 
             // The read or the write that the server refused wrote its answer to the journal.
             if (!proceed)
@@ -845,11 +877,11 @@ internal sealed class SimulationClient
 
         if (!proceed)
         {
-            await RollbackQuietlyAsync(kahuna, handle).ConfigureAwait(false);
+            await RollbackQuietlyAsync(connection, handle).ConfigureAwait(false);
             return OpOutcome.Fail;
         }
 
-        if (await CommitOnceAsync(kahuna, handle, name, "commit", onCommitted, ct).ConfigureAwait(false) is { } outcome)
+        if (await CommitOnceAsync(connection, handle, name, "commit", onCommitted, ct).ConfigureAwait(false) is { } outcome)
             return outcome;
 
         // The commit has no terminal outcome yet. A client session keeps the transaction open after such an answer:
@@ -870,7 +902,7 @@ internal sealed class SimulationClient
                 break;
             }
 
-            if (await CommitOnceAsync(kahuna, handle, name, "commit retry", onCommitted, retryTimeout.Token).ConfigureAwait(false) is { } retried)
+            if (await CommitOnceAsync(connection, handle, name, "commit retry", onCommitted, retryTimeout.Token).ConfigureAwait(false) is { } retried)
                 return retried;
         }
 
@@ -889,7 +921,10 @@ internal sealed class SimulationClient
                     await Task.Delay(TimeSpan.FromMilliseconds(CommitRetryDelayMilliseconds << (attempt - 1)), cluster.GetNode(nodeIndex).Clock.TimeProvider, rollbackTimeout.Token)
                         .ConfigureAwait(false);
 
-                rolledBack = await kahuna.LocateAndRollbackTransaction(handle, rollbackTimeout.Token).ConfigureAwait(false);
+                rolledBack = await connection.CallAsync(
+                    nameof(IKahuna.LocateAndRollbackTransaction),
+                    kahuna => kahuna.LocateAndRollbackTransaction(handle, rollbackTimeout.Token),
+                    rollbackTimeout.Token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
             {
@@ -912,11 +947,14 @@ internal sealed class SimulationClient
     /// transaction then has no terminal outcome yet.
     /// </summary>
     private async Task<OpOutcome?> CommitOnceAsync(
-        IKahuna kahuna, TransactionHandle handle, string name, string stage, Action<TransactionCommitAnswer>? onCommitted, CancellationToken ct)
+        SimulatedNodeConnection connection, TransactionHandle handle, string name, string stage, Action<TransactionCommitAnswer>? onCommitted, CancellationToken ct)
     {
         try
         {
-            TransactionCommitAnswer answer = await kahuna.LocateAndCommitTransaction(handle, ct).ConfigureAwait(false);
+            TransactionCommitAnswer answer = await connection.CallAsync(
+                nameof(IKahuna.LocateAndCommitTransaction),
+                kahuna => kahuna.LocateAndCommitTransaction(handle, ct),
+                ct).ConfigureAwait(false);
 
             switch (answer.Type)
             {
@@ -940,12 +978,15 @@ internal sealed class SimulationClient
         }
     }
 
-    private async Task RollbackQuietlyAsync(IKahuna kahuna, TransactionHandle handle)
+    private async Task RollbackQuietlyAsync(SimulatedNodeConnection connection, TransactionHandle handle)
     {
         try
         {
             using CancellationTokenSource timeout = cluster.GetNode(0).Clock.CreateCancellationTokenSource(OperationTimeoutMilliseconds);
-            await kahuna.LocateAndRollbackTransaction(handle, timeout.Token).ConfigureAwait(false);
+            await connection.CallAsync(
+                nameof(IKahuna.LocateAndRollbackTransaction),
+                kahuna => kahuna.LocateAndRollbackTransaction(handle, timeout.Token),
+                timeout.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
         {
@@ -953,11 +994,14 @@ internal sealed class SimulationClient
         }
     }
 
-    private async Task<(bool Ok, string? Value)> TransactionalReadAsync(IKahuna kahuna, TransactionHandle handle, string key, CancellationToken ct)
+    private async Task<(bool Ok, string? Value)> TransactionalReadAsync(SimulatedNodeConnection connection, TransactionHandle handle, string key, CancellationToken ct)
     {
-        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(
-            handle.TransactionId, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct, handle.CoordinatorKey,
-            TransactionOperationId.NewRandom()).ConfigureAwait(false);
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await connection.CallAsync(
+            nameof(IKahuna.LocateAndTryGetValue),
+            kahuna => kahuna.LocateAndTryGetValue(
+                handle.TransactionId, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct, handle.CoordinatorKey,
+                TransactionOperationId.NewRandom()),
+            ct).ConfigureAwait(false);
 
         switch (type)
         {
@@ -1012,10 +1056,10 @@ internal sealed class SimulationClient
     public async Task SplitRangeAsync(string keySpace, string splitKey)
     {
         int leader = await cluster.GetLeaderIndexAsync(RangeMapStore.MetaPartitionId).ConfigureAwait(false);
-        IKahuna? kahuna = leader < 0 ? null : Through(leader);
+        SimulatedNodeConnection? connection = leader < 0 ? null : Through(leader);
         string described = $"split {keySpace} at {splitKey}";
 
-        if (kahuna is null)
+        if (connection is null)
         {
             cluster.Record(described + ": skipped, no leader of the meta partition");
             AddMove(MoveKind.Split, "NoLeader", false);
@@ -1026,8 +1070,10 @@ internal sealed class SimulationClient
 
         try
         {
-            KahunaSplitRangeResponse answer = await kahuna.SplitRangeAtKeyWithOutcomeAsync(keySpace, splitKey, timeout.Token)
-                .WaitAsync(timeout.Token).ConfigureAwait(false);
+            KahunaSplitRangeResponse answer = await connection.CallAsync(
+                nameof(IKahuna.SplitRangeAtKeyWithOutcomeAsync),
+                kahuna => kahuna.SplitRangeAtKeyWithOutcomeAsync(keySpace, splitKey, timeout.Token),
+                timeout.Token).ConfigureAwait(false);
 
             string partition = answer.Success ? $", partition {answer.NewPartitionId}, generation {answer.NewGeneration}" : "";
             string reason = answer.Reason is null ? "" : $" ({answer.Reason})";
@@ -1050,7 +1096,7 @@ internal sealed class SimulationClient
     {
         int leader = await cluster.GetLeaderIndexAsync(RangeMapStore.MetaPartitionId).ConfigureAwait(false);
 
-        if (leader < 0 || Through(leader) is not KahunaManager manager)
+        if (leader < 0 || Through(leader) is not { Kahuna: KahunaManager manager } connection)
         {
             cluster.Record("merge pass: skipped, no leader of the meta partition");
             AddMove(MoveKind.Merge, "NoLeader", false);
@@ -1064,8 +1110,8 @@ internal sealed class SimulationClient
 
         try
         {
-            int merges = await manager.KeyValues.TriggerAutoMergeAsync(MergeAnySize, timeout.Token)
-                .WaitAsync(timeout.Token).ConfigureAwait(false);
+            int merges = await connection.CallAsync(
+                "TriggerAutoMergeAsync", _ => manager.KeyValues.TriggerAutoMergeAsync(MergeAnySize, timeout.Token), timeout.Token).ConfigureAwait(false);
             cluster.Record($"merge pass through node {leader} over {ranges} range(s): {merges} merge(s)");
             AddMove(MoveKind.Merge, merges > 0 ? "Merged" : ranges < 2 ? "NoPair" : "NothingMerged", merges > 0);
         }
@@ -1187,7 +1233,8 @@ internal sealed class SimulationClient
     /// An exception that a range move or a replication factor change can end with when its node crashes, loses its
     /// leadership or runs out of time. An exception that only a defect throws, such as a null reference, fails the run.
     /// <para>Each move call also stops waiting at its timeout, as a remote client stops at its deadline. The tasks of a
-    /// crashed incarnation keep running in the process and can wait for an object that the crash disposed.</para>
+    /// crashed incarnation keep running in the process and can wait for an object that the crash disposed. A split and a
+    /// merge pass go through <see cref="SimulatedNodeConnection"/>, so they also stop when their incarnation stops.</para>
     /// </summary>
     private static bool IsMoveFailure(Exception ex) =>
         ex is not (NullReferenceException or InvalidCastException or IndexOutOfRangeException or ArgumentException or KeyNotFoundException);
@@ -1199,9 +1246,9 @@ internal sealed class SimulationClient
     public async Task<string?> AcquireSnapshotHoldAsync(int nodeIndex, int leaseMilliseconds)
     {
         KahunaSimulationNode node = cluster.GetNode(nodeIndex);
-        IKahuna? kahuna = Through(nodeIndex);
+        SimulatedNodeConnection? connection = Through(nodeIndex);
 
-        if (kahuna is null)
+        if (connection is null)
             return null;
 
         HLCTimestamp pin;
@@ -1217,7 +1264,10 @@ internal sealed class SimulationClient
 
         try
         {
-            (KeyValueResponseType type, string holdId, _) = await kahuna.LocateAndAcquireSnapshotHold(holder, pin, leaseMilliseconds, timeout.Token).ConfigureAwait(false);
+            (KeyValueResponseType type, string holdId, _) = await connection.CallAsync(
+                nameof(IKahuna.LocateAndAcquireSnapshotHold),
+                kahuna => kahuna.LocateAndAcquireSnapshotHold(holder, pin, leaseMilliseconds, timeout.Token),
+                timeout.Token).ConfigureAwait(false);
             cluster.Record($"snapshot hold through node {nodeIndex} at {pin}: {type} {holdId}");
             return type == KeyValueResponseType.Set ? holdId : null;
         }
@@ -1232,16 +1282,19 @@ internal sealed class SimulationClient
     public async Task ReleaseSnapshotHoldAsync(int nodeIndex, Task<string?> hold)
     {
         string? holdId = await hold.ConfigureAwait(false);
-        IKahuna? kahuna = Through(nodeIndex);
+        SimulatedNodeConnection? connection = Through(nodeIndex);
 
-        if (holdId is null || kahuna is null)
+        if (holdId is null || connection is null)
             return;
 
         using CancellationTokenSource timeout = Timeout(nodeIndex);
 
         try
         {
-            KeyValueResponseType type = await kahuna.LocateAndReleaseSnapshotHold(holdId, timeout.Token).ConfigureAwait(false);
+            KeyValueResponseType type = await connection.CallAsync(
+                nameof(IKahuna.LocateAndReleaseSnapshotHold),
+                kahuna => kahuna.LocateAndReleaseSnapshotHold(holdId, timeout.Token),
+                timeout.Token).ConfigureAwait(false);
             cluster.Record($"release snapshot hold {holdId} through node {nodeIndex}: {type}");
         }
         catch (Exception ex) when (ex is OperationCanceledException or KahunaServerException or ObjectDisposedException or InvalidOperationException)
@@ -1250,11 +1303,14 @@ internal sealed class SimulationClient
         }
     }
 
-    private async Task<bool> TransactionalWriteAsync(IKahuna kahuna, TransactionHandle handle, string key, string value, CancellationToken ct)
+    private async Task<bool> TransactionalWriteAsync(SimulatedNodeConnection connection, TransactionHandle handle, string key, string value, CancellationToken ct)
     {
-        KeyValueWriteAnswer answer = await kahuna.LocateAndTrySetKeyValue(
-            handle.TransactionId, key, Encode(value), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct, 0,
-            handle.CoordinatorKey, TransactionOperationId.NewRandom()).ConfigureAwait(false);
+        KeyValueWriteAnswer answer = await connection.CallAsync(
+            nameof(IKahuna.LocateAndTrySetKeyValue),
+            kahuna => kahuna.LocateAndTrySetKeyValue(
+                handle.TransactionId, key, Encode(value), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct, 0,
+                handle.CoordinatorKey, TransactionOperationId.NewRandom()),
+            ct).ConfigureAwait(false);
 
         if (answer.RecordAnchorKey is { } recordAnchorKey)
             recordAnchors.TryAdd(handle.TransactionId, recordAnchorKey);

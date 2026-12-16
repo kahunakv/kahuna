@@ -647,6 +647,23 @@ The same cutover entry lists P2 in the map's `RetiredPartitionIds`, so the pendi
 part of the committed map rather than a memory of the node that merged. The generation fence
 covers stale routing exactly as in split.
 
+A merge moves `[B,C)` through P1's Raft log at every replication factor, full replication included.
+It reads the pages and the transaction state from P2's leader, and it replicates every tombstone of
+`[B,C)` with the rows. Under full replication every node also hosts P2, but a node can be behind on
+P2's log when P2 retires. Once P2 is removed, no log gives that node the end of P2's log, so the
+rows, the tombstones and the transaction state must reach it through P1's log. For the same reason
+the merged range records the copy's timestamp as its history bound at every replication factor (see
+the [MVCC snapshot floor guide](mvcc-snapshot-floor-guide.md#reads-of-a-range-moved-by-a-split-or-merge)).
+The tombstone walk runs inside the quiesce, so a range with many delete records takes longer to
+merge.
+
+Once a node learns that P2 is retired, it drops each prepared intent that only P2's log delivered.
+P2's log delivers no settle for such an intent on that node, and the transaction-state hand-off gave
+its outcome to P1. The node also refuses a later prepare from P2's log, and skips such an intent when
+it loads its snapshot files at start. A node learns of the retirement from the range map's
+`RetiredPartitionIds`, or from Kommander's partition map once the group is removed. Each drop
+increments `kahuna.durable_tx.retired_log_intent_drops` and logs one Warning line.
+
 A retired partition id is **never reused**. Removing a partition leaves a tombstone in Kommander's
 partition map — the id cannot be created again — so splits allocate from that map (one past every id
 ever used) rather than from the descriptor set, which forgets an id as soon as its range is merged
@@ -948,6 +965,12 @@ The remaining storage limitation is **orphan cleanup**. Source rows are retained
 a delete in a node-global backend could also remove rows the destination owns on the same node.
 Partition-scoped storage would allow bounded physical removal without depending on current routing.
 The current un-host purge filters rows by ownership rather than issuing a partition-prefix delete.
+It also keeps each row that a quiesce stamp covers, until one stamp lifetime after the stamp's
+deadline, because a destination partition that the node hosts can hold the copy in the same row.
+The cutover checks the deadline before it proposes and can commit after it. When no stamp holds the
+range any more, a later pass purges its owners that the node does not host. A row that the source
+deleted while the node was behind on the source log stays live on the node if the node hosts the
+destination.
 
 ### Other deferred work
 

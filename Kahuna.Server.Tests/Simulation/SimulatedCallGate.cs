@@ -38,11 +38,15 @@ internal sealed record HeldCall(long CallId, string From, string To, string Oper
 /// until the harness delivers it, so the harness picks the delivery order. Each action is recorded in
 /// <see cref="Journal"/> with the call id: <c>admitted</c>, <c>request held</c>, <c>request released</c>,
 /// <c>request lost</c>, <c>request duplicated</c>, <c>request delivered</c> (the request reaches the target),
-/// <c>reply held</c>, <c>reply released</c>, <c>reply lost</c>, <c>reply returned</c> and
-/// <c>cancelled while held</c>.
+/// <c>reply held</c>, <c>reply released</c>, <c>reply lost</c>, <c>reply returned</c>,
+/// <c>cancelled while held</c>, and <c>abandoned</c> with its cause.
+/// </para>
+/// <para>
+/// The gate also holds the connection of each node incarnation (<see cref="Connect"/>). A call whose caller stops
+/// waiting before it ends goes to <see cref="AbandonedCalls"/>.
 /// </para>
 /// </summary>
-internal sealed class SimulatedCallGate : IInterNodeCallGate
+internal sealed class SimulatedCallGate(AbandonedCalls abandoned) : IInterNodeCallGate
 {
     /// <summary>The transport methods of the commit phase of a transaction: the decision and the commit of its writes.</summary>
     public static readonly string[] CommitOperations = ["DurableOperation", "DurableDecision", "TryCommitMutations", "TryCommitNodeMutations"];
@@ -54,6 +58,9 @@ internal sealed class SimulatedCallGate : IInterNodeCallGate
     private readonly List<CallGateEvent> journal = [];
 
     private readonly Dictionary<long, CallState> calls = [];
+
+    /// <summary>The connection of each node incarnation, by its <see cref="IKahuna"/>. Guarded by <see cref="gate"/>.</summary>
+    private readonly Dictionary<IKahuna, CancellationToken> connections = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>The calls whose request or reply waits for the harness, in arrival order.</summary>
     private readonly List<Waiting> waiting = [];
@@ -72,7 +79,7 @@ internal sealed class SimulatedCallGate : IInterNodeCallGate
     /// <summary>The number of calls admitted so far.</summary>
     public long Admitted => Interlocked.Read(ref admitted);
 
-    /// <summary>The number of calls whose reply reached the caller or was lost.</summary>
+    /// <summary>The number of calls whose reply reached the caller or was lost, and of calls that their caller abandoned.</summary>
     public long Completed => Interlocked.Read(ref completed);
 
     /// <summary>Every action so far, in order.</summary>
@@ -212,6 +219,39 @@ internal sealed class SimulatedCallGate : IInterNodeCallGate
             item.Release.TrySetResult();
 
         return released.Length;
+    }
+
+    /// <summary>
+    /// Records the connection of a node incarnation: <paramref name="connection"/> fires when the incarnation stops. A
+    /// call on the incarnation then ends for its caller.
+    /// </summary>
+    public void Connect(IKahuna node, CancellationToken connection)
+    {
+        lock (gate)
+            connections[node] = connection;
+    }
+
+    public CancellationToken ConnectionOf(IKahuna target)
+    {
+        lock (gate)
+            return connections.TryGetValue(target, out CancellationToken connection) ? connection : CancellationToken.None;
+    }
+
+    public void Abandon(InterNodeCallTicket ticket, Task call, CancellationToken connection)
+    {
+        string description;
+
+        lock (gate)
+        {
+            if (!calls.Remove(ticket.CallId, out CallState? state))
+                return;
+
+            Record(state, connection.IsCancellationRequested ? "abandoned: the target stopped" : "abandoned: the caller's token fired");
+            Interlocked.Increment(ref completed);
+            description = $"call {state.CallId} {state.From} -> {state.To} {state.Operation}";
+        }
+
+        abandoned.Add(description, call, connection);
     }
 
     public async ValueTask<InterNodeCallTicket> AdmitAsync(string from, string to, string operation, CancellationToken cancellationToken)

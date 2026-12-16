@@ -225,6 +225,9 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     // Whether an installed partition snapshot must carry the committed-head ledger (see ImportPartitionState).
     private readonly bool requireLedgerOnInstall;
 
+    /// <summary>The range-map checks of a purge of an unhosted partition (see <see cref="RangeMoveHolds"/>).</summary>
+    private readonly UnhostedPurgeMapAccess purgeMapAccess;
+
     public PartitionStateTransfer(
         PartitionDataEnumerator enumerator,
         IPersistenceBackend persistenceBackend,
@@ -237,9 +240,11 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
         string? storagePath,
         string storageRevision,
         ILogger<IKahuna> logger,
-        bool requireLedgerOnInstall = false)
+        bool requireLedgerOnInstall = false,
+        UnhostedPurgeMapAccess? purgeMapAccess = null)
     {
         this.requireLedgerOnInstall = requireLedgerOnInstall;
+        this.purgeMapAccess = purgeMapAccess ?? UnhostedPurgeMapAccess.WithoutMetaLog;
         this.enumerator = enumerator;
         this.persistenceBackend = persistenceBackend;
         this.completionReceiptStore = completionReceiptStore;
@@ -1306,17 +1311,22 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// Removes everything this node retains for a partition the committed map no longer hosts
     /// here: the backend key-value and lock rows, the durable stores' slices (receipts, records,
     /// intents — with their emptied per-partition snapshots re-persisted so a cold restart cannot
-    /// resurrect them from stale snapshot files), the persisted durability floor, and any
-    /// half-install marker. Serialized per partition against <see cref="ImportPartitionState"/> so
+    /// resurrect them from stale snapshot files), the persisted durability floor (removed first), and
+    /// any half-install marker. Serialized per partition against <see cref="ImportPartitionState"/> so
     /// a purge can never delete rows a concurrent seeding install just wrote; the
     /// <paramref name="stillUnhosted"/> probe is re-evaluated under the gate and between backend
     /// pages, so a re-gain committed mid-purge aborts the walk instead of racing the new copy.
+    /// <para>
+    /// A row or store entry that a range move holds stays, and so does a row that a cutover gave to
+    /// another partition during the walk (see <see cref="RangeMoveHolds"/>). The result names them for
+    /// a later pass. The range map is confirmed against the meta log before the work starts, before
+    /// each page of rows and before the store purges: a purge that cannot confirm it stops with
+    /// <see cref="UnhostedPurgeStatus.Failed"/>.
+    /// </para>
     /// Idempotent — re-running on an already-clean partition is a no-op — which is what lets a
     /// crash mid-purge be repaired by re-deriving the intent from the committed map at startup.
-    /// Returns false when aborted (re-gained) or when a durable step could not complete; the
-    /// startup re-derivation converges what a failed attempt left behind.
     /// </summary>
-    internal async Task<bool> PurgeUnhostedPartitionAsync(int partitionId, Func<bool> stillUnhosted, CancellationToken ct)
+    internal async Task<UnhostedPurgeResult> PurgeUnhostedPartitionAsync(int partitionId, Func<bool> stillUnhosted, CancellationToken ct)
     {
         SemaphoreSlim installGate = InstallGateOf(partitionId);
         await installGate.WaitAsync(ct).ConfigureAwait(false);
@@ -1324,7 +1334,21 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
         try
         {
             if (!stillUnhosted())
-                return false;
+                return UnhostedPurgeResult.Regained;
+
+            // A node that cannot read the current map cannot tell which rows a range move holds.
+            if (!await purgeMapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
+                return UnhostedPurgeResult.Failed;
+
+            if (!stillUnhosted())
+                return UnhostedPurgeResult.Regained;
+
+            // The floor goes before any row. A re-gain restores the partition's log from the persisted floor and
+            // skips the entries at or below it: a floor that outlived a deleted row would keep that row from coming
+            // back. A restore that read the floor before this removal belongs to a re-gain that the walk sees before
+            // its first delete, and a restore after it replays from the start or installs a snapshot.
+            if (!persistenceBackend.RemoveDurabilityFloor(partitionId))
+                return UnhostedPurgeResult.Failed;
 
             // The node no longer receives this partition's entries, and the rows go away below, possibly only
             // in part if the walk aborts.
@@ -1335,14 +1359,23 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             // queued would otherwise land after the purge and resurrect rows.
             await drainPersistence().ConfigureAwait(false);
 
-            if (!await PurgePartitionBackendRowsAsync(partitionId, ct, stillUnhosted).ConfigureAwait(false))
-                return false;
+            UnhostedPurgeScope scope = new(partitionId, hashPool.PoolSize, purgeMapAccess.Grace);
 
-            Func<string, bool> isOwned = OwnedKeyPredicate(currentMap(), partitionId);
+            if (!await PurgePartitionBackendRowsAsync(partitionId, stillUnhosted, scope, scanned: null, ct).ConfigureAwait(false))
+                return stillUnhosted() ? UnhostedPurgeResult.Failed : UnhostedPurgeResult.Regained;
 
-            completionReceiptStore.PurgeWhere(isOwned);
-            transactionRecordStore.PurgeWhere(isOwned);
-            preparedIntentStore.PurgeWhere(isOwned);
+            if (!await purgeMapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
+                return UnhostedPurgeResult.Failed;
+
+            if (!stillUnhosted())
+                return UnhostedPurgeResult.Regained;
+
+            scope.Refresh(currentMap(), purgeMapAccess.Now());
+            Func<string, bool> mayRemove = scope.MayRemoveEntry;
+
+            completionReceiptStore.PurgeWhere(mayRemove);
+            transactionRecordStore.PurgeWhere(mayRemove);
+            preparedIntentStore.PurgeWhere(mayRemove);
             preparedIntentStore.PurgePartitionLedger(partitionId);
 
             // Re-persist the emptied slices: without this, a cold restart would reload the purged
@@ -1350,13 +1383,10 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             if (!completionReceiptStore.PersistSnapshot(partitionId)
                 || !transactionRecordStore.PersistSnapshot(partitionId)
                 || !preparedIntentStore.PersistSnapshot(partitionId))
-                return false;
-
-            if (!persistenceBackend.RemoveDurabilityFloor(partitionId))
-                return false;
+                return UnhostedPurgeResult.Failed;
 
             ClearInstallIncomplete(partitionId);
-            return true;
+            return new UnhostedPurgeResult(UnhostedPurgeStatus.Completed, scope.HeldWindows, scope.MovedOwners);
         }
         finally
         {
@@ -1373,7 +1403,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// moment the partition is re-hosted. Returns true when the walk completed.
     /// </summary>
     internal async Task<bool> PurgePartitionBackendRowsAsync(int partitionId, CancellationToken ct, Func<bool>? proceed = null) =>
-        await PurgePartitionBackendRowsAsync(partitionId, proceed, scanned: null, ct).ConfigureAwait(false);
+        await PurgePartitionBackendRowsAsync(partitionId, proceed, scope: null, scanned: null, ct).ConfigureAwait(false);
 
     /// <summary>What one purge walked: the backend key-value pages the scan read and the rows they held, whatever
     /// their owner, and the pages that held owned rows and were deleted (key-value and lock pages alike).</summary>
@@ -1386,11 +1416,17 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     private async Task<PurgeScan> PurgePartitionBackendRowsCountingPagesAsync(int partitionId, CancellationToken ct)
     {
         PurgeScan scan = default;
-        await PurgePartitionBackendRowsAsync(partitionId, proceed: null, scanned: s => scan = s, ct).ConfigureAwait(false);
+        await PurgePartitionBackendRowsAsync(partitionId, proceed: null, scope: null, scanned: s => scan = s, ct).ConfigureAwait(false);
         return scan;
     }
 
-    private async Task<bool> PurgePartitionBackendRowsAsync(int partitionId, Func<bool>? proceed, Action<PurgeScan>? scanned, CancellationToken ct)
+    /// <summary>The walk under both purges. With a <paramref name="scope"/> (the purge of an unhosted partition), each
+    /// key-value page is checked against the range map, confirmed against the meta log first, and the rows that the
+    /// scope keeps stay. A move can stamp a range between two pages, and its copy can reach this node before the
+    /// stamp does, so one confirmation at the start of the walk is not enough. Returns false when
+    /// <paramref name="proceed"/> stopped the walk or the map could not be confirmed.</summary>
+    private async Task<bool> PurgePartitionBackendRowsAsync(
+        int partitionId, Func<bool>? proceed, UnhostedPurgeScope? scope, Action<PurgeScan>? scanned, CancellationToken ct)
     {
         int pages = 0;
         int scannedPages = 0;
@@ -1399,12 +1435,28 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
         await foreach (IReadOnlyList<(string Key, ReadOnlyKeyValueEntry Entry)> page in
             enumerator.EnumerateKeyValuesAsync(partitionId, PageSize, rows => { scannedPages++; scannedRows += rows; }, ct).ConfigureAwait(false))
         {
+            if (scope is not null)
+            {
+                if (!await purgeMapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
+                    return false;
+
+                scope.Refresh(currentMap(), purgeMapAccess.Now());
+            }
+
+            // Checked after the confirmation, with no wait before the delete: a re-gain during the wait starts a new
+            // copy of the partition, whose rows this page must not delete.
             if (proceed is not null && !proceed())
                 return false;
 
             List<string> keys = new(page.Count);
             foreach ((string key, _) in page)
-                keys.Add(key);
+            {
+                if (scope is null || scope.MayRemoveRow(key))
+                    keys.Add(key);
+            }
+
+            if (keys.Count == 0)
+                continue;
 
             if (!persistenceBackend.DeleteKeyValues(keys))
                 throw new KahunaServerException($"Failed to remove partition #{partitionId} key-value rows during install/purge.");
@@ -1432,8 +1484,9 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
         return true;
     }
 
-    /// <summary>The ownership filter both the install and the un-host purge scope their durable-store purges
-    /// with: a key (or record anchor) the given map assigns to <paramref name="partitionId"/>.</summary>
+    /// <summary>The ownership filter of the export and of the install's durable-store purges: a key (or record anchor)
+    /// the given map assigns to <paramref name="partitionId"/>. The purge of an unhosted partition uses
+    /// <see cref="UnhostedPurgeScope"/>, which also keeps what a range move holds.</summary>
     private Func<string, bool> OwnedKeyPredicate(RangeMap map, int partitionId)
     {
         int hashPoolSize = hashPool.PoolSize;

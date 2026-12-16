@@ -169,11 +169,12 @@ internal sealed class RangeMerger
         }
 
         // -- 1b'. Carry the revisions the snapshot holds read -----------------------
-        // The copy carries one revision per key, and a replica of the survivor that never hosted the retiring
-        // partition has no other. The walk runs ahead of the quiesce because its cost grows with the holds, and the
-        // revisions it reads are below the holds' timestamps and stop changing.
-        bool placedMove = raft.GetPartitionReplicas(right.PartitionId).Count > 0 || raft.GetPartitionReplicas(left.PartitionId).Count > 0;
-        HLCTimestamp[] askedHolds = placedMove ? manager.SampleSnapshotHolds() : [];
+        // The copy carries one revision per key. A replica of the survivor that never hosted the retiring partition
+        // has no other revision, and a replica that hosted it has none from the part of its log it did not apply
+        // before the partition retired. This applies under full replication too. The walk runs ahead of the quiesce
+        // because its cost grows with the holds, and the revisions it reads are below the holds' timestamps and stop
+        // changing.
+        HLCTimestamp[] askedHolds = manager.SampleSnapshotHolds();
         HashSet<HLCTimestamp> carriedHolds = [];
 
         if (askedHolds.Length > 0)
@@ -246,7 +247,7 @@ internal sealed class RangeMerger
 
         try
         {
-            return await MergeUnderQuiesceAsync(keySpace, left, right, mergeTxId, quiescedUntil, placedMove, askedHolds, carriedHolds, duringQuiesce, ct);
+            return await MergeUnderQuiesceAsync(keySpace, left, right, mergeTxId, quiescedUntil, askedHolds, carriedHolds, duringQuiesce, ct);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -278,8 +279,6 @@ internal sealed class RangeMerger
         }
     }
 
-    private static HLCTimestamp Max(HLCTimestamp a, HLCTimestamp b) => a.CompareTo(b) >= 0 ? a : b;
-
     /// <summary>
     /// The part of the merge that runs with <c>[B,C)</c> quiesced: settle, copy, hand off the
     /// range's transaction state, and cut over. Split out so the caller's <c>finally</c> owns
@@ -291,7 +290,6 @@ internal sealed class RangeMerger
         RangeDescriptor right,
         HLCTimestamp mergeTxId,
         HLCTimestamp quiescedUntil,
-        bool placedMove,
         HLCTimestamp[] askedHolds,
         HashSet<HLCTimestamp> carriedHolds,
         Func<Task>? duringQuiesce,
@@ -357,9 +355,11 @@ internal sealed class RangeMerger
         // node hosts neither side. Read as the quiesce lock's owner: the exclusive range lock
         // stamped a write intent on every resident key of [B,C), and a foreign snapshot read meeting
         // those live intents answers MustRetry forever.
+        //
+        // The copy goes through the survivor's log under full replication too. Each replica of the
+        // survivor then gets the moved rows from that log, also a replica that did not apply the end
+        // of the retiring partition's log: no log gives it those rows once the partition retires.
         HLCTimestamp snapshotTs = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
-
-        bool placedRight = raft.GetPartitionReplicas(right.PartitionId).Count > 0;
 
         try
         {
@@ -367,7 +367,7 @@ internal sealed class RangeMerger
             // survivor partition is long-lived, so no first election needs to be waited out.
             if (!await manager.CopyRangeToPartitionAsync(
                     keySpace, right.StartKey, right.EndKey, snapshotTs, right.PartitionId, left.PartitionId,
-                    mergeTxId, windowCt, RangeStateTransferService.RangeCopyQuiescedDeadlineMs))
+                    mergeTxId, throughDestinationLog: true, windowCt, RangeStateTransferService.RangeCopyQuiescedDeadlineMs))
             {
                 logger.LogError(
                     "RangeMerger: bulk copy failed for {Space} [{Start},{End})",
@@ -384,29 +384,24 @@ internal sealed class RangeMerger
         }
 
         // -- 3a'. Carry what the copy cannot see -----------------------------------
-        // A snapshot scan does not answer a deleted key, so a key the walk above carried and that was deleted since would
-        // keep that row as its head on the survivor. The range no longer changes, so this walk finds every such tombstone,
-        // along with the revisions of any hold registered after the first walk. With no hold there is nothing to
-        // bring back to life: the copy ran inside the quiesce. A hold still unseen here is refused, not answered wrongly.
-        if (placedMove)
+        // A snapshot scan does not answer a deleted key. Without its tombstone, a key deleted on the retiring partition
+        // keeps an older row as its head on the survivor in two cases: the walk above carried a revision of it, or a
+        // replica did not apply the delete before the partition's log ended. So every tombstone of the range goes to
+        // the survivor. The range no longer changes, so this walk finds all of them, along with the revisions of any
+        // hold registered after the first walk. A hold still unseen here is refused, not answered wrongly.
+        HLCTimestamp[] newHolds = [.. manager.SampleSnapshotHolds().Where(hold => hold.CompareTo(snapshotTs) < 0).Except(askedHolds)];
+
+        HashSet<HLCTimestamp>? carriedSince = await manager.CarryHeldHistoryAsync(
+            keySpace, right.StartKey, right.EndKey, right.PartitionId, left.PartitionId, newHolds, HLCTimestamp.Zero, windowCt);
+
+        if (carriedSince is null)
         {
-            HLCTimestamp[] newHolds = [.. manager.SampleSnapshotHolds().Where(hold => hold.CompareTo(snapshotTs) < 0).Except(askedHolds)];
-
-            if (newHolds.Length > 0 || askedHolds.Length > 0)
-            {
-                HashSet<HLCTimestamp>? carried = await manager.CarryHeldHistoryAsync(
-                    keySpace, right.StartKey, right.EndKey, right.PartitionId, left.PartitionId, newHolds, newHolds.Concat(askedHolds).Min(), windowCt);
-
-                if (carried is null)
-                {
-                    logger.LogError("RangeMerger: tombstones and new holds did not reach P{Left} for {Space} [{Start},{End})",
-                        left.PartitionId, keySpace, right.StartKey, right.EndKey ?? "+inf");
-                    return MergeOutcome.TransferFailed;
-                }
-
-                carriedHolds.UnionWith(carried);
-            }
+            logger.LogError("RangeMerger: tombstones and new holds did not reach P{Left} for {Space} [{Start},{End})",
+                left.PartitionId, keySpace, right.StartKey, right.EndKey ?? "+inf");
+            return MergeOutcome.TransferFailed;
         }
+
+        carriedHolds.UnionWith(carriedSince);
 
         // -- 3b. Transfer range locks: clamp right's live locks, inject into left leader --
         // Locks are actor-local (not Raft-replicated). Read from the right partition leader and
@@ -461,13 +456,12 @@ internal sealed class RangeMerger
         // handoff aborts the merge before cutover.
         try
         {
-            // With a committed replica set on the right range the gather must read its leader's
-            // stores (this node may hold none of them); under legacy full replication it reads
-            // this node's stores, which every replica of the right group populated. The gather is
-            // pipelined with the handoff, one page at a time, so the merge never holds the moving
-            // range's whole transaction state.
+            // The gather reads the right range's leader's stores in every mode. This node may hold
+            // none of them, and under full replication its own stores lag when it did not apply the
+            // end of the retiring partition's log. The gather is pipelined with the handoff, one page
+            // at a time, so the merge never holds the moving range's whole transaction state.
             RangeStateTransferService.RangeTransactionStateTransferOutcome transferred =
-                await manager.TransferRangeTransactionStateAsync(right.PartitionId, placedRight, right.StartKey, movingEndKey, left.PartitionId, windowCt);
+                await manager.TransferRangeTransactionStateAsync(right.PartitionId, fromSourceLeader: true, right.StartKey, movingEndKey, left.PartitionId, windowCt);
 
             switch (transferred)
             {
@@ -557,11 +551,11 @@ internal sealed class RangeMerger
                     PartitionId = left.PartitionId,
                     Generation  = newGeneration,
                     // What the copy gave the moved keys, and so what every replica can answer for the whole merged
-                    // range: the map has one bound per range. A hold must also be one the survivor's own range answers.
-                    HistoryCompleteFrom = placedMove ? snapshotTs : Max(left.HistoryCompleteFrom, right.HistoryCompleteFrom),
-                    HistoryPins = placedMove
-                        ? [.. carriedHolds.Where(hold => hold.CompareTo(snapshotTs) < 0 && liveLeft.IsHistoryServable(hold)).Order()]
-                        : [.. left.HistoryPins.Intersect(right.HistoryPins).Order()]
+                    // range: the map has one bound per range. Under full replication too, a replica that did not apply
+                    // the end of the retiring partition's log holds no older history of the moved keys. A hold must
+                    // also be one the survivor's own range answers.
+                    HistoryCompleteFrom = snapshotTs,
+                    HistoryPins = [.. carriedHolds.Where(hold => hold.CompareTo(snapshotTs) < 0 && liveLeft.IsHistoryServable(hold)).Order()]
                 });
 
                 // The vacated partition is recorded as retired in this same entry. Its Raft group is

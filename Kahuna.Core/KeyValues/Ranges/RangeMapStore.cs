@@ -185,6 +185,15 @@ internal sealed class RangeMapStore : IDisposable
     public RangeMap Current => current;
 
     /// <summary>
+    /// Raised after a committed map is installed: a meta-log entry (the commit of this node's own mutation, the
+    /// echo, a follower apply or a restart replay) or a state transfer. Not raised for the durable snapshot the
+    /// constructor loads, which a subscriber reads from <see cref="Current"/>. Raised on the installing thread,
+    /// outside the install lock, so a handler may read <see cref="CurrentUnderInstallLock"/>. A handler must not
+    /// block and must not throw.
+    /// </summary>
+    internal event Action<RangeMap>? MapInstalled;
+
+    /// <summary>
     /// <see cref="Current"/> read under <see cref="installLock"/>: an install in progress has finished first, so the
     /// map returned carries every key space the routing-mode registry was reconciled to before this read. For a
     /// route that captured <see cref="Current"/> and then found the mode of a key space ahead of that map, because
@@ -781,6 +790,7 @@ internal sealed class RangeMapStore : IDisposable
                 Publish(map);
 
             PersistToDisk(map, logIndex: null);
+            MapInstalled?.Invoke(map);
             return true;
         }
 
@@ -794,6 +804,7 @@ internal sealed class RangeMapStore : IDisposable
         }
 
         PersistToDisk(map, logIndex);
+        MapInstalled?.Invoke(map);
         return true;
     }
 
@@ -949,6 +960,7 @@ internal sealed class RangeMapStore : IDisposable
             Publish(parsed);
 
         PersistToDisk(parsed, logIndex: null);
+        MapInstalled?.Invoke(parsed);
     }
 
     private static RangeMapMessage ToMessage(RangeMap map)

@@ -1,6 +1,8 @@
+using System.Globalization;
 using System.Text;
 using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Time;
 using Kommander;
@@ -101,7 +103,10 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
     /// </summary>
     private readonly string storageRoot = Path.Combine(Path.GetTempPath(), "kahuna-dst-" + Guid.NewGuid().ToString("N"));
 
-    /// <summary>The files in the storage directories of the nodes, with their sizes, for a failure message.</summary>
+    /// <summary>
+    /// The files in the storage directories of the nodes, with their sizes, for a failure message. The nodes still run
+    /// while the message is built, so a file can go away after the listing: its size reads "removed".
+    /// </summary>
     public string DescribeStorageFiles()
     {
         if (!Directory.Exists(storageRoot))
@@ -109,7 +114,19 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
 
         return string.Join("; ", Directory.GetFiles(storageRoot, "*", SearchOption.AllDirectories)
             .Order(StringComparer.Ordinal)
-            .Select(path => $"{Path.GetRelativePath(storageRoot, path)} {new FileInfo(path).Length}"));
+            .Select(path => $"{Path.GetRelativePath(storageRoot, path)} {SizeOf(path)}"));
+    }
+
+    private static string SizeOf(string path)
+    {
+        try
+        {
+            return new FileInfo(path).Length.ToString(CultureInfo.InvariantCulture);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return "removed";
+        }
     }
 
     private KahunaSimulationCluster(KahunaSimulationOptions options)
@@ -142,6 +159,8 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
         }
 
         Invariants = new SimulationInvariants(this);
+        AbandonedCalls = new AbandonedCalls(() => StepNumber);
+        CallGate = new SimulatedCallGate(AbandonedCalls);
         interNode.InstallCallGate(CallGate);
 
         onLibraryViolation = violation =>
@@ -168,7 +187,10 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
     public MemoryInterNodeCommmunication InterNode => interNode;
 
     /// <summary>The gate of the inter-node calls.</summary>
-    public SimulatedCallGate CallGate { get; } = new();
+    public SimulatedCallGate CallGate { get; }
+
+    /// <summary>The calls of the client and of the nodes that a caller stopped waiting for before they ended.</summary>
+    public AbandonedCalls AbandonedCalls { get; }
 
     /// <summary>The random source of the harness, from the seed.</summary>
     public Random Random { get; }
@@ -968,8 +990,10 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
         node.Paused = false;
         node.ForgetActorWait();
 
-        // The network first, so the dead node neither answers nor sends from now on.
+        // The network first, so the dead node neither answers nor sends from now on, and each call that runs on it
+        // ends for its caller.
         node.View?.Fence();
+        node.CloseConnection();
         RaftTransport.PartitionNode(node.Endpoint);
         PublishRoutes();
 
@@ -980,6 +1004,7 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
         node.Storage.Crash();
         node.Wal.Crash();
 
+        node.StopWatchingPlacement();
         Invariants.ForgetIncarnation(node);
 
         EmbeddedKahunaNode dead = node.Node!;
@@ -1025,6 +1050,7 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
 
         node.State = SimulationNodeState.Stopped;
         node.ForgetActorWait();
+        node.StopWatchingPlacement();
         Invariants.ForgetIncarnation(node);
 
         // The node takes no Raft message while it stops: its partition executors refuse new work.
@@ -1037,6 +1063,7 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
         await DriveAsync(disposal, cancellationToken).ConfigureAwait(false);
 
         node.View?.Fence();
+        node.CloseConnection();
         PublishRoutes();
         node.Storage.Close();
     }
@@ -1139,6 +1166,21 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
         node.IncarnationWal = incarnationWal;
         node.View = view;
         node.Node = built;
+
+        // A copy of a partition that the incarnation deletes is not compared with the copy that it gets later.
+        int incarnation = node.Incarnation;
+        PartitionPlacementView placement = new(built.Raft);
+        placement.HostedPartitionsChanged += (_, lost) =>
+        {
+            if (lost.Count == 0)
+                return;
+
+            Record($"node {node.Index} incarnation {incarnation} stopped hosting partition(s) {string.Join(' ', lost.Order())}");
+            Invariants.NoteCopiesDeleted(node.Index, incarnation, lost);
+        };
+        node.WatchPlacement(placement);
+        node.OpenConnection();
+        CallGate.Connect(built.Kahuna, node.Connection);
         node.State = SimulationNodeState.Running;
         node.ForgetActorWait();
 
@@ -1396,6 +1438,7 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
         {
             node.Wal.DisposeStore();
             node.Storage.Dispose();
+            node.Dispose();
         }
 
         stepGate.Dispose();

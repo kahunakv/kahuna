@@ -166,9 +166,10 @@ internal sealed partial class KeyValuesManager
         int sourcePartitionId,
         int destinationPartitionId,
         HLCTimestamp readerTransactionId,
+        bool throughDestinationLog,
         CancellationToken cancellationToken,
         int pageDeadlineMs = RangeStateTransferService.RangeCopyOpenDeadlineMs) =>
-        rangeStateTransfer.CopyRangeToPartitionAsync(keySpace, startKey, endKey, snapshotTs, sourcePartitionId, destinationPartitionId, readerTransactionId, cancellationToken, pageDeadlineMs);
+        rangeStateTransfer.CopyRangeToPartitionAsync(keySpace, startKey, endKey, snapshotTs, sourcePartitionId, destinationPartitionId, readerTransactionId, throughDestinationLog, cancellationToken, pageDeadlineMs);
 
     internal HLCTimestamp[] SampleSnapshotHolds() => rangeStateTransfer.SampleSnapshotHolds();
 

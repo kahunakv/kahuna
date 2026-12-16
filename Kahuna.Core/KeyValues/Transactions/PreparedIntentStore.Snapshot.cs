@@ -565,6 +565,12 @@ internal sealed partial class PreparedIntentStore
     // live together as the apply path leaves them (see InstallNew).
     private void MergeLoad(PreparedIntent incoming, int carrier)
     {
+        // An intent that only a retired partition's log carried has no settle left to arrive here (see
+        // RetireCarriers). A load from disk runs before any partition is retired here, and the first retirement
+        // drops what it loaded.
+        if (IsRetiredCarrierLocked(carrier))
+            return;
+
         string key = incoming.Key;
 
         intents.TryGetValue(key, out PreparedIntent? visible);

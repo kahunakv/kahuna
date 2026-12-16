@@ -60,23 +60,44 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
 
     private Node MakeNode()
     {
-        MemoryPersistenceBackend backend = new();
         RangeMap map = BuildMap();
+        return MakeNode(() => map, () => map, purgeMapAccess: null);
+    }
+
+    /// <summary>A node whose purge walk starts from <paramref name="walkMap"/> and decides each page and the store
+    /// purges against <paramref name="currentMap"/>.</summary>
+    private Node MakeNode(Func<RangeMap> walkMap, Func<RangeMap> currentMap, UnhostedPurgeMapAccess? purgeMapAccess)
+    {
+        MemoryPersistenceBackend backend = new();
 
         CompletionReceiptStore receipts = new();
         TransactionRecordStore records = new();
         PreparedIntentStore intents = new();
 
-        PartitionDataEnumerator enumerator = new(backend, () => map, new DataPartitionRouter(HashPoolSize));
+        PartitionDataEnumerator enumerator = new(backend, walkMap, new DataPartitionRouter(HashPoolSize));
 
         PartitionStateTransfer transfer = new(
             enumerator, backend, receipts, records, intents,
-            () => map, new DataPartitionRouter(HashPoolSize),
+            currentMap, new DataPartitionRouter(HashPoolSize),
             () => Task.CompletedTask,
-            tempDir, "rev", NullLogger<IKahuna>.Instance);
+            tempDir, "rev", NullLogger<IKahuna>.Instance,
+            purgeMapAccess: purgeMapAccess);
 
         return new Node { Backend = backend, Receipts = receipts, Records = records, Intents = intents, Transfer = transfer };
     }
+
+    /// <summary>The "ranged1" space on partition 2, with a quiesce stamp over <c>[ranged1/m, +inf)</c> until
+    /// <paramref name="until"/>.</summary>
+    private static RangeMap StampedMap(HLCTimestamp until) => new([
+        new RangeDescriptor
+        {
+            KeySpace = "ranged1", PartitionId = 2, Generation = 1,
+            QuiescedUntil = until, QuiesceOwner = Ts(1), QuiesceStartKey = "ranged1/m"
+        }
+    ]);
+
+    private static UnhostedPurgeMapAccess Access(HLCTimestamp now, Func<CancellationToken, Task<bool>>? confirm = null) =>
+        new(confirm ?? (_ => Task.FromResult(true)), () => now, TimeSpan.FromSeconds(1));
 
     private static PersistenceRequestItem KvItem(string key, long revision = 1) => new(
         key, [1, 2], revision,
@@ -141,7 +162,7 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
         File.WriteAllBytes(markerPath, []);
         Assert.True(node.Transfer.IsInstallIncomplete(2));
 
-        Assert.True(await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken));
+        Assert.Equal(UnhostedPurgeStatus.Completed, (await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken)).Status);
 
         Assert.Null(node.Backend.GetKeyValue("ranged1/a"));
         Assert.Null(node.Backend.GetKeyValue($"{ownedHash}/k"));
@@ -171,7 +192,7 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
 
         // The committed-absence probe answers false (a transient condition — stale map, re-gain,
         // no local leader): nothing may be touched.
-        Assert.False(await node.Transfer.PurgeUnhostedPartitionAsync(2, () => false, TestContext.Current.CancellationToken));
+        Assert.Equal(UnhostedPurgeStatus.Regained, (await node.Transfer.PurgeUnhostedPartitionAsync(2, () => false, TestContext.Current.CancellationToken)).Status);
 
         Assert.NotNull(node.Backend.GetKeyValue("ranged1/a"));
         Assert.Equal(42, node.Backend.GetDurabilityFloor(2));
@@ -183,10 +204,171 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
         Node node = MakeNode();
         Assert.True(node.Backend.StoreKeyValues([KvItem("ranged1/a")]));
 
-        Assert.True(await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken));
-        Assert.True(await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken));
+        Assert.Equal(UnhostedPurgeStatus.Completed, (await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken)).Status);
+        Assert.Equal(UnhostedPurgeStatus.Completed, (await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken)).Status);
 
         Assert.Null(node.Backend.GetKeyValue("ranged1/a"));
+    }
+
+    // ── rows that a range move holds ─────────────────────────────────────────────
+
+    [Fact]
+    public async Task Purge_KeepsWhatALiveQuiesceStampHolds_AndNamesTheInterval()
+    {
+        RangeMap map = StampedMap(until: Ts(10_000));
+        Node node = MakeNode(() => map, () => map, Access(now: Ts(5_000)));
+
+        Assert.True(node.Backend.StoreKeyValues([KvItem("ranged1/a"), KvItem("ranged1/x")]));
+        HLCTimestamp outsideTx = Ts(1000), heldTx = Ts(2000);
+        node.Receipts.Record(outsideTx, "ranged1/a", null, KeyValueDurability.Persistent);
+        node.Receipts.Record(heldTx, "ranged1/x", null, KeyValueDurability.Persistent);
+
+        UnhostedPurgeResult result = await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken);
+
+        Assert.Equal(UnhostedPurgeStatus.Completed, result.Status);
+        Assert.Equal([new HeldMoveWindow("ranged1", "ranged1/m", null)], result.HeldWindows);
+        Assert.Empty(result.MovedOwners);
+
+        // The copy of a move into a partition this node hosts can have written the held row.
+        Assert.Null(node.Backend.GetKeyValue("ranged1/a"));
+        Assert.NotNull(node.Backend.GetKeyValue("ranged1/x"));
+        Assert.False(node.Receipts.Contains(outsideTx, "ranged1/a", KeyValueDurability.Persistent));
+        Assert.True(node.Receipts.Contains(heldTx, "ranged1/x", KeyValueDurability.Persistent));
+    }
+
+    [Theory]
+    [InlineData(10_500, true)]
+    [InlineData(11_500, false)]
+    public async Task Purge_KeepsTheRowsOfALapsedStamp_OnlyForTheGrace(long nowMs, bool kept)
+    {
+        RangeMap map = StampedMap(until: Ts(10_000));
+        Node node = MakeNode(() => map, () => map, Access(now: Ts(nowMs)));
+        Assert.True(node.Backend.StoreKeyValues([KvItem("ranged1/x")]));
+
+        UnhostedPurgeResult result = await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken);
+
+        Assert.Equal(UnhostedPurgeStatus.Completed, result.Status);
+        Assert.Equal(kept, node.Backend.GetKeyValue("ranged1/x") is not null);
+        Assert.Equal(kept ? 1 : 0, result.HeldWindows.Count);
+    }
+
+    [Fact]
+    public async Task Purge_KeepsARowThatACutoverMovedDuringTheWalk_AndNamesItsOwner()
+    {
+        // The walk found the row under partition 2; the map of the page gives it to partition 3.
+        RangeMap before = BuildMap();
+        RangeMap after = new([new RangeDescriptor { KeySpace = "ranged1", PartitionId = 3, Generation = 2 }]);
+        Node node = MakeNode(() => before, () => after, Access(now: Ts(5_000)));
+        Assert.True(node.Backend.StoreKeyValues([KvItem("ranged1/a")]));
+
+        UnhostedPurgeResult result = await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken);
+
+        Assert.Equal(UnhostedPurgeStatus.Completed, result.Status);
+        Assert.Equal([3], result.MovedOwners);
+        Assert.NotNull(node.Backend.GetKeyValue("ranged1/a"));
+    }
+
+    [Fact]
+    public async Task Purge_ChangesNothing_WhenTheMapCannotBeConfirmed()
+    {
+        RangeMap map = BuildMap();
+        Node node = MakeNode(() => map, () => map, Access(now: Ts(5_000), confirm: _ => Task.FromResult(false)));
+        Assert.True(node.Backend.StoreKeyValues([KvItem("ranged1/a")]));
+        Assert.True(node.Backend.StoreDurabilityFloors([(2, 42)]));
+
+        UnhostedPurgeResult result = await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken);
+
+        Assert.Equal(UnhostedPurgeStatus.Failed, result.Status);
+        Assert.NotNull(node.Backend.GetKeyValue("ranged1/a"));
+        Assert.Equal(42, node.Backend.GetDurabilityFloor(2));
+    }
+
+    [Fact]
+    public async Task Purge_ReadsTheConfirmedMapBeforeEachPage()
+    {
+        // 300 rows make two pages. The stamp reaches the map after the first page was deleted, as a stamp that is
+        // committed during the walk does.
+        RangeMap map = BuildMap();
+        int confirmations = 0;
+
+        Node node = MakeNode(() => map, () => map, Access(now: Ts(5_000), confirm: _ =>
+        {
+            // The first confirmation is before the walk, the second before the first page.
+            if (++confirmations == 3)
+                map = new RangeMap([
+                    new RangeDescriptor
+                    {
+                        KeySpace = "ranged1", PartitionId = 2, Generation = 1,
+                        QuiescedUntil = Ts(10_000), QuiesceOwner = Ts(1), QuiesceStartKey = "ranged1/k0256"
+                    }
+                ]);
+
+            return Task.FromResult(true);
+        }));
+
+        List<PersistenceRequestItem> rows = [];
+        for (int i = 0; i < 300; i++)
+            rows.Add(KvItem($"ranged1/k{i:D4}"));
+        Assert.True(node.Backend.StoreKeyValues(rows));
+
+        UnhostedPurgeResult result = await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken);
+
+        Assert.Equal(UnhostedPurgeStatus.Completed, result.Status);
+        Assert.Null(node.Backend.GetKeyValue("ranged1/k0255"));
+        Assert.NotNull(node.Backend.GetKeyValue("ranged1/k0256"));
+        Assert.NotNull(node.Backend.GetKeyValue("ranged1/k0299"));
+        Assert.Equal([new HeldMoveWindow("ranged1", "ranged1/k0256", null)], result.HeldWindows);
+    }
+
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(2, 0)]
+    [InlineData(3, 256)]
+    [InlineData(4, 300)]
+    public async Task Purge_DeletesNothingMore_WhenThePartitionIsHostedAgainDuringAConfirmation(int regainedAt, int firstKeptRow)
+    {
+        // 300 rows make two pages. The confirmations come before the walk (1), before each page (2 and 3) and before
+        // the store purges (4). The node hosts the partition again during confirmation number regainedAt, and the log
+        // of the partition can write rows and store entries from then on.
+        RangeMap map = BuildMap();
+        int confirmations = 0;
+        bool unhosted = true;
+        bool floorAtAPage = false;
+        Node? node = null;
+
+        node = MakeNode(() => map, () => map, Access(now: Ts(5_000), confirm: _ =>
+        {
+            // A restore of the re-gained partition reads the floor: no row may go while the floor still vouches for it.
+            if (++confirmations >= 2 && node is not null && node.Backend.GetDurabilityFloor(2) >= 0)
+                floorAtAPage = true;
+
+            if (confirmations == regainedAt)
+                unhosted = false;
+
+            return Task.FromResult(true);
+        }));
+
+        List<PersistenceRequestItem> rows = [];
+        for (int i = 0; i < 300; i++)
+            rows.Add(KvItem($"ranged1/k{i:D4}"));
+        Assert.True(node.Backend.StoreKeyValues(rows));
+        Assert.True(node.Backend.StoreDurabilityFloors([(2, 50)]));
+
+        HLCTimestamp tx = Ts(1000);
+        node.Receipts.Record(tx, "ranged1/a", null, KeyValueDurability.Persistent);
+
+        UnhostedPurgeResult result = await node.Transfer.PurgeUnhostedPartitionAsync(2, () => unhosted, TestContext.Current.CancellationToken);
+
+        Assert.Equal(UnhostedPurgeStatus.Regained, result.Status);
+        Assert.Equal(regainedAt, confirmations);
+        Assert.True(node.Receipts.Contains(tx, "ranged1/a", KeyValueDurability.Persistent));
+        Assert.False(floorAtAPage);
+
+        // A re-gain before the walk starts keeps the floor, and the rows that it vouches for stay.
+        Assert.Equal(regainedAt == 1 ? 50 : -1, node.Backend.GetDurabilityFloor(2));
+
+        for (int i = 0; i < 300; i++)
+            Assert.Equal(i >= firstKeptRow, node.Backend.GetKeyValue($"ranged1/k{i:D4}") is not null);
     }
 
     // ── actor-resident eviction (key-value entries and lock leases) ──────────────

@@ -67,6 +67,12 @@ public sealed partial class KahunaManager : IKahuna, IDisposable
     private readonly PartitionPlacementCoordinator placement;
 
     /// <summary>
+    /// Drops the prepared intents that only the log of a retired partition carried, after a merge or a removal
+    /// that this node applies. Subscribes during construction and releases its subscriptions in Dispose.
+    /// </summary>
+    private readonly RetiredPartitionIntentSweep retiredPartitionIntents;
+
+    /// <summary>
     /// Kahuna's <see cref="IApplicationDurabilityProvider"/>. Hosts assign it to
     /// <c>RaftConfiguration.ApplicationDurabilityProvider</c> after constructing the manager and
     /// before the Raft node joins, so restart replay and WAL compaction respect this node's
@@ -172,11 +178,14 @@ public sealed partial class KahunaManager : IKahuna, IDisposable
         // Starts watching the committed placement map for replica gains and losses; it subscribes
         // during construction and releases both subscriptions in Dispose.
         placement = new PartitionPlacementCoordinator(
-            raft, keyValues, locks, components.DurabilityProvider, backgroundWriter, logger);
+            raft, keyValues, locks, components.DurabilityProvider, backgroundWriter, configuration.Clock,
+            TimeSpan.FromMilliseconds(RangeMoveQuiesce.TtlMsOf(configuration)), logger);
 
         // A partition gained here needs its history holds pinned; one lost needs its pin released.
         // The view stops raising the event when the coordinator is disposed.
         placement.View.HostedPartitionsChanged += (_, _) => keyValues.SignalHistoryHoldPinner();
+
+        retiredPartitionIntents = new RetiredPartitionIntentSweep(raft, keyValues.RangeMapStore, keyValues.DurablePreparedIntentStore, logger);
 
         // The node's backup/PITR wiring (storage target, flush barrier, MVCC snapshot holds,
         // retention policy, GC reaper) lives in the facade; a node without a backup directory gets
@@ -231,6 +240,8 @@ public sealed partial class KahunaManager : IKahuna, IDisposable
         InProcessNodeCensus.NodeStopped();
 
         placement.Dispose();
+
+        retiredPartitionIntents.Dispose();
 
         keyValues.Dispose();
 

@@ -1,9 +1,11 @@
 
 using Nixie;
 using Kommander;
+using Kommander.Time;
 using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.Locks;
 using Kahuna.Server.Persistence;
+using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Ranges;
 
@@ -18,6 +20,12 @@ namespace Kahuna.Server.KeyValues.Ranges;
 /// and released by this instance, so unsubscription always targets the delegates that were
 /// registered. With the replication factor off every range is hosted everywhere, no transition ever
 /// fires, and all of this is inert.
+/// </para>
+///
+/// <para>
+/// A purge keeps the rows that a range move holds (see <see cref="RangeMoveHolds"/>), and a
+/// purge can fail when the node cannot confirm its range map. Later passes purge those partitions
+/// again until nothing is left. The passes watch the installs of the range map while they run.
 /// </para>
 /// </summary>
 internal sealed class PartitionPlacementCoordinator : IDisposable
@@ -35,8 +43,34 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
 
     private readonly ILogger<IKahuna> logger;
 
+    private readonly NodeClock clock;
+
+    /// <summary>How long a quiesce stamp holds its range after its deadline (see <see cref="RangeMoveHolds"/>).</summary>
+    private readonly TimeSpan moveHoldGrace;
+
     /// <summary>One-shot latch for the startup purge re-derivation (first committed map application).</summary>
     private int startupPurgeSweepStarted;
+
+    /// <summary>The time between two passes over what the purges left, while something is left.</summary>
+    internal static readonly TimeSpan LeftoverPassInterval = TimeSpan.FromSeconds(1);
+
+    private readonly Lock leftoversGate = new();
+
+    /// <summary>The intervals whose rows a purge kept because a range move held them. Guarded by
+    /// <see cref="leftoversGate"/>.</summary>
+    private readonly HashSet<HeldMoveWindow> heldWindows = [];
+
+    /// <summary>The partitions to purge at the next pass: a purge that failed, and the owners of a row that a cutover
+    /// moved during a walk. Guarded by <see cref="leftoversGate"/>.</summary>
+    private readonly HashSet<int> pendingPurges = [];
+
+    /// <summary>Whether a task runs the passes. Guarded by <see cref="leftoversGate"/>.</summary>
+    private bool leftoverPassesRunning;
+
+    /// <summary>Completed at the next install of the range map. Guarded by <see cref="leftoversGate"/>.</summary>
+    private TaskCompletionSource rangeMapInstalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private readonly CancellationTokenSource stopping = new();
 
     /// <summary>
     /// Per-node projection of the committed partition map. Its hosted-set transitions drive the
@@ -56,6 +90,8 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
         LockManager locks,
         KahunaDurabilityProvider durabilityProvider,
         IActorRef<BackgroundWriterActor, BackgroundWriteRequest> backgroundWriter,
+        NodeClock clock,
+        TimeSpan moveHoldGrace,
         ILogger<IKahuna> logger)
     {
         this.raft = raft;
@@ -63,6 +99,8 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
         this.locks = locks;
         this.durabilityProvider = durabilityProvider;
         this.backgroundWriter = backgroundWriter;
+        this.clock = clock;
+        this.moveHoldGrace = moveHoldGrace;
         this.logger = logger;
 
         // Watch the committed placement map: when this node stops being a replica of a partition,
@@ -230,12 +268,17 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
     /// <summary>
     /// Background purge of one un-hosted partition: durable state through the key-value manager
     /// (serialized against a concurrent seeding install, re-checking committed absence throughout),
-    /// then the resident lock leases. A failed or aborted attempt is converged by the startup
-    /// re-derivation — never retried in a loop here, because the common abort cause is the
-    /// partition being re-gained, where retrying would be wrong.
+    /// then the resident lock leases. What the purge left goes to the later passes
+    /// (<see cref="RecordLeftovers"/>): a failed purge runs again there, and so does each purge
+    /// that a range move made wait. A purge that stopped because the partition was re-gained does
+    /// not run again: the re-gain's snapshot install replaces the partition's data.
+    /// <paramref name="evictWhenFailed"/> is false for a purge of a later pass: the first attempt
+    /// evicted the resident entries already, and no new entry of the partition arrives.
     /// </summary>
-    private async Task PurgeUnhostedPartitionSafelyAsync(int partitionId)
+    private async Task PurgeUnhostedPartitionSafelyAsync(int partitionId, bool evictWhenFailed = true)
     {
+        UnhostedPurgeResult result;
+
         try
         {
             bool StillUnhosted() => !raft.HostsPartition(partitionId) && IsPartitionCommittedAbsent(partitionId);
@@ -243,30 +286,148 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
             if (!StillUnhosted())
                 return;
 
-            if (!await keyValues.PurgeUnhostedPartitionDataAsync(partitionId, StillUnhosted, CancellationToken.None))
+            result = await keyValues.PurgeUnhostedPartitionDataAsync(partitionId, StillUnhosted, stopping.Token);
+
+            if (result.Status == UnhostedPurgeStatus.Completed)
+                await locks.EvictPartitionLocksAsync(partitionId);
+            else if (result.Status == UnhostedPurgeStatus.Failed && evictWhenFailed && StillUnhosted())
             {
                 // The durable purge did not complete. If the cause was a re-gain, the incoming
                 // snapshot install invalidates the resident caches itself — and delivery has
                 // resumed, so evicting here could race live proposals. If the partition is still
-                // un-hosted (a durable step failed), delivery has stopped: drop the resident
-                // entries now so nothing stale can outlive this tenure; the durable leftovers are
-                // converged by the startup re-derivation.
-                if (StillUnhosted())
-                {
-                    await keyValues.EvictPartitionEntriesAsync(partitionId);
-                    await locks.EvictPartitionLocksAsync(partitionId);
-                }
-
-                return;
+                // un-hosted, delivery has stopped: drop the resident entries now so nothing stale
+                // can outlive this tenure; a later pass finishes the durable purge.
+                await keyValues.EvictPartitionEntriesAsync(partitionId);
+                await locks.EvictPartitionLocksAsync(partitionId);
             }
-
-            await locks.EvictPartitionLocksAsync(partitionId);
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+        {
+            return;
         }
         catch (Exception ex)
         {
-            // Retention converges at the next startup re-derivation; a purge failure must never
-            // take down the node.
-            logger.LogWarning(ex, "Purge of un-hosted partition #{PartitionId} did not complete; it will be re-derived from the committed map at the next startup", partitionId);
+            // A purge failure must never take down the node.
+            logger.LogWarning(ex, "Purge of un-hosted partition #{PartitionId} did not complete; a later pass tries again", partitionId);
+            result = UnhostedPurgeResult.Failed;
+        }
+
+        RecordLeftovers(partitionId, result);
+    }
+
+    /// <summary>
+    /// Keeps what a purge left for the later passes, and starts the passes when none run. A pass
+    /// runs at each install of the range map and at <see cref="LeftoverPassInterval"/>. It purges
+    /// the partitions that own an interval that no range move holds any more, the owners that a
+    /// cutover gave a row of a walk, and each partition whose purge failed. Each purge checks
+    /// again that the node does not host the partition.
+    /// </summary>
+    private void RecordLeftovers(int partitionId, UnhostedPurgeResult result)
+    {
+        lock (leftoversGate)
+        {
+            if (result.Status == UnhostedPurgeStatus.Failed)
+                pendingPurges.Add(partitionId);
+
+            foreach (HeldMoveWindow window in result.HeldWindows)
+                heldWindows.Add(window);
+
+            foreach (int owner in result.MovedOwners)
+                pendingPurges.Add(owner);
+
+            if (leftoverPassesRunning || stopping.IsCancellationRequested || (heldWindows.Count == 0 && pendingPurges.Count == 0))
+                return;
+
+            leftoverPassesRunning = true;
+        }
+
+        _ = Task.Run(RunLeftoverPassesAsync);
+    }
+
+    private void OnRangeMapInstalled(RangeMap map)
+    {
+        TaskCompletionSource installed;
+
+        lock (leftoversGate)
+        {
+            installed = rangeMapInstalled;
+            rangeMapInstalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        installed.TrySetResult();
+    }
+
+    private async Task RunLeftoverPassesAsync()
+    {
+        // A cutover or a release of a quiesce stamp is an install of the range map: it can end the hold on rows that a
+        // purge kept.
+        RangeMapStore rangeMaps = keyValues.RangeMapStore;
+        rangeMaps.MapInstalled += OnRangeMapInstalled;
+
+        try
+        {
+            while (true)
+            {
+                Task installed;
+                lock (leftoversGate)
+                    installed = rangeMapInstalled.Task;
+
+                await Task.WhenAny(installed, clock.Delay(LeftoverPassInterval, stopping.Token));
+
+                if (stopping.IsCancellationRequested)
+                    return;
+
+                foreach (int partitionId in TakeDuePurges())
+                    await PurgeUnhostedPartitionSafelyAsync(partitionId, evictWhenFailed: false);
+
+                lock (leftoversGate)
+                {
+                    if (stopping.IsCancellationRequested || (heldWindows.Count == 0 && pendingPurges.Count == 0))
+                    {
+                        leftoverPassesRunning = false;
+                        return;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (leftoversGate)
+                leftoverPassesRunning = false;
+
+            if (!stopping.IsCancellationRequested)
+                logger.LogWarning(ex, "The passes over what the un-hosted purges left stopped; the next purge starts them again");
+        }
+        finally
+        {
+            rangeMaps.MapInstalled -= OnRangeMapInstalled;
+        }
+    }
+
+    /// <summary>
+    /// Takes the partitions to purge now: the pending purges, and the owners in the current map
+    /// of each held interval that no quiesce stamp holds any more. An interval that a cutover moved
+    /// names the destination; an interval of a move that stopped names the source again.
+    /// </summary>
+    private List<int> TakeDuePurges()
+    {
+        RangeMap map = keyValues.RangeMapStore.Current;
+        HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+        lock (leftoversGate)
+        {
+            heldWindows.RemoveWhere(window =>
+            {
+                if (RangeMoveHolds.StillHeld(map, window, now, moveHoldGrace))
+                    return false;
+
+                RangeMoveHolds.AddOwners(map, window, pendingPurges);
+                return true;
+            });
+
+            List<int> due = [.. pendingPurges];
+            pendingPurges.Clear();
+            return due;
         }
     }
 
@@ -279,5 +440,9 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
     {
         View.Dispose();
         raft.OnPartitionMapChanged -= OnFirstPartitionMapApplied;
+
+        // Stops the passes, which release their range-map subscription, and any purge in progress. A purge cut short
+        // is re-derived from the committed map at the next startup.
+        stopping.Cancel();
     }
 }

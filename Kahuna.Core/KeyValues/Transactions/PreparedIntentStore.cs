@@ -1611,6 +1611,14 @@ internal sealed partial class PreparedIntentStore
 
         lock (applyGate)
         {
+            // ── A prepare of a retired partition's log installs nothing ──
+            // The move that retired the partition settled or handed off every intent of its range before the
+            // cutover, so a prepare that this node applies from the partition's log after that is one whose settle
+            // this node can no longer receive (see RetireCarriers). A settle of the log still applies: it can only
+            // remove what it names.
+            if (command is PrepareIntentCommand && IsRetiredCarrierLocked(partitionId))
+                return new PreparedIntentApplyResult(TransactionApplyOutcome.Rejected, null, "prepare carried by the log of a retired partition");
+
             intents.TryGetValue(key, out PreparedIntent? visible);
 
             // The intent the command acts on: the one of its own transaction, or, for a prepare, the one that

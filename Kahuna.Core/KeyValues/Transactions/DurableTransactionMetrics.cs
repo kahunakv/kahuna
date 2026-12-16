@@ -485,6 +485,17 @@ internal static class DurableTransactionMetrics
             description: "Prepares installed beside a live intent of the same key that another partition's log carried.");
 
     /// <summary>
+    /// Intents that a node dropped because only the log of a retired partition carried them. A range merge settles
+    /// the intents of the moving range on a majority of the source's replicas before it retires the source, so a
+    /// replica that lagged on the source can hold a prepare whose settle it never receives. Zero on a node that
+    /// kept up with every source it replicated, so a rising count names a node that lagged across a merge.
+    /// </summary>
+    internal static readonly Counter<long> RetiredLogIntentDrops =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.retired_log_intent_drops",
+            description: "Prepared intents dropped because only the log of a retired partition carried them.");
+
+    /// <summary>
     /// Fence verdicts that were not given because the head the prepare would be judged against is the
     /// transaction's own commit, or is a head that only the slice of another partition remembers for a key this
     /// node routes away from the prepare's partition. Both are a prepare replayed after the state it was

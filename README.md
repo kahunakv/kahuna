@@ -248,9 +248,71 @@ faults into a cluster and checks that the observed history stays consistent.
 These tests verify that Kahuna upholds its safety properties — serializability, linearizability,
 and durability — under adversarial conditions, not only on the happy path.
 
+## Deterministic Simulation Testing (DST)
+
+Kahuna is also tested with deterministic simulation testing (DST). A DST run starts a cluster of three
+Kahuna nodes in one test process, on the simulation layer of
+[Kommander](https://github.com/kahunakv/kommander). The network, the Raft logs, the disks and the
+clocks are simulated. One scheduler decides the order in which messages, timers and storage
+operations complete, and a seed fixes each choice that it makes. A call between a client and a
+node, or between two nodes, ends for its caller at its deadline or when the target node crashes, as
+on a real network.
+
+Each seed generates a plan: a list of client operations and faults that the runner applies to the
+cluster, one step at a time.
+
+- **Workloads:** register reads and writes, list appends, bank transfers and balance reads in
+  transactions, snapshot reads and writes, distributed locks, and sequences.
+- **Faults:** node crashes, restarts and pauses, network isolation, blocked links, lost replies,
+  duplicate requests, slow disks, failed disk writes, full disks, slow Raft logs, clock skew,
+  leader transfers, and crashes of a transaction coordinator.
+- **Topology changes:** range splits, range merges, and trims and restores of replica sets.
+
+After the last action, the runner repairs every fault and waits until the cluster converges. Then it
+checks the results:
+
+- **History checks:** register linearizability, list-append consistency, the bank balance invariant,
+  consistent snapshot cuts, lock mutual exclusion, and the values the sequencer hands out.
+- **State invariants:** every replica holds the same data, no transaction intent stays unresolved,
+  every node holds the same range map, every replica set is complete, store revisions never go
+  back, a lock has one owner at a time, and a call that its caller stopped waiting for still ends on
+  a node that runs.
+
+The simulation runs in two places:
+
+- On each push, the `DSTSmoke` test category runs one generated plan and replays each plan of the
+  regression corpus in `Kahuna.Server.Tests/Simulation/Regressions`.
+- Each night, the Simulation Seed Search workflow (`.github/workflows/dst-nightly.yml`) runs 40
+  generated plans. For a failed seed, it writes the plan and the journal of the run, replays the
+  plan, and shrinks it to a shorter plan that still fails. A plan that found a bug goes into the
+  regression corpus with the fix.
+
+A replay runs the same actions in the same order. Some steps still wait on real time, so a failure
+that depends on timing can need more than one replay. The seed search reports how many of its
+replays failed.
+
+To run the simulation tests locally:
+
+```bash
+# The plans that run on each push
+dotnet test Kahuna.Server.Tests/Kahuna.Server.Tests.csproj --filter "Category=DSTSmoke"
+
+# A seed search: 20 seeds from seed 1000, with 80 actions in each plan
+KAHUNA_DST_SEEDS=20 KAHUNA_DST_FIRST_SEED=1000 KAHUNA_DST_ACTIONS=80 \
+  dotnet test Kahuna.Server.Tests/Kahuna.Server.Tests.csproj \
+  --filter "FullyQualifiedName~SeedSearch_EveryGeneratedPlanPasses"
+
+# A replay of one plan file, with the node logs from Warning up
+KAHUNA_DST_PLAN=/absolute/path/to/random-seed-1003.plan.txt KAHUNA_DST_LOG=Warning \
+  dotnet test Kahuna.Server.Tests/Kahuna.Server.Tests.csproj \
+  --filter "FullyQualifiedName~ReplayPlanFile_Passes"
+```
+
+A seed search writes its plans, journals and shrunk plans to `Kahuna.Server.Tests/TestResults/dst`.
+
 ---
 
-## Kubernetes Operator (Alpha)
+## Kubernetes Operator
 
 The [Kahuna Kubernetes Operator](https://github.com/kahunakv/kahuna-k8s-operator) automates
 deployment and management of Kahuna clusters on Kubernetes. It provisions clusters, scales them,

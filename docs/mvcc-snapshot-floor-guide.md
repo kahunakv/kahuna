@@ -241,6 +241,10 @@ hold, and the tombstones of keys deleted since a copied row. The source partitio
 answers those rows, because a snapshot scan shows neither a deleted key nor its tombstone. The walk runs once before
 the first copy, and once inside the quiesce for holds registered since and for keys deleted since.
 
+A merge retires its source. A replica of the survivor that hosted the source but did not apply the end of its log
+then has only what the merge carried, at every replication factor. So a merge always walks the holds, carries every
+tombstone of the range inside the quiesce, and records its bound as below.
+
 The move records what it carried on the range's descriptor (`HistoryCompleteFrom` and `HistoryPins`), so every node
 learns it atomically with the routing change. As on an installed replica, a hold at `T` guarantees **exactly `T`**, and
 every timestamp at or above the move, but not the timestamps between them. A read at any other older timestamp is
@@ -254,6 +258,7 @@ Consequences for clients:
   the moved keys. So is a read at a transaction's own snapshot taken before the move, even when the key did not change:
   the refusal is decided from the timestamp, before the key is looked at. Retry with a newer snapshot.
 - A merge keeps one bound for the whole merged range, so the keys that did not move are refused below the merge too.
+  This applies at every replication factor, full replication included.
 - A hold the source cannot answer itself is not carried, and is refused on the range. A source node on a build without
   the walk carries none, so every hold is refused on the moved range rather than answered wrongly.
 - A hold whose registration reaches the driving node only after the last walk is refused on the range, never answered wrongly.
