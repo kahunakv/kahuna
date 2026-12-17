@@ -63,6 +63,15 @@ internal static class KeyValueMustRetry
 
     public static GrpcRollbackTransactionResponse RollbackTransaction() => new() { Type = Type };
 
+    public static GrpcRenewTransactionLeasesResponse RenewTransactionLeases(int count)
+    {
+        GrpcRenewTransactionLeasesResponse response = new();
+        for (int i = 0; i < count; i++)
+            response.Answers.Add(Type);
+
+        return response;
+    }
+
     public static GrpcCloseTransactionResponse CloseTransaction() => new() { Type = Type };
 
     public static GrpcAcquireSnapshotHoldResponse AcquireSnapshotHold() => new() { Type = Type };

@@ -245,6 +245,58 @@ internal sealed partial class TransactionCoordinator
         return reaped;
     }
 
+    // ---- sessions whose caller stopped calling ----
+
+    /// <summary>
+    /// Reaps the sessions that have a client lease (<see cref="TransactionContext.ClientLeaseMs"/>) and heard nothing
+    /// from their caller for longer than it: no renewal and no operation. The session lives on the leader of its
+    /// coordinator partition, which is often not the caller's node, so when the caller's node dies this node is alive
+    /// and the orphan checks of other nodes find the session present. Without this pass the session and its locks
+    /// stay until <see cref="ReapAbandonedSessions"/> reaches its timeout.
+    ///
+    /// <para>The claim is <see cref="TransactionContext.TryEnterReapOfLapsedClientLease"/>: a session whose commit or
+    /// rollback owns the finalize slot is left to it, so a commit in flight is never cut short, and a session with a
+    /// pending operation gets the participant effect TTL more. The reap is <see cref="ReapSession"/>, which fences an
+    /// unresolved durable finalize through the record at the anchor before it releases anything. Runs on the
+    /// reaper's actor with <see cref="EndSessionsAbortedAtTheirAnchor"/>, so it never overlaps the other sweeps.
+    /// Returns the number of sessions it reaped.</para>
+    /// </summary>
+    public async Task<int> ReapSessionsPastClientLease()
+    {
+        if (sessions.IsEmpty)
+            return 0;
+
+        long nowTicks = configuration.Clock.TickCount64;
+        int reaped = 0;
+
+        foreach (KeyValuePair<HLCTimestamp, TransactionContext> pair in sessions)
+        {
+            TransactionContext context = pair.Value;
+
+            if (context.ClientLeaseMs <= 0)
+                continue;
+
+            if (context.State is KeyValueTransactionState.Preparing
+                or KeyValueTransactionState.Committing
+                or KeyValueTransactionState.RollingBack)
+                continue;
+
+            long silentMs = context.MsSinceClientContact(nowTicks);
+
+            FinalizeAttempt? attempt = context.TryEnterReapOfLapsedClientLease(nowTicks, MaxParticipantEffectTtlMs);
+            if (attempt is null)
+                continue;
+
+            DurableTransactionMetrics.ClientLeaseReaped();
+            logger.LogClientLeaseReaped(pair.Key, context.ClientNode, silentMs, context.ClientLeaseMs);
+
+            await ReapSession(pair.Key, context, attempt, raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId())).ConfigureAwait(false);
+            reaped++;
+        }
+
+        return reaped;
+    }
+
     // ---- sessions whose transaction another node aborted ----
 
     /// <summary>A session is asked about only after this long with no operation, and this is the pause between

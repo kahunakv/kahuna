@@ -1262,6 +1262,27 @@ internal static class DurableTransactionMetrics
     }
 
     /// <summary>
+    /// Sessions that the reaper ended because their client lease lapsed: their caller sent no renewal and no
+    /// operation for longer than the lease (<c>TransactionCoordinator.ReapSessionsPastClientLease</c>). A firing marks
+    /// a caller whose node died or was cut off from this node while its transaction was open.
+    /// </summary>
+    internal static readonly Counter<long> ClientLeaseReaps =
+        Meter.CreateCounter<long>(
+            "kahuna.transactions.client_lease_reaps",
+            description: "Sessions ended because their caller sent no renewal and no operation for longer than the client lease.");
+
+    private static long clientLeaseReaps;
+
+    /// <summary>Process-wide count behind <see cref="ClientLeaseReaps"/>, readable for tests.</summary>
+    internal static long ClientLeaseReapsCount => Interlocked.Read(ref clientLeaseReaps);
+
+    internal static void ClientLeaseReaped()
+    {
+        Interlocked.Increment(ref clientLeaseReaps);
+        ClientLeaseReaps.Add(1);
+    }
+
+    /// <summary>
     /// Registrations of operations that this node sent to a coordinator and that got no answer. Each can have left
     /// a pending record with no completer, and each starts a detached release of that record, which counts in
     /// <see cref="UnacknowledgedCompletions"/> from then on.

@@ -72,6 +72,10 @@ internal sealed class LocatorTransactionOperations
         if (string.IsNullOrEmpty(options.CoordinatorKey))
             options.CoordinatorKey = Guid.NewGuid().ToString("N");
 
+        // The node the start entered is the caller's node. A forwarded start arrives with it already set.
+        if (string.IsNullOrEmpty(options.ClientNode))
+            options.ClientNode = raft.GetLocalEndpoint();
+
         if (!TryPinCoordinator(options, out int partitionId))
             return new(KeyValueResponseType.InvalidInput, TransactionHandle.None);
 
@@ -384,6 +388,213 @@ internal sealed class LocatorTransactionOperations
         logger.LogRollbackTransactionRedirected(handle.CoordinatorKey, partitionId, leader);
 
         return await interNodeCommunication.RollbackTransaction(leader, handle, cancellationToken);
+    }
+
+    /// <summary>
+    /// Renews the client lease of each session in <paramref name="handles"/> (see
+    /// <see cref="KeyValueTransactionOptions.ClientLeaseMs"/>) and returns one answer per handle, in order:
+    /// <see cref="KeyValueResponseType.Extended"/> when the node that holds the session took the renewal,
+    /// <see cref="KeyValueResponseType.DoesNotExist"/> when no node that answered holds an open session for it,
+    /// <see cref="KeyValueResponseType.MustRetry"/> when the answer could not be had (no leader, a node that did not
+    /// answer), and <see cref="KeyValueResponseType.Errored"/> for an empty handle.
+    ///
+    /// <para>A handle is routed as a rollback is. This node renews a session it holds. Otherwise the handles are
+    /// grouped by the leader of their coordinator partition and sent in one call per leader. A leader that does not
+    /// hold a session (the leadership moved after the session started) asks each peer for it under a terminal
+    /// scope, with all such handles in one call per peer. A session that a peer that did not answer may hold is
+    /// answered <see cref="KeyValueResponseType.MustRetry"/>, never <see cref="KeyValueResponseType.DoesNotExist"/>,
+    /// because the caller treats the latter as the end of its transaction.</para>
+    /// </summary>
+    public async Task<KeyValueResponseType[]> LocateAndRenewTransactionLeases(IReadOnlyList<TransactionHandle> handles, CancellationToken cancellationToken)
+    {
+        KeyValueResponseType[] answers = new KeyValueResponseType[handles.Count];
+        if (handles.Count == 0)
+            return answers;
+
+        TransactionCoordinator? coordinator = manager?.Coordinator;
+
+        Dictionary<int, List<int>>? byPartition = null;
+
+        for (int i = 0; i < handles.Count; i++)
+        {
+            TransactionHandle handle = handles[i];
+
+            if (handle.IsEmpty)
+            {
+                answers[i] = KeyValueResponseType.Errored;
+                continue;
+            }
+
+            if (coordinator is not null && coordinator.HasSession(handle.TransactionId))
+            {
+                answers[i] = coordinator.RenewClientLease(handle.TransactionId);
+                continue;
+            }
+
+            // The session ended here: no other node can hold it.
+            if (coordinator is not null && coordinator.HasRetainedOutcome(handle.TransactionId))
+            {
+                answers[i] = KeyValueResponseType.DoesNotExist;
+                continue;
+            }
+
+            // A peer asked under a terminal scope answers for the sessions it holds only.
+            if (ForwardedRequestScope.IsTerminal)
+            {
+                answers[i] = KeyValueResponseType.DoesNotExist;
+                continue;
+            }
+
+            int partitionId = LocateCoordinator(handle.CoordinatorKey);
+
+            byPartition ??= new();
+            if (!byPartition.TryGetValue(partitionId, out List<int>? indexes))
+                byPartition[partitionId] = indexes = [];
+
+            indexes.Add(i);
+        }
+
+        if (byPartition is null)
+            return answers;
+
+        Dictionary<string, List<int>>? byLeader = null;
+        List<int>? ledHere = null;
+        string local = raft.GetLocalEndpoint();
+
+        foreach (KeyValuePair<int, List<int>> group in byPartition)
+        {
+            if (!raft.Joined || await routing.AmILeaderIfHosted(group.Key, cancellationToken).ConfigureAwait(false))
+            {
+                ledHere ??= [];
+                ledHere.AddRange(group.Value);
+                continue;
+            }
+
+            string? leader = await routing.TryWaitForLeader(group.Key, cancellationToken).ConfigureAwait(false);
+            if (leader is null || leader == local)
+            {
+                foreach (int index in group.Value)
+                    answers[index] = KeyValueResponseType.MustRetry;
+
+                continue;
+            }
+
+            byLeader ??= new(StringComparer.Ordinal);
+            if (!byLeader.TryGetValue(leader, out List<int>? indexes))
+                byLeader[leader] = indexes = [];
+
+            indexes.AddRange(group.Value);
+        }
+
+        if (byLeader is not null)
+        {
+            Task[] forwards = new Task[byLeader.Count];
+            int next = 0;
+
+            foreach (KeyValuePair<string, List<int>> group in byLeader)
+                forwards[next++] = ForwardLeaseRenewals(group.Key, handles, group.Value, answers, cancellationToken);
+
+            await Task.WhenAll(forwards).ConfigureAwait(false);
+        }
+
+        if (ledHere is not null)
+        {
+            // This node leads the coordinator partition but does not hold the session: it began on a previous leader
+            // and stayed there. A node in no cluster has no peer to ask.
+            if (raft.Joined && MayProbePeersForOwner)
+                await ProbePeersForLeaseRenewals(handles, ledHere, answers, cancellationToken).ConfigureAwait(false);
+            else
+            {
+                foreach (int index in ledHere)
+                    answers[index] = KeyValueResponseType.DoesNotExist;
+            }
+        }
+
+        return answers;
+    }
+
+    /// <summary>Sends the renewals of <paramref name="indexes"/> to <paramref name="leader"/> in one call and writes
+    /// its answers into <paramref name="answers"/>. A missing answer is <see cref="KeyValueResponseType.MustRetry"/>.</summary>
+    private async Task ForwardLeaseRenewals(string leader, IReadOnlyList<TransactionHandle> handles, List<int> indexes, KeyValueResponseType[] answers, CancellationToken cancellationToken)
+    {
+        TransactionHandle[] batch = new TransactionHandle[indexes.Count];
+        for (int i = 0; i < batch.Length; i++)
+            batch[i] = handles[indexes[i]];
+
+        KeyValueResponseType[] remote;
+        try
+        {
+            remote = await interNodeCommunication.RenewTransactionLeases(leader, batch, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Renewing {Count} transaction lease(s) through {Leader} failed", batch.Length, leader);
+            remote = [];
+        }
+
+        for (int i = 0; i < indexes.Count; i++)
+            answers[indexes[i]] = i < remote.Length ? remote[i] : KeyValueResponseType.MustRetry;
+    }
+
+    /// <summary>
+    /// Asks each peer, under a terminal scope, for the sessions of <paramref name="indexes"/> that this leader does not
+    /// hold, all of them in one call per peer, and stops asking for a session once a peer takes its renewal. A session
+    /// no peer took is <see cref="KeyValueResponseType.DoesNotExist"/> when every peer answered for it, and
+    /// <see cref="KeyValueResponseType.MustRetry"/> when one did not: that peer may hold it.
+    /// </summary>
+    private async Task ProbePeersForLeaseRenewals(IReadOnlyList<TransactionHandle> handles, List<int> indexes, KeyValueResponseType[] answers, CancellationToken cancellationToken)
+    {
+        using ForwardedRequestScope.Scope terminal = ForwardedRequestScope.EnterTerminal();
+
+        List<int> open = new(indexes);
+        bool[] unanswered = new bool[handles.Count];
+        string local = raft.GetLocalEndpoint();
+
+        foreach (RaftNode peer in raft.GetNodes())
+        {
+            if (open.Count == 0)
+                break;
+
+            if (peer.Endpoint == local)
+                continue;
+
+            TransactionHandle[] batch = new TransactionHandle[open.Count];
+            for (int i = 0; i < batch.Length; i++)
+                batch[i] = handles[open[i]];
+
+            KeyValueResponseType[] remote;
+            try
+            {
+                remote = await interNodeCommunication.RenewTransactionLeases(peer.Endpoint, batch, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Probing {Peer} for the owner of {Count} transaction session(s) to renew failed; trying the next peer", peer.Endpoint, batch.Length);
+                remote = [];
+            }
+
+            List<int> stillOpen = new(open.Count);
+            for (int i = 0; i < open.Count; i++)
+            {
+                KeyValueResponseType type = i < remote.Length ? remote[i] : KeyValueResponseType.MustRetry;
+
+                if (type == KeyValueResponseType.Extended)
+                {
+                    answers[open[i]] = KeyValueResponseType.Extended;
+                    continue;
+                }
+
+                if (type != KeyValueResponseType.DoesNotExist)
+                    unanswered[open[i]] = true;
+
+                stillOpen.Add(open[i]);
+            }
+
+            open = stillOpen;
+        }
+
+        foreach (int index in open)
+            answers[index] = unanswered[index] ? KeyValueResponseType.MustRetry : KeyValueResponseType.DoesNotExist;
     }
 
     /// <summary>

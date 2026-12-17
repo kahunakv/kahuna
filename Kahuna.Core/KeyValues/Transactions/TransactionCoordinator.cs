@@ -25,6 +25,10 @@ internal sealed partial class TransactionCoordinator : IDisposable
     /// <summary>The longest transaction origin label accepted at start.</summary>
     internal const int MaxOriginLength = 64;
 
+    /// <summary>The longest client node endpoint accepted at start
+    /// (<see cref="KeyValueTransactionOptions.ClientNode"/>).</summary>
+    internal const int MaxClientNodeLength = 256;
+
     /// <summary>
     /// Grace past a session's timeout before the reaper reclaims it. At least the write-intent TTL
     /// (DefaultTxCompleteTimeout, 15 s), so a reaped session's late commit fails on expired intents.
@@ -169,10 +173,16 @@ internal sealed partial class TransactionCoordinator : IDisposable
         if (options.Origin is { Length: > MaxOriginLength })
             return (KeyValueResponseType.InvalidInput, new TransactionHandle(HLCTimestamp.Zero, coordinatorKey));
 
+        if (options.ClientNode is { Length: > MaxClientNodeLength })
+            return (KeyValueResponseType.InvalidInput, new TransactionHandle(HLCTimestamp.Zero, coordinatorKey));
+
         // Clamp to the server maximum. Age-based cleanup of orphaned MVCC read snapshots depends on this bound.
         int timeout = Math.Min(
             options.Timeout <= 0 ? configuration.DefaultTransactionTimeout : options.Timeout,
             configuration.MaxTransactionTimeout);
+
+        // A lease as long as the timeout adds nothing: the timeout reaps the session first.
+        int clientLease = options.ClientLeaseMs <= 0 ? 0 : Math.Min(options.ClientLeaseMs, timeout);
 
         // How long the caller may queue for admission. This is not the session timeout: that bounds how long a
         // transaction lives, this bounds how long the caller waits to start one. Clamped so no caller holds a
@@ -227,6 +237,8 @@ internal sealed partial class TransactionCoordinator : IDisposable
                     AsyncRelease       = options.AsyncRelease,
                     MutationLimit      = Math.Max(0, options.MutationLimit),
                     Timeout            = timeout,
+                    ClientLeaseMs      = clientLease,
+                    ClientNode         = string.IsNullOrEmpty(options.ClientNode) ? null : options.ClientNode,
                     // The slot travels with the session and is returned by whichever path finalizes it.
                     AdmissionLease     = lease
                 };
@@ -269,6 +281,53 @@ internal sealed partial class TransactionCoordinator : IDisposable
     /// </summary>
     internal DecisionDurability? GetRecordedDecisionDurability(HLCTimestamp transactionId)
         => sessions.TryGetValue(transactionId, out TransactionContext? context) ? context.DecisionDurability : null;
+
+    /// <summary>
+    /// Starts the client lease of the session of <paramref name="transactionId"/> over (see
+    /// <see cref="KeyValueTransactionOptions.ClientLeaseMs"/>). <see cref="KeyValueResponseType.Extended"/> when this
+    /// node holds the session and it takes the renewal; <see cref="KeyValueResponseType.DoesNotExist"/> when this
+    /// node holds no session for it, or holds one that the reaper claimed or that ended. A session without a lease
+    /// answers <see cref="KeyValueResponseType.Extended"/> too: its caller is alive, and the timeout still applies.
+    /// </summary>
+    internal KeyValueResponseType RenewClientLease(HLCTimestamp transactionId)
+    {
+        if (!sessions.TryGetValue(transactionId, out TransactionContext? context))
+            return KeyValueResponseType.DoesNotExist;
+
+        return context.TryRenewClientLease() ? KeyValueResponseType.Extended : KeyValueResponseType.DoesNotExist;
+    }
+
+    /// <summary>
+    /// True when a session of <paramref name="transactionId"/> ended on this node and its outcome is still retained.
+    /// A transaction id is never reused, so such a session is gone for good, whichever node is asked next.
+    /// </summary>
+    internal bool HasRetainedOutcome(HLCTimestamp transactionId) => terminalOutcomes.TryGet(transactionId, out _);
+
+    /// <summary>
+    /// A snapshot of the interactive sessions this node holds (see <see cref="TransactionSessionInfo"/>). Walks the
+    /// session table once without stopping it; a session that starts or ends during the walk may be missing.
+    /// </summary>
+    internal List<TransactionSessionInfo> GetLocalSessions()
+    {
+        List<TransactionSessionInfo> list = new(sessions.Count);
+        long nowTicks = configuration.Clock.TickCount64;
+
+        foreach (KeyValuePair<HLCTimestamp, TransactionContext> pair in sessions)
+        {
+            TransactionContext context = pair.Value;
+
+            list.Add(new(
+                pair.Key,
+                context.CoordinatorKey,
+                context.ClientNode,
+                context.Timeout,
+                context.ClientLeaseMs,
+                context.MsSinceClientContact(nowTicks),
+                context.Lifecycle == SessionLifecycle.AcceptingOperations));
+        }
+
+        return list;
+    }
 
     /// <summary>
     /// The session timeout (milliseconds, after the <c>MaxTransactionTimeout</c> clamp in

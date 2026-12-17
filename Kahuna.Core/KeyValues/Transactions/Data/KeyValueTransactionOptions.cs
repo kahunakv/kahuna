@@ -111,4 +111,23 @@ public sealed class KeyValueTransactionOptions
     /// it is not sent to another node. Experimental. See <see cref="TransactionReadFloors"/>.
     /// </summary>
     public bool ReadFloor { get; set; }
+
+    /// <summary>
+    /// How often, in milliseconds, the session expects to hear from its caller: an operation of the session, or a
+    /// renewal (<see cref="IKahuna.LocateAndRenewTransactionLeases"/>). The reaper rolls back a session that heard
+    /// nothing for this long, which ends a transaction whose caller's node died long before <see cref="Timeout"/>.
+    /// The session lives on the leader of its coordinator partition, often another node than the caller's, so
+    /// without a lease that node keeps the session and its locks until the timeout. Zero or less (the default)
+    /// means no lease. Clamped to the session timeout. A caller that sets it must renew its open sessions well
+    /// within it: a caller that is alive but paused longer than the lease loses its transaction.
+    /// </summary>
+    public int ClientLeaseMs { get; set; }
+
+    /// <summary>
+    /// The endpoint of the node whose caller started the session, for diagnostics
+    /// (<see cref="TransactionSessionInfo.ClientNode"/>). Set by the locator of the node the start entered and
+    /// carried when the start is forwarded; a client entry point clears what a client sends. At most
+    /// <see cref="TransactionCoordinator.MaxClientNodeLength"/> characters.
+    /// </summary>
+    public string? ClientNode { get; set; }
 }

@@ -529,6 +529,9 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "Transaction {TransactionId} answered MustRetry with its finalize unresolved, and no commit or rollback of it arrived for {GraceMs} ms; the session is reaped, its finalize is fenced at its anchor {Anchor}, and its locks and staged writes are released")]
     public static partial void LogAbandonedFinalizeReaped(this ILogger<IKahuna> logger, HLCTimestamp transactionId, string? anchor, int graceMs);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Transaction {TransactionId} heard nothing from its caller on {ClientNode} for {SilentMs} ms, past its client lease of {LeaseMs} ms; the session is reaped and its locks and staged writes are released")]
+    public static partial void LogClientLeaseReaped(this ILogger<IKahuna> logger, HLCTimestamp transactionId, string? clientNode, long silentMs, int leaseMs);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "Completion of transaction operation {OperationId} of transaction {TransactionId} was dropped by the detached retry after {Attempts} attempt(s) and {ElapsedMs} ms: no node holds the session of the transaction")]
     public static partial void LogCompletionRetryEndedBySessionGone(this ILogger<IKahuna> logger, TransactionOperationId operationId, HLCTimestamp transactionId, int attempts, long elapsedMs);
 

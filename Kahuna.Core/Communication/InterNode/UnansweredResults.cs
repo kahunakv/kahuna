@@ -245,6 +245,14 @@ internal static class UnansweredResults
     /// <summary>The rollback is idempotent, and a retry finds the session or the durable decision, so a decided commit is never undone.</summary>
     public static KeyValueResponseType RollbackTransaction => KeyValueResponseType.MustRetry;
 
+    /// <summary>No session was renewed, and none is known to be gone: each handle answers MustRetry.</summary>
+    public static KeyValueResponseType[] RenewTransactionLeases(int count)
+    {
+        KeyValueResponseType[] answers = new KeyValueResponseType[count];
+        Array.Fill(answers, KeyValueResponseType.MustRetry);
+        return answers;
+    }
+
     /// <summary>
     /// The cached revision of <see cref="BeginOperation"/>. A registration that a node could not route has the
     /// same outcome and cached type with revision 0, and that one was never sent. The node that sent the

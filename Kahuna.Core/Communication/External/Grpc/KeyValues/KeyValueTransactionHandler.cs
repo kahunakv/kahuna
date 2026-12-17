@@ -143,6 +143,8 @@ internal sealed class KeyValueTransactionHandler
             ConflictPolicy = TransactionConflictPolicyWire.FromGrpc(request.ConflictPolicy),
             Origin = request.HasOrigin ? request.Origin : null,
             MutationLimit = request.MutationLimit,
+            ClientLeaseMs = request.ClientLeaseMs,
+            ClientNode = request.HasClientNode ? request.ClientNode : null,
         }, context.CancellationToken);
 
         GrpcStartTransactionResponse response = new()
@@ -198,6 +200,35 @@ internal sealed class KeyValueTransactionHandler
 
         if (answer.Reason is not null)
             response.Reason = answer.Reason;
+
+        return response;
+    }
+
+    /// <summary>
+    /// Renews the client lease of each session in the request (see <see cref="IKahuna.LocateAndRenewTransactionLeases"/>)
+    /// and answers one type per handle, in order. A handle with an empty coordinator key answers Errored, as an empty
+    /// handle does. <paramref name="forwarded"/> is true for a request from a peer: its forward count then marks the
+    /// request, so a peer asked under a terminal scope answers for the sessions it holds only.
+    /// </summary>
+    internal async Task<GrpcRenewTransactionLeasesResponse> RenewTransactionLeasesCore(GrpcRenewTransactionLeasesRequest request, ServerCallContext context, bool forwarded)
+    {
+        using Kahuna.Server.ForwardedRequestScope.Scope forwardedScope = Kahuna.Server.ForwardedRequestScope.EnterAtIf(forwarded, request.ForwardHops);
+
+        TransactionHandle[] handles = new TransactionHandle[request.Handles.Count];
+        for (int i = 0; i < handles.Length; i++)
+        {
+            GrpcTransactionLeaseHandle item = request.Handles[i];
+            handles[i] = string.IsNullOrEmpty(item.CoordinatorKey)
+                ? TransactionHandle.None
+                : new TransactionHandle(new(item.TransactionIdNode, item.TransactionIdPhysical, item.TransactionIdCounter), item.CoordinatorKey);
+        }
+
+        IReadOnlyList<KeyValueResponseType> answers = await keyValues.LocateAndRenewTransactionLeases(handles, context.CancellationToken).ConfigureAwait(false);
+
+        GrpcRenewTransactionLeasesResponse response = new();
+        response.Answers.Capacity = answers.Count;
+        for (int i = 0; i < answers.Count; i++)
+            response.Answers.Add((GrpcKeyValueResponseType)answers[i]);
 
         return response;
     }

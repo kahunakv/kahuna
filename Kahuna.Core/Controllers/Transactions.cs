@@ -163,6 +163,16 @@ public sealed partial class KahunaManager
         return keyValues.LocateAndRollbackTransaction(handle, cancellationToken);
     }
 
+    public async Task<IReadOnlyList<KeyValueResponseType>> LocateAndRenewTransactionLeases(IReadOnlyList<TransactionHandle> handles, CancellationToken cancellationToken)
+    {
+        return await keyValues.LocateAndRenewTransactionLeases(handles, cancellationToken).ConfigureAwait(false);
+    }
+
+    public IReadOnlyList<TransactionSessionInfo> GetLocalTransactionSessions()
+    {
+        return keyValues.GetLocalTransactionSessions();
+    }
+
     public Task<(OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy)> LocateAndBeginOperation(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationKind kind, byte[]? payloadDigest, CancellationToken cancellationToken)
     {
         return keyValues.LocateAndBeginOperation(coordinatorKey, transactionId, operationId, kind, payloadDigest, cancellationToken).AsTask();

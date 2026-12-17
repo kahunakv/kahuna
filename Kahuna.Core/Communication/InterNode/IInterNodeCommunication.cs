@@ -176,6 +176,14 @@ public interface IInterNodeCommunication
 
     public Task<KeyValueResponseType> RollbackTransaction(string node, TransactionHandle handle, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Asks <paramref name="node"/> to renew the client lease of each session in <paramref name="handles"/> (see
+    /// <see cref="IKahuna.LocateAndRenewTransactionLeases"/>); one answer per handle, in order. Every answer is
+    /// <see cref="KeyValueResponseType.MustRetry"/> on a transport failure and when the node does not know the call,
+    /// which is a node of an older version.
+    /// </summary>
+    public Task<KeyValueResponseType[]> RenewTransactionLeases(string node, IReadOnlyList<TransactionHandle> handles, CancellationToken cancellationToken);
+
     /// <summary>Forwards an operation registration to the node that holds the session. <paramref name="itemCount"/> is how
     /// many keys or locks the operation may add to the session's working set, checked against its mutation limit.</summary>
     public Task<(OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy)> BeginOperation(string node, string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationKind kind, byte[]? payloadDigest, CancellationToken cancellationToken, int itemCount = 0);

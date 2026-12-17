@@ -35,6 +35,7 @@ service KeyValuer {
   rpc StartTransaction (GrpcStartTransactionRequest) returns (GrpcStartTransactionResponse);
   rpc CommitTransaction (GrpcCommitTransactionRequest) returns (GrpcCommitTransactionResponse);
   rpc RollbackTransaction (GrpcRollbackTransactionRequest) returns (GrpcRollbackTransactionResponse);
+  rpc RenewTransactionLeases (GrpcRenewTransactionLeasesRequest) returns (GrpcRenewTransactionLeasesResponse);
   rpc BatchClientKeyValueRequests (stream GrpcBatchClientKeyValueRequest) returns (stream GrpcBatchClientKeyValueResponse);
   rpc BatchServerKeyValueRequests (stream GrpcBatchServerKeyValueRequest) returns (stream GrpcBatchServerKeyValueResponse);
   rpc RegisterKeyRange (GrpcRegisterKeyRangeRequest) returns (GrpcRegisterKeyRangeResponse);
@@ -1114,6 +1115,12 @@ message GrpcStartTransactionRequest
   // started it and carried when the start is forwarded. A client entry point overwrites whatever a client sends
   // here. Zero means no limit.
   int32 MutationLimit = 16;
+  // How often the session expects a call from its caller (an operation or a renewal) before the reaper rolls it
+  // back. Zero means no lease. A server of an older version ignores it, and its sessions keep the timeout only.
+  int32 ClientLeaseMs = 17;
+  // The endpoint of the node whose caller started the session, set by the node the start entered and carried when
+  // it is forwarded. A client entry point clears what a client sends. Diagnostic only.
+  optional string ClientNode = 18;
 }
 
 message GrpcStartTransactionResponse
@@ -1144,6 +1151,30 @@ message GrpcRollbackTransactionRequest
   int64 TransactionIdPhysical = 3;
   uint32 TransactionIdCounter = 4;
   optional string RecordAnchorKey = 5;
+}
+
+// One session whose client lease is renewed: its transaction id and the key it is routed by.
+message GrpcTransactionLeaseHandle
+{
+  string CoordinatorKey = 1;
+  int32 TransactionIdNode = 2;
+  int64 TransactionIdPhysical = 3;
+  uint32 TransactionIdCounter = 4;
+}
+
+message GrpcRenewTransactionLeasesRequest
+{
+  repeated GrpcTransactionLeaseHandle Handles = 1;
+  // The forwards the request already made, so a node that redirects it once more stays inside the hop budget, and a
+  // peer asked under a terminal scope answers for the sessions it holds only.
+  int32 ForwardHops = 2;
+}
+
+message GrpcRenewTransactionLeasesResponse
+{
+  // One answer per handle, in the order of the request: TYPE_EXTENDED (renewed), TYPE_DOES_NOT_EXIST (no node that
+  // answered holds an open session), TYPE_MUST_RETRY (no answer), TYPE_ERRORED (empty handle).
+  repeated GrpcKeyValueResponseType Answers = 1;
 }
 
 message GrpcTransactionModifiedKey

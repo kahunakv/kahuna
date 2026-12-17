@@ -483,6 +483,12 @@ internal sealed partial class KeyValuesManager
         return transactionSessions.LocateAndRollbackTransaction(handle, cancellationToken);
     }
 
+    public Task<KeyValueResponseType[]> LocateAndRenewTransactionLeases(IReadOnlyList<TransactionHandle> handles, CancellationToken cancellationToken) =>
+        transactionSessions.LocateAndRenewTransactionLeases(handles, cancellationToken);
+
+    public List<TransactionSessionInfo> GetLocalTransactionSessions() =>
+        transactionSessions.GetLocalTransactionSessions();
+
     public Task<KeyValueTransactionResult> TryExecuteTx(ReadOnlyMemory<byte> script, string? hash, List<KeyValueParameter>? parameters, TransactionPriority priority = TransactionPriority.Normal, int mutationLimit = 0) =>
         transactionSessions.TryExecuteTx(script, hash, parameters, priority, mutationLimit);
 

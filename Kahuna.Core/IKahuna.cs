@@ -339,6 +339,24 @@ public interface IKahuna
     public Task<KeyValueResponseType> LocateAndRollbackTransaction(TransactionHandle handle, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Renews the client lease (<see cref="KeyValueTransactionOptions.ClientLeaseMs"/>) of each session in
+    /// <paramref name="handles"/> on the node that holds it, in one call per node. One answer per handle, in order:
+    /// <see cref="KeyValueResponseType.Extended"/> when the session took the renewal (a session without a lease does
+    /// too); <see cref="KeyValueResponseType.DoesNotExist"/> when no node that answered holds an open session for it,
+    /// because it ended, was reaped, or was lost with its node (its commit or rollback then answers from its record);
+    /// <see cref="KeyValueResponseType.MustRetry"/> when no answer could be had, which concludes nothing;
+    /// <see cref="KeyValueResponseType.Errored"/> for an empty handle. A caller that starts sessions with a lease calls
+    /// this for all of its open sessions well within the lease.
+    /// </summary>
+    public Task<IReadOnlyList<KeyValueResponseType>> LocateAndRenewTransactionLeases(IReadOnlyList<TransactionHandle> handles, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// A snapshot of the interactive sessions this node holds, for diagnostics (see
+    /// <see cref="TransactionSessionInfo"/>). Local only: each node lists its own.
+    /// </summary>
+    public IReadOnlyList<TransactionSessionInfo> GetLocalTransactionSessions();
+
+    /// <summary>
     /// Registers a transaction-scoped operation on the coordinator session (routed by
     /// <paramref name="coordinatorKey"/>) before the operation mutates a participant. Returns whether
     /// the operation is new, already in flight, already completed (with the cached write response to

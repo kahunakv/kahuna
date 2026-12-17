@@ -68,6 +68,10 @@ public partial class GrpcInterNodeCommunication
             request.CoordinatorPartitionId = coordinatorPartitionId;
 
         request.MutationLimit = options.MutationLimit;
+        request.ClientLeaseMs = options.ClientLeaseMs;
+
+        if (!string.IsNullOrEmpty(options.ClientNode))
+            request.ClientNode = options.ClientNode;
 
         GrpcServerBatcherResponse response = await ForwardAsync(batcher.Enqueue(request), "StartTransaction", node).ConfigureAwait(false);
         if (!response.IsAnswered)
@@ -161,6 +165,56 @@ public partial class GrpcInterNodeCommunication
 
 
         return (KeyValueResponseType)remoteResponse.Type;
+    }
+
+    /// <summary>
+    /// Renews the client leases of <paramref name="handles"/> through <paramref name="node"/>. A plain unary call: the
+    /// renewal runs every few seconds per caller node and changes no replicated state, so it takes no place in the
+    /// ordered stream that carries the durable operations. A node of an older version answers Unimplemented, reported
+    /// as MustRetry for every handle, which concludes nothing about the sessions.
+    /// </summary>
+    public async Task<KeyValueResponseType[]> RenewTransactionLeases(string node, IReadOnlyList<TransactionHandle> handles, CancellationToken cancellationToken)
+    {
+        GrpcRenewTransactionLeasesRequest request = new() { ForwardHops = NextForwardHop };
+
+        request.Handles.Capacity = handles.Count;
+        for (int i = 0; i < handles.Count; i++)
+        {
+            TransactionHandle handle = handles[i];
+            request.Handles.Add(new GrpcTransactionLeaseHandle
+            {
+                CoordinatorKey        = handle.CoordinatorKey,
+                TransactionIdNode     = handle.TransactionId.N,
+                TransactionIdPhysical = handle.TransactionId.L,
+                TransactionIdCounter  = handle.TransactionId.C
+            });
+        }
+
+        try
+        {
+            global::KeyValuer.KeyValuerClient client = new(SharedChannels.GetChannel(ResolveNodeUrl(node), transportSecurity));
+
+            GrpcRenewTransactionLeasesResponse response = await client
+                .RenewTransactionLeasesAsync(request, headers: InterNodeHeaders.ForwardedCall, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            KeyValueResponseType[] answers = UnansweredResults.RenewTransactionLeases(handles.Count);
+            int answered = Math.Min(answers.Length, response.Answers.Count);
+            for (int i = 0; i < answered; i++)
+                answers[i] = (KeyValueResponseType)response.Answers[i];
+
+            return answers;
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Unimplemented)
+        {
+            return UnansweredResults.RenewTransactionLeases(handles.Count);
+        }
+        catch (RpcException ex) when (IsRetryableTransportFailure(ex))
+        {
+            LogForwardingTransportFailure("RenewTransactionLeases", node, ex.StatusCode);
+
+            return UnansweredResults.RenewTransactionLeases(handles.Count);
+        }
     }
     
     public async Task<(OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy)> BeginOperation(string node, string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationKind kind, byte[]? payloadDigest, CancellationToken cancellationToken, int itemCount = 0)

@@ -168,6 +168,7 @@ public sealed class TestInterNodeUnreachableParity
         [nameof(IInterNodeCommunication.StartTransaction)] = Call((t, n, ct) => t.StartTransaction(n, new KeyValueTransactionOptions { CoordinatorKey = "coordinator" }, ct)),
         [nameof(IInterNodeCommunication.CommitTransaction)] = Call((t, n, ct) => t.CommitTransaction(n, new TransactionHandle(TransactionId, "coordinator", "kv/anchor"), ct)),
         [nameof(IInterNodeCommunication.RollbackTransaction)] = Call((t, n, ct) => t.RollbackTransaction(n, new TransactionHandle(TransactionId, "coordinator", "kv/anchor"), ct)),
+        [nameof(IInterNodeCommunication.RenewTransactionLeases)] = Call((t, n, ct) => t.RenewTransactionLeases(n, [new TransactionHandle(TransactionId, "coordinator"), new TransactionHandle(CommitId, "coordinator")], ct)),
         [nameof(IInterNodeCommunication.BeginOperation)] = Call((t, n, ct) => t.BeginOperation(n, "coordinator", TransactionId, OperationId, OperationKind.Set, null, ct, 1)),
         [nameof(IInterNodeCommunication.CompleteOperation)] = Call((t, n, ct) =>
             t.CompleteOperation(n, "coordinator", TransactionId, OperationId, new OperationCompletionPayload { ModifiedKey = "kv/a" }, ct)),

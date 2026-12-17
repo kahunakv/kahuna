@@ -58,11 +58,16 @@ public sealed partial class KeyValuesService
 
     /// <summary>
     /// Sets the mutation limit of a session a client starts from this node's configuration, overwriting whatever the
-    /// client sent: the field exists so a forwarded start carries the entry node's limit, and a client must not choose
-    /// its own. Not called on the inter-node path, which carries the limit the entry node set.
+    /// client sent, and clears the client node: both fields exist so a forwarded start carries what the entry node
+    /// set, and a client must not choose them. Not called on the inter-node path, which carries the entry node's.
     /// </summary>
-    internal void StampClientSession(GrpcStartTransactionRequest request) =>
+    internal void StampClientSession(GrpcStartTransactionRequest request)
+    {
         request.MutationLimit = inputLimits.MaxTransactionMutations;
+
+        // The node the start entered names itself as the client node; a client does not choose it.
+        request.ClearClientNode();
+    }
 
     /// <summary>
     /// Commits a transaction in the key-value store.
@@ -85,6 +90,13 @@ public sealed partial class KeyValuesService
     {
         return await RollbackTransactionInternal(request, context);
     }
+
+    /// <summary>
+    /// Renews the client leases of the sessions in the request on the nodes that hold them. Served for a client and for
+    /// a peer; a peer's request carries its forward count, which keeps a redirect inside the hop budget.
+    /// </summary>
+    public override Task<GrpcRenewTransactionLeasesResponse> RenewTransactionLeases(GrpcRenewTransactionLeasesRequest request, ServerCallContext context)
+        => Guard(request, context, static (s, r, c) => s.transactions.RenewTransactionLeasesCore(r, c, InterNodeHeaders.IsForwarded(c, s.gate)), static r => KeyValueMustRetry.RenewTransactionLeases(r.Handles.Count));
 
     internal Task<GrpcBeginOperationResponse> BeginOperationInternal(GrpcBeginOperationRequest request, ServerCallContext context)
         => transactions.BeginOperationInternal(request, context);

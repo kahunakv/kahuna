@@ -31,6 +31,7 @@ internal class TransactionContext
     {
         this.clock = clock;
         lastOperationTicks = clock.TickCount64;
+        lastClientContactTicks = lastOperationTicks;
     }
 
     /// <summary>The clock of the node that runs this transaction.</summary>
@@ -51,6 +52,17 @@ internal class TransactionContext
     /// Maximum duration in milliseconds before the transaction times out.
     /// </summary>
     public int Timeout { get; init; }
+
+    /// <summary>
+    /// How long, in milliseconds, the session may go without a call from its caller before the reaper rolls it back
+    /// (see <see cref="KeyValueTransactionOptions.ClientLeaseMs"/>). Zero: no lease, the session lives until
+    /// <see cref="Timeout"/>. A call is the start, a renewal (<see cref="TryRenewClientLease"/>), or the registration,
+    /// completion or cancel of an operation.
+    /// </summary>
+    public int ClientLeaseMs { get; init; }
+
+    /// <summary>The endpoint of the node whose caller started the session, or null. Diagnostic only.</summary>
+    public string? ClientNode { get; init; }
 
     /// <summary>
     /// Pessimistic or optimistic locking strategy for this transaction.
@@ -547,12 +559,75 @@ internal class TransactionContext
     /// a commit or rollback owns the slot. Read by <see cref="TryEnterReapOfAbandonedFinalize"/>.</summary>
     private long abandonedFinalizeSinceTicks;
 
+    /// <summary>The tick of the last call from the caller of the session: its start, a renewal, or the registration,
+    /// completion or cancel of an operation. Read and written under <see cref="registryLock"/>.</summary>
+    private long lastClientContactTicks;
+
     /// <summary>Caller must hold <see cref="registryLock"/>. Notes that the caller of the session is at work, so
-    /// the next read of the record at the anchor waits for the session to be idle again.</summary>
+    /// the next read of the record at the anchor waits for the session to be idle again, and its client lease
+    /// starts over.</summary>
     private void NoteOperationActivityLocked()
     {
         lastOperationTicks = clock.TickCount64;
+        lastClientContactTicks = lastOperationTicks;
         anchorRecordCheckDelayMs = 0;
+    }
+
+    /// <summary>Milliseconds since the last call from the caller of the session, at <paramref name="nowTicks"/>.</summary>
+    internal long MsSinceClientContact(long nowTicks)
+    {
+        lock (registryLock)
+            return Math.Max(0, nowTicks - lastClientContactTicks);
+    }
+
+    /// <summary>
+    /// Starts the client lease over for a renewal from the caller. False when the session no longer takes
+    /// renewals: the reaper claimed it, or it ended. A session that a commit or a rollback is ending takes them,
+    /// because its caller is alive and waits for that answer. The test and the write are one step under the session
+    /// lock, so a renewal either lands before the reaper's claim and keeps the session, or answers false.
+    /// </summary>
+    internal bool TryRenewClientLease()
+    {
+        lock (registryLock)
+        {
+            if (lifecycle is SessionLifecycle.Reaping or SessionLifecycle.Terminal)
+                return false;
+
+            lastClientContactTicks = clock.TickCount64;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Claims the finalize slot for the reaper when the session has a client lease and heard nothing from its caller
+    /// for longer than it: the caller's node is gone, or cannot reach this node. A session with an operation still
+    /// pending gets <paramref name="effectTtlMs"/> more, so the reaper never drops a session whose dispatched effect
+    /// can still land at a participant. Returns null when the lease has not lapsed, when a commit or a rollback owns
+    /// the slot (that finalize decides, and a commit in flight is never cut short), and when the session is already
+    /// <see cref="SessionLifecycle.Reaping"/> or <see cref="SessionLifecycle.Terminal"/>. Claiming moves the session
+    /// to <see cref="SessionLifecycle.Reaping"/>, as <see cref="TryEnterReap"/> does. The test and the claim are one
+    /// step under the session lock, so a renewal or an operation that arrives in between keeps the session.
+    /// </summary>
+    internal FinalizeAttempt? TryEnterReapOfLapsedClientLease(long nowTicks, int effectTtlMs)
+    {
+        if (ClientLeaseMs <= 0)
+            return null;
+
+        lock (registryLock)
+        {
+            long allowedMs = pendingOperationCount > 0 ? (long)ClientLeaseMs + effectTtlMs : ClientLeaseMs;
+            if (nowTicks - lastClientContactTicks <= allowedMs)
+                return null;
+
+            if (activeFinalize is not null)
+                return null;
+
+            if (lifecycle is not (SessionLifecycle.AcceptingOperations or SessionLifecycle.Finalizing))
+                return null;
+
+            lifecycle = SessionLifecycle.Reaping;
+            return activeFinalize = new FinalizeAttempt();
+        }
     }
 
     /// <summary>

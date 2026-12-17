@@ -144,6 +144,21 @@ internal sealed class TransactionSessionFacade
     {
         return locator.LocateAndRollbackTransaction(handle, cancellationToken);
     }
+
+    /// <summary>
+    /// Renews the client lease of each session in <paramref name="handles"/> on the node that holds it; one answer per
+    /// handle, in order (see <see cref="LocatorTransactionOperations.LocateAndRenewTransactionLeases"/>).
+    /// </summary>
+    public Task<KeyValueResponseType[]> LocateAndRenewTransactionLeases(IReadOnlyList<TransactionHandle> handles, CancellationToken cancellationToken)
+    {
+        return locator.LocateAndRenewTransactionLeases(handles, cancellationToken);
+    }
+
+    /// <summary>A snapshot of the interactive sessions this node holds (see <see cref="TransactionSessionInfo"/>).</summary>
+    public List<TransactionSessionInfo> GetLocalTransactionSessions()
+    {
+        return txCoordinator.GetLocalSessions();
+    }
     /// <summary>
     /// Schedule a key/value transaction to be executed
     /// </summary>

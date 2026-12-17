@@ -2110,6 +2110,35 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         return UnansweredResults.RollbackTransaction;
     }
 
+    public async Task<KeyValueResponseType[]> RenewTransactionLeases(string node, IReadOnlyList<TransactionHandle> handles, CancellationToken cancellationToken)
+    {
+        if (TryGetNode(node, out IKahuna? kahunaNode))
+        {
+            using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
+
+            return await DispatchAsync(
+                node,
+                nameof(RenewTransactionLeases),
+                kahunaNode,
+                async target => CopyAnswers(await target.LocateAndRenewTransactionLeases(handles, cancellationToken).ConfigureAwait(false)),
+                () => UnansweredResults.RenewTransactionLeases(handles.Count),
+                cancellationToken);
+        }
+
+        return UnansweredResults.RenewTransactionLeases(handles.Count);
+    }
+
+    /// <summary>A copy of the target's answers, so the caller never shares a list with the node that made it, as on
+    /// the wire.</summary>
+    private static KeyValueResponseType[] CopyAnswers(IReadOnlyList<KeyValueResponseType> answers)
+    {
+        KeyValueResponseType[] copy = new KeyValueResponseType[answers.Count];
+        for (int i = 0; i < copy.Length; i++)
+            copy[i] = answers[i];
+
+        return copy;
+    }
+
     public async Task<(OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy)> BeginOperation(string node, string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationKind kind, byte[]? payloadDigest, CancellationToken cancellationToken, int itemCount = 0)
     {
         if (TryGetNode(node, out IKahuna? kahunaNode))
