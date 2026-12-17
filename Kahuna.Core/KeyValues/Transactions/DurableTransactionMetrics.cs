@@ -496,6 +496,17 @@ internal static class DurableTransactionMetrics
             description: "Prepared intents dropped because only the log of a retired partition carried them.");
 
     /// <summary>
+    /// Intents that a node dropped because only the log of a partition that it stopped replicating carried them. A
+    /// range split settles the intents of the moving range on a majority of the source's replicas, so a replica that
+    /// lagged on the source and then lost its replica of the source can hold a prepare whose settle it never receives.
+    /// Zero on a node that kept up with every partition it stopped replicating.
+    /// </summary>
+    internal static readonly Counter<long> UnhostedLogIntentDrops =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.unhosted_log_intent_drops",
+            description: "Prepared intents dropped because only the log of a partition that this node stopped replicating carried them.");
+
+    /// <summary>
     /// Fence verdicts that were not given because the head the prepare would be judged against is the
     /// transaction's own commit, or is a head that only the slice of another partition remembers for a key this
     /// node routes away from the prepare's partition. Both are a prepare replayed after the state it was

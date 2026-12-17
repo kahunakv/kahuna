@@ -595,6 +595,16 @@ the intents that hold their key against the exported partition. An install repla
 partition's keys that hold against the partition's log, and it keeps an intent of one of those keys that
 another log carried: that intent is the state of the other log, and its settle arrives through that log.
 
+An install also drops every intent that only the partition's log carried, whatever partition owns the
+key now. A split settles the intents of its moving range through the source's log before the cutover. A
+settle is committed on a majority of the source's replicas, so a replica that is behind can hold the
+prepare and not the settle. If that replica then installs a snapshot of the source past the settle, the
+snapshot holds no intent of the moved key, and the install does not replay the settle. A purge of a
+partition that a node stops replicating drops the same intents, because the node applies no more of that
+log. Each such drop on a purge increments `kahuna.durable_tx.unhosted_log_intent_drops` and logs one
+Warning line. Both steps persist the prepared-intent slices of the partitions that own the dropped keys
+before they report success, so a restart does not load the dropped intents again.
+
 The rule depends on the settle barrier. An intent that is prepared on the source after the hand-off
 gather and is not handed to the destination does not refuse the destination's prepares at apply. The
 destination's leader still finds it as a foreign holder before it proposes a prepare of the key. A node

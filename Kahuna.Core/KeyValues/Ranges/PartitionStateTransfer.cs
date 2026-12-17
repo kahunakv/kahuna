@@ -870,7 +870,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             // Each entry is decoded off the staged snapshot and folded into its store before the next is read.
             completionReceiptStore.ImportRange(CompletionReceiptStore.ReadReceipts(new PayloadStream(input, layout.Receipts)));
             transactionRecordStore.ImportRecords(TransactionRecordStore.ReadRecords(new PayloadStream(input, layout.Records), transactionRecordStore.KeyStrings));
-            preparedIntentStore.ReplacePartitionIntents(
+            IReadOnlyCollection<int> otherIntentSlices = preparedIntentStore.ReplacePartitionIntents(
                 partitionId, new PayloadStream(input, layout.Intents), intentHeader, requireLedgerOnInstall, isOwned);
 
             storesTicks = EndPhase(ref phaseStartedAt);
@@ -880,7 +880,8 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             // replay them — so their durable per-partition snapshots must exist before we report success.
             if (!completionReceiptStore.PersistSnapshot(partitionId)
                 || !transactionRecordStore.PersistSnapshot(partitionId)
-                || !preparedIntentStore.PersistSnapshot(partitionId))
+                || !preparedIntentStore.PersistSnapshot(partitionId)
+                || !PersistIntentSlices(otherIntentSlices))
                 throw new KahunaServerException(
                     "ImportPartitionState: a durable store snapshot could not be persisted; the install is left marked incomplete for retry.");
 
@@ -1357,7 +1358,8 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// <para>
     /// A row or store entry that a range move holds stays, and so does a row that a cutover gave to
     /// another partition during the walk (see <see cref="RangeMoveHolds"/>). The result names them for
-    /// a later pass. The range map is confirmed against the meta log before the work starts, before
+    /// a later pass. An intent that only the partition's log carried goes, whatever partition owns its
+    /// key: the node no longer applies that log, so the intent's settle never reaches it. The range map is confirmed against the meta log before the work starts, before
     /// each page of rows and before the store purges: a purge that cannot confirm it stops with
     /// <see cref="UnhostedPurgeStatus.Failed"/>.
     /// </para>
@@ -1414,13 +1416,19 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             completionReceiptStore.PurgeWhere(mayRemove);
             transactionRecordStore.PurgeWhere(mayRemove);
             preparedIntentStore.PurgeWhere(mayRemove);
+
+            // This node applies no more of the partition's log, so no settle reaches an intent that only that log
+            // carried. A split moved the key of such an intent to another partition, so the purge by owner above
+            // does not find it.
+            IReadOnlyCollection<int> otherIntentSlices = preparedIntentStore.DropCarriedBy(partitionId);
             preparedIntentStore.PurgePartitionLedger(partitionId);
 
             // Re-persist the emptied slices: without this, a cold restart would reload the purged
             // receipts/records/intents from the stale per-partition snapshot files.
             if (!completionReceiptStore.PersistSnapshot(partitionId)
                 || !transactionRecordStore.PersistSnapshot(partitionId)
-                || !preparedIntentStore.PersistSnapshot(partitionId))
+                || !preparedIntentStore.PersistSnapshot(partitionId)
+                || !PersistIntentSlices(otherIntentSlices))
                 return UnhostedPurgeResult.Failed;
 
             ClearInstallIncomplete(partitionId);
@@ -1430,6 +1438,20 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
         {
             installGate.Release();
         }
+    }
+
+    /// <summary>Persists the intent slices of <paramref name="partitionIds"/>: the partitions of the keys whose
+    /// intents an install or a purge dropped although another partition owns them. False when one slice could not be
+    /// persisted.</summary>
+    private bool PersistIntentSlices(IReadOnlyCollection<int> partitionIds)
+    {
+        foreach (int other in partitionIds)
+        {
+            if (!preparedIntentStore.PersistSnapshot(other))
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>

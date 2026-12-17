@@ -105,6 +105,14 @@ public sealed class TestRangeMoveCatchUpInterleaveCluster : BaseCluster
                 return partitions.TryGetValue(partition, out Held? held) ? held.Entries.Count : 0;
         }
 
+        /// <summary>Stops keeping the entries of one partition and drops the kept ones without applying them, as a
+        /// snapshot install that covers them replaces them.</summary>
+        public void Discard(int partition)
+        {
+            lock (gate)
+                partitions.Remove(partition);
+        }
+
         /// <summary>Applies the kept entries of one partition in their order. An entry that arrives during the
         /// release is kept behind them, so the order of the log holds.</summary>
         public async Task ReleaseAsync(int partition)
@@ -520,6 +528,112 @@ public sealed class TestRangeMoveCatchUpInterleaveCluster : BaseCluster
                 await WaitUntilAsync(() => HeadOf(kahuna, destination, MovedKey) == firstHead + 3, timeoutMs: 30_000);
 
             Assert.Equal("four", await ReadThrough(nodes[current[0]].Kahuna, MovedKey, ct));
+        }
+        finally
+        {
+            await LeaveCluster(nodes[0].Raft, nodes[1].Raft, nodes[2].Raft);
+        }
+    }
+
+    /// <summary>
+    /// The node behind on the source log catches it up with a snapshot of the source whose boundary is past the settle
+    /// of a source transaction of a moved key. The leader's snapshot holds no intent of the key, which now belongs to
+    /// the destination, and the install does not replay the settle. The install must drop the intent that the source's
+    /// log carried on the node: a node that kept it held the intent pending for good, and its safe timestamp with it.
+    /// </summary>
+    [Fact]
+    public async Task NodeBehindOnTheSourceLog_ThatInstallsASnapshotOfTheSource_DropsTheSourceIntentOfAMovedKey()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(3, "memory", 4, raftLogger, kahunaLogger);
+
+        (IRaft Raft, KahunaManager Kahuna)[] nodes = [.. rafts.Zip(kahunas, (raft, kahuna) => (raft, (KahunaManager)kahuna))];
+
+        try
+        {
+            foreach ((IRaft _, KahunaManager kahuna) in nodes)
+                kahuna.RegisterKeyRange(Space);
+
+            int metaLeader = await LeaderOf(RangeMapStore.MetaPartitionId, nodes, ct);
+
+            Assert.True(await nodes[metaLeader].Kahuna.RangeMapStore.MutateAsync(
+                _ => [new RangeDescriptor { KeySpace = Space, StartKey = null, EndKey = null, PartitionId = SourcePartition, Generation = 1 }],
+                ct));
+
+            foreach ((IRaft _, KahunaManager kahuna) in nodes)
+                await WaitUntilAsync(() => kahuna.RangeMapStore.Current.Find(Space, Space + "/x")?.Generation == 1, timeoutMs: 30_000);
+
+            foreach (string key in KeysBelow.Concat(KeysAbove))
+            {
+                await CommitThroughScript(nodes[0].Kahuna, key, "one");
+
+                foreach ((IRaft _, KahunaManager kahuna) in nodes)
+                    await WaitUntilAsync(() => HeadOf(kahuna, SourcePartition, key) >= 0, timeoutMs: 30_000);
+            }
+
+            long firstHead = HeadOf(nodes[0].Kahuna, SourcePartition, MovedKey);
+
+            int sourceLeader = await LeaderOf(SourcePartition, nodes, ct);
+            metaLeader = await LeaderOf(RangeMapStore.MetaPartitionId, nodes, ct);
+            int behind = Enumerable.Range(0, 3).First(i => i != sourceLeader && i != metaLeader);
+            int[] current = [.. Enumerable.Range(0, 3).Where(i => i != behind)];
+
+            // From the settle of the next source transaction of the moved key on, the node keeps the source log aside:
+            // it holds the prepare of that transaction and not its settle.
+            HeldLogs heldLogs = new(nodes[behind].Kahuna);
+            heldLogs.Hold(SourcePartition, log => SettlesKey(log, MovedKey));
+
+            await CommitThroughScript(nodes[current[0]].Kahuna, MovedKey, "two");
+
+            foreach (int i in current)
+                await WaitUntilAsync(() => HeadOf(nodes[i].Kahuna, SourcePartition, MovedKey) == firstHead + 1, timeoutMs: 30_000);
+
+            await WaitUntilAsync(() => heldLogs.Count(SourcePartition) > 0, timeoutMs: 30_000);
+
+            PreparedIntent? sourceLeg = nodes[behind].Kahuna.DurablePreparedIntentStore.Get(MovedKey);
+            Assert.NotNull(sourceLeg);
+
+            int destination = await SplitAsync(nodes, ct);
+
+            foreach ((IRaft _, KahunaManager kahuna) in nodes)
+                await WaitUntilAsync(() => HeadOf(kahuna, destination, MovedKey) == firstHead + 1, timeoutMs: 30_000);
+
+            // The recovery of an intent runs where the node leads the key's partition, and it would settle the intent
+            // there. The node is a follower of the destination, as a node that kept the intent forever is.
+            await MoveLeadershipAwayFrom(nodes, destination, behind, current[0], ct);
+
+            Assert.NotNull(nodes[behind].Kahuna.DurablePreparedIntentStore.GetByIdentity(sourceLeg.TransactionId, sourceLeg.Epoch, MovedKey));
+
+            // The source leader's log moves past the settle, and the node catches up with the leader's snapshot instead
+            // of the entries it kept aside.
+            heldLogs.Discard(SourcePartition);
+
+            int exporter = await LeaderOf(SourcePartition, nodes, ct);
+            long upToIndex = nodes[exporter].Raft.GetCommitIndex(SourcePartition);
+
+            byte[] snapshot;
+            await using (Stream stream = await nodes[exporter].Kahuna.KeyValues.PartitionStateTransfer.ExportPartitionState(SourcePartition, upToIndex, ct))
+            {
+                using MemoryStream buffer = new();
+                await stream.CopyToAsync(buffer, ct);
+                snapshot = buffer.ToArray();
+            }
+
+            await nodes[behind].Kahuna.KeyValues.PartitionStateTransfer.ImportPartitionState(SourcePartition, new MemoryStream(snapshot), ct);
+
+            Assert.Null(nodes[behind].Kahuna.DurablePreparedIntentStore.GetByIdentity(sourceLeg.TransactionId, sourceLeg.Epoch, MovedKey));
+            Assert.Null(nodes[behind].Kahuna.DurablePreparedIntentStore.Get(MovedKey));
+
+            HLCTimestamp unsettled = nodes[behind].Kahuna.DurablePreparedIntentStore.MinUnsettledCommitTimestamp();
+            Assert.True(unsettled == HLCTimestamp.Zero || unsettled > sourceLeg.CommitTimestamp,
+                $"the node's oldest unsettled commit is still {unsettled}, the commit of the source transaction of the moved key");
+
+            foreach ((IRaft _, KahunaManager kahuna) in nodes)
+            {
+                Assert.Equal("two", await ReadThrough(kahuna, MovedKey, ct));
+                Assert.Equal("one", await ReadThrough(kahuna, StayedKey, ct));
+            }
         }
         finally
         {

@@ -373,14 +373,17 @@ public sealed class TestSnapshotInstallHistoryFence : IDisposable
     {
         // The node held three pending intents of the partition before it fell behind: one the exporter still
         // holds identically, one the exporter now holds under a later transaction, one the exporter settled
-        // and removed below the boundary. Plus an intent of another partition the install must not touch.
+        // and removed below the boundary. Plus an intent that another partition's log carried, which the
+        // install must not touch.
         PreparedIntentStore node = new();
         PreparedIntent same = MakeIntent("p/same", 1_000, revision: 4, baseRevision: 3);
         PreparedIntent superseded = MakeIntent("p/superseded", 1_010, revision: 4, baseRevision: 3);
         PreparedIntent phantom = MakeIntent("p/phantom", 1_020, revision: 4, baseRevision: 3);
         PreparedIntent foreign = MakeIntent("q/keep", 1_030, revision: 4, baseRevision: 3);
-        foreach (PreparedIntent intent in new[] { same, superseded, phantom, foreign })
+        foreach (PreparedIntent intent in new[] { same, superseded, phantom })
             Assert.Equal(TransactionApplyOutcome.Applied, node.Apply(new PrepareIntentCommand(intent), Partition).Outcome);
+
+        Assert.Equal(TransactionApplyOutcome.Applied, node.Apply(new PrepareIntentCommand(foreign), Partition + 1).Outcome);
 
         PreparedIntentStore exporter = new();
         PreparedIntent later = MakeIntent("p/superseded", 2_000, revision: 5, baseRevision: 4);

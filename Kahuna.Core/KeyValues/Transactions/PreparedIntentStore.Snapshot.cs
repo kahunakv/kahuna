@@ -924,10 +924,9 @@ internal sealed partial class PreparedIntentStore
         return result ?? [];
     }
 
-    /// <summary>Drops the covered intents of the keys that <paramref name="shouldRemove"/> accepts: all of them,
-    /// or, when <paramref name="against"/> names a partition, those that hold their key against that partition's
-    /// log. Returns how many were dropped. Caller holds the apply gate.</summary>
-    private int PurgeCoveredLocked(Func<string, bool> shouldRemove, int? against)
+    /// <summary>Drops every covered intent of the keys that <paramref name="shouldRemove"/> accepts. Returns how many
+    /// were dropped. Caller holds the apply gate.</summary>
+    private int PurgeCoveredLocked(Func<string, bool> shouldRemove)
     {
         if (Volatile.Read(ref coveredCount) == 0)
             return 0;
@@ -941,9 +940,6 @@ internal sealed partial class PreparedIntentStore
 
             foreach (CoveredIntent covered in kv.Value)
             {
-                if (against is int partition && !HoldsAgainst(covered.Carrier, partition))
-                    continue;
-
                 if (!RemoveCovered(kv.Key, covered.Intent.TransactionId, covered.Intent.Epoch))
                     continue;
 
@@ -953,6 +949,62 @@ internal sealed partial class PreparedIntentStore
         }
 
         return purged;
+    }
+
+    /// <summary>Drops the covered intents that an install of <paramref name="partitionId"/> replaces (see
+    /// <see cref="ReplacedByInstall"/>), and adds to <paramref name="otherSlices"/> the partition of each key that
+    /// another partition owns. Returns how many were dropped. Caller holds the apply gate.</summary>
+    private int PurgeCoveredOfInstallLocked(int partitionId, Func<string, bool> isOwned, ref HashSet<int>? otherSlices)
+    {
+        if (Volatile.Read(ref coveredCount) == 0)
+            return 0;
+
+        int purged = 0;
+
+        foreach (KeyValuePair<string, CoveredIntent[]> kv in coveredIntents)
+        {
+            foreach (CoveredIntent covered in kv.Value)
+            {
+                if (!ReplacedByInstall(covered.Carrier, partitionId, kv.Key, isOwned, out bool owned)
+                    || !RemoveCovered(kv.Key, covered.Intent.TransactionId, covered.Intent.Epoch))
+                    continue;
+
+                Interlocked.Add(ref totalBytes, -IntentBytes(covered.Intent));
+                purged++;
+
+                if (!owned)
+                    NoteChangedSliceLocked(kv.Key, ref otherSlices);
+            }
+        }
+
+        return purged;
+    }
+
+    /// <summary>
+    /// Whether an install of <paramref name="partitionId"/>'s snapshot replaces an intent of <paramref name="key"/> with
+    /// <paramref name="carrier"/>. <paramref name="owned"/> says if <paramref name="isOwned"/> gives the key to the
+    /// partition.
+    ///
+    /// <para>The snapshot is the state of the partition's log at its boundary, for the keys that the exporter's map gave
+    /// to the partition. It replaces two kinds of intent. The first is an intent that only this log carried, for every
+    /// key: a split settles the intents of its moving range through the source's log before its cutover, so a replica
+    /// that applied a prepare and not its settle holds, after the cutover, an intent of a key that the new partition
+    /// owns. Its settle is at or below the boundary, and the install does not replay it. The second is an intent of a
+    /// key that the partition owns and that holds its key against this log, such as an intent that more than one log
+    /// carried.</para>
+    ///
+    /// <para>An intent of a key that the partition does not own and that another log also carried stays: that log
+    /// delivers its settle.</para>
+    /// </summary>
+    private static bool ReplacedByInstall(int carrier, int partitionId, string key, Func<string, bool> isOwned, out bool owned)
+    {
+        owned = false;
+
+        if (!HoldsAgainst(carrier, partitionId))
+            return false;
+
+        owned = isOwned(key);
+        return owned || carrier == partitionId;
     }
 
     /// <summary>
@@ -981,7 +1033,7 @@ internal sealed partial class PreparedIntentStore
 
             // The covered intents of the keys go with them, and first, so that none takes the place of an
             // intent removed below.
-            int coveredPurged = PurgeCoveredLocked(shouldRemove, against: null);
+            int coveredPurged = PurgeCoveredLocked(shouldRemove);
 
             if (toRemove is null)
             {
@@ -1145,9 +1197,10 @@ internal sealed partial class PreparedIntentStore
     /// <summary>
     /// Installs a whole-partition snapshot's intents and ledger slice as a REPLACEMENT of everything this node
     /// holds for the partition — the seeding install's purge-then-apply discipline applied to the intent set.
-    /// Every intent whose key <paramref name="isOwned"/> assigns to the partition is dropped and the section's
-    /// intents and ledger are installed in the same critical section, so no verdict read or apply can observe
-    /// the half-way state.
+    /// Every intent that only the partition's log carried, and every intent of a key that <paramref name="isOwned"/>
+    /// assigns to the partition and that holds against its log, is dropped (see <see cref="ReplacedByInstall"/>), and
+    /// the section's intents and ledger are installed in the same critical section, so no verdict read or apply can
+    /// observe the half-way state.
     ///
     /// <para>Why a merge is wrong here: an intent this node still held as pending — a transaction whose
     /// settlement applied while this node was down or behind, below the snapshot boundary and therefore
@@ -1158,21 +1211,28 @@ internal sealed partial class PreparedIntentStore
     /// node answered <c>NotApplied</c> to every fence ask about the key — which kept the leader's commits
     /// waiting on a replica that could never attest. Idempotent for a re-delivered snapshot. The ledger
     /// contract is that of <see cref="ImportPartitionIntents"/>.</para>
+    ///
+    /// <para>Returns the other partitions whose keys held a dropped intent. Their slices on disk still hold the
+    /// intent, so the caller persists them before it reports the install done.</para>
     /// </summary>
-    public void ReplacePartitionIntents(int partitionId, PartitionIntentSection section, bool requireLedger, Func<string, bool> isOwned)
+    public IReadOnlyCollection<int> ReplacePartitionIntents(int partitionId, PartitionIntentSection section, bool requireLedger, Func<string, bool> isOwned)
     {
         if (section.Ledger is null && requireLedger)
             throw new InvalidDataException(
                 $"Partition {partitionId} snapshot carries no committed-head ledger (written by a build that predates it); " +
                 "refusing to install it while OnePhaseApplyTimeValidation is enabled, because this node would judge bundled commits differently from its replicas.");
 
-        int purged = PurgeBeforeInstall(partitionId, isOwned, out PartitionLedger? previousLedger);
+        int purged = PurgeBeforeInstall(
+            partitionId, isOwned, out PartitionLedger? previousLedger, out List<(int Owner, string Key)>? releasedKeys, out HashSet<int>? otherSlices);
 
         PartitionLedger? ledger = section.Ledger is null
             ? null
             : BuildLedger(section.Ledger, section.LedgerWatermark, section.ReflectedThroughIndex, section.Settled, section.FullyReflectedThroughIndex, section.LedgerSizeFloor);
 
         CompleteInstall(partitionId, ledger, previousLedger, section.Intents, purged, section.Intents.Count, section.ReflectedThroughIndex);
+        PublishReleasedKeys(releasedKeys);
+
+        return otherSlices is null ? [] : otherSlices;
     }
 
     /// <summary>Decodes every entry of a whole-partition section and keeps none: the pass of an install that
@@ -1190,14 +1250,15 @@ internal sealed partial class PreparedIntentStore
     /// <see cref="VerifyPartitionSection"/> returned for the same bytes. The contract and the order of the steps
     /// (purge, build outside the gate, swap) are those of the other form.
     /// </summary>
-    public void ReplacePartitionIntents(int partitionId, Stream payload, SnapshotHeader header, bool requireLedger, Func<string, bool> isOwned)
+    public IReadOnlyCollection<int> ReplacePartitionIntents(int partitionId, Stream payload, SnapshotHeader header, bool requireLedger, Func<string, bool> isOwned)
     {
         if (!header.LedgerPresent && requireLedger)
             throw new InvalidDataException(
                 $"Partition {partitionId} snapshot carries no committed-head ledger (written by a build that predates it); " +
                 "refusing to install it while OnePhaseApplyTimeValidation is enabled, because this node would judge bundled commits differently from its replicas.");
 
-        int purged = PurgeBeforeInstall(partitionId, isOwned, out PartitionLedger? previousLedger);
+        int purged = PurgeBeforeInstall(
+            partitionId, isOwned, out PartitionLedger? previousLedger, out List<(int Owner, string Key)>? releasedKeys, out HashSet<int>? otherSlices);
 
         PartitionLedger? ledger = header.LedgerPresent
             ? NewInstalledLedger(header.LedgerWatermark, header.ReflectedThroughIndex, header.FullyReflectedThroughIndex, header.LedgerSizeFloor)
@@ -1214,13 +1275,23 @@ internal sealed partial class PreparedIntentStore
             onSettled: ledger is null ? null : entry => AddInstalledSettled(ledger, entry));
 
         CompleteInstall(partitionId, ledger, previousLedger, installed, purged, installed.Count, header.ReflectedThroughIndex);
+        PublishReleasedKeys(releasedKeys);
+
+        return otherSlices is null ? [] : otherSlices;
     }
 
-    /// <summary>The first step of a replacing install: drops every intent of the partition and takes its ledger
-    /// slice out. Returns how many intents were dropped.</summary>
-    private int PurgeBeforeInstall(int partitionId, Func<string, bool> isOwned, out PartitionLedger? previousLedger)
+    /// <summary>The first step of a replacing install: drops every intent that the install replaces (see
+    /// <see cref="ReplacedByInstall"/>) and takes the partition's ledger slice out. Returns how many intents were
+    /// dropped. <paramref name="releasedKeys"/> names the pending intents dropped for keys that another partition
+    /// owns: the caller releases their watches after the install. <paramref name="otherSlices"/> names the other
+    /// partitions whose keys held a dropped intent.</summary>
+    private int PurgeBeforeInstall(
+        int partitionId, Func<string, bool> isOwned, out PartitionLedger? previousLedger,
+        out List<(int Owner, string Key)>? releasedKeys, out HashSet<int>? otherSlices)
     {
         int purged = 0;
+        releasedKeys = null;
+        otherSlices = null;
 
         // The slice this node held for the partition is released BEFORE the installed one is built: the
         // install's purge-then-apply discipline, applied to the intent side in the same order the receipts and
@@ -1234,39 +1305,49 @@ internal sealed partial class PreparedIntentStore
         // carried over by the swap below, which never regresses them.
         lock (applyGate)
         {
-            // The install replaces the state of this partition's log for the partition's keys, so it drops the
-            // intents of those keys that hold against the log. An intent of one of those keys that another
-            // partition's log carried stays: it is the state of that log, which this install does not replace,
-            // and its settle arrives through that log. The covered intents go first, so that one of them does
-            // not take the place of an intent removed below.
-            purged += PurgeCoveredLocked(isOwned, partitionId);
+            // The install replaces the state of this partition's log, so it drops the intents that this log alone
+            // carried, for every key, and the intents of the partition's keys that hold against the log (see
+            // ReplacedByInstall). An intent that another partition's log carried stays: it is the state of that
+            // log, which this install does not replace, and its settle arrives through that log. The covered
+            // intents go first, so that one of them does not take the place of an intent removed below.
+            purged += PurgeCoveredOfInstallLocked(partitionId, isOwned, ref otherSlices);
 
-            // The index names the carrier of each intent. The keys are collected under its gate, and the
-            // ownership of each is asked outside it.
+            // The index names the carrier of each intent. The entries are collected under its gate, and the
+            // ownership of each key is asked outside it. The apply gate is held throughout, so the intent at
+            // each key does not change between the two.
             //
             // A chunked list: a node that restarted under load holds enough intents to make one list an array
             // above 1 MiB, allocated here under the gate.
-            ChunkedList<string>? held = null;
+            ChunkedList<LiveKey>? held = null;
 
             lock (orderedKeysGate)
             {
                 foreach (LiveKey entry in orderedKeys)
                 {
                     if (HoldsAgainst(entry.Carrier, partitionId))
-                        (held ??= new()).Add(entry.Key);
+                        (held ??= new()).Add(entry);
                 }
             }
 
             if (held is not null)
             {
-                foreach (string key in held)
+                foreach (LiveKey entry in held)
                 {
-                    if (!isOwned(key) || !RemoveLive(key, out PreparedIntent? removed))
+                    if (!ReplacedByInstall(entry.Carrier, partitionId, entry.Key, isOwned, out bool owned)
+                        || !RemoveLive(entry.Key, out PreparedIntent? removed))
                         continue;
 
                     Interlocked.Add(ref totalBytes, -IntentBytes(removed!));
-                    fenceRefusalStreaks.TryRemove(key, out _);
+                    fenceRefusalStreaks.TryRemove(entry.Key, out _);
                     purged++;
+
+                    // The install ends the watches of the partition itself. A key that another partition owns keeps its
+                    // watches, which wait for this intent to leave pending.
+                    if (!owned)
+                    {
+                        NoteReleasedLocked(entry.Key, removed!, ref releasedKeys);
+                        NoteChangedSliceLocked(entry.Key, ref otherSlices);
+                    }
                 }
             }
 
