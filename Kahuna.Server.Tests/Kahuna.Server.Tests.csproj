@@ -23,7 +23,7 @@
         <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
         <!-- Kommander's deterministic simulation parts: the virtual tick source, the simulated Raft transport and
              write-ahead log, seeded randomness, and the plan, replay and shrink classes. -->
-        <PackageReference Include="Kommander.Simulation" Version="1.16.7" />
+        <PackageReference Include="Kommander.Simulation" Version="1.16.10" />
         <PackageReference Include="Xunit.Combinatorial" Version="2.1.43" />
         <PackageReference Include="xunit.v3.mtp-off" Version="4.0.3" />
         <PackageReference Include="Xunit.DependencyInjection" Version="12.0.1" />
