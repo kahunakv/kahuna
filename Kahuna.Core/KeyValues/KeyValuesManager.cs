@@ -311,6 +311,16 @@ internal sealed partial class KeyValuesManager : IDisposable
     }
 
     /// <summary>
+    /// Test-only observer: called with the destination partition before a page of a range copy or of a held-history
+    /// carry is replicated onto it, on the node that drives the move. Never wired in production paths.
+    /// </summary>
+    internal Action<int>? BeforeRangePageReplicated
+    {
+        get => rangeStateTransfer.BeforeRangePageReplicated;
+        set => rangeStateTransfer.BeforeRangePageReplicated = value;
+    }
+
+    /// <summary>
     /// Test-only injection point: when set and it returns true for a participant partition,
     /// <see cref="ForgetCompletionReceiptsReplicated"/> reports failure without replicating, simulating a receipt
     /// forget that could not be made durable so the decision must keep the participant unreleased. Invoked exactly

@@ -716,6 +716,12 @@ internal sealed class RangeStateTransferService
     /// </summary>
     internal Func<string, bool>? RangePageSendFault { get; set; }
 
+    /// <summary>
+    /// Test-only observer: called with the destination partition before a page of a range copy or of a held-history
+    /// carry is replicated onto it, on the node that drives the move. Never wired in production paths.
+    /// </summary>
+    internal Action<int>? BeforeRangePageReplicated { get; set; }
+
     /// <summary>Whether the partition has a committed replica set (per-partition placement); an empty
     /// set is legacy full replication, where every node holds every partition's data locally.</summary>
     private bool IsPlacedPartition(int partitionId) => raft.GetPartitionReplicas(partitionId).Count > 0;
@@ -1042,6 +1048,8 @@ internal sealed class RangeStateTransferService
     internal async Task<bool> ReplicateKeyValueRangePageToPartitionLeaderAsync(
         int partitionId, byte[] page, CancellationToken cancellationToken, int deadlineMs = RangeCopyOpenDeadlineMs)
     {
+        BeforeRangePageReplicated?.Invoke(partitionId);
+
         long deadline = clock.TickCount64 + deadlineMs;
         int rotation = 0;
         string? lastFailedTarget = null;

@@ -20,6 +20,9 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "The whole-partition snapshot of partition #{PartitionId} is {Bytes} bytes, above this node's snapshot receive cap of {CapBytes} bytes: a replica with the same cap refuses it partway, whatever the number of retries, and cannot be seeded. Raise RaftSnapshotMaxPendingBytes (--raft-snapshot-max-pending-bytes) on every node, to about twice the size of the largest snapshot")]
     public static partial void LogExportAboveReceiveCap(this ILogger<IKahuna> logger, int partitionId, long bytes, long capBytes);
 
+    [LoggerMessage(Level = LogLevel.Information, Message = "The whole-partition export of partition #{PartitionId} at index {UpToIndex} waits: {Reason}. The sender tries again later")]
+    public static partial void LogPartitionExportDeferred(this ILogger<IKahuna> logger, int partitionId, long upToIndex, string reason);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "The whole-partition export of partition #{PartitionId} at index {UpToIndex} took {ElapsedMs} ms for {Bytes} bytes (on disk: {Spilled}). The sender counts the export as one step of RaftSnapshotTransferStepTimeout")]
     public static partial void LogSlowPartitionExport(this ILogger<IKahuna> logger, int partitionId, long upToIndex, long bytes, long elapsedMs, bool spilled);
 

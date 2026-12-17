@@ -61,12 +61,12 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
     private Node MakeNode()
     {
         RangeMap map = BuildMap();
-        return MakeNode(() => map, () => map, purgeMapAccess: null);
+        return MakeNode(() => map, () => map, mapAccess: null);
     }
 
     /// <summary>A node whose purge walk starts from <paramref name="walkMap"/> and decides each page and the store
     /// purges against <paramref name="currentMap"/>.</summary>
-    private Node MakeNode(Func<RangeMap> walkMap, Func<RangeMap> currentMap, UnhostedPurgeMapAccess? purgeMapAccess)
+    private Node MakeNode(Func<RangeMap> walkMap, Func<RangeMap> currentMap, ConfirmedRangeMapAccess? mapAccess)
     {
         MemoryPersistenceBackend backend = new();
 
@@ -81,7 +81,7 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
             currentMap, new DataPartitionRouter(HashPoolSize),
             () => Task.CompletedTask,
             tempDir, "rev", NullLogger<IKahuna>.Instance,
-            purgeMapAccess: purgeMapAccess);
+            mapAccess: mapAccess);
 
         return new Node { Backend = backend, Receipts = receipts, Records = records, Intents = intents, Transfer = transfer };
     }
@@ -96,7 +96,7 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
         }
     ]);
 
-    private static UnhostedPurgeMapAccess Access(HLCTimestamp now, Func<CancellationToken, Task<bool>>? confirm = null) =>
+    private static ConfirmedRangeMapAccess Access(HLCTimestamp now, Func<CancellationToken, Task<bool>>? confirm = null) =>
         new(confirm ?? (_ => Task.FromResult(true)), () => now, TimeSpan.FromSeconds(1));
 
     private static PersistenceRequestItem KvItem(string key, long revision = 1) => new(

@@ -50,6 +50,14 @@ namespace Kahuna.Server.KeyValues.Ranges;
 /// </para>
 ///
 /// <para>
+/// <b>Moves into the partition.</b> A split or a merge writes the rows of its range into the destination
+/// log before its cutover, while the map still gives the range to the source. The export selects its
+/// rows by the map, so it refuses while such a move is unfinished, after it confirms the map against the
+/// meta log (<see cref="RangeMoveHolds.UnfinishedMoveInto"/>). The sender tries again, and an export after
+/// the cutover carries the range.
+/// </para>
+///
+/// <para>
 /// <b>History.</b> The import purge removes every revision of every key, so the snapshot has to carry whatever a read
 /// below the current state still needs. On-disk history is kept without bound by default and the export is held in
 /// memory on the sender, so it does not carry all of it. For each key it adds to the current row the key's revision at
@@ -226,7 +234,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     private readonly bool requireLedgerOnInstall;
 
     /// <summary>The range-map checks of a purge of an unhosted partition (see <see cref="RangeMoveHolds"/>).</summary>
-    private readonly UnhostedPurgeMapAccess purgeMapAccess;
+    private readonly ConfirmedRangeMapAccess mapAccess;
 
     public PartitionStateTransfer(
         PartitionDataEnumerator enumerator,
@@ -241,10 +249,10 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
         string storageRevision,
         ILogger<IKahuna> logger,
         bool requireLedgerOnInstall = false,
-        UnhostedPurgeMapAccess? purgeMapAccess = null)
+        ConfirmedRangeMapAccess? mapAccess = null)
     {
         this.requireLedgerOnInstall = requireLedgerOnInstall;
-        this.purgeMapAccess = purgeMapAccess ?? UnhostedPurgeMapAccess.WithoutMetaLog;
+        this.mapAccess = mapAccess ?? ConfirmedRangeMapAccess.WithoutMetaLog;
         this.enumerator = enumerator;
         this.persistenceBackend = persistenceBackend;
         this.completionReceiptStore = completionReceiptStore;
@@ -295,7 +303,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     public async Task<Stream> ExportPartitionState(int partitionId, long upToIndex, CancellationToken ct)
     {
         long startedAt = ValueStopwatch.GetTimestamp();
-        RangeMap map = currentMap();
+        RangeMap map = await MapWithNoMoveIntoAsync(partitionId, upToIndex, ct).ConfigureAwait(false);
         Func<string, bool> isOwned = OwnedKeyPredicate(map, partitionId);
 
         // Segmented and pooled while it fits the memory budget: the snapshot grows one 64 KB segment at a time, so
@@ -405,6 +413,36 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             logger.LogExportAboveReceiveCap(partitionId, stream.Length, cap);
 
         return stream;
+    }
+
+    /// <summary>
+    /// The range map an export selects its rows by, confirmed against the meta log. Throws when the map cannot be
+    /// confirmed, or when it shows a range move into the partition that has not cut over
+    /// (<see cref="RangeMoveHolds.UnfinishedMoveInto"/>). The sender records the failure and tries again later.
+    ///
+    /// <para>The confirmation is what makes the check complete. A merge commits its stamp in the meta log before it
+    /// writes a row into the destination log, so a map that holds every meta-log entry committed before the call shows
+    /// the stamp of each merge whose rows this export covers. A local map that lags the meta log can miss it. A split
+    /// needs no confirmation: its partition owns no range until the cutover, and a lagging map only shows that state
+    /// longer.</para>
+    /// </summary>
+    private async Task<RangeMap> MapWithNoMoveIntoAsync(int partitionId, long upToIndex, CancellationToken ct)
+    {
+        string? reason;
+
+        if (!await mapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
+            reason = "the range map could not be confirmed against the meta log";
+        else
+        {
+            RangeMap map = currentMap();
+
+            reason = RangeMoveHolds.UnfinishedMoveInto(map, partitionId, hashPool.PoolSize, mapAccess.Now(), mapAccess.Grace);
+            if (reason is null)
+                return map;
+        }
+
+        logger.LogPartitionExportDeferred(partitionId, upToIndex, reason);
+        throw new KahunaServerException($"The export of partition #{partitionId} at index {upToIndex} must wait: {reason}");
     }
 
     /// <summary>What an export carries beyond the current rows.</summary>
@@ -1337,7 +1375,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
                 return UnhostedPurgeResult.Regained;
 
             // A node that cannot read the current map cannot tell which rows a range move holds.
-            if (!await purgeMapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
+            if (!await mapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
                 return UnhostedPurgeResult.Failed;
 
             if (!stillUnhosted())
@@ -1359,18 +1397,18 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             // queued would otherwise land after the purge and resurrect rows.
             await drainPersistence().ConfigureAwait(false);
 
-            UnhostedPurgeScope scope = new(partitionId, hashPool.PoolSize, purgeMapAccess.Grace);
+            UnhostedPurgeScope scope = new(partitionId, hashPool.PoolSize, mapAccess.Grace);
 
             if (!await PurgePartitionBackendRowsAsync(partitionId, stillUnhosted, scope, scanned: null, ct).ConfigureAwait(false))
                 return stillUnhosted() ? UnhostedPurgeResult.Failed : UnhostedPurgeResult.Regained;
 
-            if (!await purgeMapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
+            if (!await mapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
                 return UnhostedPurgeResult.Failed;
 
             if (!stillUnhosted())
                 return UnhostedPurgeResult.Regained;
 
-            scope.Refresh(currentMap(), purgeMapAccess.Now());
+            scope.Refresh(currentMap(), mapAccess.Now());
             Func<string, bool> mayRemove = scope.MayRemoveEntry;
 
             completionReceiptStore.PurgeWhere(mayRemove);
@@ -1437,10 +1475,10 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
         {
             if (scope is not null)
             {
-                if (!await purgeMapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
+                if (!await mapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
                     return false;
 
-                scope.Refresh(currentMap(), purgeMapAccess.Now());
+                scope.Refresh(currentMap(), mapAccess.Now());
             }
 
             // Checked after the confirmation, with no wait before the delete: a re-gain during the wait starts a new

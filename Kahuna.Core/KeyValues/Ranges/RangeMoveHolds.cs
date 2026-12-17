@@ -106,6 +106,70 @@ internal static class RangeMoveHolds
     public static bool Overlaps(string? start1, string? end1, string? start2, string? end2) =>
         (start1 is null || end2 is null || string.CompareOrdinal(start1, end2) < 0)
         && (start2 is null || end1 is null || string.CompareOrdinal(start2, end1) < 0);
+
+    /// <summary>
+    /// Why a whole-partition export of <paramref name="partitionId"/> must wait, or null when <paramref name="map"/>
+    /// shows no range move into the partition that has not cut over at <paramref name="now"/>.
+    ///
+    /// <para>A move writes the rows of its range into the destination log before its cutover, and until the cutover the
+    /// map gives the range to the source. An export selects its rows by the map, so an export of the destination in that
+    /// window leaves the rows out, and its snapshot boundary covers the log entries that wrote them: the receiver gets
+    /// the rows from neither. The export waits for the cutover instead.</para>
+    ///
+    /// <para>Two moves write into a destination:</para>
+    /// <list type="bullet">
+    ///   <item>A split writes into the partition that it created, from its bulk copy on, before it stamps the range.
+    ///   Until the cutover that partition owns no range, and it is not a hash partition. A partition with no range and
+    ///   no hash key space has no data that a snapshot must carry, so its export always waits.</item>
+    ///   <item>A merge writes into the partition of the left range only after it stamped the whole right range, so its
+    ///   stamp starts at the end key of a range that the destination owns. A split stamp starts after the start key of
+    ///   its own range, so it never starts at the end key of another range.</item>
+    /// </list>
+    ///
+    /// <para>A stamp counts until its deadline and for <paramref name="grace"/> after it, as for the purge, because the
+    /// cutover can commit after the deadline.</para>
+    /// </summary>
+    public static string? UnfinishedMoveInto(RangeMap map, int partitionId, int hashPoolSize, HLCTimestamp now, TimeSpan grace)
+    {
+        HLCTimestamp lapsedBefore = now - grace;
+        bool ownsRange = false;
+
+        foreach (RangeDescriptor descriptor in map.Descriptors)
+        {
+            if (descriptor.PartitionId == partitionId)
+            {
+                ownsRange = true;
+                continue;
+            }
+
+            if (!descriptor.IsQuiescedAt(lapsedBefore))
+                continue;
+
+            string? stampStart = descriptor.QuiesceStartKey ?? descriptor.StartKey;
+
+            if (stampStart is not null && OwnsRangeEndingAt(map, partitionId, descriptor.KeySpace, stampStart))
+                return $"a merge into it moves {descriptor.KeySpace} [{stampStart}, {descriptor.QuiesceEndKey ?? descriptor.EndKey ?? "+inf"}) "
+                    + $"from partition #{descriptor.PartitionId} and has not cut over";
+        }
+
+        if (!ownsRange && partitionId > hashPoolSize)
+            return "it owns no range and is not a hash partition: a split into it has not cut over, or a merge retired it";
+
+        return null;
+    }
+
+    private static bool OwnsRangeEndingAt(RangeMap map, int partitionId, string keySpace, string endKey)
+    {
+        foreach (RangeDescriptor descriptor in map.Descriptors)
+        {
+            if (descriptor.PartitionId == partitionId
+                && string.Equals(descriptor.EndKey, endKey, StringComparison.Ordinal)
+                && string.Equals(descriptor.KeySpace, keySpace, StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
 }
 
 /// <summary>
@@ -183,25 +247,25 @@ internal sealed class UnhostedPurgeScope
 }
 
 /// <summary>
-/// How a purge of an unhosted partition reads the range map: <see cref="ConfirmMapAsync"/> answers true when the map
-/// holds every meta-log entry committed before the call, <see cref="Now"/> reads the hybrid logical clock of the node,
-/// and <see cref="Grace"/> is how long a stamp holds its interval after its deadline.
+/// How a purge of an unhosted partition, and a whole-partition export, read the range map: <see cref="ConfirmMapAsync"/>
+/// answers true when the map holds every meta-log entry committed before the call, <see cref="Now"/> reads the hybrid
+/// logical clock of the node, and <see cref="Grace"/> is how long a stamp holds its interval after its deadline.
 /// </summary>
-internal sealed class UnhostedPurgeMapAccess
+internal sealed class ConfirmedRangeMapAccess
 {
     /// <summary>For a transfer with no meta log, as in a test of the transfer alone: the map is taken as current, and
     /// the clock reads zero, so each stamp in the map holds its interval.</summary>
-    public static readonly UnhostedPurgeMapAccess WithoutMetaLog = new(static _ => Task.FromResult(true), static () => HLCTimestamp.Zero, TimeSpan.Zero);
+    public static readonly ConfirmedRangeMapAccess WithoutMetaLog = new(static _ => Task.FromResult(true), static () => HLCTimestamp.Zero, TimeSpan.Zero);
 
     private readonly Func<CancellationToken, Task<bool>> confirmMap;
 
     private readonly Func<HLCTimestamp> now;
 
     /// <summary>How long one confirmation of the map may take. A purge that cannot confirm stops, and a later pass
-    /// tries again.</summary>
+    /// tries again. An export that cannot confirm fails, and the sender tries again.</summary>
     internal static readonly TimeSpan ConfirmTimeout = TimeSpan.FromSeconds(5);
 
-    public UnhostedPurgeMapAccess(Func<CancellationToken, Task<bool>> confirmMap, Func<HLCTimestamp> now, TimeSpan grace)
+    public ConfirmedRangeMapAccess(Func<CancellationToken, Task<bool>> confirmMap, Func<HLCTimestamp> now, TimeSpan grace)
     {
         this.confirmMap = confirmMap;
         this.now = now;
@@ -211,7 +275,7 @@ internal sealed class UnhostedPurgeMapAccess
     /// <summary>The access of a cluster node: the confirmation waits until this node applied what the meta log
     /// committed before the call, within <see cref="ConfirmTimeout"/>. A node that has not joined its cluster, or that
     /// cannot reach the leader of the meta log, answers false.</summary>
-    public static UnhostedPurgeMapAccess ForNode(IRaft raft, NodeClock clock, TimeSpan grace) => new(
+    public static ConfirmedRangeMapAccess ForNode(IRaft raft, NodeClock clock, TimeSpan grace) => new(
         async cancellationToken =>
         {
             if (!raft.Joined)

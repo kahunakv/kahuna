@@ -36,6 +36,22 @@ moves to a file past a memory budget (see [Receive staging and deadlines](#recei
 The complete exported snapshot still exists on the sender before the first chunk leaves: this is not a
 streaming export.
 
+An export first confirms the range map against the meta log, within 5 s, and refuses while a range move
+into the partition has not cut over. A split or a merge writes the rows of its range into the
+destination's log before its cutover, while the map still gives the range to the source. An export in that
+window would leave those rows out, and its boundary would cover the log entries that wrote them. Two
+states refuse:
+
+- The partition owns no range and is not a hash partition: the new partition of a split before its
+  cutover, or a partition that a merge retired.
+- A merge stamp starts at the end key of a range that the partition owns, and the stamp's deadline
+  passed less than one quiesce TTL (`--range-move-quiesce-ttl`) ago: the survivor of a merge before its
+  cutover.
+
+The leader retries a refused export with its failure backoff (at most 30 s). The exporting node logs
+`The whole-partition export of partition #N at index I waits: ...` at Information. A map that cannot be
+confirmed refuses the export in the same way.
+
 Partition 0 uses `MetaSystemStateTransfer` instead: it transfers the range map and snapshot-floor hold
 registry together. The data-partition streaming-install description below does not apply to that
 separate metadata decoder.

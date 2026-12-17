@@ -168,30 +168,6 @@ internal sealed class RangeMerger
             return MergeOutcome.ConcurrentMove;
         }
 
-        // -- 1b'. Carry the revisions the snapshot holds read -----------------------
-        // The copy carries one revision per key. A replica of the survivor that never hosted the retiring partition
-        // has no other revision, and a replica that hosted it has none from the part of its log it did not apply
-        // before the partition retired. This applies under full replication too. The walk runs ahead of the quiesce
-        // because its cost grows with the holds, and the revisions it reads are below the holds' timestamps and stop
-        // changing.
-        HLCTimestamp[] askedHolds = manager.SampleSnapshotHolds();
-        HashSet<HLCTimestamp> carriedHolds = [];
-
-        if (askedHolds.Length > 0)
-        {
-            HashSet<HLCTimestamp>? carried = await manager.CarryHeldHistoryAsync(
-                keySpace, right.StartKey, right.EndKey, right.PartitionId, left.PartitionId, askedHolds, askedHolds[^1], ct);
-
-            if (carried is null)
-            {
-                logger.LogError("RangeMerger: held history did not reach P{Left} for {Space} [{Start},{End})",
-                    left.PartitionId, keySpace, right.StartKey, right.EndKey ?? "+inf");
-                return MergeOutcome.TransferFailed;
-            }
-
-            carriedHolds = carried;
-        }
-
         // -- 1c. Quiesce: write-fence range lock on [B,C) -------------------------
         // Route to the DATA partition leader (not the local actor) so the lock is recorded where the
         // writes and 2PC handlers for [B,C) run. Uses the merge's own HLC as the lock's transaction
@@ -247,7 +223,7 @@ internal sealed class RangeMerger
 
         try
         {
-            return await MergeUnderQuiesceAsync(keySpace, left, right, mergeTxId, quiescedUntil, askedHolds, carriedHolds, duringQuiesce, ct);
+            return await MergeUnderQuiesceAsync(keySpace, left, right, mergeTxId, quiescedUntil, duringQuiesce, ct);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -290,8 +266,6 @@ internal sealed class RangeMerger
         RangeDescriptor right,
         HLCTimestamp mergeTxId,
         HLCTimestamp quiescedUntil,
-        HLCTimestamp[] askedHolds,
-        HashSet<HLCTimestamp> carriedHolds,
         Func<Task>? duringQuiesce,
         CancellationToken ct)
     {
@@ -331,6 +305,31 @@ internal sealed class RangeMerger
                 right.PartitionId, keySpace, right.StartKey, right.EndKey ?? "+inf");
 
             return MergeOutcome.QuiesceFailed;
+        }
+
+        // -- 1e. Carry the revisions the snapshot holds read -----------------------
+        // The copy carries one revision per key. A replica of the survivor that never hosted the retiring partition
+        // has no other revision, and a replica that hosted it has none from the part of its log it did not apply
+        // before the partition retired. This applies under full replication too. The walk writes into the survivor
+        // log, so it runs after the stamp, as the copy does: a whole-partition export of the survivor waits only while
+        // the stamp shows this merge (RangeMoveHolds.UnfinishedMoveInto), and an export that covered an earlier write
+        // would leave these revisions out. The revisions it reads are below the holds' timestamps and stop changing.
+        HLCTimestamp[] askedHolds = manager.SampleSnapshotHolds();
+        HashSet<HLCTimestamp> carriedHolds = [];
+
+        if (askedHolds.Length > 0)
+        {
+            HashSet<HLCTimestamp>? carried = await manager.CarryHeldHistoryAsync(
+                keySpace, right.StartKey, right.EndKey, right.PartitionId, left.PartitionId, askedHolds, askedHolds[^1], windowCt);
+
+            if (carried is null)
+            {
+                logger.LogError("RangeMerger: held history did not reach P{Left} for {Space} [{Start},{End})",
+                    left.PartitionId, keySpace, right.StartKey, right.EndKey ?? "+inf");
+                return MergeOutcome.TransferFailed;
+            }
+
+            carriedHolds = carried;
         }
 
         // -- 2. Settle the moving range's durable intents before the copy ---------

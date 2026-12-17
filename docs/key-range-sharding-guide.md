@@ -487,8 +487,9 @@ Step by step:
    window, and a successful cutover clears the quiesce atomically by replacing the descriptor.
 
    A move also carries what its copies cannot: each key's revision at each snapshot hold, walked on
-   the source leader ahead of the quiesce, and inside the quiesce the holds registered since and the
-   tombstones of keys deleted since the first copy. A snapshot scan shows neither a deleted key nor its
+   the source leader (a split walks it ahead of the quiesce, with its bulk copy; a merge walks it
+   inside the quiesce, because every merge write into the survivor's log must follow the stamp), and
+   inside the quiesce the holds registered since and the tombstones of keys deleted since the first copy. A snapshot scan shows neither a deleted key nor its
    tombstone, so without that walk a key deleted between the bulk and the catch-up copies would come
    back to life at the cutover. The moved range's descriptor records what it can answer, so every
    replica refuses a read at any other timestamp below the move: see the
@@ -520,6 +521,8 @@ intent to progress. Gather pages keep all entries sharing one range key together
 gather target can be exceeded for that key. These are batching targets, not a guarantee that arbitrary
 values fit transport limits. Any failed gather or handoff prevents cutover. Whole-partition replica
 seeding is a separate path; see the [snapshot and Raft recovery guide](snapshot-and-raft-recovery-guide.md).
+A whole-partition export of a move's destination waits until the cutover, because before it the map
+gives the copied rows to the source and the export would leave them out.
 
 **The committed heads travel with the range.** The staged-base fence (see the
 [transaction lifecycle guide](transaction-lifecycle-guide.md)) judges a prepare against a committed-head
