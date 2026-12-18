@@ -58,11 +58,31 @@ internal sealed class KeyValueReplicationDispatcher
         public long Applying;
 
         // The entries and the apply time of the ordered apply path of this partition, by entry type.
-        public readonly KeyValueApplyTotals.PartitionTotals Totals = new();
+        public readonly KeyValueApplyTotals.PartitionTotals Totals;
+
+        public ApplyProgress() : this(new KeyValueApplyTotals.PartitionTotals()) { }
+
+        public ApplyProgress(KeyValueApplyTotals.PartitionTotals totals) => Totals = totals;
     }
 
     private ApplyProgress ProgressOf(int partitionId) =>
         applyProgressByPartition.GetOrAdd(partitionId, static _ => new ApplyProgress());
+
+    /// <summary>
+    /// Sets the apply progress of a partition back to that of a node that applied nothing. The un-host purge calls it
+    /// before it deletes the first row: the projection goes away, and an applied id left behind would describe rows
+    /// this node no longer holds. A replica added back to the partition then reports only what it applies again, so
+    /// a fingerprint comparison cannot pair the old applied id with the emptied projection, and a watch replay does
+    /// not count as applied the entries that the node has not applied again.
+    /// <para>The progress object is replaced, not written. An apply that still holds the old object (a re-gain that
+    /// races the purge) writes there and changes nothing here; the next apply moves the new one. The version parity
+    /// stays with the object whose apply it brackets. The apply totals carry over, so the counters never go down.</para>
+    /// </summary>
+    internal void ForgetApplyProgress(int partitionId) =>
+        applyProgressByPartition.AddOrUpdate(
+            partitionId,
+            static _ => new ApplyProgress(),
+            static (_, previous) => new ApplyProgress(previous.Totals));
 
     /// <summary>Marks an apply in progress (odd version). Applies are serialized per partition, so no two overlap.</summary>
     private ApplyProgress BeginApply(int partitionId, long logId = 0)
@@ -683,6 +703,10 @@ internal sealed class KeyValueReplicationDispatcher
                 partitionId, node, lastApplied, heads, headRevisionTotal, headDigest, intents, intentDigest);
         }
 
+        // A gated replica asks the new leader for its snapshot now: the request it sent last can have reached a node
+        // that no longer led, and the renewal cadence is a minute.
+        containment.OnLeaderChanged(partitionId, node);
+
         bool leadingNow = node == runtime.Raft.GetLocalEndpoint();
 
         // The ordered-apply rendezvous parks a locally proposed entry's completion until this node's consumer
@@ -1206,12 +1230,18 @@ internal sealed class KeyValueReplicationDispatcher
     /// A whole-partition install replaced this node's projection with one that reflects every entry at or
     /// below <paramref name="upToIndex"/>: the applied high-water mark moves there, since those entries never
     /// arrive through the apply path on this node. Wired as the transfer's installed-boundary observer.
+    /// <para>The mark is set to the boundary, also when it was above it. The install replaced what the entries above
+    /// the boundary wrote, and Kommander delivers them again after the install. A mark left above the boundary (from
+    /// an earlier tenure on the partition) would pair with the installed counts and fake a divergence at the same
+    /// applied id, and a watch replay would read those entries as applied.</para>
     /// </summary>
     internal void NoteInstalledThrough(int partitionId, long upToIndex)
     {
         // The install ran on the partition's executor, where applies are serialized, so it overlaps no apply;
         // bracketing it like one keeps a concurrent fingerprint read from pairing the old id with the new counts.
         ApplyProgress progress = BeginApply(partitionId);
-        EndApply(progress, upToIndex);
+        Volatile.Write(ref progress.LastApplied, upToIndex);
+        Volatile.Write(ref progress.Applying, upToIndex);
+        Interlocked.Increment(ref progress.Version);
     }
 }

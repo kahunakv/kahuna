@@ -339,6 +339,13 @@ entries applied without delivering them, an import rewound the application below
 alone rejected a bundled commit. Such a replica misses acknowledged writes and holds settled
 transactions' intents as read-only keys, and nothing else in normal operation reveals that.
 
+The applied id describes the projection the node holds now. When a node stops hosting a partition,
+the purge of its rows sets the applied id back to 0 before it deletes the first row. A replica that
+is added back to the partition later reports only the entries it applies again. Without the reset,
+it reports the id of its earlier tenure over an empty projection until the backfill arrives, and
+the comparison at the leader change gates a healthy replica. A whole-partition install sets the
+applied id to the install boundary, also when the id was above it.
+
 The live-intent fields are not a pure function of one partition's log. They count the intents whose
 keys route to the partition, and after a range move the log that carried an intent can be the source
 partition's log. A difference in the live intents is reported, and it never names a side by itself.
@@ -467,7 +474,11 @@ A divergence that indicts the local node is confirmed by a second comparison and
   gated; `apply_divergence_contained{action=reseed_requested}`). Kommander holds the replica's
   committed applies, the leader takes a fresh checkpoint and ships a whole-partition snapshot marked
   as requested, and the replica installs it even though its own log already covers the index. The
-  request is refused while the replica still leads, so it follows the relinquish.
+  request is refused while the replica still leads, so it follows the relinquish. A node that no
+  longer leads drops a request it receives. So when another node becomes the leader after a
+  request, the gated replica asks again at once and does not wait for the next renewal. The first
+  request always waits 500 ms, because the relinquish is itself a leader change. Kommander re-sends
+  a pending request without re-arming the bound of the apply hold.
 - **The gate clears when the whole-partition install replaces the projection**
   (`kahuna.keyvalues.apply_divergence_repaired`; the install boundary also moves the fingerprint's
   applied id to the checkpoint entry, so the fingerprints line up at the next committed entry).

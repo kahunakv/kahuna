@@ -605,6 +605,10 @@ internal sealed class KeyValuesManagerBuilder
         // reports must say so, or a freshly seeded replica would compare as behind its peers until the next apply.
         partitionStateTransfer.AddInstalledThroughObserver(replicationDispatcher.NoteInstalledThrough);
 
+        // An un-host purge deletes the projection, so the high-water mark goes back to 0 with it: a replica added back
+        // to the partition must not report an applied id from its earlier tenure over the rows it no longer holds.
+        partitionStateTransfer.AddProjectionPurgeObserver(replicationDispatcher.ForgetApplyProgress);
+
         // An install or an un-host purge replaces a partition's state with no per-key entries, and a range-map
         // change can move a watched scope to other partitions: either way a watch cannot continue as it was.
         KeyValueWatchBroker watchBroker = runtime.WatchBroker;

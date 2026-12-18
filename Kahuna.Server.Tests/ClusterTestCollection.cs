@@ -15,7 +15,8 @@ public sealed class SnapshotFloorMetricsCollection { }
 // "kahuna.kv.restore_by_reference_unresolved" counters, and the apply-divergence counters
 // ("kahuna.keyvalues.apply_divergence_detected", "_contained" and "_repaired"). They live on static Meters,
 // and a test of this group either drives them non-zero on purpose (a by-reference record with no source, a
-// replica that is contained for a diverged projection) or asserts an exact total, such as no gate over a
+// replica that is contained for a diverged projection, a replica gated directly to test its re-seed) or
+// asserts an exact total, such as no gate over a
 // window. Two such tests that overlap read each other's increments, so all of them share one collection and
 // run sequentially relative to each other; the collection still runs in parallel with the rest of the suite,
 // because no test outside this group pushes those counters above zero under correct behavior.

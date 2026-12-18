@@ -28,7 +28,8 @@ namespace Kahuna.Server.KeyValues;
 /// so it never campaigns from the incomplete projection, and asks the leader for a whole-partition
 /// snapshot (<see cref="IRaft.RequestReseedAsync"/>): Kommander holds this replica's applies, takes a fresh
 /// checkpoint, ships the snapshot marked as requested, and installs it over the log this replica already
-/// holds. The request is renewed on a cadence until the install lands.</item>
+/// holds. The request is renewed on a cadence until the install lands, and at once when another node
+/// becomes the leader after a request.</item>
 /// </list>
 /// The gate clears only through <see cref="Ranges.PartitionStateTransfer.ImportPartitionState"/>, the
 /// one path that rebuilds the projection from a complete replica; clearing releases the candidacy. The
@@ -43,7 +44,8 @@ internal sealed class PartitionDivergenceContainment
     /// <summary>
     /// How often a gated replica renews its re-seed request while the gate stands. A request the leader
     /// could not act on (deposed before it took the checkpoint, the transfer refused by a stalled disk)
-    /// expires on Kommander's own bound; the renewal asks again, from whoever leads by then.
+    /// expires on Kommander's own bound; the renewal asks again, from whoever leads by then. A leader
+    /// change that names another node renews it at once.
     /// </summary>
     private const int ReseedRenewalMs = 60_000;
 
@@ -69,7 +71,63 @@ internal sealed class PartitionDivergenceContainment
     /// detection raised: the flag is the evidence, and a gated node promoted again relinquishes on it alone. False
     /// for a test gate, which holds the gate up on a node that keeps leading.
     /// </param>
-    private sealed record GatedPartition(string FullerPeer, string Evidence, DateTime SinceUtc, CancellationTokenSource Lifetime, bool RelinquishesLeadership);
+    private sealed record GatedPartition(string FullerPeer, string Evidence, DateTime SinceUtc, CancellationTokenSource Lifetime, bool RelinquishesLeadership)
+    {
+        private readonly Lock wakeLock = new();
+
+        // Leader changes of the partition that named another node, counted while the gate stands.
+        private long leaderChanges;
+
+        // Completed by a leader change to end the renewal wait in progress; null while no wait runs.
+        private TaskCompletionSource? wake;
+
+        /// <summary>The leader changes counted so far.</summary>
+        public long LeaderChanges
+        {
+            get
+            {
+                lock (wakeLock)
+                    return leaderChanges;
+            }
+        }
+
+        /// <summary>
+        /// Starts a renewal wait and returns the signal that a leader change completes. Null when a leader change was
+        /// counted after <paramref name="seen"/>: the caller asks again without a wait.
+        /// </summary>
+        public TaskCompletionSource? BeginWait(long seen)
+        {
+            lock (wakeLock)
+            {
+                if (leaderChanges != seen)
+                    return null;
+
+                // Asynchronous continuations: the notice that completes it must not run the renewal on its own thread.
+                wake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                return wake;
+            }
+        }
+
+        /// <summary>Ends the wait that <see cref="BeginWait"/> started.</summary>
+        public void EndWait(TaskCompletionSource ended)
+        {
+            lock (wakeLock)
+            {
+                if (ReferenceEquals(wake, ended))
+                    wake = null;
+            }
+        }
+
+        /// <summary>Counts a leader change and ends the renewal wait in progress, if one runs.</summary>
+        public void NoteLeaderChange()
+        {
+            lock (wakeLock)
+            {
+                leaderChanges++;
+                wake?.TrySetResult();
+            }
+        }
+    }
 
     public PartitionDivergenceContainment(IRaft raft, ILogger<IKahuna> logger, NodeClock clock)
     {
@@ -148,7 +206,7 @@ internal sealed class PartitionDivergenceContainment
             // it, and every relinquish costs the partition an election. Released when the gate clears.
             raft.SetCandidacyWithheld(partitionId, true);
 
-            _ = RequestReseedUntilRepairedAsync(partitionId, state.Lifetime.Token);
+            _ = RequestReseedUntilRepairedAsync(partitionId, state);
         }
         else
         {
@@ -211,22 +269,33 @@ internal sealed class PartitionDivergenceContainment
     /// Asks the partition's leader to replace this replica's projection with a whole-partition snapshot,
     /// and keeps asking on a cadence while the gate stands. The request is refused while this node still
     /// leads (the relinquish runs first and the next renewal finds it a follower), and the install that
-    /// answers it clears the gate through <see cref="ClearAsync"/>, which ends the loop.
+    /// answers it clears the gate through <see cref="ClearAsync"/>, which ends the loop. After a request, a
+    /// leader change that names another node ends the wait for the renewal at once (<see cref="OnLeaderChanged"/>).
     /// </summary>
-    private async Task RequestReseedUntilRepairedAsync(int partitionId, CancellationToken lifetime)
+    private async Task RequestReseedUntilRepairedAsync(int partitionId, GatedPartition state)
     {
+        CancellationToken lifetime = state.Lifetime.Token;
         int attempt = 0;
+        long leaderChangesSeen = state.LeaderChanges;
 
         try
         {
             while (!lifetime.IsCancellationRequested && gated.ContainsKey(partitionId))
             {
-                // Give the relinquish a moment to land before the first request; a leader cannot be re-seeded.
-                await clock.Delay(attempt == 0 ? 500 : ReseedRenewalMs, lifetime).ConfigureAwait(false);
+                // Give the relinquish a moment to land before the first request; a leader cannot be re-seeded. A leader
+                // change ends only a wait after a request: the relinquish is itself a leader change.
+                bool afterRequest = attempt > 0;
+
+                if (!await WaitForRenewalAsync(state, afterRequest ? ReseedRenewalMs : 500, afterRequest, leaderChangesSeen, lifetime).ConfigureAwait(false))
+                    return;
+
                 attempt++;
 
                 if (!gated.ContainsKey(partitionId))
                     return;
+
+                // Read before the request: a leader change during the request asks again right after it.
+                leaderChangesSeen = state.LeaderChanges;
 
                 RaftOperationStatus status;
 
@@ -259,7 +328,7 @@ internal sealed class PartitionDivergenceContainment
                     // it is waiting on completes in seconds, not minutes.
                     if (status == RaftOperationStatus.NodeIsNotLeader)
                     {
-                        await RelinquishIfLeadingAsync(partitionId, gated.TryGetValue(partitionId, out GatedPartition? state) ? state.FullerPeer : null).ConfigureAwait(false);
+                        await RelinquishIfLeadingAsync(partitionId, state.FullerPeer).ConfigureAwait(false);
                         attempt = 0;
                     }
                 }
@@ -269,6 +338,60 @@ internal sealed class PartitionDivergenceContainment
         {
             // The gate cleared.
         }
+    }
+
+    /// <summary>
+    /// Waits <paramref name="delayMs"/> before the next re-seed request. When <paramref name="endsAtLeaderChange"/> is
+    /// set, a leader change counted after <paramref name="leaderChangesSeen"/> ends the wait, also one counted before
+    /// it started. False when the gate cleared.
+    /// </summary>
+    private async Task<bool> WaitForRenewalAsync(GatedPartition state, int delayMs, bool endsAtLeaderChange, long leaderChangesSeen, CancellationToken lifetime)
+    {
+        if (!endsAtLeaderChange)
+        {
+            await clock.Delay(delayMs, lifetime).ConfigureAwait(false);
+            return !lifetime.IsCancellationRequested;
+        }
+
+        TaskCompletionSource? leaderChanged = state.BeginWait(leaderChangesSeen);
+
+        if (leaderChanged is null)
+            return !lifetime.IsCancellationRequested;
+
+        using CancellationTokenSource delayEnd = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+
+        try
+        {
+            Task delay = clock.Delay(delayMs, delayEnd.Token);
+
+            // A leader change ends the timer too, so a woken wait leaves no timer behind.
+            if (await Task.WhenAny(delay, leaderChanged.Task).ConfigureAwait(false) != delay)
+                delayEnd.Cancel();
+        }
+        finally
+        {
+            state.EndWait(leaderChanged);
+        }
+
+        return !lifetime.IsCancellationRequested;
+    }
+
+    /// <summary>
+    /// A leader change of <paramref name="partitionId"/>, from the replication dispatcher's notice. When the partition
+    /// is gated here and the notice names another node, the re-seed request is renewed at once, not after the renewal
+    /// cadence. The last request can have reached a node that no longer led (Kommander drops it there), and a leader
+    /// change is when a new leader can act on one. Kommander re-sends a pending request without re-arming the bound
+    /// of its apply hold, and a leader drives a repeated request once.
+    /// </summary>
+    internal void OnLeaderChanged(int partitionId, string leader)
+    {
+        if (!AnyGated || string.IsNullOrEmpty(leader) || !gated.TryGetValue(partitionId, out GatedPartition? state))
+            return;
+
+        if (leader == raft.GetLocalEndpoint())
+            return;
+
+        state.NoteLeaderChange();
     }
 
     /// <summary>

@@ -164,6 +164,16 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// <summary>Registers a state-replaced observer; see <see cref="stateReplacedObservers"/>.</summary>
     internal void AddStateReplacedObserver(Action<int> observer) => stateReplacedObservers.Add(observer);
 
+    /// <summary>
+    /// Callbacks told that an un-host purge is about to delete a partition's projection on this node. The purge calls
+    /// them before the first row goes, so a per-node record of what the projection reflects (the apply high-water
+    /// mark) never outlives the rows it describes, also when the walk stops part of the way.
+    /// </summary>
+    private readonly List<Action<int>> projectionPurgeObservers = [];
+
+    /// <summary>Registers a projection-purge observer; see <see cref="projectionPurgeObservers"/>.</summary>
+    internal void AddProjectionPurgeObserver(Action<int> observer) => projectionPurgeObservers.Add(observer);
+
     // What this node can answer for each installed partition; null until wired, which exports and records no history.
     private InstalledHistoryFence? installedHistory;
 
@@ -1350,7 +1360,8 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// Removes everything this node retains for a partition the committed map no longer hosts
     /// here: the backend key-value and lock rows, the durable stores' slices (receipts, records,
     /// intents — with their emptied per-partition snapshots re-persisted so a cold restart cannot
-    /// resurrect them from stale snapshot files), the persisted durability floor (removed first), and
+    /// resurrect them from stale snapshot files), the persisted durability floor (removed first), the
+    /// apply high-water mark (through the projection-purge observers, before the first row), and
     /// any half-install marker. Serialized per partition against <see cref="ImportPartitionState"/> so
     /// a purge can never delete rows a concurrent seeding install just wrote; the
     /// <paramref name="stillUnhosted"/> probe is re-evaluated under the gate and between backend
@@ -1392,6 +1403,9 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
 
             // The node no longer receives this partition's entries, and the rows go away below, possibly only
             // in part if the walk aborts.
+            foreach (Action<int> observer in projectionPurgeObservers)
+                observer(partitionId);
+
             foreach (Action<int> observer in stateReplacedObservers)
                 observer(partitionId);
 
