@@ -105,6 +105,10 @@ internal sealed class KeyValueContext
     /// key-value actor of the node and read by the commit-time lock proof. A bare test context gets its own.</summary>
     public LapsedRangeLockRegistry LapsedRangeLocks { get; }
 
+    /// <summary>The interactive sessions open on the node, shared by every key-value actor of the node and written
+    /// by the node's coordinator. A bare test context gets its own.</summary>
+    internal Transactions.LiveTransactions LiveTransactions { get; }
+
     /// <summary>The node's checker of intents whose transaction may have ended. Null for an actor built
     /// without one (tests, stand-alone spawns): its intents are then never checked.</summary>
     internal OrphanedIntentChecker? OrphanedIntents { get; }
@@ -248,7 +252,8 @@ internal sealed class KeyValueContext
         Transactions.TransactionRecordStore? transactionRecordStore = null,
         LapsedRangeLockRegistry? lapsedRangeLocks = null,
         PublishedHeadTable? publishedHeads = null,
-        OrphanedIntentChecker? orphanedIntents = null
+        OrphanedIntentChecker? orphanedIntents = null,
+        Transactions.LiveTransactions? liveTransactions = null
     )
     {
         ActorContext = actorContext;
@@ -275,6 +280,7 @@ internal sealed class KeyValueContext
         TransactionRecordStore = transactionRecordStore;
         LapsedRangeLocks = lapsedRangeLocks ?? new LapsedRangeLockRegistry(configuration.Clock);
         OrphanedIntents = orphanedIntents;
+        LiveTransactions = liveTransactions ?? new Transactions.LiveTransactions();
     }
 
     /// <summary>

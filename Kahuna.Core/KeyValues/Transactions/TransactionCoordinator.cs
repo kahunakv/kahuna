@@ -123,6 +123,9 @@ internal sealed partial class TransactionCoordinator : IDisposable
     /// <summary>Signaled when the node begins to shut down; ends the detached retry of a commit's lock releases.</summary>
     private readonly CancellationToken shutdown;
 
+    /// <summary>The node's registry of open sessions, read by its key-value actors.</summary>
+    private readonly LiveTransactions liveTransactions;
+
     /// <summary>Times this node's commit calls and splits them into stages.</summary>
     internal CommitCallTelemetry CommitCalls { get; } = new();
 
@@ -132,9 +135,10 @@ internal sealed partial class TransactionCoordinator : IDisposable
 
     internal const int LockReleaseRetryMaxDelayMs = 1_000;
 
-    public TransactionCoordinator(KeyValuesManager manager, KahunaConfiguration configuration, IRaft raft, ILogger<IKahuna> logger, TransactionPriorityOrderer orderer, CancellationToken shutdown = default)
+    public TransactionCoordinator(KeyValuesManager manager, KahunaConfiguration configuration, IRaft raft, ILogger<IKahuna> logger, TransactionPriorityOrderer orderer, LiveTransactions liveTransactions, CancellationToken shutdown = default)
     {
         this.manager = manager;
+        this.liveTransactions = liveTransactions;
         this.configuration = configuration;
         this.raft = raft;
         this.logger = logger;
@@ -247,7 +251,7 @@ internal sealed partial class TransactionCoordinator : IDisposable
 
             } while (!added);
 
-            LiveTransactions.Opened(transactionId);
+            liveTransactions.Opened(transactionId);
         }
         finally
         {
@@ -269,7 +273,7 @@ internal sealed partial class TransactionCoordinator : IDisposable
     /// </summary>
     private void FinalizeSession(HLCTimestamp transactionId)
     {
-        LiveTransactions.Closed(transactionId);
+        liveTransactions.Closed(transactionId);
 
         if (sessions.TryRemove(transactionId, out TransactionContext? context))
             context.AdmissionLease?.Dispose();

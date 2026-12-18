@@ -682,7 +682,7 @@ internal abstract class BaseHandler
             if (pin.StagedUnder is not null || reader.CompareTo(writer) >= 0)
                 continue;
 
-            if (Transactions.LiveTransactions.IsOpen(reader) && !context.WasCommittedHere(reader) && !context.WasRolledBackHere(reader))
+            if (context.LiveTransactions.IsOpen(reader) && !context.WasCommittedHere(reader) && !context.WasRolledBackHere(reader))
                 return true;
         }
 

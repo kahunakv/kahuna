@@ -129,6 +129,10 @@ internal sealed class KeyValuesRuntime
     /// the unbounded commit ceiling.</summary>
     internal PartitionHistoryBounds? HistoryBounds { get; set; }
 
+    /// <summary>The interactive sessions open on this node. Written by the node's coordinator, read by its
+    /// key-value actors.</summary>
+    internal LiveTransactions LiveTransactions { get; } = new();
+
     private LapsedRangeLockRegistry? lapsedRangeLocks;
 
     /// <summary>The transactions whose range lock this node stopped honoring. Written by the key-value actors,

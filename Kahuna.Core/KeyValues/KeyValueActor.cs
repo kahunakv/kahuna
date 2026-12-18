@@ -401,6 +401,37 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
         LapsedRangeLockRegistry? lapsedRangeLocks,
         PublishedHeadTable? publishedHeads,
         OrphanedIntentChecker? orphanedIntents
+    ) : this(actorContext, backgroundWriter, writeAggregator, persistenceBackend, raft, backendReadScheduler,
+             keySpaceRegistry, rangeMapStore, configuration, logger, snapshotFloorStore, completionReceiptStore,
+             preparedIntentStore, transactionRecordStore, lapsedRangeLocks, publishedHeads, orphanedIntents, null)
+    {
+    }
+
+    /// <param name="publishedHeads">The table this actor publishes its head records to, shared with the ring
+    /// that routes the actor's keys; null gives the actor a private table (tests, stand-alone spawns).</param>
+    /// <param name="orphanedIntents">The node's checker of intents whose transaction may have ended; null
+    /// leaves this actor's intents unchecked (tests, stand-alone spawns).</param>
+    /// <param name="liveTransactions">The node's registry of open interactive sessions, written by the node's
+    /// coordinator; null gives the actor a private registry (tests, stand-alone spawns).</param>
+    public KeyValueActor(
+        IActorContext<KeyValueActor, KeyValueRequest, KeyValueResponse> actorContext,
+        IActorRef<BackgroundWriterActor, BackgroundWriteRequest> backgroundWriter,
+        Writes.PartitionWriteAggregator writeAggregator,
+        IPersistenceBackend persistenceBackend,
+        IRaft raft,
+        IRaftReadScheduler backendReadScheduler,
+        KeySpaceRegistry keySpaceRegistry,
+        RangeMapStore rangeMapStore,
+        KahunaConfiguration configuration,
+        ILogger<IKahuna> logger,
+        SnapshotFloorStore? snapshotFloorStore,
+        CompletionReceiptStore? completionReceiptStore,
+        Transactions.PreparedIntentStore? preparedIntentStore,
+        Transactions.TransactionRecordStore? transactionRecordStore,
+        LapsedRangeLockRegistry? lapsedRangeLocks,
+        PublishedHeadTable? publishedHeads,
+        OrphanedIntentChecker? orphanedIntents,
+        Transactions.LiveTransactions? liveTransactions
     )
     {
         this.actorContext = actorContext;
@@ -429,7 +460,8 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
             transactionRecordStore,
             lapsedRangeLocks,
             publishedHeads,
-            orphanedIntents
+            orphanedIntents,
+            liveTransactions
         );
 
         KeyValueContext context = kvContext;

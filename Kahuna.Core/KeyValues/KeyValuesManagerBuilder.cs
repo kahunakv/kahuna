@@ -376,7 +376,7 @@ internal sealed class KeyValuesManagerBuilder
             configuration.TransactionPriorityMaxQueued,
             configuration.Clock.TimeProvider);
 
-        txCoordinator = new(manager, configuration, raft, logger, sessionOrderer, runtime.Shutdown.Token);
+        txCoordinator = new(manager, configuration, raft, logger, sessionOrderer, runtime.LiveTransactions, runtime.Shutdown.Token);
         runtime.Coordinator = txCoordinator;
         scriptExecutor = new(manager, configuration, raft, logger, txCoordinator, scriptOrderer);
 

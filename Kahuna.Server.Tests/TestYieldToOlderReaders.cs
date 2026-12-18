@@ -1,5 +1,6 @@
 using System.Text;
 using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
 using Kommander;
@@ -38,6 +39,8 @@ public sealed class TestYieldToOlderReaders
         await node.WaitForLeaderForKeyAsync("yield/x", ct);
         return node;
     }
+
+    private static TransactionCoordinator Coordinator(EmbeddedKahunaNode node) => ((KahunaManager)node.Kahuna).KeyValues.Coordinator;
 
     private static string NewKey() => "yield/" + Guid.NewGuid().ToString("N")[..8];
 
@@ -176,5 +179,37 @@ public sealed class TestYieldToOlderReaders
 
         // Without the flag the delete is staged over the older reader's pin, as before.
         Assert.Equal(KeyValueResponseType.Deleted, await TxDeleteMany(kahuna, plain, key, KeyValueFlags.None, ct));
+    }
+
+    [Fact]
+    public async Task YoungerWriter_IsRefused_WhenAnotherNodeInTheProcessEndsASessionWithTheSameId()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // Both nodes keep the default HLC node id, so they can mint the same transaction id.
+        await using EmbeddedKahunaNode nodeA = await StartNode(loggerFactory, ct);
+        await using EmbeddedKahunaNode nodeB = await StartNode(loggerFactory, ct);
+        IKahuna kahuna = nodeA.Kahuna;
+        string key = NewKey();
+        await AutoCommitSet(kahuna, key, "seed", ct);
+
+        TransactionHandle older = await Start(kahuna, key + "/older", ct);
+        TransactionHandle younger = await Start(kahuna, key + "/younger", ct);
+
+        Assert.Equal(KeyValueResponseType.Get, await TxGet(kahuna, older, key, ct));
+        await Task.Delay(100, ct);
+
+        // Node B ends a session with the id of node A's open reader. Node A's session table and registry are
+        // not node B's, so the reader stays live on node A.
+        Assert.False(Coordinator(nodeB).HasSession(older.TransactionId));
+        Coordinator(nodeB).DropSessionForTests(older.TransactionId);
+        Assert.True(Coordinator(nodeA).HasSession(older.TransactionId));
+
+        Assert.Equal(KeyValueResponseType.Aborted, await TxSet(kahuna, younger, key, "younger", Yielding, ct));
+        await kahuna.LocateAndRollbackTransaction(younger, ct);
+
+        Assert.Equal(KeyValueResponseType.Set, await TxSet(kahuna, older, key, "older", Yielding, ct));
+        (KeyValueResponseType committed, _) = await kahuna.LocateAndCommitTransaction(older, ct);
+        Assert.Equal(KeyValueResponseType.Committed, committed);
     }
 }
