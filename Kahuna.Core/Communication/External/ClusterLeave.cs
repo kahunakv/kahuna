@@ -2,6 +2,7 @@
 using Microsoft.AspNetCore.Http;
 using Kommander;
 using Kommander.Data;
+using Kommander.System;
 using Kahuna.Shared.Communication.Rest;
 
 namespace Kahuna.Communication.External;
@@ -45,6 +46,9 @@ public static class ClusterLeave
     /// </summary>
     public static async Task<LeaveClusterResult> ExecuteAsync(IRaft raft, CancellationToken cancellationToken)
     {
+        if (OnlyWitnessesWouldRemain(raft, out long membershipVersion))
+            return new(LeaveClusterOutcome.RefusedInsufficientVoters, membershipVersion);
+
         using CancellationTokenSource deadline = new(DeadlineFor(raft));
         using CancellationTokenSource linked =
             CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
@@ -62,6 +66,52 @@ public static class ClusterLeave
             // A node too early in boot to have membership state, or one whose consensus layer is
             // already tearing down, cannot commit a removal — report a state the caller can act on.
             return new(LeaveClusterOutcome.NotInitialized, SafeMembershipVersion(raft));
+        }
+    }
+
+    /// <summary>
+    /// True when the committed roster holds the local node and every other voter is a phantom
+    /// witness of a standalone node. Consensus counts the witnesses as voters, so it would commit
+    /// the removal of the only node that holds data. No node could then commit a write or admit
+    /// the node again, also after a restart. A roster without a witness voter is left to the
+    /// last-voter check of consensus, and so is a node that the roster does not hold.
+    /// </summary>
+    private static bool OnlyWitnessesWouldRemain(IRaft raft, out long membershipVersion)
+    {
+        membershipVersion = 0;
+
+        try
+        {
+            ClusterMembership roster = raft.GetMembership();
+            string localEndpoint = raft.GetLocalEndpoint();
+
+            bool localInRoster = false;
+            bool witnessVoter = false;
+
+            foreach (ClusterMember member in roster.Members)
+            {
+                if (string.Equals(member.Endpoint, localEndpoint, StringComparison.Ordinal))
+                {
+                    localInRoster = true;
+                    continue;
+                }
+
+                if (member.Role != ClusterMemberRole.Voter)
+                    continue;
+
+                if (!EmbeddedRaftCommunication.IsWitness(member.Endpoint))
+                    return false;
+
+                witnessVoter = true;
+            }
+
+            membershipVersion = roster.MembershipVersion;
+            return localInRoster && witnessVoter;
+        }
+        catch (Exception)
+        {
+            // A consensus layer that cannot give its roster answers the request itself.
+            return false;
         }
     }
 

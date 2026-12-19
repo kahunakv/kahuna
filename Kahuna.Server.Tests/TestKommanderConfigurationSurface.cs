@@ -156,11 +156,15 @@ public sealed class TestKommanderConfigurationSurface
     /// time and scheduling explicitly and must never be touched in production. The intended fence
     /// deviations are a host-code statement about the topology (the standalone constructor marks the
     /// fences its witness quorum makes useless), so an operator flag cannot express them either.
+    /// The placeholder voters are the same kind of statement: the standalone constructor declares
+    /// its witnesses, and a cluster node has none. An operator who named a voter that holds data
+    /// would let the removal of the last such voter commit.
     /// </summary>
     private static readonly HashSet<string> NonCliHookProperties =
     [
         nameof(RaftConfiguration.ApplicationDurabilityProvider),
         nameof(RaftConfiguration.IntendedFenceDeviations),
+        nameof(RaftConfiguration.PlaceholderVoters),
         nameof(RaftConfiguration.TickSource),
         nameof(RaftConfiguration.EnableInternalTimers),
         nameof(RaftConfiguration.EnableInternalSchedulingThreads)

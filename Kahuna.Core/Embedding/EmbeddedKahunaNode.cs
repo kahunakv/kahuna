@@ -149,6 +149,13 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
                 "so only a late tick of this node can trip the check, and no other node can be elected in its place."
         };
 
+        // The roster holds only an endpoint and a role, so consensus cannot tell a witness from a
+        // voter that holds data. Its removal checks count the witnesses unless the host declares
+        // them. Without the declaration, a leave request commits the removal of this node, no
+        // node can lead afterwards, and a restart restores the same roster. Vote majorities and
+        // commit quorums still count the witnesses.
+        raftConfiguration.PlaceholderVoters = EmbeddedRaftCommunication.WitnessEndpoints;
+
         // Built before the WAL opens: the WAL and the store share the configuration's memtable budget.
         KahunaConfiguration kahunaConfiguration = CreateKahunaConfiguration(options, singleProcessRaftGroup: true, Clock);
         Configuration = kahunaConfiguration;

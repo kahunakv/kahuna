@@ -1,5 +1,9 @@
 
+using System.Net;
 using System.Text;
+using System.Text.Json;
+using Grpc.Net.Client;
+using Kahuna.Shared.Communication.Grpc;
 using Kahuna.Communication.External;
 using Kahuna.Server.KeyValues;
 using Kahuna.Shared.Communication.Rest;
@@ -197,6 +201,202 @@ public sealed class TestClusterLeave : BaseCluster
         }
     }
 
+    /// <summary>
+    /// Bound on a write that follows a refused leave. A node whose removal committed accepts the
+    /// write and never commits it, so the bound turns that state into a failure.
+    /// </summary>
+    private static readonly TimeSpan WriteBound = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// A standalone node forms its quorum from two phantom witnesses, and the roster holds them as
+    /// voters. The node is the only one that holds data, so a leave must be refused. Two checks
+    /// refuse it: the leave entry point of the REST and gRPC routes, and consensus itself, to
+    /// which the node declares its witnesses. The second check covers a host that sends the leave
+    /// request to consensus directly.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Leave_StandaloneNode_IsRefusedAndNodeKeepsServing(bool directToConsensus)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        await using EmbeddedKahunaNode node = new(new()
+        {
+            Storage = "memory",
+            WalStorage = "memory",
+            InitialPartitions = 1
+        }, loggerFactory);
+
+        await node.StartAsync(ct);
+
+        string key = $"standalone-leave-{Guid.NewGuid():N}";
+        await node.WaitForLeaderForKeyAsync(key, ct);
+
+        string local = node.Raft.GetLocalEndpoint();
+        ClusterMembership before = node.Raft.GetMembership();
+
+        // The premise: the roster is committed, and its other voters are the two witnesses.
+        Assert.True(before.MembershipVersion > 0);
+        Assert.Equal(3, before.Members.Count(m => m.Role == ClusterMemberRole.Voter));
+        Assert.Equal(2, before.Members.Count(m => EmbeddedRaftCommunication.IsWitness(m.Endpoint)));
+        Assert.Equal(ClusterMemberRole.Voter, node.Raft.LocalRole);
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            LeaveClusterResult result = directToConsensus
+                ? await node.Raft.RequestLeaveAsync(ct).WaitAsync(WriteBound, ct)
+                : await ClusterLeave.ExecuteAsync(node.Raft, ct);
+
+            Assert.Equal(LeaveClusterOutcome.RefusedInsufficientVoters, result.Outcome);
+            Assert.False(result.Left);
+            Assert.Equal(before.MembershipVersion, result.MembershipVersion);
+            Assert.Equal(StatusCodes.Status409Conflict, ClusterLeave.ToStatusCode(result.Outcome));
+            Assert.False(ClusterLeave.ToResponse(result).Retryable);
+
+            ClusterMembership after = node.Raft.GetMembership();
+            Assert.Equal(before.MembershipVersion, after.MembershipVersion);
+            Assert.Equal(ClusterMemberRole.Voter, node.Raft.LocalRole);
+            Assert.Contains(after.Members, m => m.Endpoint == local && m.Role == ClusterMemberRole.Voter);
+        }
+
+        // A persistent write goes through the log, so it completes only if the node still commits.
+        (KeyValueResponseType setType, _, _) = await node.Kahuna.LocateAndTrySetKeyValue(
+            HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes("still-serving"), null, -1,
+            KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct).WaitAsync(WriteBound, ct);
+        Assert.Equal(KeyValueResponseType.Set, setType);
+
+        (KeyValueResponseType getType, ReadOnlyKeyValueEntry? entry) = await node.Kahuna.LocateAndTryGetValue(
+            HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct).AsTask().WaitAsync(WriteBound, ct);
+        Assert.Equal(KeyValueResponseType.Get, getType);
+        Assert.NotNull(entry);
+    }
+
+    /// <summary>
+    /// The same refusal through the two routes of a single-node server: REST answers 409 with the
+    /// outcome in the body, and gRPC answers the same outcome. The node stays a voter, stays ready
+    /// and commits a write afterwards.
+    /// </summary>
+    [Fact]
+    public async Task Leave_StandaloneServer_IsRefusedOnRestAndGrpc()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        await using KahunaTestHost host = await KahunaTestHost.StartAsync(loggerFactory, ct);
+        using HttpClient http = new() { Timeout = WriteBound };
+        using GrpcChannel channel = GrpcChannel.ForAddress(host.GrpcUrl);
+        Cluster.ClusterClient cluster = new(channel);
+
+        KahunaClusterMembershipResponse before = await ReadMembership(http, host, ct);
+        Assert.True(before.MembershipVersion > 0);
+        Assert.Equal(nameof(ClusterMemberRole.Voter), before.LocalRole);
+
+        using HttpResponseMessage rest = await http.PostAsync(
+            host.RestUrl + "/v1/cluster/leave", new StringContent("{}", Encoding.UTF8, "application/json"), ct);
+
+        Assert.Equal(HttpStatusCode.Conflict, rest.StatusCode);
+
+        KahunaClusterLeaveResponse? body = JsonSerializer.Deserialize(
+            await rest.Content.ReadAsStringAsync(ct), KahunaJsonContext.Default.KahunaClusterLeaveResponse);
+
+        Assert.NotNull(body);
+        Assert.Equal(nameof(LeaveClusterOutcome.RefusedInsufficientVoters), body.Outcome);
+        Assert.False(body.Left);
+        Assert.False(body.Retryable);
+        Assert.Equal(before.MembershipVersion, body.MembershipVersion);
+
+        GrpcClusterLeaveResponse grpc = await cluster.LeaveAsync(
+            new GrpcClusterLeaveRequest(), deadline: DateTime.UtcNow.Add(WriteBound), cancellationToken: ct);
+
+        Assert.Equal(GrpcLeaveClusterOutcome.LeaveClusterOutcomeRefusedInsufficientVoters, grpc.Outcome);
+        Assert.False(grpc.Left);
+        Assert.False(grpc.Retryable);
+        Assert.Equal(before.MembershipVersion, grpc.MembershipVersion);
+
+        KahunaClusterMembershipResponse after = await ReadMembership(http, host, ct);
+        Assert.Equal(before.MembershipVersion, after.MembershipVersion);
+        Assert.Equal(nameof(ClusterMemberRole.Voter), after.LocalRole);
+
+        using HttpResponseMessage health = await http.GetAsync(host.RestUrl + "/v1/cluster/health", ct);
+        Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+
+        GrpcTrySetKeyValueResponse set = await new KeyValuer.KeyValuerClient(channel).TrySetKeyValueAsync(
+            new GrpcTrySetKeyValueRequest
+            {
+                Key = $"standalone-leave-{Guid.NewGuid():N}",
+                Value = Google.Protobuf.ByteString.CopyFromUtf8("still-serving"),
+                Flags = GrpcKeyValueFlags.Set,
+                Durability = GrpcKeyValueDurability.Persistent
+            },
+            deadline: DateTime.UtcNow.Add(WriteBound),
+            cancellationToken: ct);
+
+        Assert.Equal(GrpcKeyValueResponseType.TypeSet, set.Type);
+    }
+
+    private static async Task<KahunaClusterMembershipResponse> ReadMembership(
+        HttpClient http, KahunaTestHost host, CancellationToken ct)
+    {
+        KahunaClusterMembershipResponse? membership = JsonSerializer.Deserialize(
+            await http.GetStringAsync(host.RestUrl + "/v1/cluster/membership", ct),
+            KahunaJsonContext.Default.KahunaClusterMembershipResponse);
+
+        Assert.NotNull(membership);
+        return membership;
+    }
+
+    /// <summary>
+    /// The refusal applies only to a roster where the local node is present and every other voter
+    /// is a witness. Every other roster goes to consensus, which gives its own answer.
+    /// </summary>
+    [Theory]
+    // A standalone roster, also when a drain left the node in the Leaving role.
+    [InlineData(ClusterMemberRole.Voter, true, null, true)]
+    [InlineData(ClusterMemberRole.Leaving, true, null, true)]
+    // A learner holds no vote, so it does not make the removal safe.
+    [InlineData(ClusterMemberRole.Voter, true, ClusterMemberRole.Learner, true)]
+    // Another node votes: the removal leaves a voter that holds data.
+    [InlineData(ClusterMemberRole.Voter, true, ClusterMemberRole.Voter, false)]
+    // No witness in the roster: the last-voter check of consensus answers.
+    [InlineData(ClusterMemberRole.Voter, false, ClusterMemberRole.Voter, false)]
+    [InlineData(ClusterMemberRole.Voter, false, null, false)]
+    // The roster does not hold the local node: consensus answers that it is not a member.
+    [InlineData(null, true, null, false)]
+    public async Task Leave_IsRefusedBeforeConsensus_OnlyWhenWitnessesWouldBeTheOnlyVoters(
+        ClusterMemberRole? localRole, bool witnesses, ClusterMemberRole? otherRole, bool expectRefused)
+    {
+        ClusterMembership roster = new() { MembershipVersion = 7 };
+
+        if (localRole is { } role)
+            roster.Members.Add(new() { Endpoint = ScriptedRaft.LocalEndpoint, Role = role });
+
+        if (witnesses)
+        {
+            foreach (RaftNode witness in EmbeddedRaftCommunication.Witnesses)
+                roster.Members.Add(new() { Endpoint = witness.Endpoint, Role = ClusterMemberRole.Voter });
+        }
+
+        if (otherRole is { } other)
+            roster.Members.Add(new() { Endpoint = "localhost:8081", Role = other });
+
+        ScriptedRaft raft = new(roster, new(LeaveClusterOutcome.Committed, 8));
+
+        LeaveClusterResult result = await ClusterLeave.ExecuteAsync(raft, TestContext.Current.CancellationToken);
+
+        if (expectRefused)
+        {
+            Assert.Equal(LeaveClusterOutcome.RefusedInsufficientVoters, result.Outcome);
+            Assert.Equal(7, result.MembershipVersion);
+            Assert.Equal(0, raft.LeaveRequests);
+        }
+        else
+        {
+            Assert.Equal(LeaveClusterOutcome.Committed, result.Outcome);
+            Assert.Equal(8, result.MembershipVersion);
+            Assert.Equal(1, raft.LeaveRequests);
+        }
+    }
+
     [Fact]
     public async Task Leave_UninitializedNode_ReportsNotInitialized()
     {
@@ -225,7 +425,7 @@ public sealed class TestClusterLeave : BaseCluster
     public async Task Leave_WhenConsensusThrows_ReportsOutcomeInsteadOfFailing()
     {
         LeaveClusterResult result = await ClusterLeave.ExecuteAsync(
-            new ThrowingRaft(new InvalidOperationException("consensus is tearing down")),
+            new ScriptedRaft(new InvalidOperationException("consensus is tearing down")),
             TestContext.Current.CancellationToken);
 
         Assert.Equal(LeaveClusterOutcome.NotInitialized, result.Outcome);
@@ -239,7 +439,7 @@ public sealed class TestClusterLeave : BaseCluster
         await cts.CancelAsync();
 
         LeaveClusterResult result = await ClusterLeave.ExecuteAsync(
-            new ThrowingRaft(new OperationCanceledException()), cts.Token);
+            new ScriptedRaft(new OperationCanceledException()), cts.Token);
 
         // Unresolved, never mistaken for a completed removal: the caller must re-read the roster.
         Assert.Equal(LeaveClusterOutcome.Timeout, result.Outcome);
@@ -306,25 +506,51 @@ public sealed class TestClusterLeave : BaseCluster
     }
 
     /// <summary>
-    /// An <see cref="IRaft"/> whose leave request fails the way a node whose consensus layer is
-    /// already tearing down would; everything else throws so an unexpected dependency is visible.
+    /// An <see cref="IRaft"/> with a fixed roster and a fixed answer to a leave request: a failure,
+    /// the way a node whose consensus layer is already tearing down would fail, or a result. It
+    /// counts the leave requests it gets. Everything else throws so an unexpected dependency is
+    /// visible.
     /// </summary>
-    private sealed class ThrowingRaft : IRaft
+    private sealed class ScriptedRaft : IRaft
     {
-        private readonly Exception failure;
+        private readonly Exception? failure;
 
-        public ThrowingRaft(Exception failure) { this.failure = failure; }
+        private readonly LeaveClusterResult answer;
 
-        public Task<LeaveClusterResult> RequestLeaveAsync(CancellationToken cancellationToken = default) =>
-            Task.FromException<LeaveClusterResult>(failure);
+        private readonly ClusterMembership roster;
 
-        public ClusterMembership GetMembership() => new();
+        public ScriptedRaft(Exception failure)
+        {
+            this.failure = failure;
+            roster = new();
+        }
+
+        public ScriptedRaft(ClusterMembership roster, LeaveClusterResult answer)
+        {
+            this.roster = roster;
+            this.answer = answer;
+        }
+
+        public const string LocalEndpoint = "localhost:8080";
+
+        public int LeaveRequests { get; private set; }
+
+        public Task<LeaveClusterResult> RequestLeaveAsync(CancellationToken cancellationToken = default)
+        {
+            LeaveRequests++;
+
+            return failure is null
+                ? Task.FromResult(answer)
+                : Task.FromException<LeaveClusterResult>(failure);
+        }
+
+        public ClusterMembership GetMembership() => roster;
 
         public bool IsInitialized => true;
         public bool Joined => true;
         public ClusterMemberRole LocalRole => ClusterMemberRole.Voter;
         public RaftConfiguration Configuration { get; } = new();
-        public string GetLocalEndpoint() => "localhost:8080";
+        public string GetLocalEndpoint() => LocalEndpoint;
 
         public Task LeaveCluster(bool dispose = false, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task JoinCluster(CancellationToken cancellationToken = default) => throw new NotImplementedException();

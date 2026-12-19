@@ -220,6 +220,23 @@ On the shutdown-flag path the node stops without committing a removal.
 > removal. The cluster treats this as a terminal refusal: never retry it. Add a Voter first, or stop
 > the cluster outright instead of shrinking it. Your data and roster are left intact either way.
 
+A standalone (single-node) server and an embedded node refuse the leave in the same way. Such a node
+forms its quorum from two in-process witnesses that hold no data. The roster lists the witnesses as
+Voters, but they do not count as Voters for this check, because the node is the only one that holds
+data. The answer is `RefusedInsufficientVoters` (409), and the node keeps its role and continues to
+serve.
+
+Versions up to and including 1.21.1 accept this request on a standalone or embedded node. They answer
+`Committed` and commit the removal of the node from its own roster. Such a node cannot be recovered:
+
+- It reports `NotMember`, and no write commits.
+- A restart on the same data directory restores the same roster.
+- The node does not join again, because it left by request.
+- No command rewrites a committed roster.
+
+The data stays on disk in the data directory. Do not send a leave request to a standalone or embedded
+node of those versions.
+
 ### Automatic eviction of a dead node (SWIM)
 If a node crashes or becomes unreachable **without** leaving, the cluster detects it through a gossip +
 failure-detector layer (SWIM) and evicts it through the committed roster path. Detection is governed by

@@ -22,6 +22,13 @@ internal sealed class EmbeddedRaftCommunication : ICommunication
     ];
 
     /// <summary>
+    /// The endpoints of <see cref="Witnesses"/>, in the form the roster stores. A standalone node
+    /// declares them to consensus as voters that hold no data.
+    /// </summary>
+    public static readonly IReadOnlyCollection<string> WitnessEndpoints =
+        Witnesses.ConvertAll(static witness => witness.Endpoint);
+
+    /// <summary>
     /// True when <paramref name="endpoint"/> names one of the phantom witnesses. The witnesses are
     /// in the Raft roster of a standalone node, but they have no Kahuna transport and hold no data,
     /// so a fan-out to the peers that may hold a copy of the data must leave them out.
