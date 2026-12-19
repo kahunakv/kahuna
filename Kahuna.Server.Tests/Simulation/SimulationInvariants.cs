@@ -1,5 +1,6 @@
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
+using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence.Backend;
 using Kommander;
@@ -7,6 +8,7 @@ using Kommander.Data;
 using Kommander.Diagnostics;
 using Kommander.Simulation;
 using Kommander.Simulation.Invariants;
+using Kommander.Time;
 
 namespace Kahuna.Server.Tests.Simulation;
 
@@ -27,6 +29,8 @@ namespace Kahuna.Server.Tests.Simulation;
 /// fencing token of a lock in the store of one incarnation never goes back.</item>
 /// <item><see cref="RangeMapValid"/>: the range map of each node covers each key space with no gap and no
 /// overlap.</item>
+/// <item><see cref="HeldRangeLocksStay"/>: a node that leads a partition without a break keeps the range locks that
+/// the partition granted to a transaction that still runs.</item>
 /// </list>
 /// After a heal and a settle, <see cref="CheckConverged"/> adds five rules: each data partition that has a replica set
 /// has a voter on each node and no replication factor of its own (<see cref="ReplicaSetsFull"/>), no prepared intent
@@ -55,6 +59,12 @@ internal sealed class SimulationInvariants
 
     /// <summary>A range map with a gap, an overlap or an empty range.</summary>
     public const string RangeMapValid = "range-map-valid";
+
+    /// <summary>
+    /// The leader of a partition lost a range lock of a transaction that still runs and that sent nothing, with no
+    /// change of the leader, of the term or of the range of the lock. See <see cref="CheckHeldRangeLocksAsync"/>.
+    /// </summary>
+    public const string HeldRangeLocksStay = "held-range-locks-stay";
 
     /// <summary>A prepared intent that stays after a heal and a settle.</summary>
     public const string NoUnresolvedIntents = "no-unresolved-intents";
@@ -102,7 +112,22 @@ internal sealed class SimulationInvariants
     /// <summary>The copies of a partition that a node incarnation deleted since the last step.</summary>
     private readonly List<(int Node, int Incarnation, int Partition)> deletedCopies = [];
 
+    /// <summary>
+    /// Where each held range lock was in the lock table of the leader of its partition, by lock and node, as of the
+    /// last step.
+    /// </summary>
+    private Dictionary<(HeldRangeLock Lock, int Node), RangeLockSighting> rangeLockSightings = [];
+
     public SimulationInvariants(KahunaSimulationCluster cluster) => this.cluster = cluster;
+
+    /// <summary>
+    /// The range locks that the clients hold and do not touch at this moment. Null turns the check of
+    /// <see cref="HeldRangeLocksStay"/> off.
+    /// </summary>
+    public Func<IReadOnlyList<HeldRangeLock>>? HeldRangeLocks { get; set; }
+
+    /// <summary>The real time that the check gives one read of a lock table.</summary>
+    public static readonly TimeSpan RangeLockReadTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>Whether the store check runs. It reads every key of every store at every step.</summary>
     public bool CheckStores { get; set; } = true;
@@ -237,7 +262,174 @@ internal sealed class SimulationInvariants
             }
         }
 
-        return Task.CompletedTask;
+        return HeldRangeLocks is null ? Task.CompletedTask : CheckHeldRangeLocksAsync(stepNumber, HeldRangeLocks);
+    }
+
+    /// <summary>
+    /// Checks that no leader lost a range lock that a transaction holds. A range lock is in the memory of the leader
+    /// of the partition that granted it. The check fails when all of these are true:
+    /// <list type="bullet">
+    /// <item>The lock was in the table of a node at the step before, and the node led the partition of the lock.</item>
+    /// <item>The node still leads that partition, in the same term and the same incarnation, and the range of the lock
+    /// has the same partition and the same generation.</item>
+    /// <item>The lock is not in the table of the node.</item>
+    /// <item>The holder kept the lock in <paramref name="heldRangeLocks"/> from the step before to the end of this
+    /// read, so the holder sent nothing that releases it.</item>
+    /// <item>A node holds the session of the transaction and takes its operations, so no rollback released the
+    /// lock.</item>
+    /// </list>
+    /// The lease of a lock is longer than the timeout of its transaction (<see cref="SimulationClient.RangeLockLeaseMilliseconds"/>),
+    /// so a lease that ends is not a cause. A node with a busy actor is not read at that step.
+    /// </summary>
+    private async Task CheckHeldRangeLocksAsync(int stepNumber, Func<IReadOnlyList<HeldRangeLock>> heldRangeLocks)
+    {
+        IReadOnlyList<HeldRangeLock> before = heldRangeLocks();
+
+        if (before.Count == 0)
+        {
+            rangeLockSightings.Clear();
+            return;
+        }
+
+        Dictionary<(HeldRangeLock Lock, int Node), RangeLockSighting> sightings = new(before.Count * cluster.NodeCount);
+        List<(HeldRangeLock Lock, KahunaSimulationNode Node, RangeLockSighting Sighting)>? missing = null;
+
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            if (!node.IsRunning || !node.ActorsIdle())
+                continue;
+
+            KeyValuesManager keyValues = ((KahunaManager)node.Node!.Kahuna).KeyValues;
+            Dictionary<string, List<KeyValueRangeLock>?> tables = new(StringComparer.Ordinal);
+
+            foreach (HeldRangeLock held in before)
+            {
+                if (!tables.TryGetValue(held.KeySpace, out List<KeyValueRangeLock>? table))
+                {
+                    table = await ReadRangeLocksAsync(node, keyValues, held.KeySpace).ConfigureAwait(false);
+                    tables[held.KeySpace] = table;
+                }
+
+                // After the read of the table, so a loss of leadership before the read shows here.
+                if (table is null || SightingOf(node, keyValues, held, stepNumber) is not { } sighting)
+                    continue;
+
+                if (Holds(table, held))
+                    sightings[(held, node.Index)] = sighting;
+                else if (rangeLockSightings.TryGetValue((held, node.Index), out RangeLockSighting last) && last == sighting with { Step = stepNumber - 1 })
+                    (missing ??= []).Add((held, node, sighting));
+            }
+        }
+
+        rangeLockSightings = sightings;
+
+        if (missing is null)
+            return;
+
+        IReadOnlyList<HeldRangeLock> after = heldRangeLocks();
+
+        foreach ((HeldRangeLock held, KahunaSimulationNode node, RangeLockSighting sighting) in missing)
+        {
+            if (!after.Contains(held) || !SessionTakesOperations(held.TransactionId))
+                continue;
+
+            throw new InvariantViolationException(
+                HeldRangeLocksStay,
+                $"Step {stepNumber}: node {node.Index} leads partition {sighting.Partition} in term {sighting.Term}, as at the step before, " +
+                $"and its lock table lost the range lock of transaction {held.TransactionId} on {held.Key}. The transaction still runs and released nothing.",
+                stepNumber, null, null, null);
+        }
+    }
+
+    /// <summary>
+    /// The partition that grants a lock on one key under the range map of <paramref name="node"/>, with the term of
+    /// the node for it, when the node leads that partition; else null. The rule is the one of the lock call: the
+    /// partition of the range that holds the key, or the partition of the first key of the key space when the key is
+    /// the first key of a range or the key space has no ranges.
+    /// </summary>
+    private static RangeLockSighting? SightingOf(KahunaSimulationNode node, KeyValuesManager keyValues, HeldRangeLock held, int stepNumber)
+    {
+        RaftManager raft = node.Raft!;
+
+        try
+        {
+            RangeMap map = keyValues.RangeMapStore.Current;
+            ArraySegment<RangeDescriptor> ranges = map.FindIntersecting(held.KeySpace, held.Key, held.Key);
+            int partitionId;
+            long generation;
+
+            if (ranges.Count == 1)
+            {
+                partitionId = ranges[0].PartitionId;
+                generation = ranges[0].Generation;
+            }
+            else if (ranges.Count == 0 && DataPartitionRouter.HashPoolSizeOf(raft.GetPartitionMap()) is > 0 and int hashPoolSize)
+            {
+                string firstKey = held.KeySpace + "/";
+                partitionId = PartitionDataEnumerator.OwnerOfKey(map, firstKey, hashPoolSize);
+                generation = map.FindCovering(firstKey)?.Generation ?? 0;
+            }
+            else
+            {
+                return null;
+            }
+
+            ValueTask<bool> leads = raft.AmILeaderQuick(partitionId);
+
+            if (!leads.IsCompletedSuccessfully || !leads.Result)
+                return null;
+
+            return new RangeLockSighting(stepNumber, node.Incarnation, partitionId, generation, raft.GetPartitionTerm(partitionId));
+        }
+        catch (Exception ex) when (ex is RaftException or PartitionNotHostedException or ObjectDisposedException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The range locks of a key space in the memory of a node, or null when the node gave no answer.</summary>
+    private async Task<List<KeyValueRangeLock>?> ReadRangeLocksAsync(KahunaSimulationNode node, KeyValuesManager keyValues, string keySpace)
+    {
+        try
+        {
+            return await keyValues.GetRangeLocksAsync(keySpace).WaitAsync(RangeLockReadTimeout).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or ObjectDisposedException or InvalidOperationException or KahunaServerException)
+        {
+            cluster.Record($"range locks of {keySpace} on node {node.Index} not read: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    private static bool Holds(List<KeyValueRangeLock> table, HeldRangeLock held)
+    {
+        foreach (KeyValueRangeLock rangeLock in table)
+        {
+            if (rangeLock.TransactionId == held.TransactionId
+                && string.Equals(rangeLock.StartKey, held.Key, StringComparison.Ordinal)
+                && string.Equals(rangeLock.EndKey, held.Key, StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Whether a running node holds the session of the transaction and takes its operations.</summary>
+    private bool SessionTakesOperations(HLCTimestamp transactionId)
+    {
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            if (!node.IsRunning)
+                continue;
+
+            foreach (TransactionSessionInfo session in ((KahunaManager)node.Node!.Kahuna).KeyValues.GetLocalTransactionSessions())
+            {
+                if (session.TransactionId == transactionId)
+                    return session.AcceptingOperations;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Checks that <paramref name="map"/> covers each key space with no gap, no overlap and no empty range.</summary>
@@ -707,3 +899,12 @@ internal sealed class SimulationInvariants
         public bool HostsLock(string resource) => raft is null || raft.HostsPartition(OwnerOfLock(resource));
     }
 }
+
+/// <summary>
+/// A range lock on one key that a transaction holds while it sends nothing. See
+/// <see cref="SimulationInvariants.HeldRangeLocksStay"/>.
+/// </summary>
+internal sealed record HeldRangeLock(HLCTimestamp TransactionId, string KeySpace, string Key);
+
+/// <summary>A held range lock in the table of the leader of its partition at one step.</summary>
+internal readonly record struct RangeLockSighting(int Step, int Incarnation, int Partition, long Generation, long Term);

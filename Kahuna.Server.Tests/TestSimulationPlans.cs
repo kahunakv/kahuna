@@ -158,6 +158,58 @@ public sealed class TestSimulationPlans
     }
 
     /// <summary>
+    /// The plan splits the ranged key space, so the lists are in the upper range, on partition 3. Partition 1 keeps the
+    /// lower range, which holds the first key of the key space. Node 0 takes the leadership of both partitions. A
+    /// transaction then reads the two lists under Shared range locks and waits one simulated second. In that time
+    /// partition 1 moves to node 1. Node 0 still leads partition 3, so it must keep the locks, which are in its memory
+    /// only. A second transaction then asks for an Exclusive lock on one of the lists, and node 0 must refuse it.
+    /// <para>A node that drops the locks of the whole key space with partition 1 fails the run twice: the check of
+    /// held range locks fails at the step of the move, and without that check the two transactions commit and the
+    /// list-append checker reports a cycle.</para>
+    /// </summary>
+    [Fact]
+    public async Task LeaderMoveOfASiblingRange_KeepsTheRangeLocksOfAWaitingTransaction_AndEveryCheckPasses()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        PlanFile<KahunaActionKind> plan = PlanCorpus.Read<KahunaActionKind>(Path.Combine(CorpusDirectory, "leader-move-of-a-sibling-range-under-a-held-range-lock.plan.txt"));
+        KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+        Assert.True(mix.RangeMoves);
+        Assert.True(mix.LockedAppends);
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, null, deadline.Token);
+        Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+        foreach (string line in result.Journal.Where(line => line.Contains("split ", StringComparison.Ordinal)
+            || line.Contains("transfer leader", StringComparison.Ordinal)
+            || line.Contains("range lock", StringComparison.Ordinal)
+            || line.Contains("locked append", StringComparison.Ordinal)))
+            output.WriteLine(line);
+
+        Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error}");
+
+        // The split points in ordinal order are the four accounts and the two lists, so value 2 is kv/bank2.
+        Assert.Contains(result.Journal, line => line.Contains("split kv at kv/bank2 through node", StringComparison.Ordinal)
+            && line.Contains(": Succeeded, partition 3,", StringComparison.Ordinal));
+
+        // Node 0 leads both partitions before the move: each transfer to it took effect or found it the leader.
+        foreach (int partitionId in new[] { 1, 3 })
+        {
+            Assert.Contains(result.Journal, line => line.Contains($"transfer leader of partition {partitionId} ", StringComparison.Ordinal)
+                && (line.EndsWith("to node 0: Success", StringComparison.Ordinal) || line.EndsWith("to node 0: skipped, leader 0", StringComparison.Ordinal)));
+        }
+
+        Assert.Contains(result.Journal, line => line.EndsWith("transfer leader of partition 1 from node 0 to node 1: Success", StringComparison.Ordinal));
+
+        // The second transaction is refused, and the first one commits: eight setup and final transactions, and it.
+        Assert.Contains(result.Journal, line => line.Contains("Exclusive range lock on kv/list1 in", StringComparison.Ordinal)
+            && line.Contains("answered AlreadyLocked, holder", StringComparison.Ordinal));
+        Assert.Contains("appends 10 (ok 9, fail 1, unknown 0)", result.Histories, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Each partition starts with a replica on each node. The plan sets a replication factor of 1 on partition 1 and of
     /// 2 on partition 2 while every workload runs, so the placement pass removes replicas from both, and then clears
     /// both factors, so it adds the replicas back. Each factor must reach the partition map: a run in which no replica

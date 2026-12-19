@@ -54,6 +54,18 @@ internal sealed class SimulationClient
     /// </summary>
     public const int RangeMoveTimeoutMilliseconds = 60_000;
 
+    /// <summary>
+    /// The lease of a range lock of a locked append, in simulated milliseconds. It is longer than the timeout of the
+    /// transaction, so the lease does not end under a transaction that still runs.
+    /// </summary>
+    public const int RangeLockLeaseMilliseconds = 10_000;
+
+    /// <summary>The range lock calls a client sends again after an answer that asks for a retry.</summary>
+    public const int RangeLockRetries = 3;
+
+    /// <summary>The wait before the first retry of a range lock call, in simulated milliseconds. It doubles for each retry.</summary>
+    public const int RangeLockRetryDelayMilliseconds = 50;
+
     /// <summary>The size under which a merge pass of this client merges two ranges: larger than any range of a run.</summary>
     public const int MergeAnySize = 1_000;
 
@@ -118,6 +130,9 @@ internal sealed class SimulationClient
 
     /// <summary>The range splits, the merge passes and the replication factor changes of the run, with what each did.</summary>
     public List<ClusterMove> Moves { get; } = [];
+
+    /// <summary>See <see cref="HeldRangeLocks"/>. Guarded by <see cref="gate"/>.</summary>
+    private readonly List<HeldRangeLock> heldRangeLocks = [];
 
     /// <summary>The data partition on which each replica slot set a replication factor, by slot. Guarded by <see cref="gate"/>.</summary>
     private readonly Dictionary<int, int> trimmedPartitions = [];
@@ -378,6 +393,132 @@ internal sealed class SimulationClient
 
         lock (gate)
             Appends.Add(new AppendTxn(id, nodeIndex, mops, invoke, complete, outcome));
+    }
+
+    /// <summary>
+    /// One list-append transaction that takes range locks and has no read validation, so its locks alone keep it
+    /// serializable. It takes a Shared lock on <paramref name="readKey"/> and reads it, takes a Shared lock on
+    /// <paramref name="appendKey"/> and reads it, waits <paramref name="holdMilliseconds"/> of simulated time, takes an
+    /// Exclusive lock on <paramref name="appendKey"/>, and writes its list. Each lock covers one key and lasts to the
+    /// commit. During the wait the Shared locks are in <see cref="HeldRangeLocks"/>.
+    /// </summary>
+    public async Task LockedAppendAsync(int nodeIndex, string readKey, string appendKey, int holdMilliseconds)
+    {
+        int id = NextId();
+        int value = NextValue();
+        long invoke = Tick();
+        List<AppendMop> mops = [];
+
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "locked append", KeyValueTransactionLocking.Pessimistic, async (connection, handle, ct) =>
+        {
+            List<HeldRangeLock> shared = new(2);
+
+            if (!string.Equals(readKey, appendKey, StringComparison.Ordinal))
+            {
+                if (!await AcquirePointRangeLockAsync(connection, handle, readKey, RangeLockMode.Shared, ct).ConfigureAwait(false))
+                    return false;
+
+                shared.Add(new HeldRangeLock(handle.TransactionId, KeySpaceOf(readKey), readKey));
+
+                (bool readOk, string? readText) = await TransactionalReadAsync(connection, handle, readKey, ct).ConfigureAwait(false);
+                if (!readOk)
+                    return false;
+
+                mops.Add(new AppendMop(false, readKey, Read: ParseList(readText)));
+            }
+
+            if (!await AcquirePointRangeLockAsync(connection, handle, appendKey, RangeLockMode.Shared, ct).ConfigureAwait(false))
+                return false;
+
+            shared.Add(new HeldRangeLock(handle.TransactionId, KeySpaceOf(appendKey), appendKey));
+
+            (bool ok, string? current) = await TransactionalReadAsync(connection, handle, appendKey, ct).ConfigureAwait(false);
+            if (!ok)
+                return false;
+
+            List<int> list = ParseList(current);
+            mops.Add(new AppendMop(false, appendKey, Read: list.ToArray()));
+
+            if (holdMilliseconds > 0)
+            {
+                lock (gate)
+                    heldRangeLocks.AddRange(shared);
+
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(holdMilliseconds), cluster.GetNode(nodeIndex).Clock.TimeProvider, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    // Before the next call of the transaction: that call or its failure can release a lock.
+                    lock (gate)
+                        heldRangeLocks.RemoveAll(shared.Contains);
+                }
+            }
+
+            if (!await AcquirePointRangeLockAsync(connection, handle, appendKey, RangeLockMode.Exclusive, ct).ConfigureAwait(false))
+                return false;
+
+            list.Add(value);
+            mops.Add(AppendMop.Append(appendKey, value));
+
+            return await TransactionalWriteAsync(connection, handle, appendKey, string.Join(',', list), ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+
+        long complete = outcome == OpOutcome.Unknown ? long.MaxValue : Tick();
+
+        lock (gate)
+            Appends.Add(new AppendTxn(id, nodeIndex, mops, invoke, complete, outcome));
+    }
+
+    /// <summary>
+    /// The Shared range locks of the transactions that wait between their reads and their write. A transaction sends
+    /// nothing while its locks are in the list, so only the cluster can remove them from a lock table.
+    /// </summary>
+    public IReadOnlyList<HeldRangeLock> HeldRangeLocks()
+    {
+        lock (gate)
+            return heldRangeLocks.ToArray();
+    }
+
+    /// <summary>The key space of a workload key: the text before its last '/'.</summary>
+    private static string KeySpaceOf(string key) => key[..key.LastIndexOf('/')];
+
+    /// <summary>
+    /// Takes a range lock on one key for the transaction, and writes a refusal to the journal. A lock call that
+    /// answers MustRetry or WaitingForReplication is sent again with the same operation id, up to
+    /// <see cref="RangeLockRetries"/> times.
+    /// </summary>
+    private async Task<bool> AcquirePointRangeLockAsync(
+        SimulatedNodeConnection connection, TransactionHandle handle, string key, RangeLockMode mode, CancellationToken ct)
+    {
+        string keySpace = KeySpaceOf(key);
+        TransactionOperationId operationId = TransactionOperationId.NewRandom();
+
+        for (int attempt = 0; ; attempt++)
+        {
+            (KeyValueResponseType type, HLCTimestamp holder) = await connection.CallAsync(
+                nameof(IKahuna.LocateAndTryAcquireRangeLock),
+                kahuna => kahuna.LocateAndTryAcquireRangeLock(
+                    handle.TransactionId, keySpace, key, true, key, true, RangeLockLeaseMilliseconds, KeyValueDurability.Persistent, mode, ct,
+                    handle.CoordinatorKey, operationId),
+                ct).ConfigureAwait(false);
+
+            if (type == KeyValueResponseType.Locked)
+                return true;
+
+            bool transient = type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication;
+
+            if (!transient || attempt >= RangeLockRetries)
+            {
+                string by = holder == HLCTimestamp.Zero ? "" : $", holder {holder}";
+                cluster.Record($"{mode} range lock on {key} in {handle.TransactionId} answered {type}{by}");
+                return false;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(RangeLockRetryDelayMilliseconds << attempt), cluster.GetNode(connection.NodeIndex).Clock.TimeProvider, ct)
+                .ConfigureAwait(false);
+        }
     }
 
     private static List<int> ParseList(string? text)

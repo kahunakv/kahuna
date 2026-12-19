@@ -162,6 +162,15 @@ internal enum KahunaActionKind
     /// placement pass adds the replicas back.
     /// </summary>
     RestoreReplicas,
+
+    /// <summary>
+    /// Appends a new value to a list and reads the next list, through the target, under range locks: a Shared lock on
+    /// each key before its read, then an Exclusive lock on the list before its write, all held to the commit.
+    /// <c>value</c> holds the list and a wait between the reads and the write (see
+    /// <see cref="KahunaPlanVocabulary.LockedAppendValue"/>). During the wait the transaction holds its Shared locks
+    /// and sends nothing.
+    /// </summary>
+    LockedAppend,
 }
 
 /// <summary>How the plan machinery reads <see cref="KahunaActionKind"/>: which actions open a fault and which repair one.</summary>
@@ -180,6 +189,22 @@ internal sealed class KahunaPlanVocabulary : ScenarioVocabulary<KahunaActionKind
 
     /// <summary>The replication factor of a <see cref="KahunaActionKind.TrimReplicas"/> value: 1 or 2.</summary>
     public static int TrimReplicationFactor(long value) => 1 + (int)(Math.Max(0, value) % 2);
+
+    /// <summary>The length of one unit of the wait of a <see cref="KahunaActionKind.LockedAppend"/>, in simulated milliseconds.</summary>
+    public const int LockedAppendHoldUnitMilliseconds = 100;
+
+    /// <summary>The most units of wait that a <see cref="KahunaActionKind.LockedAppend"/> value holds.</summary>
+    public const int LockedAppendMaxHoldUnits = 15;
+
+    /// <summary>The value of a <see cref="KahunaActionKind.LockedAppend"/> action: the units of wait times 16, plus the list.</summary>
+    public static long LockedAppendValue(int list, int holdUnits) => holdUnits * 16L + list;
+
+    /// <summary>The list of a <see cref="KahunaActionKind.LockedAppend"/> value.</summary>
+    public static int LockedAppendList(long value) => (int)(Math.Max(0, value) % 16);
+
+    /// <summary>The wait of a <see cref="KahunaActionKind.LockedAppend"/> value, in simulated milliseconds.</summary>
+    public static int LockedAppendHoldMilliseconds(long value) =>
+        (int)Math.Min(LockedAppendMaxHoldUnits, Math.Max(0, value) / 16) * LockedAppendHoldUnitMilliseconds;
 
     public static string NodeName(int index) => "n" + index.ToString(CultureInfo.InvariantCulture);
 

@@ -47,6 +47,12 @@ internal sealed record KahunaPlanMix
     /// </summary>
     public bool ReplicaMoves { get; init; } = true;
 
+    /// <summary>
+    /// List appends under range locks (<see cref="KahunaActionKind.LockedAppend"/>). They write the lists of
+    /// <see cref="Appends"/>, and the list-append checker reads both histories as one.
+    /// </summary>
+    public bool LockedAppends { get; init; } = true;
+
     /// <summary>Register keys, list keys and lock owners.</summary>
     public int Keys { get; init; } = 3;
 
@@ -89,6 +95,7 @@ internal sealed record KahunaPlanMix
         // before a feature came.
         mix = mix with { RangeMoves = On("swarm-range-moves") };
         mix = mix with { ReplicaMoves = On("swarm-replica-moves") };
+        mix = mix with { LockedAppends = On("swarm-locked-appends") };
 
         if (!mix.Registers && !mix.Appends && !mix.Bank && !mix.Snapshots && !mix.Locks && !mix.Sequences)
             mix = mix with { Registers = true };
@@ -127,13 +134,14 @@ internal sealed record KahunaPlanMix
         yield return new("clock-skew", ClockSkew.ToString());
         yield return new("range-moves", RangeMoves.ToString());
         yield return new("replica-moves", ReplicaMoves.ToString());
+        yield return new("locked-appends", LockedAppends.ToString());
         yield return new("keys", Keys.ToString(System.Globalization.CultureInfo.InvariantCulture));
         yield return new("accounts", Accounts.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 
     /// <summary>
-    /// Reads the mix back from plan header lines. A missing line keeps its default, apart from range moves and replica
-    /// moves: a plan written before they were features has no line for them and ran without them.
+    /// Reads the mix back from plan header lines. A missing line keeps its default, apart from range moves, replica
+    /// moves and locked appends: a plan written before they were features has no line for them and ran without them.
     /// </summary>
     public static KahunaPlanMix FromHeader(IReadOnlyDictionary<string, string> header)
     {
@@ -156,6 +164,7 @@ internal sealed record KahunaPlanMix
             ClockSkew = Flag("clock-skew", mix.ClockSkew),
             RangeMoves = Flag("range-moves", false),
             ReplicaMoves = Flag("replica-moves", false),
+            LockedAppends = Flag("locked-appends", false),
             Keys = Number("keys", mix.Keys),
             Accounts = Number("accounts", mix.Accounts),
         };
@@ -239,6 +248,7 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
             (mix.NodeFaults ? 1 : 0, (int)KahunaActionKind.TransferLeader),
             (mix.RangeMoves ? 2 : 0, (int)KahunaActionKind.SplitRange),
             (mix.RangeMoves && splitsToMerge > 0 ? 2 : 0, (int)KahunaActionKind.MergeRanges),
+            (mix.LockedAppends ? 3 : 0, (int)KahunaActionKind.LockedAppend),
         ];
 
         int? drawn = DrawCategory(offers, "workload");
@@ -271,6 +281,9 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
             KahunaActionKind.ReserveRange => 2 + Random.NextInt("range", 0, 8),
             // A split adds partitions after the ones of the start. An id that no partition has yet makes no transfer.
             KahunaActionKind.TransferLeader => Random.NextInt("partition", 0, partitionCount + (mix.RangeMoves ? 3 : 0)),
+            // The wait is 0 to 300 simulated milliseconds, so a leader transfer or a range move can fall in it.
+            KahunaActionKind.LockedAppend => KahunaPlanVocabulary.LockedAppendValue(
+                Random.NextInt("key", 0, mix.Keys), Random.NextInt("hold", 0, 4)),
             _ => 0,
         };
 

@@ -261,8 +261,9 @@ on a real network.
 Each seed generates a plan: a list of client operations and faults that the runner applies to the
 cluster, one step at a time.
 
-- **Workloads:** register reads and writes, list appends, bank transfers and balance reads in
-  transactions, snapshot reads and writes, distributed locks, and sequences.
+- **Workloads:** register reads and writes, list appends, list appends under range locks, bank
+  transfers and balance reads in transactions, snapshot reads and writes, distributed locks, and
+  sequences.
 - **Faults:** node crashes, restarts and pauses, network isolation, blocked links, lost replies,
   duplicate requests, slow disks, failed disk writes, full disks, slow Raft logs, clock skew,
   leader transfers, and crashes of a transaction coordinator.
@@ -275,8 +276,9 @@ checks the results:
   consistent snapshot cuts, lock mutual exclusion, and the values the sequencer hands out.
 - **State invariants:** every replica holds the same data, no transaction intent stays unresolved,
   every node holds the same range map, every replica set is complete, store revisions never go
-  back, a lock has one owner at a time, and a call that its caller stopped waiting for still ends on
-  a node that runs.
+  back, a lock has one owner at a time, a node that keeps the leadership of a partition keeps the
+  range locks of the transactions that still run, and a call that its caller stopped waiting for
+  still ends on a node that runs.
 
 The simulation runs in two places:
 

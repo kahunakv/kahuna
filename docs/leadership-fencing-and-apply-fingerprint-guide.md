@@ -163,7 +163,10 @@ the current leadership.
 
 **Leadership loss drops belief-only state.** When Raft reports that this node stopped leading a
 partition, every key-value shard drops the staged transactional entries, their write intents, and
-the exclusive prefix and range locks of that partition. Committed entries stay. The node logs:
+the exclusive prefix and range locks of that partition. Committed entries stay. A key space with more
+than one range has one partition for each range, and one shard holds the range locks of all of them. The
+shard drops the range locks that the lost partition granted and keeps the range locks of the other
+partitions of the key space, which the node can still lead. The node logs:
 
 ```
 KeyValues: leadership of partition 2 lost in term 1; dropping the staged transactional writes and exclusive locks admitted under it

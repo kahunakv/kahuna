@@ -1,6 +1,7 @@
 using System.Text;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
+using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
@@ -340,6 +341,136 @@ public sealed class TestSimulationInvariants
 
         await AssertNextStepFailsAsync(cluster, SimulationInvariants.RangeMapValid, ct);
     }
+
+    /// <summary>
+    /// A node drops the range locks of a partition that it still leads, under a transaction that holds one of them and
+    /// sends nothing. The drop is the one of a leadership loss, sent for a partition whose leadership did not move.
+    /// </summary>
+    [Fact]
+    public async Task RangeLockThatItsLeaderDropsUnderAWaitingTransaction_FailsTheNextStep()
+    {
+        using CancellationTokenSource deadline = Deadline();
+        CancellationToken ct = deadline.Token;
+
+        await using KahunaSimulationCluster cluster = await KahunaSimulationCluster.StartAsync(new KahunaSimulationOptions { Seed = 73 }, ct);
+        await cluster.RunStepsAsync(2, ct);
+
+        (HeldRangeLock held, _, int leader, int partitionId) = await HoldRangeLockAsync(cluster, ct);
+        cluster.Invariants.HeldRangeLocks = () => [held];
+
+        // The check sees the lock in the table of the leader at this step.
+        await cluster.StepAsync(ct);
+
+        KahunaSimulationNode node = cluster.GetNode(leader);
+        await node.Node!.Kahuna.OnLeadershipLost(partitionId, node.Raft!.GetPartitionTerm(partitionId));
+
+        await AssertNextStepFailsAsync(cluster, SimulationInvariants.HeldRangeLocksStay, ct);
+    }
+
+    /// <summary>A range lock leaves the table of a node with the leadership of its partition, and the check passes.</summary>
+    [Fact]
+    public async Task RangeLockThatLeavesWithTheLeadershipOfItsPartition_PassesTheSteps()
+    {
+        using CancellationTokenSource deadline = Deadline();
+        CancellationToken ct = deadline.Token;
+
+        await using KahunaSimulationCluster cluster = await KahunaSimulationCluster.StartAsync(new KahunaSimulationOptions { Seed = 79 }, ct);
+        await cluster.RunStepsAsync(2, ct);
+
+        (HeldRangeLock held, _, int leader, int partitionId) = await HoldRangeLockAsync(cluster, ct);
+        cluster.Invariants.HeldRangeLocks = () => [held];
+        await cluster.StepAsync(ct);
+
+        KahunaSimulationNode from = cluster.GetNode(leader);
+        KahunaSimulationNode to = cluster.GetNode((leader + 1) % cluster.NodeCount);
+
+        RaftOperationStatus moved = await cluster.DriveAsync(from.Raft!.TransferLeadershipAsync(partitionId, to.Endpoint, ct), ct);
+        Assert.Equal(RaftOperationStatus.Success, moved);
+
+        await cluster.RunStepsAsync(8, ct);
+
+        Assert.Equal(to.Index, await cluster.GetLeaderIndexAsync(partitionId));
+        Assert.Empty(await RangeLocksOf(from, held.KeySpace));
+    }
+
+    /// <summary>
+    /// A transaction that rolls back releases its range lock. The lock stays in the list of held locks, as the lock of
+    /// a client that the check read before the rollback. No node holds the session, so the check passes.
+    /// </summary>
+    [Fact]
+    public async Task RangeLockOfATransactionThatRolledBack_PassesTheSteps()
+    {
+        using CancellationTokenSource deadline = Deadline();
+        CancellationToken ct = deadline.Token;
+
+        await using KahunaSimulationCluster cluster = await KahunaSimulationCluster.StartAsync(new KahunaSimulationOptions { Seed = 83 }, ct);
+        await cluster.RunStepsAsync(2, ct);
+
+        (HeldRangeLock held, TransactionHandle handle, int leader, _) = await HoldRangeLockAsync(cluster, ct);
+        cluster.Invariants.HeldRangeLocks = () => [held];
+        await cluster.StepAsync(ct);
+
+        KeyValueResponseType rolledBack = await cluster.RunAsync(
+            token => cluster.GetNode(0).Node!.Kahuna.LocateAndRollbackTransaction(handle, token), ct);
+        Assert.Equal(KeyValueResponseType.RolledBack, rolledBack);
+
+        await cluster.RunStepsAsync(8, ct);
+
+        Assert.Empty(await RangeLocksOf(cluster.GetNode(leader), held.KeySpace));
+    }
+
+    /// <summary>
+    /// Starts a transaction through node 0 and takes a Shared range lock on one key for it. Answers the lock, the
+    /// handle of the transaction, the node that holds the lock, and the partition that granted it.
+    /// </summary>
+    private static async Task<(HeldRangeLock Held, TransactionHandle Handle, int Leader, int PartitionId)> HoldRangeLockAsync(
+        KahunaSimulationCluster cluster, CancellationToken ct)
+    {
+        const string keySpace = "inject-range-lock";
+        const string key = keySpace + "/k";
+
+        IKahuna kahuna = cluster.GetNode(0).Node!.Kahuna;
+
+        (KeyValueResponseType started, TransactionHandle handle) = await cluster.RunAsync(
+            token => kahuna.LocateAndStartTransaction(
+                new KeyValueTransactionOptions { Locking = KeyValueTransactionLocking.Pessimistic, Timeout = 5_000 }, token),
+            ct);
+
+        Assert.Equal(KeyValueResponseType.Set, started);
+
+        TransactionOperationId operationId = TransactionOperationId.NewRandom();
+
+        (KeyValueResponseType locked, _) = await cluster.RunAsync(
+            token => kahuna.LocateAndTryAcquireRangeLock(
+                handle.TransactionId, keySpace, key, true, key, true, SimulationClient.RangeLockLeaseMilliseconds, KeyValueDurability.Persistent,
+                RangeLockMode.Shared, token, handle.CoordinatorKey, operationId),
+            ct);
+
+        Assert.Equal(KeyValueResponseType.Locked, locked);
+
+        int leader = -1;
+
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            if ((await RangeLocksOf(node, keySpace)).Count > 0)
+                leader = node.Index;
+        }
+
+        Assert.True(leader >= 0, "No node holds the range lock.");
+
+        KahunaSimulationNode holder = cluster.GetNode(leader);
+        int partitionId = PartitionDataEnumerator.OwnerOfKey(
+            ((KahunaManager)holder.Node!.Kahuna).KeyValues.RangeMapStore.Current,
+            keySpace + "/",
+            DataPartitionRouter.HashPoolSizeOf(holder.Raft!.GetPartitionMap()));
+
+        Assert.Equal(leader, await cluster.GetLeaderIndexAsync(partitionId));
+
+        return (new HeldRangeLock(handle.TransactionId, keySpace, key), handle, leader, partitionId);
+    }
+
+    private static Task<List<KeyValueRangeLock>> RangeLocksOf(KahunaSimulationNode node, string keySpace) =>
+        ((KahunaManager)node.Node!.Kahuna).KeyValues.GetRangeLocksAsync(keySpace);
 
     [Fact]
     public async Task StoreThatDiffersAfterTheHeal_FailsTheConvergenceCheck()

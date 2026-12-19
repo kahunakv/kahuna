@@ -278,11 +278,14 @@ internal static class KahunaPlanRunner
                 await RegisterRangedKeySpaceAsync(cluster, RangedKeySpace, cancellationToken).ConfigureAwait(false);
 
                 string[] written = client.Keys.Written(
-                    mix.Registers ? mix.Keys : 0, mix.Appends ? mix.Keys : 0, mix.Bank ? mix.Accounts : 0, mix.Snapshots);
+                    mix.Registers ? mix.Keys : 0, mix.Appends || mix.LockedAppends ? mix.Keys : 0, mix.Bank ? mix.Accounts : 0, mix.Snapshots);
 
                 // With no key-value workload a split still moves the empty range.
                 state.SplitPoints = written.Length > 0 ? written : [RangedKeySpace + "/m"];
             }
+
+            if (mix.LockedAppends)
+                cluster.Invariants.HeldRangeLocks = client.HeldRangeLocks;
 
             if (mix.Bank)
                 await client.SetUpBankAsync(mix.Accounts, 100, cancellationToken).ConfigureAwait(false);
@@ -317,7 +320,7 @@ internal static class KahunaPlanRunner
             if (mix.Registers)
                 checks.Add(RegisterChecker.Check(client.Registers));
 
-            if (mix.Appends)
+            if (mix.Appends || mix.LockedAppends)
                 checks.Add(AppendChecker.Check(client.Appends));
 
             if (mix.Bank)
@@ -396,7 +399,7 @@ internal static class KahunaPlanRunner
         client.Label = "final read";
 
         HashSet<string> registers = mix.Registers ? Enumerable.Range(0, mix.Keys).Select(client.Keys.Register).ToHashSet(StringComparer.Ordinal) : [];
-        HashSet<string> lists = mix.Appends ? Enumerable.Range(0, mix.Keys).Select(client.Keys.List).ToHashSet(StringComparer.Ordinal) : [];
+        HashSet<string> lists = mix.Appends || mix.LockedAppends ? Enumerable.Range(0, mix.Keys).Select(client.Keys.List).ToHashSet(StringComparer.Ordinal) : [];
         bool bank = mix.Bank && client.Accounts.Count > 0;
 
         for (int round = 0; round < FinalReadRounds && (registers.Count > 0 || lists.Count > 0 || bank); round++)
@@ -682,6 +685,14 @@ internal static class KahunaPlanRunner
             case KahunaActionKind.Append:
                 client.Start(() => client.AppendAsync(target, client.Keys.List((value + 1) % Math.Max(1, mix.Keys)), client.Keys.List(value)));
                 break;
+
+            case KahunaActionKind.LockedAppend:
+                {
+                    int list = KahunaPlanVocabulary.LockedAppendList(action.Value) % Math.Max(1, mix.Keys);
+                    int hold = KahunaPlanVocabulary.LockedAppendHoldMilliseconds(action.Value);
+                    client.Start(() => client.LockedAppendAsync(target, client.Keys.List((list + 1) % Math.Max(1, mix.Keys)), client.Keys.List(list), hold));
+                    break;
+                }
 
             case KahunaActionKind.Transfer:
                 if (client.Accounts.Count > 0)
