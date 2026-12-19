@@ -71,11 +71,15 @@ internal static class BackupFilePermissions
     /// on POSIX, must not be group- or world-writable (which would let another user tamper with the
     /// artifacts or their recorded digests). Throws <see cref="BackupInsecureRootException"/> otherwise.
     /// Windows relies on NTFS ACLs; only the reparse-point check applies there.
+    /// <para>
+    /// The message names the directory and its mode, because a node checks more than one root. It goes to
+    /// the node's log only: the outcome a caller receives carries a fixed message with no path.
+    /// </para>
     /// </summary>
     public static void EnsureRootSecure(string path)
     {
         if (Directory.Exists(path) && IsReparsePoint(path))
-            throw new BackupInsecureRootException("The backup directory is a symlink/reparse point.");
+            throw new BackupInsecureRootException($"The backup directory '{path}' is a symlink/reparse point.");
 
         if (OperatingSystem.IsWindows() || !Directory.Exists(path))
             return;
@@ -83,7 +87,8 @@ internal static class BackupFilePermissions
         UnixFileMode mode = File.GetUnixFileMode(path);
         if ((mode & GroupOrOtherWrite) != 0)
             throw new BackupInsecureRootException(
-                "The backup directory is group- or world-writable; another user could tamper with backups. " +
+                $"The backup directory '{path}' has mode {Convert.ToString((int)mode, 8).PadLeft(4, '0')} and is " +
+                "group- or world-writable; another user could tamper with backups. " +
                 "Restrict it to the server's user (0700) before enabling backups.");
     }
 

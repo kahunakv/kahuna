@@ -141,6 +141,24 @@ internal sealed partial class BackupService : IDisposable
     }
 
     /// <summary>
+    /// Refuses an operation when the backup root, or the scratch root when one is configured, is unsafe now.
+    /// The constructor and the storage make the same check once, when the node starts. A directory whose mode
+    /// changes afterwards, or that is replaced by a symlink, is seen here: every backup, restore and
+    /// garbage-collection pass calls this before it reads or writes the root.
+    /// <para>
+    /// The check reads the directory at the start of the operation. A change made while the operation runs
+    /// is seen by the next one.
+    /// </para>
+    /// </summary>
+    private void EnsureRootsSecure()
+    {
+        BackupFilePermissions.EnsureRootSecure(_backupDir);
+
+        if (_partScratchRoot is not null)
+            BackupFilePermissions.EnsureRootSecure(_partScratchRoot);
+    }
+
+    /// <summary>
     /// Logs the full, unsanitized detail of a failed backup/restore operation (the exception, including
     /// any absolute paths and backend text) against a short correlation id, so a caller who receives only
     /// a sanitized message + that id can be tied to this server-side line. The sanitized message returned
@@ -175,6 +193,8 @@ internal sealed partial class BackupService : IDisposable
         long start = ValueStopwatch.GetTimestamp();
         try
         {
+            EnsureRootsSecure();
+
             BackupManifest manifest = await _driver.TakeFullBackupAsync(
                 _artifacts, _catalog, snapshotT, BuildOwnerIdentity(), signManifest: ManifestSigner, ct: ct);
             RecordBackupSuccess(manifest, start);
@@ -215,6 +235,8 @@ internal sealed partial class BackupService : IDisposable
         long start = ValueStopwatch.GetTimestamp();
         try
         {
+            EnsureRootsSecure();
+
             // A parent chain composed from several nodes' shares covers partitions this node does not host. Its
             // incremental must cover them too — a chain is restorable only when every link covers the cluster —
             // so it is composed the same way.
@@ -278,6 +300,8 @@ internal sealed partial class BackupService : IDisposable
         long start = ValueStopwatch.GetTimestamp();
         try
         {
+            EnsureRootsSecure();
+
             BackupManifest manifest = await TakeCoordinatedLockedAsync(ct).ConfigureAwait(false);
             RecordBackupSuccess(manifest, start);
             KahunaBackupInfo dto = ToDto(manifest);
@@ -548,6 +572,9 @@ internal sealed partial class BackupService : IDisposable
     /// </summary>
     internal async Task<BackupGcInventory> PlanGarbageCollectionAsync(CancellationToken ct = default)
     {
+        // A plan made from a root another user can change says nothing reliable about what a pass would delete.
+        EnsureRootsSecure();
+
         IReadOnlyList<BackupManifest> manifests = await _catalog.ListAsync(ct).ConfigureAwait(false);
         HashSet<Guid> validIds = manifests.Select(m => m.BackupId).ToHashSet();
         IReadOnlyList<OrphanSweepCandidate> orphans = await BackupRetention.PlanOrphanSweepAsync(
@@ -574,6 +601,10 @@ internal sealed partial class BackupService : IDisposable
     // when a policy is configured), deleting whole chains descendants-first.
     private async Task<BackupGcInventory> RunGarbageCollectionLockedAsync(CancellationToken ct)
     {
+        // The pass deletes what the manifests in the root make unreachable, so it does not run on a root
+        // another user can change. This covers the request, the periodic pass and the pass after a backup.
+        EnsureRootsSecure();
+
         IReadOnlyList<BackupManifest> manifests = await _catalog.ListAsync(ct).ConfigureAwait(false);
         HashSet<Guid> validIds = manifests.Select(m => m.BackupId).ToHashSet();
 
@@ -812,6 +843,10 @@ internal sealed partial class BackupService : IDisposable
         try
         {
         ct.ThrowIfCancellationRequested();
+
+        // A restore trusts the manifests and the artifacts in the root, so it does not read a root another
+        // user can change.
+        EnsureRootsSecure();
 
         IReadOnlyList<BackupManifest> chain =
             await _catalog.ResolveAndValidateAsync(leafBackupId, ct).ConfigureAwait(false);

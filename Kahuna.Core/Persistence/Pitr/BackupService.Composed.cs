@@ -223,12 +223,20 @@ internal sealed partial class BackupService
             return BackupPartResult.Refused(BackupPartOutcome.NotCaughtUp, NotAppliedBeforeCaptureMessage(behind), behind);
 
         HashSet<int> partitions = [.. request.Partitions];
-        string root = CreateShareDirectory();
+        string? root = null;
         PreparedIntentCommitObservation? observation = null;
         HLCTimestamp cut = HLCTimestamp.Zero;
 
         try
         {
+            // The share is written under the scratch root and never under the backup root, so only the scratch
+            // root is checked. An unsafe one refuses the share as a failed capture, and the detail stays in
+            // this node's log.
+            if (_partScratchRoot is not null)
+                BackupFilePermissions.EnsureRootSecure(_partScratchRoot);
+
+            root = CreateShareDirectory();
+
             LocalDirectoryArtifactStore store = new(root, _clock);
             BackupCatalog catalog = new(new LocalDirectoryStorageTarget(root));
             BackupManifest manifest;
@@ -337,7 +345,9 @@ internal sealed partial class BackupService
         finally
         {
             observation?.Dispose();
-            TryDeleteDirectory(root);
+
+            if (root is not null)
+                TryDeleteDirectory(root);
         }
     }
 

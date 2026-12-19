@@ -76,7 +76,8 @@ public sealed class TestBackupService : IDisposable
         Func<int, HLCTimestamp>? appliedHlcProbe = null,
         int applyBarrierTimeoutMs = BackupDriver.DefaultApplyBarrierTimeoutMs,
         IBackupStorageTarget? manifests = null,
-        IBackupArtifactStore? artifacts = null)
+        IBackupArtifactStore? artifacts = null,
+        string? partScratchRoot = null)
     {
         raft ??= MakeRaft(wal, 1);
         return new BackupService(
@@ -97,6 +98,7 @@ public sealed class TestBackupService : IDisposable
             appliedHlcProbe: appliedHlcProbe,
             retentionPolicy: retentionPolicy,
             keyOwnership: keyOwnership,
+            partScratchRoot: partScratchRoot,
             applyBarrierTimeoutMs: applyBarrierTimeoutMs);
     }
 
@@ -805,6 +807,231 @@ public sealed class TestBackupService : IDisposable
 
         Assert.Throws<BackupInsecureRootException>(() =>
             MakeService("insecure_link", new InMemoryWAL(Log), new MemoryPersistenceBackend()));
+    }
+
+    // ── a root that becomes unsafe after the service is built ────────────────────────────────
+
+    private const UnixFileMode OwnerOnlyDir =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
+    private const UnixFileMode GroupWritableDir =
+        OwnerOnlyDir | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+        UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+
+    [Fact]
+    public async Task TakeFull_BackupDirMadeGroupWritableAfterStart_RefusedAndWritesNothing_OnPosix()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        MemoryPersistenceBackend backend = new();
+        InMemoryWAL wal = BuildWal((1, 1, 100));
+        Put(backend, "k1", Encoding.UTF8.GetBytes("v1"), 1);
+        BackupService svc = MakeService("late_insecure_full", wal, backend);
+        string dir = BackupDirPath("late_insecure_full");
+
+        File.SetUnixFileMode(dir, GroupWritableDir);
+
+        BackupInsecureRootException ex = await Assert.ThrowsAsync<BackupInsecureRootException>(
+            () => svc.TakeFullAsync(ct: TestContext.Current.CancellationToken));
+
+        // The message names the directory and the mode, so the node's log says which root to repair.
+        Assert.Contains(dir, ex.Message);
+        Assert.Contains("0775", ex.Message);
+        Assert.Empty(Directory.GetFileSystemEntries(dir));
+        // The check reports the mode and does not repair it.
+        Assert.Equal(GroupWritableDir, File.GetUnixFileMode(dir));
+
+        // The same service takes the backup once the directory is safe again: no restart is needed.
+        File.SetUnixFileMode(dir, OwnerOnlyDir);
+        Kahuna.Shared.Communication.Rest.KahunaBackupInfo dto = await svc.TakeFullAsync(ct: TestContext.Current.CancellationToken);
+        Assert.Equal("Full", dto.Type);
+    }
+
+    [Fact]
+    public async Task TakeIncrementalAndCoordinated_BackupDirMadeGroupWritableAfterStart_Refused_OnPosix()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        MemoryPersistenceBackend backend = new();
+        InMemoryWAL wal = BuildWal((1, 1, 100));
+        Put(backend, "k1", Encoding.UTF8.GetBytes("v1"), 1);
+        StubRaft raft = MakeRaft(wal, 1);
+        raft.IsLeader = true;
+        BackupService svc = MakeService("late_insecure_kinds", wal, backend, raft: raft);
+        string dir = BackupDirPath("late_insecure_kinds");
+
+        Kahuna.Shared.Communication.Rest.KahunaBackupInfo full = await svc.TakeFullAsync(ct: TestContext.Current.CancellationToken);
+        int entriesBefore = Directory.GetFileSystemEntries(dir).Length;
+
+        File.SetUnixFileMode(dir, GroupWritableDir);
+
+        await Assert.ThrowsAsync<BackupInsecureRootException>(
+            () => svc.TakeIncrementalAsync(full.BackupId, ct: TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<BackupInsecureRootException>(
+            () => svc.TakeCoordinatedBackupAsync(TestContext.Current.CancellationToken));
+
+        Assert.Equal(entriesBefore, Directory.GetFileSystemEntries(dir).Length);
+    }
+
+    [Fact]
+    public async Task TakeFull_BackupDirReplacedBySymlinkAfterStart_RefusedAndWritesNothing_OnPosix()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        MemoryPersistenceBackend backend = new();
+        InMemoryWAL wal = BuildWal((1, 1, 100));
+        Put(backend, "k1", Encoding.UTF8.GetBytes("v1"), 1);
+        BackupService svc = MakeService("late_symlink", wal, backend);
+        string dir = BackupDirPath("late_symlink");
+
+        // Another user who can rename the root swaps it for a link to a directory they own.
+        string moved = dir + "_moved";
+        Directory.Move(dir, moved);
+        Directory.CreateSymbolicLink(dir, moved);
+
+        await Assert.ThrowsAsync<BackupInsecureRootException>(
+            () => svc.TakeFullAsync(ct: TestContext.Current.CancellationToken));
+
+        Assert.Empty(Directory.GetFileSystemEntries(moved));
+    }
+
+    [Fact]
+    public async Task GarbageCollection_BackupDirMadeGroupWritableAfterStart_RefusedAndDeletesNothing_OnPosix()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        MemoryPersistenceBackend backend = new();
+        InMemoryWAL wal = BuildWal((1, 1, 100));
+        BackupService svc = MakeService("late_insecure_gc", wal, backend);
+        string dir = BackupDirPath("late_insecure_gc");
+
+        // An orphan a pass on a safe root reclaims.
+        string orphan = Path.Combine(dir, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(orphan);
+        File.WriteAllText(Path.Combine(orphan, "checkpoint"), "leftover");
+
+        File.SetUnixFileMode(dir, GroupWritableDir);
+
+        await Assert.ThrowsAsync<BackupInsecureRootException>(
+            () => svc.RunGarbageCollectionAsync(TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<BackupInsecureRootException>(
+            () => svc.PlanGarbageCollectionAsync(TestContext.Current.CancellationToken));
+        Assert.True(Directory.Exists(orphan));
+
+        File.SetUnixFileMode(dir, OwnerOnlyDir);
+        await svc.RunGarbageCollectionAsync(TestContext.Current.CancellationToken);
+        Assert.False(Directory.Exists(orphan));
+    }
+
+    [Fact]
+    public async Task Restore_BackupDirMadeGroupWritableAfterStart_RefusedWithNoTarget_OnPosix()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        MemoryPersistenceBackend backend = new();
+        InMemoryWAL wal = BuildWal((1, 1, 100));
+        Put(backend, "k1", Encoding.UTF8.GetBytes("v1"), 1);
+        BackupService svc = MakeService("late_insecure_restore", wal, backend);
+        string dir = BackupDirPath("late_insecure_restore");
+
+        Kahuna.Shared.Communication.Rest.KahunaBackupInfo full = await svc.TakeFullAsync(ct: TestContext.Current.CancellationToken);
+
+        File.SetUnixFileMode(dir, GroupWritableDir);
+
+        string target = Path.Combine(_tempRoot, "late_insecure_restore_target");
+        await Assert.ThrowsAsync<BackupInsecureRootException>(
+            () => svc.RestoreToAsync(full.BackupId, target, HLCTimestamp.Zero, ct: TestContext.Current.CancellationToken));
+        Assert.False(Directory.Exists(target));
+
+        File.SetUnixFileMode(dir, OwnerOnlyDir);
+        Kahuna.Shared.Communication.Rest.KahunaRestoreResponse ok =
+            await svc.RestoreToAsync(full.BackupId, target, HLCTimestamp.Zero, ct: TestContext.Current.CancellationToken);
+        Assert.Equal(target, ok.TargetDir);
+    }
+
+    [Fact]
+    public async Task TakeFull_ScratchRootMadeGroupWritableAfterStart_Refused_OnPosix()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        string scratch = Path.Combine(_tempRoot, "scratch_late_insecure");
+        Directory.CreateDirectory(scratch);
+        File.SetUnixFileMode(scratch, OwnerOnlyDir);
+
+        MemoryPersistenceBackend backend = new();
+        InMemoryWAL wal = BuildWal((1, 1, 100));
+        BackupService svc = MakeService("late_insecure_scratch", wal, backend, partScratchRoot: scratch);
+
+        File.SetUnixFileMode(scratch, GroupWritableDir);
+
+        BackupInsecureRootException ex = await Assert.ThrowsAsync<BackupInsecureRootException>(
+            () => svc.TakeFullAsync(ct: TestContext.Current.CancellationToken));
+
+        Assert.Contains(scratch, ex.Message);
+        Assert.Empty(Directory.GetFileSystemEntries(BackupDirPath("late_insecure_scratch")));
+    }
+
+    [Fact]
+    public async Task CaptureBackupPart_ScratchRootMadeGroupWritableAfterStart_RefusesTheShare_OnPosix()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        string scratch = Path.Combine(_tempRoot, "scratch_share");
+        Directory.CreateDirectory(scratch);
+        File.SetUnixFileMode(scratch, OwnerOnlyDir);
+
+        MemoryPersistenceBackend backend = new();
+        InMemoryWAL wal = BuildWal((1, 1, 100));
+        StubRaft raft = MakeRaft(wal, 1);
+        raft.IsLeader = true;
+        // No key ownership: a share that reaches the capture is refused there, with a message of its own.
+        BackupService svc = MakeService("share_scratch", wal, backend, raft: raft, partScratchRoot: scratch);
+
+        BackupPartRequest request = new(
+            BackupPartKind.Full,
+            [1],
+            BackupDriver.ComposeTopologyGeneration(raft.GetPartitionMap(), raft.GetPartitionGeneration, raft.MembershipVersion),
+            []);
+
+        BackupPartResult reached = await svc.CaptureBackupPartAsync(request, new UnusedPartSink(), TestContext.Current.CancellationToken);
+        Assert.Equal(BackupPartOutcome.Failed, reached.Outcome);
+        Assert.Contains("which partition owns a key", reached.Message);
+
+        File.SetUnixFileMode(scratch, GroupWritableDir);
+
+        BackupPartResult refused = await svc.CaptureBackupPartAsync(request, new UnusedPartSink(), TestContext.Current.CancellationToken);
+
+        // The coordinator gets the correlation id of the line in this node's log, and no path.
+        Assert.Equal(BackupPartOutcome.Failed, refused.Outcome);
+        Assert.Contains("(operation ", refused.Message);
+        Assert.DoesNotContain(scratch, refused.Message);
+        Assert.Empty(Directory.GetFileSystemEntries(scratch));
+    }
+
+    /// <summary>A sink for a share that must be refused before it proposes a cut or sends a byte.</summary>
+    private sealed class UnusedPartSink : IBackupPartSink
+    {
+        public ValueTask<HLCTimestamp> ProposeCutAsync(HLCTimestamp minInFlight, HLCTimestamp maxCommitted, CancellationToken ct) =>
+            throw new InvalidOperationException("The share proposed a cut.");
+
+        public ValueTask BeginFileAsync(string relativePath, CancellationToken ct) =>
+            throw new InvalidOperationException("The share sent an artifact.");
+
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct) =>
+            throw new InvalidOperationException("The share sent an artifact.");
+
+        public ValueTask EndFileAsync(CancellationToken ct) =>
+            throw new InvalidOperationException("The share sent an artifact.");
+
+        public ValueTask CapturedAsync(BackupManifest manifest, CancellationToken ct) =>
+            throw new InvalidOperationException("The share reported a capture.");
     }
 
     // ── authenticity: keyed MAC over the manifest ─────────────────────────────────────────────

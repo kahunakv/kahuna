@@ -117,6 +117,61 @@ public sealed class TestBackupStackIntegration : IDisposable
         Assert.DoesNotContain(tempRoot, ex.Message);
     }
 
+    // ── a backup directory that becomes unsafe while the node runs ───────────────────────────
+
+    [Fact]
+    public async Task BackupDirMadeGroupWritableWhileTheNodeRuns_EveryOperationAnswersInsecureRoot_OnPosix()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
+        string bakDir = BakDir("late_insecure");
+        await using EmbeddedKahunaNode node = new(new()
+        {
+            Storage = "memory",
+            WalStorage = "memory",
+            InitialPartitions = 1,
+            BackupDir = bakDir
+        }, loggerFactory);
+        await node.StartAsync(TestContext.Current.CancellationToken);
+
+        KahunaBackupInfo full = await node.Kahuna.TakeFullBackupAsync(TestContext.Current.CancellationToken);
+        int entriesBefore = Directory.GetFileSystemEntries(bakDir).Length;
+
+        File.SetUnixFileMode(bakDir, ownerOnly | UnixFileMode.GroupWrite);
+
+        string target = Path.Combine(tempRoot, "late_insecure_restored");
+        Func<Task>[] operations =
+        [
+            () => node.Kahuna.TakeFullBackupAsync(TestContext.Current.CancellationToken),
+            () => node.Kahuna.TakeIncrementalBackupAsync(full.BackupId, TestContext.Current.CancellationToken),
+            () => node.Kahuna.TakeCoordinatedBackupAsync(TestContext.Current.CancellationToken),
+            () => node.Kahuna.RunBackupGarbageCollectionAsync(dryRun: false, TestContext.Current.CancellationToken),
+            () => node.Kahuna.RunBackupGarbageCollectionAsync(dryRun: true, TestContext.Current.CancellationToken),
+            () => node.Kahuna.RestoreToAsync(full.BackupId, target, targetTimeMs: 0, TestContext.Current.CancellationToken),
+        ];
+
+        foreach (Func<Task> operation in operations)
+        {
+            KahunaBackupException ex = await Assert.ThrowsAsync<KahunaBackupException>(operation);
+
+            Assert.Equal(KahunaBackupOutcome.InsecureRoot, ex.Outcome);
+            // The caller gets the fixed message and the id of the log line; the path stays in the log.
+            Assert.Contains("(operation ", ex.Message);
+            Assert.DoesNotContain(tempRoot, ex.Message);
+        }
+
+        Assert.Equal(entriesBefore, Directory.GetFileSystemEntries(bakDir).Length);
+        Assert.False(Directory.Exists(target));
+
+        // The node takes backups again once the directory is safe, with no restart.
+        File.SetUnixFileMode(bakDir, ownerOnly);
+        KahunaBackupInfo next = await node.Kahuna.TakeFullBackupAsync(TestContext.Current.CancellationToken);
+        Assert.Equal("Full", next.Type);
+    }
+
     // ── C2: TakeFullBackupAsync flushes dirty data, returns Full DTO ────────────────────────
 
     [Fact]

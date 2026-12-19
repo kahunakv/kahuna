@@ -52,7 +52,9 @@ Before a provider opens the storage, Kahuna checks two directories:
 - the backup directory, which must not be a symlink and must not be writable by the group or by others
 - the scratch directory, with the same check. Kahuna then creates the scratch directory owner-only.
 
-Kahuna does these checks itself, so a provider cannot skip them.
+Kahuna does these checks itself, so a provider cannot skip them. It repeats them at the start of every
+backup, restore and garbage-collection pass, so a directory that becomes unsafe while the server runs
+refuses the operation with `InsecureRoot`.
 
 ### Exit codes of the server
 

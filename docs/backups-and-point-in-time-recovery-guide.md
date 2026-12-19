@@ -801,6 +801,14 @@ segments. Protect it accordingly.
   **refuses** a `BackupDir` that is a symlink or group/world-writable (outcome `InsecureRoot`) rather than
   writing tenant data somewhere another user could read or tamper with it. On Windows, NTFS ACL
   inheritance from an access-controlled parent is relied upon.
+
+  The server makes the same check again at the start of every backup, restore and garbage-collection
+  pass, on the backup directory and on the scratch directory when one is set. A directory that became
+  unsafe while the server runs refuses the operation with `InsecureRoot`, and the operation writes and
+  deletes nothing. The periodic garbage collection logs an error at each pass until the directory is
+  repaired. The server log names the directory and its mode; the answer to the caller carries no path.
+  Repair the directory (`chmod 700`) and send the request again. No restart is needed. The check reads
+  the directory at the start of an operation, so a change made during an operation is seen by the next one.
 - **Authenticated manifests (opt-in).** By default a manifest's per-file digests are plain SHA-256 stored
   in the (plaintext) manifest — good against accidental corruption, but anyone who can write `BackupDir`
   could rewrite a file *and* its recorded digest. Set `--pitr-backup-mac-key-file <path>` (JSON
