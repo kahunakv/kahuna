@@ -9,6 +9,7 @@ using Kahuna.Server;
 using Kahuna.Services;
 using Kahuna.Server.Configuration;
 using Kahuna.Communication.External.Grpc;
+using Kahuna.Communication.External.Native;
 using Kahuna.Communication.External.Rest;
 using Kahuna.Shared.Communication.Rest;
 using Kahuna.Server.Communication;
@@ -25,6 +26,7 @@ using Kommander.Discovery;
 using Kommander.Communication.Grpc;
 using Kommander.Communication.Rest;
 
+using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Kahuna.Server.Persistence.Providers;
 
@@ -277,6 +279,13 @@ try
                 options.Listen(IPAddress.Any, port, listenOptions =>
                 {
                     listenOptions.Protocols = HttpProtocols.Http2;
+                });
+
+            // The native client protocol: plain TCP with no HTTP layer, handled by a connection handler.
+            foreach (int port in NodeTransportSecurityPolicy.ParsePorts(opts.NativeCleartextPorts, "--native-cleartext-ports"))
+                options.Listen(IPAddress.Any, port, listenOptions =>
+                {
+                    listenOptions.UseConnectionHandler<NativeKeyValueConnectionHandler>();
                 });
         }
 

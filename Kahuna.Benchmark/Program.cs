@@ -9,6 +9,8 @@
 using CommandLine;
 using Kahuna.Benchmark;
 using Kahuna.Client;
+using Kahuna.Client.Communication;
+using Kahuna.Client.Communication.Native;
 using Kahuna.Client.Routing;
 using Spectre.Console;
 
@@ -179,7 +181,43 @@ KahunaOptions kahunaOptions = new()
     RoutingEndpointMap = routingEndpointMap,
     AllowUnlistedRoutingEndpoints = opts.AllowUnlistedRoutingEndpoints
 };
-KahunaClient client = new(endpoints, null, null, kahunaOptions);
+
+// The native transports keep gRPC for every operation the native protocol does not carry, so the
+// client is built on the same options and only the transport object changes.
+IKahunaCommunication? transport = null;
+
+switch (opts.Transport.ToLowerInvariant())
+{
+    case "grpc":
+        break;
+
+    case "native":
+    case "native-protobuf":
+    {
+        if (opts.NativePort is <= 0 or > 65535)
+        {
+            AnsiConsole.MarkupLine("[red]--transport native needs --native-port[/]");
+            return 1;
+        }
+
+        int nativePort = opts.NativePort;
+
+        transport = new NativeCommunication(
+            kahunaOptions,
+            null,
+            url => (new Uri(url).Host, nativePort),
+            Math.Max(1, opts.GrpcChannels),
+            opts.Transport.Equals("native", StringComparison.OrdinalIgnoreCase) ? NativePayload.Binary : NativePayload.Protobuf);
+
+        break;
+    }
+
+    default:
+        AnsiConsole.MarkupLine("[red]--transport must be grpc, native or native-protobuf[/]");
+        return 1;
+}
+
+KahunaClient client = new(endpoints, null, transport, kahunaOptions);
 
 // Totalled for the whole run so the report can show whether the chosen mode was actually in effect.
 //
@@ -204,6 +242,7 @@ if (isConsoleFormat)
         $"{opts.Duration}s{warmupLabel}, concurrency={opts.Concurrency}, target={rateLabel}");
     AnsiConsole.MarkupLine($"  endpoints : {string.Join(", ", endpoints)}");
     AnsiConsole.MarkupLine($"  tls       : {tlsLabel}");
+    AnsiConsole.MarkupLine($"  transport : {opts.Transport}");
     AnsiConsole.MarkupLine(
         $"  routing   : {client.EffectiveRouting}" + (routingMode == KahunaRoutingMode.Auto ? " (auto)" : "") +
         (routingEndpointMap is null ? "" : $"   endpoint-map : {routingEndpointMap.Count} entries"));
@@ -217,6 +256,7 @@ else
         $"{opts.Duration}s{warmupLabel}, concurrency={opts.Concurrency}, target={rateLabel}");
     diag.WriteLine($"  endpoints : {string.Join(", ", endpoints)}");
     diag.WriteLine($"  tls       : {tlsLabel}");
+    diag.WriteLine($"  transport : {opts.Transport}");
     diag.WriteLine(
         $"  routing   : {client.EffectiveRouting}" + (routingMode == KahunaRoutingMode.Auto ? " (auto)" : "") +
         (routingEndpointMap is null ? "" : $"   endpoint-map : {routingEndpointMap.Count} entries"));

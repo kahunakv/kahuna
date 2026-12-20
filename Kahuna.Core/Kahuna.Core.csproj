@@ -74,6 +74,7 @@
     <Compile Remove="Communication/AdminGate.cs" />
     <Compile Remove="Communication/External/ClusterLeave.cs" />
     <Compile Remove="Communication/External/Grpc/**/*.cs" />
+    <Compile Remove="Communication/External/Native/**/*.cs" />
     <Compile Remove="Communication/InterNode/GrpcInterNodeCommunication.cs" />
     <Compile Remove="Communication/InterNode/GrpcInterNodeCommunication.*.cs" />
     <Compile Remove="Communication/InterNode/Grpc/**/*.cs" />

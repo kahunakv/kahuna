@@ -47,6 +47,10 @@ internal static class BenchmarkReporter
             if (toFile)
                 await writer.DisposeAsync();
         }
+
+        // The error breakdown goes to stderr, so stdout stays machine output.
+        foreach ((string category, long count) in WorkloadGenerator.SnapshotErrorCategories())
+            Console.Error.WriteLine($"error breakdown: {count:N0}  {category}");
     }
 
     // ── console (Spectre table) ───────────────────────────────────────────────

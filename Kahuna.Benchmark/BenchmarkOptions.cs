@@ -108,6 +108,14 @@ internal sealed class BenchmarkOptions
         HelpText = "HTTP/2 connections the client opens per endpoint. Each connection is one serialized duplex stream on both sides, so this is the client-side parallelism knob")]
     public int GrpcChannels { get; set; } = 2;
 
+    [Option("transport", Default = "grpc",
+        HelpText = "grpc | native | native-protobuf. The native transports send single-key set and get over the native client protocol (plain TCP, no HTTP) and every other operation over gRPC. 'native' encodes the fixed-width binary layout; 'native-protobuf' carries the gRPC messages in native frames. Both need --native-port")]
+    public string Transport { get; set; } = "grpc";
+
+    [Option("native-port", Default = 0,
+        HelpText = "For the native transports: the port of the native listener (--native-cleartext-ports on the node), on the host of each endpoint. --grpc-channels sets the TCP connections per endpoint")]
+    public int NativePort { get; set; }
+
     [Option("no-request-frames",
         HelpText = "Send every key-value request as its own stream message, even to a node that reads multi-request frames. For A/B runs; frames are on by default")]
     public bool NoRequestFrames { get; set; }

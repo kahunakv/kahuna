@@ -23,6 +23,9 @@ public sealed class KahunaCommandLineOptions
 
     [Option("grpc-cleartext-ports", Required = false, HelpText = "Ports to bind cleartext HTTP/2 (h2c) connections to. gRPC-only: these listeners speak HTTP/2 without TLS and reject HTTP/1.1, so REST clients must use the http/https ports instead. A standalone node defaults to 8083; a node joining a cluster binds nothing unless this option is given. Not bound when an HTTPs certificate is configured, unless --allow-plaintext-listener is given")]
     public IEnumerable<string>? GrpcCleartextPorts { get; set; }
+
+    [Option("native-cleartext-ports", Required = false, HelpText = "Ports to bind the native client protocol to: a binary protocol over plain TCP that serves single-key set and get. Experimental. These listeners carry no TLS and no authentication. Not bound when an HTTPs certificate is configured, unless --allow-plaintext-listener is given")]
+    public IEnumerable<string>? NativeCleartextPorts { get; set; }
     
     [Option("https-certificate", Required = false, HelpText = "Path to the HTTPs certificate")]
     public string HttpsCertificate { get; set; } = "";
