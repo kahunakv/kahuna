@@ -11,7 +11,7 @@
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
         <PackageId>Kahuna.Shared</PackageId>
-        <Version>1.21.3</Version>
+        <Version>1.21.4</Version>
         <Description>Shared libraries for Kahuna: Distributed locks and reliable key-value store </Description>
         <Authors>Andres Gutierrez</Authors>
         <Company>Andres Gutierrez</Company>
@@ -31,7 +31,7 @@
     </PropertyGroup>
 
     <ItemGroup>
-	<PackageReference Include="Kommander" Version="1.16.13" />
+	<PackageReference Include="Kommander" Version="1.16.14" />
         <PackageReference Include="Grpc.Tools" Version="2.86.0">
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
             <PrivateAssets>all</PrivateAssets>
