@@ -322,7 +322,8 @@ try
             });
     });
 
-    ThreadPool.SetMinThreads(256, 128);
+    // For both node shapes, before the host starts. 0, the default, keeps the runtime minimum.
+    ServerThreadPool.ApplyMinimum(opts.ThreadPoolMinThreads);
 
     // No process-wide certificate bypass: Kommander's cluster clients and Kahuna's inter-node channels take
     // their certificate policy from the transport-security options, so other HTTP clients validate normally.

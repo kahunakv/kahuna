@@ -463,6 +463,20 @@ For the reads and the ephemeral writes of the first table, each run had a pause 
 and a discarded run of 5 s. The persistent writes use about 2 cores, so they ran without the pause, with a new
 node for each run or each pair of runs.
 
+In the other tables of this section, the node set a thread pool minimum of 256 worker threads, the fixed value
+before the `--thread-pool-min-threads` option. With the runtime minimum, which is now the default, the node kept
+20 to 28 pool threads instead of 57 to 101, and both transports were faster. Same method, with a pause before
+each run:
+
+| Workload | Minimum 256 | Runtime minimum | Change |
+|---|---|---|---|
+| Native reads, req/s (3 pairs) | mean 451,577 | mean 493,709 | +9.3 % |
+| gRPC reads, req/s (3 pairs) | mean 378,782 | mean 438,065 | +15.7 % |
+| Native ephemeral writes, req/s (2 pairs) | 312,256 / 317,511 | 356,451 / 357,413 | +13.4 % |
+| Reads, p99, native / gRPC | 0.32 to 0.35 / 0.35 to 0.41 ms | 0.27 to 0.29 / 0.27 to 0.30 ms | |
+
+gRPC gains more than native, so with the runtime minimum the native reads are 12.7 % above the gRPC reads.
+
 | Workload | gRPC | native | native vs gRPC |
 |---|---|---|---|
 | Reads, req/s (3 runs each) | 391,000 to 397,000 | 453,000 to 462,000 | +15.9 % to +16.9 % for each round, +16.5 % on the mean |

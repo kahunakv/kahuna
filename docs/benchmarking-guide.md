@@ -370,6 +370,10 @@ self-describing. JSON and CSV report `errors` and `timeouts` separately (unlike 
   expected; budget one extra core for the generator on high-rate runs.
 - **Benchmark from a separate machine** (or at least a machine that isn't also running the cluster
   under test) so the load generator doesn't compete with the server for CPU and skew the numbers.
+- **The thread pool minimum of the node changes throughput.** The server option `--thread-pool-min-threads`
+  sets it, and the default 0 keeps the runtime minimum, which is the CPU core count. With a minimum far above
+  the core count, bursts of requests add threads that stay idle or spin. On an 8-core node, a minimum of 256
+  cost 9 % to 16 % of the read and write throughput. Use the same value for the two builds of a comparison.
 
 ---
 

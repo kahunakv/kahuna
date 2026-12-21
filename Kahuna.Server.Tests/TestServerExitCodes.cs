@@ -64,6 +64,21 @@ public sealed class TestServerExitCodes : IDisposable
     }
 
     [Theory]
+    [InlineData("-1", "--thread-pool-min-threads must not be negative")]
+    [InlineData("40000", "The runtime refused --thread-pool-min-threads 40000")]
+    public async Task AThreadPoolMinimumTheRuntimeCannotTake_ExitsWithOne(string value, string message)
+    {
+        string name = "thread-pool-min-" + value.TrimStart('-');
+
+        ServerRun run = await RunToExitAsync(name, [.. NodeArguments(name, clustered: false), "--thread-pool-min-threads=" + value]);
+
+        Assert.Equal(ServerStartFailure.ExitCode, run.ExitCode);
+        Assert.Contains(message, run.Output, StringComparison.Ordinal);
+        Assert.Contains("Kahuna stopped because of an error", run.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unhandled exception", run.Output, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ABackupStorageThatCannotStart_ExitsWithOne(bool clustered)

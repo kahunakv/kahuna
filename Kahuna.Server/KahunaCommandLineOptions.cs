@@ -182,6 +182,9 @@ public sealed class KahunaCommandLineOptions
     [Option("sequencer-workers", Required = false, HelpText = "Number of sequence workers (0 = auto-size: max(8, CPU cores))", Default = 0)]
     public int SequencerWorkers { get; set; }
 
+    [Option("thread-pool-min-threads", Required = false, HelpText = "Lowest number of worker threads of the .NET thread pool. Below it the pool starts a thread at once when work waits; above it the pool adds threads slowly. A value far above the CPU core count lets bursts of requests add threads that stay idle or spin. 0 keeps the runtime minimum, the CPU core count", Default = 0)]
+    public int ThreadPoolMinThreads { get; set; }
+
     [Option("sequencer-block-size", Required = false, HelpText = "Values reserved per sequence compare-and-swap; one Raft commit is amortized over this many values. 1 = gap-free (one commit per value)", Default = 1000)]
     public int SequencerBlockSize { get; set; } = 1000;
 
