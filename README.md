@@ -51,8 +51,9 @@ Repository guides cover [storage engines and extensions](docs/storage-engines-gu
 [embedding and startup](Kahuna.Core/Embedding/README.md),
 [batched point and range probes](docs/batched-probes-guide.md),
 [transaction sessions](docs/reusable-transaction-coordinator-guide.md),
-[key-value watch streams](docs/keyvalue-watch-streams-guide.md), and
-[script expression semantics](docs/script-expression-semantics-guide.md).
+[key-value watch streams](docs/keyvalue-watch-streams-guide.md),
+[script expression semantics](docs/script-expression-semantics-guide.md), and
+the experimental [native client protocol](docs/native-client-protocol-guide.md).
 
 ## Installation
 

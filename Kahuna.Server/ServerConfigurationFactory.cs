@@ -36,6 +36,14 @@ public static class ServerConfigurationFactory
             throw new KahunaServerException(
                 $"--max-concurrent-connections must not be negative (0 means no bound), got {opts.MaxConcurrentConnections}.");
 
+        if (opts.NativeMaxRequestsInFlight < 1)
+            throw new KahunaServerException(
+                $"--native-max-requests-in-flight must be at least 1, got {opts.NativeMaxRequestsInFlight}.");
+
+        if (opts.NativeIdleTimeoutMs < 0)
+            throw new KahunaServerException(
+                $"--native-idle-timeout-ms must not be negative (0 turns the limit off), got {opts.NativeIdleTimeoutMs}.");
+
         KahunaConfiguration configuration = EmbeddedKahunaNode.BuildKahunaConfiguration(
             EmbeddedOptionsFactory.CreateEmbeddedOptions(opts, transportSecurity: null, functions, storageProviders),
             singleProcessRaftGroup: false);
@@ -50,6 +58,9 @@ public static class ServerConfigurationFactory
         configuration.AdvertisePeerEndpoints = !opts.DisablePeerEndpointAdvertisement;
         configuration.RoutingHintsEnabled = !opts.DisableRoutingHints;
         configuration.WatchSseKeepAliveInterval = TimeSpan.FromSeconds(opts.WatchSseKeepAliveSeconds);
+        configuration.AdvertisedNativeEndpoint = NativeEndpointAdvertisement.Resolve(opts);
+        configuration.NativeMaxRequestsInFlight = opts.NativeMaxRequestsInFlight;
+        configuration.NativeIdleTimeoutMs = opts.NativeIdleTimeoutMs;
 
         return ConfigurationValidator.Validate(configuration, opts.WalPath);
     }

@@ -79,7 +79,7 @@ pin them.
 
 ## The listeners
 
-A node can bind four kinds of listener. Under mTLS they behave as follows:
+A node can bind six kinds of listener. Under mTLS they behave as follows:
 
 | Listener | Flag | Under `MutualTls` |
 |---|---|---|
@@ -87,6 +87,12 @@ A node can bind four kinds of listener. Under mTLS they behave as follows:
 | **Application listeners** | the other `--https-ports` | Server TLS only, as before. HTTP/3 stays available. |
 | **Cleartext HTTP** | `--http-ports` | Not bound, unless `--allow-plaintext-listener`. |
 | **Cleartext HTTP/2 (h2c)** | `--grpc-cleartext-ports` | Not bound, unless `--allow-plaintext-listener`. |
+| **Native listeners** | `--native-ports` | The certificate and the client certificate policy of the application listeners. Requires `--https-certificate`. |
+| **Cleartext native listeners** | `--native-cleartext-ports` | Not bound, unless `--allow-plaintext-listener`. |
+
+A native listener serves the client operations of the
+[native client protocol](native-client-protocol-guide.md) only. No native operation reaches a node-only
+surface.
 
 Point peers (`--initial-cluster`) at the cluster listener. Point application clients at an application
 listener. A client without a certificate cannot complete a handshake with the cluster listener.
@@ -185,7 +191,9 @@ A node refuses to start, with a message that names the flag to fix, when:
 | `MutualTls` with `--raft-port` not in `--https-ports` | Add the Raft port to `--https-ports`. |
 | `MutualTls` with `--raft-grpc-scheme` or `--raft-http-scheme` other than `https://` | Set both to `https://`. |
 | `MutualTls` with routing hints on, but no `--advertised-client-endpoint` or no `--disable-peer-endpoint-advertisement` | Set both, or pass `--disable-routing-hints`. |
-| `MutualTls` with `--http-ports` or `--grpc-cleartext-ports` | Pass `--allow-plaintext-listener`, or remove them. |
+| `MutualTls` with `--http-ports`, `--grpc-cleartext-ports` or `--native-cleartext-ports` | Pass `--allow-plaintext-listener`, or remove them. |
+| `--native-ports` without `--https-certificate` | Set `--https-certificate`, or use `--native-cleartext-ports` for a listener without TLS. |
+| `--advertised-native-endpoint` with a scheme other than `tls://` or `tcp://` | Use `tls://host:port`, `tcp://host:port` or a bare `host:port`. |
 | `MutualTls` with a client certificate that cannot be loaded (missing file, wrong password, no private key) | Fix the certificate. The message names the file. |
 | `SharedSecret` without `--node-shared-secret` | Set the secret. |
 | A certificate is configured and `--raft-port` is only on a cleartext listener | Add the Raft port to `--https-ports`, or pass `--allow-plaintext-listener`. |

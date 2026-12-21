@@ -27,6 +27,9 @@ public sealed class TestServerConfigurationSurface
         nameof(KahunaConfiguration.AdvertisePeerEndpoints),
         nameof(KahunaConfiguration.RoutingHintsEnabled),
         nameof(KahunaConfiguration.WatchSseKeepAliveInterval),
+        nameof(KahunaConfiguration.AdvertisedNativeEndpoint),
+        nameof(KahunaConfiguration.NativeMaxRequestsInFlight),
+        nameof(KahunaConfiguration.NativeIdleTimeoutMs),
     };
 
     /// <summary>Non-default values throughout, so a missed assignment cannot pass by coincidence.</summary>
@@ -71,6 +74,9 @@ public sealed class TestServerConfigurationSurface
         WatchMaxBufferedBytesPerNode = 123_456_789,
         WatchSseKeepAliveSeconds = 7,
         MaxConcurrentConnections = 321,
+        NativePorts = ["8090"],
+        NativeMaxRequestsInFlight = 77,
+        NativeIdleTimeoutMs = 9_000,
     };
 
     [Fact]
@@ -418,6 +424,84 @@ public sealed class TestServerConfigurationSurface
         Assert.False(configuration.AdvertisePeerEndpoints);
         Assert.False(configuration.RoutingHintsEnabled);
         Assert.False(configuration.SingleProcessRaftGroup);
+        Assert.Equal("tls://node9:8090", configuration.AdvertisedNativeEndpoint);
+        Assert.Equal(77, configuration.NativeMaxRequestsInFlight);
+        Assert.Equal(9_000, configuration.NativeIdleTimeoutMs);
+    }
+
+    [Fact]
+    public void TheAdvertisedNativeEndpoint_TakesTheSchemeOfTheListener_AndDefaultsToTheFirstNativePort()
+    {
+        KahunaCommandLineOptions opts = NonDefaultOptions();
+        opts.NativePorts = [];
+        opts.NativeCleartextPorts = ["8091", "8092"];
+        Assert.Equal("tcp://node9:8091", ServerConfigurationFactory.Create(opts).AdvertisedNativeEndpoint);
+
+        opts.AdvertisedClientEndpoint = "";
+        opts.RaftHost = "raft-host";
+        Assert.Equal("tcp://raft-host:8091", ServerConfigurationFactory.Create(opts).AdvertisedNativeEndpoint);
+
+        opts.AdvertisedNativeEndpoint = "proxy:9000";
+        Assert.Equal("tcp://proxy:9000", ServerConfigurationFactory.Create(opts).AdvertisedNativeEndpoint);
+
+        opts.NativePorts = ["8090"];
+        Assert.Equal("tls://proxy:9000", ServerConfigurationFactory.Create(opts).AdvertisedNativeEndpoint);
+
+        opts.AdvertisedNativeEndpoint = "tcp://proxy:9000";
+        Assert.Equal("tcp://proxy:9000", ServerConfigurationFactory.Create(opts).AdvertisedNativeEndpoint);
+
+        opts.AdvertisedNativeEndpoint = "https://proxy:9000";
+        Assert.Contains("--advertised-native-endpoint", Assert.Throws<KahunaServerException>(() => ServerConfigurationFactory.Create(opts)).Message);
+
+        opts = NonDefaultOptions();
+        opts.NativePorts = [];
+        Assert.Equal("", ServerConfigurationFactory.Create(opts).AdvertisedNativeEndpoint);
+    }
+
+    [Fact]
+    public void TheAdvertisedNativeEndpoint_NamesOnlyAListenerTheNodeBinds()
+    {
+        KahunaCommandLineOptions opts = NonDefaultOptions();
+        opts.HttpsCertificate = "node.pfx";
+        opts.NativePorts = [];
+        opts.NativeCleartextPorts = ["8091"];
+
+        // Beside a certificate, a cleartext listener is bound only with the plaintext opt-in.
+        opts.AllowPlaintextListener = false;
+        Assert.Equal("", NativeEndpointAdvertisement.Resolve(opts));
+
+        opts.AllowPlaintextListener = true;
+        Assert.Equal("tcp://node9:8091", NativeEndpointAdvertisement.Resolve(opts));
+
+        // The TLS listener comes first when both are bound, and it is the only one bound without the opt-in.
+        opts.NativePorts = ["8090"];
+        Assert.Equal("tls://node9:8090", NativeEndpointAdvertisement.Resolve(opts));
+
+        opts.AllowPlaintextListener = false;
+        Assert.Equal("tls://node9:8090", NativeEndpointAdvertisement.Resolve(opts));
+
+        // A value the operator gave can name a proxy, so it is kept even when no local listener matches it.
+        opts.NativePorts = [];
+        opts.AdvertisedNativeEndpoint = "tcp://proxy:9000";
+        Assert.Equal("tcp://proxy:9000", NativeEndpointAdvertisement.Resolve(opts));
+    }
+
+    [Fact]
+    public void NativeListenerLimits_AreRefusedBelowTheirMinimum()
+    {
+        KahunaCommandLineOptions opts = NonDefaultOptions();
+        opts.NativeMaxRequestsInFlight = 0;
+        Assert.Contains("--native-max-requests-in-flight", Assert.Throws<KahunaServerException>(() => ServerConfigurationFactory.Create(opts)).Message);
+
+        opts = NonDefaultOptions();
+        opts.NativeIdleTimeoutMs = -1;
+        Assert.Contains("--native-idle-timeout-ms", Assert.Throws<KahunaServerException>(() => ServerConfigurationFactory.Create(opts)).Message);
+
+        KahunaCommandLineOptions parsed = CommandLine.Parser.Default
+            .ParseArguments<KahunaCommandLineOptions>(["--storage-revision", "v1"]).Value;
+        Assert.Equal(4096, parsed.NativeMaxRequestsInFlight);
+        Assert.Equal(300_000, parsed.NativeIdleTimeoutMs);
+        Assert.Equal("", ServerConfigurationFactory.Create(parsed).AdvertisedNativeEndpoint);
     }
 
     [Fact]

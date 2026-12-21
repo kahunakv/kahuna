@@ -2,6 +2,7 @@
 using System.Text;
 using Kahuna.Client;
 using Kahuna.Client.Communication;
+using Kahuna.Client.Communication.Native;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Client.Tests;
@@ -21,7 +22,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestEmptyKey(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -39,7 +40,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValue(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -62,7 +63,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetBytes(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -85,7 +86,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueExpiresTimeSpan(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -108,7 +109,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetBytesExpiresTimeSpan(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -131,7 +132,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueTwice(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -165,7 +166,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueIfNotExists(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -189,7 +190,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueIfNotExistsTwice(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -225,7 +226,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueIfExists(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -249,7 +250,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueIfExistsTwice(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -285,7 +286,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueIfOrNotExists(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -333,7 +334,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetAndGetValue(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -366,7 +367,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetAndGetValueTwice(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -418,7 +419,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueIfNotExistsAndGetValue(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -453,7 +454,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetAndGetValueExpires(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -495,7 +496,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetAndGetValueExpires2(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -550,7 +551,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetAndGetValueExpiresMultiple(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -632,7 +633,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetAndGetValueShortExpires(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -654,7 +655,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueAndExtend(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -680,7 +681,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueAndExtendTimeSpan(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -706,7 +707,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueAndDelete(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -749,7 +750,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueAndDeleteWithRefObject(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -768,7 +769,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueAndExists(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -794,7 +795,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueAndDeleteAndSetIfExists(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -868,7 +869,7 @@ public class TestKeyValues
 
     [Theory, CombinatorialData]
     public async Task TestCompareValueAndSetKeyValue(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -894,7 +895,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestCompareUnknownValueAndSetKeyValue(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -920,7 +921,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestCompareRevisionAndSetKeyValue(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -950,7 +951,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestCompareUnknownRevisionAndSetKeyValue(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -980,7 +981,7 @@ public class TestKeyValues
     
     [Theory, CombinatorialData]
     public async Task TestSingleSetValueAndGetRevision(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(KeyValueDurability.Ephemeral, KeyValueDurability.Persistent)] KeyValueDurability durability
     )
@@ -1170,6 +1171,7 @@ public class TestKeyValues
         {
             KahunaCommunicationType.Grpc => new GrpcCommunication(new() { AllowInsecureCertificateValidation = true }, null),
             KahunaCommunicationType.Rest => new RestCommunication(null, new() { AllowInsecureCertificateValidation = true }),
+            KahunaCommunicationType.Native => new NativeCommunication(new() { AllowInsecureCertificateValidation = true }, null) { RequireNativeEndpoint = true },
             _ => throw new ArgumentOutOfRangeException(nameof(communicationType), communicationType, null)
         };
     }

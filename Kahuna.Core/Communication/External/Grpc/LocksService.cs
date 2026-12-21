@@ -782,6 +782,44 @@ public sealed class LocksService : Locker.LockerBase
         }
     }
 
+    /// <summary>
+    /// Runs one item of the client lock batch and returns its answer, or null for an item it does not run (an
+    /// unknown type, or a type without its payload). The lock envelope of the native protocol calls it; each
+    /// case calls the guarded method the gRPC lock batch stream calls for the same type.
+    /// </summary>
+    internal async Task<GrpcBatchClientLockResponse?> ExecuteClientItem(GrpcBatchClientLockRequest request, ServerCallContext context)
+    {
+        GrpcBatchClientLockResponse response = new()
+        {
+            Type = request.Type,
+            RequestId = request.RequestId
+        };
+
+        switch (request.Type)
+        {
+            case GrpcLockClientBatchType.TypeTryLock when request.TryLock is { } tryLock:
+                response.TryLock = await TryLockInternal(tryLock, context);
+                break;
+
+            case GrpcLockClientBatchType.TypeUnlock when request.Unlock is { } unlock:
+                response.Unlock = await UnlockInternal(unlock, context);
+                break;
+
+            case GrpcLockClientBatchType.TypeExtendLock when request.ExtendLock is { } extend:
+                response.ExtendLock = await TryExtendLockInternal(extend, context);
+                break;
+
+            case GrpcLockClientBatchType.TypeGetLock when request.GetLock is { } getLock:
+                response.GetLock = await GetLockInternal(getLock, context);
+                break;
+
+            default:
+                return null;
+        }
+
+        return response;
+    }
+
     private Task<GrpcTryLockResponse> TryLockInternal(GrpcTryLockRequest request, ServerCallContext context)
         => Guard(request, context, static (s, r, c) => s.TryLockCore(r, c), static _ => LockMustRetry.TryLock());
 

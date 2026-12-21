@@ -185,6 +185,7 @@ KahunaOptions kahunaOptions = new()
 // The native transports keep gRPC for every operation the native protocol does not carry, so the
 // client is built on the same options and only the transport object changes.
 IKahunaCommunication? transport = null;
+NativeCommunication? nativeTransport = null;
 
 switch (opts.Transport.ToLowerInvariant())
 {
@@ -194,21 +195,26 @@ switch (opts.Transport.ToLowerInvariant())
     case "native":
     case "native-protobuf":
     {
-        if (opts.NativePort is <= 0 or > 65535)
+        if (opts.NativePort is < 0 or > 65535)
         {
-            AnsiConsole.MarkupLine("[red]--transport native needs --native-port[/]");
+            AnsiConsole.MarkupLine("[red]--native-port must be a TCP port, or 0 to ask each node[/]");
             return 1;
         }
 
         int nativePort = opts.NativePort;
+        string scheme = opts.NativeTls ? "tls://" : "tcp://";
 
-        transport = new NativeCommunication(
+        kahunaOptions.NativeConnectionsPerEndpoint = Math.Max(1, opts.GrpcChannels);
+
+        nativeTransport = new NativeCommunication(
             kahunaOptions,
             null,
-            url => (new Uri(url).Host, nativePort),
-            Math.Max(1, opts.GrpcChannels),
-            opts.Transport.Equals("native", StringComparison.OrdinalIgnoreCase) ? NativePayload.Binary : NativePayload.Protobuf);
+            nativePort == 0 ? null : url => scheme + new Uri(url).Host + ":" + nativePort)
+        {
+            BinarySetAndGet = opts.Transport.Equals("native", StringComparison.OrdinalIgnoreCase)
+        };
 
+        transport = nativeTransport;
         break;
     }
 
@@ -282,6 +288,40 @@ if (routingTotals.Count > 0)
     foreach (KeyValuePair<string, long> row in routingTotals)
         diag.WriteLine($"  {row.Key,-58} {row.Value,12:N0}");
 }
+
+// A native run reports what the transport did for each node. A node with no native endpoint gets its requests
+// through gRPC, so a run that sent any request that way, or none on a native connection, did not measure the native
+// protocol and fails.
+if (nativeTransport is not null)
+{
+    IReadOnlyList<NativeNodeReport> reports = nativeTransport.GetNodeReports();
+
+    diag.WriteLine();
+    diag.WriteLine("Native transport");
+
+    long nativeRequests = 0;
+    long fallbackRequests = 0;
+
+    foreach (NativeNodeReport report in reports)
+    {
+        diag.WriteLine($"  {report.Url,-32} {report.NativeEndpoint ?? "(none: gRPC)",-32} native {report.NativeRequests,12:N0}   gRPC fallback {report.GrpcFallbackRequests,12:N0}");
+
+        nativeRequests += report.NativeRequests;
+        fallbackRequests += report.GrpcFallbackRequests;
+    }
+
+    if (nativeRequests == 0 || fallbackRequests > 0)
+    {
+        diag.WriteLine($"  The run sent {nativeRequests:N0} requests on native connections and {fallbackRequests:N0} through gRPC; it does not measure the native protocol.");
+        nativeTransport.Dispose();
+        return 2;
+    }
+
+    // The client does not dispose a transport it was given.
+    nativeTransport.Dispose();
+}
+
+client.Dispose();
 
 return 0;
 

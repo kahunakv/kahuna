@@ -150,3 +150,24 @@ enum GrpcSequenceResponseType {
   SEQUENCE_ABORTED = 6;
   SEQUENCE_ERROR = 99;
 }
+
+// One sequence operation as the body of the sequence envelope of the native protocol. The gRPC client calls the
+// unary RPCs above; this message lets the native protocol reach the same operations with one opcode.
+message GrpcBatchClientSequenceRequest {
+  oneof payload {
+    GrpcCreateSequenceRequest CreateSequence = 1;
+    GrpcUpdateSequenceRequest UpdateSequence = 2;
+    GrpcGetSequenceRequest GetSequence = 3;
+    GrpcNextSequenceRequest NextSequenceValue = 4;
+    GrpcReserveSequenceRangeRequest ReserveSequenceRange = 5;
+    GrpcDeleteSequenceRequest DeleteSequence = 6;
+  }
+}
+
+// The answer to a GrpcBatchClientSequenceRequest. Its payload case is the case of the request.
+message GrpcBatchClientSequenceResponse {
+  oneof payload {
+    GrpcSequenceResponse Sequence = 1;
+    GrpcSequenceAllocationResponse Allocation = 2;
+  }
+}

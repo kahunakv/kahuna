@@ -126,6 +126,46 @@ public class KahunaOptions
     public bool GrpcRequestFrames { get; set; } = true;
 
     /// <summary>
+    /// The transport a client builds when it is given no communication object. Defaults to
+    /// <see cref="KahunaTransport.Grpc"/>. <see cref="KahunaTransport.Native"/> sends the unary key/value, lock and
+    /// sequence operations over the native client protocol to each node that advertises a native endpoint, and every
+    /// other operation, and every operation to a node with no native endpoint, over gRPC.
+    /// </summary>
+    public KahunaTransport Transport { get; set; } = KahunaTransport.Grpc;
+
+    /// <summary>Native connections the client opens to each node. Defaults to 1.</summary>
+    public int NativeConnectionsPerEndpoint { get; set; } = 1;
+
+    /// <summary>
+    /// Requests one native connection carries at once. The node's own bound can lower it. A caller above the bound
+    /// waits, without a blocked thread, until a request ends. Defaults to 4096.
+    /// </summary>
+    public int NativeMaxRequestsInFlight { get; set; } = 4096;
+
+    /// <summary>
+    /// Bytes of encoded requests one native connection holds before a caller waits for the connection to send them.
+    /// A request alone in the buffer always goes, whatever its size. Defaults to 4 MiB.
+    /// </summary>
+    public int NativeSendBufferBytes { get; set; } = 4 * 1024 * 1024;
+
+    /// <summary>Quiet time after which a native connection sends a ping. Zero turns the ping off. Defaults to 30 s.</summary>
+    public TimeSpan NativeKeepAliveInterval { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Time a ping has to get an answer before its native connection fails. The Pong with the token of the ping is an
+    /// answer, and so is any whole frame that arrives after the ping. Defaults to 10 s.
+    /// </summary>
+    public TimeSpan NativeKeepAliveTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Requests whose caller left (cancel or deadline) before the node answered, on one native connection, above which
+    /// the client moves new requests to a new connection. The client also moves them when such requests hold every
+    /// admission of the connection, whatever this limit. Each such request keeps its slot until its answer arrives, so
+    /// a late answer never reaches another request. Zero moves new requests at the first one. Defaults to 1024.
+    /// </summary>
+    public int NativeLateAnswerSlotLimit { get; set; } = 1024;
+
+    /// <summary>
     /// When <see langword="true"/>, TLS server certificate validation is skipped entirely.
     /// Intended for development and local testing only — leaves connections open to MITM attacks.
     /// </summary>

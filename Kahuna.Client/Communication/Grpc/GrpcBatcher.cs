@@ -30,7 +30,7 @@ namespace Kahuna.Client.Communication;
 /// This approach improves throughput and reduces connection overhead by allowing multiple operations to be multiplexed
 /// over a single long-lived stream, rather than opening a new stream for each request.
 /// </summary>
-internal sealed class GrpcBatcher
+internal sealed class GrpcBatcher : IClientBatchSender
 {
     /// <summary>
     /// Represents a thread-safe collection of gRPC channels categorized by a unique URL.
@@ -777,38 +777,7 @@ internal sealed class GrpcBatcher
     /// <exception cref="KahunaException">Thrown when the request type is unknown or invalid.</exception>
     private static async Task RunLocksBatch(GrpcSharedStreaming sharedStreaming, GrpcBatcherItem request)
     {
-        GrpcBatchClientLockRequest batchRequest = new()
-        {
-            RequestId = request.RequestId
-        };
-        
-        GrpcBatcherRequest itemRequest = request.Request;
-
-        GrpcLockClientBatchType batchType = itemRequest.LockBatchType;
-        batchRequest.Type = batchType;
-
-        switch (batchType)
-        {
-            case GrpcLockClientBatchType.TypeTryLock:
-                batchRequest.TryLock = (GrpcTryLockRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcLockClientBatchType.TypeUnlock:
-                batchRequest.Unlock = (GrpcUnlockRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcLockClientBatchType.TypeExtendLock:
-                batchRequest.ExtendLock = (GrpcExtendLockRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcLockClientBatchType.TypeGetLock:
-                batchRequest.GetLock = (GrpcGetLockRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcLockClientBatchType.TypeNone:
-            default:
-                throw new KahunaException("Unknown request type", LockResponseType.Errored);
-        }
+        GrpcBatchClientLockRequest batchRequest = ClientBatchEnvelope.ToLockRequest(request.Request, request.RequestId);
 
         bool lockTaken = false;
 
@@ -996,83 +965,8 @@ internal sealed class GrpcBatcher
     /// The stream message for one key-value request. The same message is what a frame carries as an item,
     /// so a request is built one way whether it travels alone or with others.
     /// </summary>
-    private static GrpcBatchClientKeyValueRequest BuildKeyValueRequest(GrpcBatcherItem request)
-    {
-        GrpcBatchClientKeyValueRequest batchRequest = new()
-        {
-            RequestId = request.RequestId
-        };
-
-        GrpcBatcherRequest itemRequest = request.Request;
-
-        GrpcClientBatchType batchType = itemRequest.KeyValueBatchType;
-        batchRequest.Type = batchType;
-
-        switch (batchType)
-        {
-            case GrpcClientBatchType.TrySetKeyValue:
-                batchRequest.TrySetKeyValue = (GrpcTrySetKeyValueRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TrySetManyKeyValue:
-                batchRequest.TrySetManyKeyValue = (GrpcTrySetManyKeyValueRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryDeleteManyKeyValue:
-                batchRequest.TryDeleteManyKeyValue = (GrpcTryDeleteManyKeyValueRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryGetKeyValue:
-                batchRequest.TryGetKeyValue = (GrpcTryGetKeyValueRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryDeleteKeyValue:
-                batchRequest.TryDeleteKeyValue = (GrpcTryDeleteKeyValueRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryExtendKeyValue:
-                batchRequest.TryExtendKeyValue = (GrpcTryExtendKeyValueRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryExistsKeyValue:
-                batchRequest.TryExistsKeyValue = (GrpcTryExistsKeyValueRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryAcquireExclusiveLock:
-                batchRequest.TryAcquireExclusiveLock = (GrpcTryAcquireExclusiveLockRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryExecuteTransactionScript:
-                batchRequest.TryExecuteTransactionScript = (GrpcTryExecuteTransactionScriptRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryGetByBucket:
-                batchRequest.GetByBucket = (GrpcGetByBucketRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryScanByPrefix:
-                batchRequest.ScanByPrefix = (GrpcScanAllByPrefixRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryStartTransaction:
-                batchRequest.StartTransaction = (GrpcStartTransactionRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryCommitTransaction:
-                batchRequest.CommitTransaction = (GrpcCommitTransactionRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TryRollbackTransaction:
-                batchRequest.RollbackTransaction = (GrpcRollbackTransactionRequest)itemRequest.Payload!;
-                break;
-
-            case GrpcClientBatchType.TypeNone:
-            default:
-                throw new KahunaException("Unknown request type", KeyValueResponseType.Errored);
-        }
-
-        return batchRequest;
-    }
+    private static GrpcBatchClientKeyValueRequest BuildKeyValueRequest(GrpcBatcherItem request) =>
+        ClientBatchEnvelope.ToKeyValueRequest(request.Request, request.RequestId);
 
     /// <summary>
     /// Processes a batch of key-value operations based on the request type and sends it through the shared streaming instance.
@@ -1148,69 +1042,10 @@ internal sealed class GrpcBatcher
 
         requestStreamRefs.TryRemove(response.RequestId, out _);
 
-        switch (response.Type)
-        {
-            case GrpcClientBatchType.TrySetKeyValue:
-                item.Promise.TrySetResult(new(response.TrySetKeyValue));
-                break;
-
-            case GrpcClientBatchType.TrySetManyKeyValue:
-                item.Promise.TrySetResult(new(response.TrySetManyKeyValue));
-                break;
-
-            case GrpcClientBatchType.TryDeleteManyKeyValue:
-                item.Promise.TrySetResult(new(response.TryDeleteManyKeyValue));
-                break;
-
-            case GrpcClientBatchType.TryGetKeyValue:
-                item.Promise.TrySetResult(new(response.TryGetKeyValue));
-                break;
-
-            case GrpcClientBatchType.TryDeleteKeyValue:
-                item.Promise.TrySetResult(new(response.TryDeleteKeyValue));
-                break;
-
-            case GrpcClientBatchType.TryExtendKeyValue:
-                item.Promise.TrySetResult(new(response.TryExtendKeyValue));
-                break;
-
-            case GrpcClientBatchType.TryExistsKeyValue:
-                item.Promise.TrySetResult(new(response.TryExistsKeyValue));
-                break;
-
-            case GrpcClientBatchType.TryAcquireExclusiveLock:
-                item.Promise.TrySetResult(new(response.TryAcquireExclusiveLock));
-                break;
-
-            case GrpcClientBatchType.TryExecuteTransactionScript:
-                item.Promise.TrySetResult(new(response.TryExecuteTransactionScript));
-                break;
-
-            case GrpcClientBatchType.TryGetByBucket:
-                item.Promise.TrySetResult(new(response.GetByBucket));
-                break;
-
-            case GrpcClientBatchType.TryScanByPrefix:
-                item.Promise.TrySetResult(new(response.ScanByPrefix));
-                break;
-
-            case GrpcClientBatchType.TryStartTransaction:
-                item.Promise.TrySetResult(new(response.StartTransaction));
-                break;
-
-            case GrpcClientBatchType.TryCommitTransaction:
-                item.Promise.TrySetResult(new(response.CommitTransaction));
-                break;
-
-            case GrpcClientBatchType.TryRollbackTransaction:
-                item.Promise.TrySetResult(new(response.RollbackTransaction));
-                break;
-
-            case GrpcClientBatchType.TypeNone:
-            default:
-                item.Promise.TrySetException(new KahunaException("Unknown response type: " + response.Type, KeyValueResponseType.Errored));
-                break;
-        }
+        if (ClientBatchEnvelope.TryGetResponse(response, out GrpcBatcherResponse result))
+            item.Promise.TrySetResult(result);
+        else
+            item.Promise.TrySetException(new KahunaException("Unknown response type: " + response.Type, KeyValueResponseType.Errored));
     }
 
     /// <summary>
@@ -1254,29 +1089,10 @@ internal sealed class GrpcBatcher
 
                 requestStreamRefs.TryRemove(response.RequestId, out _);
 
-                switch (response.Type)
-                {
-                    case GrpcLockClientBatchType.TypeTryLock:
-                        item.Promise.TrySetResult(new(response.TryLock));
-                        break;
-
-                    case GrpcLockClientBatchType.TypeUnlock:
-                        item.Promise.TrySetResult(new(response.Unlock));
-                        break;
-
-                    case GrpcLockClientBatchType.TypeExtendLock:
-                        item.Promise.TrySetResult(new(response.ExtendLock));
-                        break;
-
-                    case GrpcLockClientBatchType.TypeGetLock:
-                        item.Promise.TrySetResult(new(response.GetLock));
-                        break;
-
-                    case GrpcLockClientBatchType.TypeNone:
-                    default:
-                        item.Promise.TrySetException(new KahunaException("Unknown response type: " + response.Type, LockResponseType.Errored));
-                        break;
-                }
+                if (ClientBatchEnvelope.TryGetResponse(response, out GrpcBatcherResponse result))
+                    item.Promise.TrySetResult(result);
+                else
+                    item.Promise.TrySetException(new KahunaException("Unknown response type: " + response.Type, LockResponseType.Errored));
             }
 
             RpcException ex = new(new(StatusCode.Unavailable, "gRPC lock stream closed."));

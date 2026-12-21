@@ -110,12 +110,22 @@ public static class NodeTransportSecurityPolicy
                 "listener) and --disable-peer-endpoint-advertisement; otherwise hints name the cluster listener. " +
                 "Pass --disable-routing-hints to turn hints off instead");
 
-        if (!opts.AllowPlaintextListener && (HasAny(opts.HttpPorts) || HasAny(opts.GrpcCleartextPorts)))
+        if (!opts.AllowPlaintextListener && (HasAny(opts.HttpPorts) || HasAny(opts.GrpcCleartextPorts) || HasAny(opts.NativeCleartextPorts)))
             throw new KahunaServerException(
-                "--http-ports and --grpc-cleartext-ports are cleartext listeners; with --node-auth-mode MutualTls " +
-                "pass --allow-plaintext-listener to bind them anyway");
+                "--http-ports, --grpc-cleartext-ports and --native-cleartext-ports are cleartext listeners; with " +
+                "--node-auth-mode MutualTls pass --allow-plaintext-listener to bind them anyway");
 
         security.GetClientCertificate();
+    }
+
+    /// <summary>
+    /// Refuses <c>--native-ports</c> without an HTTPS certificate. Those listeners are TLS listeners, and without
+    /// a certificate the node would start without them.
+    /// </summary>
+    public static void ValidateNativeListeners(KahunaCommandLineOptions opts, bool httpsConfigured)
+    {
+        if (ParsePorts(opts.NativePorts, "--native-ports").Count > 0 && !httpsConfigured)
+            throw new KahunaServerException("--native-ports are TLS listeners and need --https-certificate; use --native-cleartext-ports for a listener without TLS");
     }
 
     /// <summary>

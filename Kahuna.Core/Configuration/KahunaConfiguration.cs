@@ -64,6 +64,25 @@ public sealed class KahunaConfiguration
     public bool AdvertisePeerEndpoints { get; set; } = true;
 
     /// <summary>
+    /// The native endpoint this node advertises to clients, as <c>tls://host:port</c> or <c>tcp://host:port</c>.
+    /// Empty means the node advertises no native endpoint, and clients reach it through gRPC.
+    /// </summary>
+    public string AdvertisedNativeEndpoint { get; set; } = "";
+
+    /// <summary>
+    /// The frames a native connection can owe its client at the same time: the answers of the requests in flight
+    /// and the control frames to send. At this bound the node stops reading the connection. Zero or less uses
+    /// the default, 4096.
+    /// </summary>
+    public int NativeMaxRequestsInFlight { get; set; } = 4096;
+
+    /// <summary>
+    /// The time a native connection can stay with no request before the node sends GoAway and closes it. Zero or
+    /// less turns the limit off.
+    /// </summary>
+    public int NativeIdleTimeoutMs { get; set; } = 300_000;
+
+    /// <summary>
     /// Whether the node collects the routes a request resolves and returns them as advisory hints.
     /// Off means responses carry no hints and clients keep their existing endpoint selection.
     /// </summary>

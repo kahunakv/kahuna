@@ -6,6 +6,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Text;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
@@ -20,8 +21,22 @@ public interface INativeMessage
     /// </summary>
     int GetMaxEncodedLength();
 
+    /// <summary>
+    /// The exact encoded length. It reads the text to count its UTF-8 bytes, so a sender calls it only when the bound
+    /// of <see cref="GetMaxEncodedLength"/> is above a limit.
+    /// </summary>
+    int GetEncodedLength();
+
     /// <summary>Encodes the message and returns the number of bytes written.</summary>
     int Encode(Span<byte> destination);
+}
+
+/// <summary>The length of the text fields of the native messages.</summary>
+internal static class NativeText
+{
+    /// <summary>The bytes of a text: an upper bound of 3 per UTF-16 char, or the exact UTF-8 count.</summary>
+    public static int Length(string? value, bool exact) =>
+        value is null ? 0 : exact ? Encoding.UTF8.GetByteCount(value) : value.Length * 3;
 }
 
 /// <summary>The optional sections of a native message, as bits of its presence byte.</summary>
@@ -40,6 +55,15 @@ internal static class NativePresence
     public const byte IntentWaitHoldsLocks = 1 << 5;
 
     public const byte RecordAnchorKey = 1 << 1;
+
+    /// <summary>The presence bits a <see cref="NativeSetRequest"/> of this version defines.</summary>
+    public const byte KnownSet = Value | CompareValue | Transaction | Coordinator;
+
+    /// <summary>The presence bits a <see cref="NativeGetRequest"/> of this version defines.</summary>
+    public const byte KnownGet = Transaction | Coordinator | ReadTimestamp | IntentWaitHoldsLocks;
+
+    /// <summary>The presence bits a <see cref="NativeReply"/> of this version defines.</summary>
+    public const byte KnownReply = Value | RecordAnchorKey;
 }
 
 /// <summary>
@@ -87,9 +111,13 @@ public struct NativeSetRequest : INativeMessage
 
     public TransactionOperationId OperationId { get; set; }
 
-    public readonly int GetMaxEncodedLength()
+    public readonly int GetMaxEncodedLength() => Length(exact: false);
+
+    public readonly int GetEncodedLength() => Length(exact: true);
+
+    private readonly int Length(bool exact)
     {
-        int length = FixedLength + 2 + Key.Length * 3;
+        int length = FixedLength + 2 + NativeText.Length(Key, exact);
 
         if (Value is not null)
             length += 4 + Value.Length;
@@ -101,7 +129,7 @@ public struct NativeSetRequest : INativeMessage
             length += 16;
 
         if (!string.IsNullOrEmpty(CoordinatorKey))
-            length += 2 + CoordinatorKey.Length * 3 + 16;
+            length += 2 + NativeText.Length(CoordinatorKey, exact) + 16;
 
         return length;
     }
@@ -155,11 +183,21 @@ public struct NativeSetRequest : INativeMessage
         return writer.Position;
     }
 
-    public static bool TryDecode(ReadOnlySpan<byte> source, out NativeSetRequest request)
+    /// <summary>
+    /// Decodes a set. A presence bit this version does not define is refused: an ignored compare condition or
+    /// transaction id would change the result of the write.
+    /// </summary>
+    public static NativeDecodeResult TryDecode(ReadOnlySpan<byte> source, out NativeSetRequest request)
     {
         NativeReader reader = new(source);
 
         byte presence = reader.ReadByte();
+
+        if ((presence & ~NativePresence.KnownSet) != 0)
+        {
+            request = default;
+            return reader.Failed ? NativeDecodeResult.Malformed : NativeDecodeResult.UnsupportedField;
+        }
 
         request = new()
         {
@@ -189,7 +227,7 @@ public struct NativeSetRequest : INativeMessage
             request.OperationId = new(reader.ReadUInt64(), reader.ReadUInt64());
         }
 
-        return !reader.Failed;
+        return reader.IsComplete ? NativeDecodeResult.Ok : NativeDecodeResult.Malformed;
     }
 }
 
@@ -230,9 +268,13 @@ public struct NativeGetRequest : INativeMessage
 
     public TransactionOperationId OperationId { get; set; }
 
-    public readonly int GetMaxEncodedLength()
+    public readonly int GetMaxEncodedLength() => Length(exact: false);
+
+    public readonly int GetEncodedLength() => Length(exact: true);
+
+    private readonly int Length(bool exact)
     {
-        int length = FixedLength + 2 + Key.Length * 3;
+        int length = FixedLength + 2 + NativeText.Length(Key, exact);
 
         if (TransactionId != HLCTimestamp.Zero)
             length += 16;
@@ -241,7 +283,7 @@ public struct NativeGetRequest : INativeMessage
             length += 16;
 
         if (!string.IsNullOrEmpty(CoordinatorKey))
-            length += 2 + CoordinatorKey.Length * 3 + 16;
+            length += 2 + NativeText.Length(CoordinatorKey, exact) + 16;
 
         return length;
     }
@@ -292,11 +334,18 @@ public struct NativeGetRequest : INativeMessage
         return writer.Position;
     }
 
-    public static bool TryDecode(ReadOnlySpan<byte> source, out NativeGetRequest request)
+    /// <summary>Decodes a get. A presence bit this version does not define is refused.</summary>
+    public static NativeDecodeResult TryDecode(ReadOnlySpan<byte> source, out NativeGetRequest request)
     {
         NativeReader reader = new(source);
 
         byte presence = reader.ReadByte();
+
+        if ((presence & ~NativePresence.KnownGet) != 0)
+        {
+            request = default;
+            return reader.Failed ? NativeDecodeResult.Malformed : NativeDecodeResult.UnsupportedField;
+        }
 
         request = new()
         {
@@ -322,7 +371,7 @@ public struct NativeGetRequest : INativeMessage
             request.OperationId = new(reader.ReadUInt64(), reader.ReadUInt64());
         }
 
-        return !reader.Failed;
+        return reader.IsComplete ? NativeDecodeResult.Ok : NativeDecodeResult.Malformed;
     }
 }
 
@@ -356,7 +405,11 @@ public struct NativeReply : INativeMessage
     /// <summary>The record anchor of the transaction a set belongs to, when it has one.</summary>
     public string? RecordAnchorKey { get; set; }
 
-    public readonly int GetMaxEncodedLength()
+    public readonly int GetMaxEncodedLength() => Length(exact: false);
+
+    public readonly int GetEncodedLength() => Length(exact: true);
+
+    private readonly int Length(bool exact)
     {
         int length = FixedLength;
 
@@ -364,7 +417,7 @@ public struct NativeReply : INativeMessage
             length += 4 + Value.Length;
 
         if (RecordAnchorKey is not null)
-            length += 2 + RecordAnchorKey.Length * 3;
+            length += 2 + NativeText.Length(RecordAnchorKey, exact);
 
         return length;
     }
@@ -396,7 +449,8 @@ public struct NativeReply : INativeMessage
         return writer.Position;
     }
 
-    public static bool TryDecode(ReadOnlySpan<byte> source, out NativeReply reply)
+    /// <summary>Decodes an answer. A presence bit this version does not define is refused.</summary>
+    public static NativeDecodeResult TryDecode(ReadOnlySpan<byte> source, out NativeReply reply)
     {
         NativeReader reader = new(source);
 
@@ -406,6 +460,9 @@ public struct NativeReply : INativeMessage
         };
 
         byte presence = reader.ReadByte();
+
+        if ((presence & ~NativePresence.KnownReply) != 0)
+            return reader.Failed ? NativeDecodeResult.Malformed : NativeDecodeResult.UnsupportedField;
 
         reply.Revision = reader.ReadInt64();
         reply.LastModified = reader.ReadTimestamp();
@@ -417,6 +474,6 @@ public struct NativeReply : INativeMessage
         if ((presence & NativePresence.RecordAnchorKey) != 0)
             reply.RecordAnchorKey = reader.ReadString16();
 
-        return !reader.Failed;
+        return reader.IsComplete ? NativeDecodeResult.Ok : NativeDecodeResult.Malformed;
     }
 }

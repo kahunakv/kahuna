@@ -1,6 +1,7 @@
 
 using Kahuna.Client;
 using Kahuna.Client.Communication;
+using Kahuna.Client.Communication.Native;
 using Kahuna.Shared.Locks;
 using Kommander.Time;
 
@@ -30,7 +31,7 @@ public class TestLocks
     
     [Theory(Timeout = TestTimeout), CombinatorialData]
     public async Task TestValidateAcquireSingleLock(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(LockDurability.Ephemeral, LockDurability.Persistent)] LockDurability durability,
         [CombinatorialValues(true, false)] bool upgradeUrls
@@ -48,7 +49,7 @@ public class TestLocks
     
     [Theory(Timeout = TestTimeout), CombinatorialData]
     public async Task TestLockAcquisitionAndExpiresWithMilliseconds(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(LockDurability.Ephemeral, LockDurability.Persistent)] LockDurability durability,
         [CombinatorialValues(true, false)] bool upgradeUrls
@@ -79,7 +80,7 @@ public class TestLocks
     
     [Theory(Timeout = TestTimeout), CombinatorialData]
     public async Task TestValidateAcquireLockExpiresWithTimeSpan(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(LockDurability.Ephemeral, LockDurability.Persistent)] LockDurability durability,
         [CombinatorialValues(true, false)] bool upgradeUrls
@@ -102,7 +103,7 @@ public class TestLocks
     
     [Theory(Timeout = TestTimeout), CombinatorialData]
     public async Task TestValidateAcquireLockExpires4(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(LockDurability.Ephemeral, LockDurability.Persistent)] LockDurability durability,
         [CombinatorialValues(true, false)] bool upgradeUrls
@@ -133,7 +134,7 @@ public class TestLocks
     
     [Theory(Timeout = TestTimeout), CombinatorialData]
     public async Task TestValidateAcquireLockExpiresRace(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(LockDurability.Ephemeral, LockDurability.Persistent)] LockDurability durability,
         [CombinatorialValues(true, false)] bool upgradeUrls
@@ -174,7 +175,7 @@ public class TestLocks
     
     [Theory(Timeout = TestTimeout), CombinatorialData]
     public async Task TestValidateAcquireSameLockExpiresRace(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(LockDurability.Ephemeral, LockDurability.Persistent)] LockDurability durability,
         [CombinatorialValues(true, false)] bool upgradeUrls
@@ -217,7 +218,7 @@ public class TestLocks
     
     [Theory(Timeout = TestTimeout), CombinatorialData]
     public async Task TestValidateAcquireAndExtendLock(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(LockDurability.Ephemeral, LockDurability.Persistent)] LockDurability durability,
         [CombinatorialValues(true, false)] bool upgradeUrls
@@ -257,7 +258,7 @@ public class TestLocks
     
     [Theory(Timeout = TestTimeout), CombinatorialData]
     public async Task TestAcquireLockAndGetInfo(
-        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest)] KahunaCommunicationType communicationType, 
+        [CombinatorialValues(KahunaCommunicationType.Grpc, KahunaCommunicationType.Rest, KahunaCommunicationType.Native)] KahunaCommunicationType communicationType,
         [CombinatorialValues(KahunaClientType.SingleEndpoint, KahunaClientType.PoolOfEndpoints)] KahunaClientType clientType, 
         [CombinatorialValues(LockDurability.Ephemeral, LockDurability.Persistent)] LockDurability durability,
         [CombinatorialValues(true, false)] bool upgradeUrls
@@ -311,6 +312,7 @@ public class TestLocks
         {
             KahunaCommunicationType.Grpc => new GrpcCommunication(new() { AllowInsecureCertificateValidation = true }, null),
             KahunaCommunicationType.Rest => new RestCommunication(null, new() { AllowInsecureCertificateValidation = true }),
+            KahunaCommunicationType.Native => new NativeCommunication(new() { AllowInsecureCertificateValidation = true }, null) { RequireNativeEndpoint = true },
             _ => throw new ArgumentOutOfRangeException(nameof(communicationType), communicationType, null)
         };
     }

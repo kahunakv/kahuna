@@ -12,6 +12,7 @@ using Kommander.Time;
 using Google.Protobuf;
 using Google.Protobuf.Collections;
 using Grpc.Core;
+using Kahuna.Communication.External;
 using Kahuna.Communication.External.Grpc.KeyValues;
 using Kahuna.Server.Communication.Internode.Grpc;
 using Kahuna.Server.Communication;
@@ -44,6 +45,91 @@ internal sealed class KeyValueWriteHandler
     }
 
     /// <summary>
+    /// Sets one key. The gRPC service and the native protocol both call this method, so a set gets the same
+    /// checks, the same conflict policy scope and the same routing whatever carried it. Input size limits are
+    /// not checked here: they apply at the client entry points only (see <c>KeyValuesService.ClientSet</c>).
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<KeyValueSetResult> SetAsync(KeyValueSetCall call, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(call.Key) || call.ExpiresMs < 0)
+            return KeyValueSetResult.Refused(KeyValueResponseType.InvalidInput);
+
+        ValueStopwatch stopwatch = ValueStopwatch.StartNew();
+
+        using RouteCaptureScope.Scope routeScope = RouteCaptureScope.Begin(out RouteCapture? capture);
+
+        using YieldingIntentPolicyScope.Scope setPolicyScope = YieldingIntentPolicyScope.Enter(TransactionConflictPolicyWire.Normalize(call.ConflictPolicy));
+
+        KeyValueWriteAnswer answer = await keyValues.LocateAndTrySetKeyValue(
+            call.TransactionId,
+            call.Key,
+            call.Value,
+            call.CompareValue,
+            call.CompareRevision,
+            call.Flags,
+            call.ExpiresMs,
+            call.Durability,
+            cancellationToken,
+            call.RoutedGeneration,
+            call.CoordinatorKey,
+            call.OperationId
+        );
+
+        // A conditional write that failed its compare is a terminal answer about a key whose owner was resolved,
+        // so it carries the hint like a success does.
+        return new(
+            answer.Type,
+            answer.Revision,
+            answer.LastModified,
+            (int)stopwatch.GetElapsedMilliseconds(),
+            answer.RecordAnchorKey,
+            RouteHintWriter.Find(capture, KahunaRoutingDomain.KeyValue, call.Key)
+        );
+    }
+
+    /// <summary>The arguments of a gRPC set.</summary>
+    internal static KeyValueSetCall ToCall(GrpcTrySetKeyValueRequest request) => new(
+        new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
+        request.Key,
+        // Presence, not content: the client leaves the field unset for a null payload, so decoding the field
+        // alone would store zero bytes for a key the caller set to no value. The REST transport carries the
+        // same call as an explicit null, and the two must reach the store as the same write.
+        ByteStringPayload.GetArrayOrNull(request.HasValue, request.Value),
+        ByteStringPayload.GetArrayOrNull(request.HasCompareValue, request.CompareValue),
+        request.CompareRevision,
+        (KeyValueFlags)request.Flags,
+        request.ExpiresMs,
+        (KeyValueDurability)request.Durability,
+        TransactionConflictPolicyWire.FromGrpc(request.ConflictPolicy),
+        request.RoutedGeneration,
+        request.CoordinatorKey,
+        new TransactionOperationId(request.OperationIdHigh, request.OperationIdLow)
+    );
+
+    /// <summary>The gRPC answer of a set.</summary>
+    internal static GrpcTrySetKeyValueResponse ToGrpc(in KeyValueSetResult result)
+    {
+        GrpcTrySetKeyValueResponse response = new()
+        {
+            Type = (GrpcKeyValueResponseType)result.Type,
+            Revision = result.Revision,
+            LastModifiedNode = result.LastModified.N,
+            LastModifiedPhysical = result.LastModified.L,
+            LastModifiedCounter = result.LastModified.C,
+            TimeElapsedMs = result.TimeElapsedMs
+        };
+
+        if (result.RecordAnchorKey is not null)
+            response.RecordAnchorKey = result.RecordAnchorKey;
+
+        if (result.Route is { } route)
+            response.Route = RouteHintWriter.Grpc(route);
+
+        return response;
+    }
+
+    /// <summary>
     /// Attempts to set a key-value pair within the key-value store with additional parameters such as expiration, flags, and durability.
     /// </summary>
     /// <param name="request">The request containing the key, value, comparison value, flags, expiration time, durability level, and transaction details.</param>
@@ -52,59 +138,9 @@ internal sealed class KeyValueWriteHandler
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<GrpcTrySetKeyValueResponse> TrySetKeyValueCore(GrpcTrySetKeyValueRequest request, ServerCallContext context)
     {
-        if (string.IsNullOrEmpty(request.Key) || request.ExpiresMs < 0)
-            return new()
-            {
-                Type = GrpcKeyValueResponseType.TypeInvalidInput
-            };
+        KeyValueSetResult result = await SetAsync(ToCall(request), context.CancellationToken);
 
-        ValueStopwatch stopwatch = ValueStopwatch.StartNew();
-
-        // Presence, not content: the client leaves the field unset for a null payload, so decoding the field
-        // alone would store zero bytes for a key the caller set to no value. The REST transport carries the
-        // same call as an explicit null, and the two must reach the store as the same write.
-        byte[]? value = ByteStringPayload.GetArrayOrNull(request.HasValue, request.Value);
-
-        byte[]? compareValue = ByteStringPayload.GetArrayOrNull(request.HasCompareValue, request.CompareValue);
-        
-        using RouteCaptureScope.Scope routeScope = RouteCaptureScope.Begin(out RouteCapture? capture);
-
-        using YieldingIntentPolicyScope.Scope setPolicyScope = YieldingIntentPolicyScope.Enter(TransactionConflictPolicyWire.FromGrpc(request.ConflictPolicy));
-        KeyValueWriteAnswer answer = await keyValues.LocateAndTrySetKeyValue(
-            new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
-            request.Key,
-            value,
-            compareValue,
-            request.CompareRevision,
-            (KeyValueFlags)request.Flags,
-            request.ExpiresMs,
-            (KeyValueDurability)request.Durability,
-            context.CancellationToken,
-            request.RoutedGeneration,
-            request.CoordinatorKey,
-            new TransactionOperationId(request.OperationIdHigh, request.OperationIdLow)
-        );
-
-        GrpcTrySetKeyValueResponse setResponse = new()
-        {
-            Type = (GrpcKeyValueResponseType)answer.Type,
-            Revision = answer.Revision,
-            LastModifiedNode = answer.LastModified.N,
-            LastModifiedPhysical = answer.LastModified.L,
-            LastModifiedCounter = answer.LastModified.C,
-            TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
-        };
-
-        if (answer.RecordAnchorKey is not null)
-            setResponse.RecordAnchorKey = answer.RecordAnchorKey;
-
-        // A conditional write that failed its compare is a terminal answer about a key whose owner
-        // was resolved, so it carries the hint like a success does.
-        GrpcRouteHint? setRoute = RouteHintWriter.Grpc(capture, KahunaRoutingDomain.KeyValue, request.Key);
-        if (setRoute is not null)
-            setResponse.Route = setRoute;
-
-        return setResponse;
+        return ToGrpc(in result);
     }
 
     /// <summary>

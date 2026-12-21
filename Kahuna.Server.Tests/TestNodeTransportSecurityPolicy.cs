@@ -155,7 +155,8 @@ public sealed class TestNodeTransportSecurityPolicy
         { "hints-without-advertised-endpoint", "--advertised-client-endpoint" },
         { "hints-advertising-peers", "--disable-peer-endpoint-advertisement" },
         { "http-ports-without-opt-in", "--allow-plaintext-listener" },
-        { "cleartext-grpc-ports-without-opt-in", "--allow-plaintext-listener" }
+        { "cleartext-grpc-ports-without-opt-in", "--allow-plaintext-listener" },
+        { "cleartext-native-ports-without-opt-in", "--allow-plaintext-listener" }
     };
 
     [Theory]
@@ -179,6 +180,7 @@ public sealed class TestNodeTransportSecurityPolicy
             case "hints-advertising-peers": opts.DisablePeerEndpointAdvertisement = false; break;
             case "http-ports-without-opt-in": opts.HttpPorts = ["8081"]; break;
             case "cleartext-grpc-ports-without-opt-in": opts.GrpcCleartextPorts = ["8083"]; break;
+            case "cleartext-native-ports-without-opt-in": opts.NativeCleartextPorts = ["8089"]; break;
             default: throw new ArgumentOutOfRangeException(nameof(violation));
         }
 
@@ -195,6 +197,7 @@ public sealed class TestNodeTransportSecurityPolicy
         KahunaCommandLineOptions opts = ValidMutualTls(pfx);
         opts.HttpPorts = ["8081"];
         opts.GrpcCleartextPorts = ["8083"];
+        opts.NativeCleartextPorts = ["8089"];
         opts.AllowPlaintextListener = true;
 
         NodeTransportSecurityPolicy.Validate(opts, NodeTransportSecurityPolicy.Build(opts));
@@ -311,6 +314,29 @@ public sealed class TestNodeTransportSecurityPolicy
         Assert.Equal(untouched.ClientCertificateMode, application.ClientCertificateMode);
         Assert.Null(application.ClientCertificateValidation);
         Assert.Equal(HttpProtocols.Http1AndHttp2AndHttp3, NodeTransportSecurityPolicy.GetHttpsProtocols(clusterListener: false));
+    }
+
+    [Fact]
+    public void TlsNativeListenersNeedAnHttpsCertificate()
+    {
+        KahunaCommandLineOptions opts = new() { NativePorts = ["8090"] };
+
+        KahunaServerException ex = Assert.Throws<KahunaServerException>(() =>
+            NodeTransportSecurityPolicy.ValidateNativeListeners(opts, httpsConfigured: false));
+
+        Assert.Contains("--native-ports", ex.Message);
+
+        NodeTransportSecurityPolicy.ValidateNativeListeners(opts, httpsConfigured: true);
+        NodeTransportSecurityPolicy.ValidateNativeListeners(new KahunaCommandLineOptions { NativeCleartextPorts = ["8089"] }, httpsConfigured: false);
+    }
+
+    [Fact]
+    public void InvalidNativePortIsRefusedNamingTheFlag()
+    {
+        KahunaServerException ex = Assert.Throws<KahunaServerException>(() =>
+            NodeTransportSecurityPolicy.ValidateNativeListeners(new KahunaCommandLineOptions { NativePorts = ["x"] }, httpsConfigured: true));
+
+        Assert.Contains("--native-ports", ex.Message);
     }
 
     [Fact]

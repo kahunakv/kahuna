@@ -1,5 +1,8 @@
 
 using Grpc.Core;
+using Kahuna.Communication.External.Native;
+using Kahuna.Server.Configuration;
+using Kahuna.Shared.Communication.Native;
 using Kommander;
 using Kommander.Data;
 using Kommander.System;
@@ -18,10 +21,16 @@ public sealed class ClusterService : Cluster.ClusterBase
 
     private readonly IKahuna keyValues;
 
-    public ClusterService(IRaft raft, IKahuna keyValues)
+    private readonly NativeConnectionRegistry? nativeConnections;
+
+    private readonly string nativeEndpoint;
+
+    public ClusterService(IRaft raft, IKahuna keyValues, NativeConnectionRegistry? nativeConnections = null, KahunaConfiguration? configuration = null)
     {
         this.raft = raft;
         this.keyValues = keyValues;
+        this.nativeConnections = nativeConnections;
+        this.nativeEndpoint = configuration?.AdvertisedNativeEndpoint ?? "";
     }
 
     public override Task<GrpcGetMembershipResponse> GetMembership(GrpcGetMembershipRequest request, ServerCallContext context)
@@ -33,7 +42,8 @@ public sealed class ClusterService : Cluster.ClusterBase
         GrpcGetMembershipResponse response = new()
         {
             MembershipVersion = membership.MembershipVersion,
-            Initialized = raft.IsInitialized
+            Initialized = raft.IsInitialized,
+            LocalNativeEndpoint = nativeEndpoint
         };
 
         foreach (ClusterMember m in membership.Members)
@@ -63,6 +73,10 @@ public sealed class ClusterService : Cluster.ClusterBase
     {
         LeaveClusterResult result = await ClusterLeave.ExecuteAsync(raft, context.CancellationToken)
             .ConfigureAwait(false);
+
+        // The node keeps serving, but its native clients move their new requests to other nodes now.
+        if (result.Left)
+            nativeConnections?.GoAwayAll(NativeGoAwayReason.Leave);
 
         return new()
         {
@@ -231,7 +245,8 @@ public sealed class ClusterService : Cluster.ClusterBase
             ReservedKeyPrefix = metadata.ReservedKeyPrefix,
             LocalEndpoint = metadata.LocalEndpoint,
             SnapshotVersion = metadata.SnapshotVersion,
-            Coherent = metadata.Coherent
+            Coherent = metadata.Coherent,
+            LocalNativeEndpoint = nativeEndpoint
         };
 
         foreach (KahunaRoutingKeySpaceResponse space in metadata.KeySpaces)

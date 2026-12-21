@@ -1,5 +1,8 @@
 
 using System.Text.Json;
+using Kahuna.Communication.External.Native;
+using Kahuna.Shared.Communication.Native;
+using Microsoft.Extensions.DependencyInjection;
 using Kommander;
 using Kommander.Data;
 using Kommander.System;
@@ -27,6 +30,10 @@ public static class ClusterHandlers
         {
             LeaveClusterResult result = await ClusterLeave.ExecuteAsync(raft, httpContext.RequestAborted)
                 .ConfigureAwait(false);
+
+            // The node keeps serving, but its native clients move their new requests to other nodes now.
+            if (result.Left)
+                httpContext.RequestServices.GetService<NativeConnectionRegistry>()?.GoAwayAll(NativeGoAwayReason.Leave);
 
             return Results.Text(
                 JsonSerializer.Serialize(

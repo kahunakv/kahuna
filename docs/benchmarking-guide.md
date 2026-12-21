@@ -246,6 +246,9 @@ kahuna-bench -c http://localhost:8087 --workload bank --concurrency 64 --duratio
 | `--output` | stdout | File path for `json`/`csv`. |
 | `--insecure` | `false` | Skip TLS validation (auto-enabled for all-localhost endpoints). |
 | `--no-request-frames` | `false` | Send every key-value request as its own stream message. By default the client sends the requests that are waiting together as one message when the node announces that it reads such messages; this switch is for A/B runs of that behaviour. See the [gRPC request frames guide](grpc-request-frames-guide.md) for measured results. |
+| `--transport` | `grpc` | `grpc` \| `native` \| `native-protobuf`. The native transports send the unary key/value, lock and sequence operations over the native client protocol and all other operations over gRPC. `native` sends single-key set and get in the binary layout. `native-protobuf` sends them as protobuf envelopes. See the [native client protocol guide](native-client-protocol-guide.md). |
+| `--native-port` | `0` | For the native transports: the port of the native listener on the host of each endpoint. `0` asks each node for the native endpoint that it advertises. |
+| `--native-tls` | `false` | With `--native-port`: open TLS on the native connections (a `--native-ports` listener). Without it, the connections are plain TCP (a `--native-cleartext-ports` listener). |
 | `--seed` | `0` | RNG seed for reproducible key/value selection (`0` = time-based). |
 
 ---
@@ -292,6 +295,20 @@ kahuna-bench -c http://localhost:8087 --workload bank --concurrency 64 --duratio
 
 `p99` here is the rolling p99 over the last second, so you can watch the tail react to load in real
 time. The final table is the authoritative result.
+
+**Native transport report** (`--transport native` and `native-protobuf`) comes after the final table:
+
+```
+Native transport
+  https://localhost:8082           tls://localhost:8090             native    1,842,301   gRPC fallback            0
+```
+
+Each line gives the gRPC URL of a node, the native endpoint in use, the requests sent on native connections
+and the requests that went through gRPC because the node had no native endpoint. Operations that the native
+protocol does not carry (section 2.2 of the [native client protocol guide](native-client-protocol-guide.md))
+are not in these counts. The benchmark exits with code 2 when no request went over a native connection, or
+when one or more requests went through gRPC. A CI job that compares the transports must check the exit code,
+because the result table of such a run does not measure the native protocol.
 
 ---
 

@@ -144,6 +144,9 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
 
     private IKahunaRouteSink? routeSink;
 
+    /// <summary>The route cache of the client; null when routing is off.</summary>
+    private protected IKahunaRouteSink? RouteSink => routeSink;
+
     /// <summary>
     /// Set by the client when routing is enabled. Assigned once during construction, before any
     /// batcher exists, so a batcher created later simply reads it.
@@ -289,7 +292,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             Durability = (GrpcLockDurability)durability
         };
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         GrpcTryLockResponse? response = null;
 
         // MustRetry means the server has a transient condition (replication catch-up, leader
@@ -358,7 +361,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             Durability = (GrpcLockDurability)durability
         };
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
 
         // The server maps every transient failure of a release — a leader flip, an unresolved leader,
         // a storage stall — to MustRetry, so MustRetry is the normal shape of a release that has not
@@ -437,7 +440,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             Durability = (GrpcLockDurability)durability
         };
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
 
         // See TryUnlock: MustRetry is a transient server condition, so back off between attempts and
         // bound the loop by a deadline instead of a fixed count of immediate re-issues.
@@ -505,7 +508,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             Durability = (GrpcLockDurability)durability
         };
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
 
         // See TryUnlock: MustRetry is a transient server condition, so back off between attempts and
         // bound the loop by a deadline instead of a fixed count of immediate re-issues.
@@ -572,7 +575,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// - The third item represents the time taken for the operation in milliseconds.
     /// </returns>
     /// <exception cref="KahunaException">Thrown if the operation fails after retries.</exception>
-    public async Task<KahunaWriteResult> TrySetKeyValue(
+    public virtual async Task<KahunaWriteResult> TrySetKeyValue(
         string url,
         HLCTimestamp transactionId,
         string key,
@@ -608,7 +611,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         int retries = 0;
         GrpcTrySetKeyValueResponse? response;
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
 
         do
         {
@@ -650,7 +653,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         
         AddSetManyKeyValueRequestItems(request.Items, requestItems);
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         
         if (cancellationToken.IsCancellationRequested)
             throw new KahunaException("Operation cancelled", KeyValueResponseType.Aborted);
@@ -690,7 +693,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             request.OperationIdLow = operationId.Low;
         }
 
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
 
         if (cancellationToken.IsCancellationRequested)
             throw new KahunaException("Operation cancelled", KeyValueResponseType.Aborted);
@@ -727,11 +730,9 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         CancellationToken cancellationToken
     )
     {
-        // Intentionally unary: GetMany is already a bulk-key RPC; the streaming batcher's value
-        // is coalescing individual single-key calls, not bulk requests that carry N keys internally.
-        // GrpcBatchClientKeyValueResponse does not yet include GetMany/ExistsMany payload fields,
-        // so routing through the batcher would require proto + server-handler changes. The shared
-        // channel pool provides HTTP/2 multiplexing without that overhead.
+        // Unary on gRPC: GetMany is already a bulk-key RPC, and the streaming batcher's value is coalescing
+        // single-key calls. A node that predates the many-key fields of the batch stream would not read them
+        // there. The shared channel pool gives HTTP/2 multiplexing without the batcher.
         GrpcTryGetManyValuesRequest request = new()
         {
             TransactionIdNode = transactionId.N,
@@ -740,12 +741,8 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         };
         AddManyKeyValuesRequestItems(request.Items, requestItems);
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        KeyValuer.KeyValuerClient client = GetKeyValueClient(channel);
 
-        GrpcTryGetManyValuesResponse response = await client.TryGetManyValuesAsync(
-            request, cancellationToken: cancellationToken
-        ).ConfigureAwait(false);
+        GrpcTryGetManyValuesResponse response = await CallTryGetManyValues(url, request, cancellationToken).ConfigureAwait(false);
 
         LearnBatchRoutes(response.Items, response.Routes, url, static i => i.Key, static i => i.RouteIndex);
 
@@ -768,12 +765,8 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         };
         AddManyKeyValuesRequestItems(request.Items, requestItems);
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        KeyValuer.KeyValuerClient client = GetKeyValueClient(channel);
 
-        GrpcTryExistsManyValuesResponse response = await client.TryExistsManyValuesAsync(
-            request, cancellationToken: cancellationToken
-        ).ConfigureAwait(false);
+        GrpcTryExistsManyValuesResponse response = await CallTryExistsManyValues(url, request, cancellationToken).ConfigureAwait(false);
 
         LearnBatchRoutes(response.Items, response.Routes, url, static i => i.Key, static i => i.RouteIndex);
 
@@ -994,7 +987,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         int retries = 0;
         GrpcTrySetKeyValueResponse? response;
                 
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         
         do
         {
@@ -1077,7 +1070,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         int retries = 0;
         GrpcTrySetKeyValueResponse? response;
                 
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         
         do
         {
@@ -1130,7 +1123,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
     /// - The fourth item represents the time taken for the operation in milliseconds.
     /// </returns>
     /// <exception cref="KahunaException">Thrown if the operation fails after retries.</exception>
-    public async Task<(bool, byte[]?, long, HLCTimestamp, int)> TryGetKeyValue(
+    public virtual async Task<(bool, byte[]?, long, HLCTimestamp, int)> TryGetKeyValue(
         string url,
         HLCTimestamp transactionId,
         string key,
@@ -1168,7 +1161,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             int retries = 0;
             GrpcTryGetKeyValueResponse? response;
                
-            GrpcBatcher batcher = GetSharedBatcher(url);
+            IClientBatchSender batcher = GetBatchSender(url);
             
             try
             {
@@ -1267,7 +1260,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         int retries = 0;
         GrpcTryExistsKeyValueResponse? response;
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         
         do
         {
@@ -1334,7 +1327,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         int retries = 0;
         GrpcTryDeleteKeyValueResponse? response;               
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         
         do
         {
@@ -1404,7 +1397,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         int retries = 0;
         GrpcTryExtendKeyValueResponse? response;               
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         
         do
         {
@@ -1471,7 +1464,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         int retries = 0;
         GrpcTryExecuteTransactionScriptResponse? response;
 
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
 
         // A script's MustRetry is a transient the server already classified — a leader change that dropped the
         // locks the script ran under, a foreign intent still settling, a fenced route — and a re-run is a new
@@ -1559,7 +1552,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         int retries = 0;
         GrpcTryAcquireExclusiveLockResponse? response;               
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         
         do
         {
@@ -1606,17 +1599,13 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             OperationIdLow = operationId.Low
         };
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        KeyValuer.KeyValuerClient client = GetKeyValueClient(channel);
 
         for (int retries = 0; retries < 5; retries++)
         {
             if (cancellationToken.IsCancellationRequested)
                 throw new KahunaException("Operation cancelled", KeyValueResponseType.Aborted);
 
-            GrpcTryAcquireExclusivePrefixLockResponse response = await client.TryAcquireExclusivePrefixLockAsync(
-                request, cancellationToken: cancellationToken
-            ).ConfigureAwait(false);
+            GrpcTryAcquireExclusivePrefixLockResponse response = await CallTryAcquireExclusivePrefixLock(url, request, cancellationToken).ConfigureAwait(false);
 
             if (response.Type == GrpcKeyValueResponseType.TypeLocked)
                 return true;
@@ -1645,10 +1634,8 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             Durability = (GrpcKeyValueDurability)durability
         };
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        KeyValuer.KeyValuerClient client = GetKeyValueClient(channel);
 
-        await client.TryReleaseExclusivePrefixLockAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        await CallTryReleaseExclusivePrefixLock(url, request, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> TryAcquireRangeKeyValueLock(
@@ -1686,17 +1673,13 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         if (startKey is not null) request.StartKey = startKey;
         if (endKey is not null)   request.EndKey   = endKey;
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        KeyValuer.KeyValuerClient client = GetKeyValueClient(channel);
 
         for (int retries = 0; retries < 5; retries++)
         {
             if (cancellationToken.IsCancellationRequested)
                 throw new KahunaException("Operation cancelled", KeyValueResponseType.Aborted);
 
-            GrpcTryAcquireExclusiveRangeLockResponse response = await client.TryAcquireExclusiveRangeLockAsync(
-                request, cancellationToken: cancellationToken
-            ).ConfigureAwait(false);
+            GrpcTryAcquireExclusiveRangeLockResponse response = await CallTryAcquireExclusiveRangeLock(url, request, cancellationToken).ConfigureAwait(false);
 
             if (response.Type == GrpcKeyValueResponseType.TypeLocked)
                 return true;
@@ -1738,10 +1721,8 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         if (startKey is not null) request.StartKey = startKey;
         if (endKey is not null)   request.EndKey   = endKey;
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        KeyValuer.KeyValuerClient client = GetKeyValueClient(channel);
 
-        await client.TryReleaseExclusiveRangeLockAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        await CallTryReleaseExclusiveRangeLock(url, request, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<KeyValueGetByRangePageResult> GetByRange(
@@ -1783,17 +1764,13 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         if (startKey is not null) request.StartKey = startKey;
         if (endKey is not null)   request.EndKey   = endKey;
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        KeyValuer.KeyValuerClient client = GetKeyValueClient(channel);
 
         for (int retries = 0; retries < 5; retries++)
         {
             if (cancellationToken.IsCancellationRequested)
                 throw new KahunaException("Operation cancelled", KeyValueResponseType.Aborted);
 
-            GrpcGetByRangeResponse response = await client.GetByRangeAsync(
-                request, cancellationToken: cancellationToken
-            ).ConfigureAwait(false);
+            GrpcGetByRangeResponse response = await CallGetByRange(url, request, cancellationToken).ConfigureAwait(false);
 
             if (response.Type == GrpcKeyValueResponseType.TypeGot || response.Type == GrpcKeyValueResponseType.TypeDoesNotExist)
             {
@@ -1954,7 +1931,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         int retries = 0;
         GrpcGetByBucketResponse? response;
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         
         do
         {
@@ -2012,7 +1989,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         int retries = 0;
         GrpcScanAllByPrefixResponse? response;               
         
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         
         do
         {
@@ -2082,7 +2059,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
 
         int retries = 0;
 
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         GrpcStartTransactionResponse? response;
         MustRetryBackoff? backoff = null;
 
@@ -2160,7 +2137,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
 
         int retries = 0;
 
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         GrpcCommitTransactionResponse? response;
         MustRetryBackoff? backoff = null;
 
@@ -2248,7 +2225,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
 
         int retries = 0;
 
-        GrpcBatcher batcher = GetSharedBatcher(url);
+        IClientBatchSender batcher = GetBatchSender(url);
         GrpcRollbackTransactionResponse? response;
         MustRetryBackoff? backoff = null;
 
@@ -2291,14 +2268,12 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
 
     public async Task<(SequenceResponseType, ReadOnlySequenceEntry?, int)> GetSequence(string url, string name, SequenceDurability durability, CancellationToken cancellationToken)
     {
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        Sequencer.SequencerClient client = GetSequencerClient(channel);
 
-        GrpcSequenceResponse response = await client.GetSequenceAsync(new()
+        GrpcSequenceResponse response = await CallGetSequence(url, new()
         {
             Name = name,
             Durability = (GrpcSequenceDurability)durability
-        }, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
 
         LearnRoute(KahunaRoutingDomain.Sequence, name, response.Route, url);
 
@@ -2321,9 +2296,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         if (blockSize.HasValue)
             request.BlockSize = blockSize.Value;
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        Sequencer.SequencerClient client = GetSequencerClient(channel);
-        GrpcSequenceResponse response = await client.CreateSequenceAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        GrpcSequenceResponse response = await CallCreateSequence(url, request, cancellationToken).ConfigureAwait(false);
 
         LearnRoute(KahunaRoutingDomain.Sequence, name, response.Route, url);
 
@@ -2359,9 +2332,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         if (update.BlockSize.HasValue)
             request.BlockSize = update.BlockSize.Value;
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        Sequencer.SequencerClient client = GetSequencerClient(channel);
-        GrpcSequenceResponse response = await client.UpdateSequenceAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        GrpcSequenceResponse response = await CallUpdateSequence(url, request, cancellationToken).ConfigureAwait(false);
 
         LearnRoute(KahunaRoutingDomain.Sequence, name, response.Route, url);
 
@@ -2379,9 +2350,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         if (idempotencyKey is not null)
             request.IdempotencyKey = idempotencyKey;
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        Sequencer.SequencerClient client = GetSequencerClient(channel);
-        GrpcSequenceAllocationResponse response = await client.NextSequenceValueAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        GrpcSequenceAllocationResponse response = await CallNextSequenceValue(url, request, cancellationToken).ConfigureAwait(false);
 
         LearnRoute(KahunaRoutingDomain.Sequence, name, response.Route, url);
 
@@ -2400,9 +2369,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         if (idempotencyKey is not null)
             request.IdempotencyKey = idempotencyKey;
 
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        Sequencer.SequencerClient client = GetSequencerClient(channel);
-        GrpcSequenceAllocationResponse response = await client.ReserveSequenceRangeAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        GrpcSequenceAllocationResponse response = await CallReserveSequenceRange(url, request, cancellationToken).ConfigureAwait(false);
 
         LearnRoute(KahunaRoutingDomain.Sequence, name, response.Route, url);
 
@@ -2411,14 +2378,12 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
 
     public async Task<(SequenceResponseType, int)> DeleteSequence(string url, string name, SequenceDurability durability, CancellationToken cancellationToken)
     {
-        GrpcChannel channel = GrpcBatcher.GetSharedChannel(url, options);
-        Sequencer.SequencerClient client = GetSequencerClient(channel);
 
-        GrpcSequenceResponse response = await client.DeleteSequenceAsync(new()
+        GrpcSequenceResponse response = await CallDeleteSequence(url, new()
         {
             Name = name,
             Durability = (GrpcSequenceDurability)durability
-        }, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
 
         LearnRoute(KahunaRoutingDomain.Sequence, name, response.Route, url);
 
@@ -2480,6 +2445,54 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             target.Add(grpcParameter);
         }
     }
+
+    // The unary calls below are the operations the gRPC batch streams do not carry. The native transport
+    // overrides each one to send it as an envelope frame to a node that advertises a native endpoint.
+
+    private protected virtual async Task<GrpcTryGetManyValuesResponse> CallTryGetManyValues(string url, GrpcTryGetManyValuesRequest request, CancellationToken cancellationToken) =>
+        await GetKeyValueClient(GrpcBatcher.GetSharedChannel(url, options)).TryGetManyValuesAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcTryExistsManyValuesResponse> CallTryExistsManyValues(string url, GrpcTryExistsManyValuesRequest request, CancellationToken cancellationToken) =>
+        await GetKeyValueClient(GrpcBatcher.GetSharedChannel(url, options)).TryExistsManyValuesAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcTryAcquireExclusivePrefixLockResponse> CallTryAcquireExclusivePrefixLock(string url, GrpcTryAcquireExclusivePrefixLockRequest request, CancellationToken cancellationToken) =>
+        await GetKeyValueClient(GrpcBatcher.GetSharedChannel(url, options)).TryAcquireExclusivePrefixLockAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcTryReleaseExclusivePrefixLockResponse> CallTryReleaseExclusivePrefixLock(string url, GrpcTryReleaseExclusivePrefixLockRequest request, CancellationToken cancellationToken) =>
+        await GetKeyValueClient(GrpcBatcher.GetSharedChannel(url, options)).TryReleaseExclusivePrefixLockAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcTryAcquireExclusiveRangeLockResponse> CallTryAcquireExclusiveRangeLock(string url, GrpcTryAcquireExclusiveRangeLockRequest request, CancellationToken cancellationToken) =>
+        await GetKeyValueClient(GrpcBatcher.GetSharedChannel(url, options)).TryAcquireExclusiveRangeLockAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcTryReleaseExclusiveRangeLockResponse> CallTryReleaseExclusiveRangeLock(string url, GrpcTryReleaseExclusiveRangeLockRequest request, CancellationToken cancellationToken) =>
+        await GetKeyValueClient(GrpcBatcher.GetSharedChannel(url, options)).TryReleaseExclusiveRangeLockAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcGetByRangeResponse> CallGetByRange(string url, GrpcGetByRangeRequest request, CancellationToken cancellationToken) =>
+        await GetKeyValueClient(GrpcBatcher.GetSharedChannel(url, options)).GetByRangeAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcSequenceResponse> CallGetSequence(string url, GrpcGetSequenceRequest request, CancellationToken cancellationToken) =>
+        await GetSequencerClient(GrpcBatcher.GetSharedChannel(url, options)).GetSequenceAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcSequenceResponse> CallCreateSequence(string url, GrpcCreateSequenceRequest request, CancellationToken cancellationToken) =>
+        await GetSequencerClient(GrpcBatcher.GetSharedChannel(url, options)).CreateSequenceAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcSequenceResponse> CallUpdateSequence(string url, GrpcUpdateSequenceRequest request, CancellationToken cancellationToken) =>
+        await GetSequencerClient(GrpcBatcher.GetSharedChannel(url, options)).UpdateSequenceAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcSequenceAllocationResponse> CallNextSequenceValue(string url, GrpcNextSequenceRequest request, CancellationToken cancellationToken) =>
+        await GetSequencerClient(GrpcBatcher.GetSharedChannel(url, options)).NextSequenceValueAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcSequenceAllocationResponse> CallReserveSequenceRange(string url, GrpcReserveSequenceRangeRequest request, CancellationToken cancellationToken) =>
+        await GetSequencerClient(GrpcBatcher.GetSharedChannel(url, options)).ReserveSequenceRangeAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    private protected virtual async Task<GrpcSequenceResponse> CallDeleteSequence(string url, GrpcDeleteSequenceRequest request, CancellationToken cancellationToken) =>
+        await GetSequencerClient(GrpcBatcher.GetSharedChannel(url, options)).DeleteSequenceAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// The sender of the batch-stream operations for one node. The native transport gives its own sender for a node
+    /// that advertises a native endpoint.
+    /// </summary>
+    private protected virtual IClientBatchSender GetBatchSender(string url) => GetSharedBatcher(url);
 
     private GrpcBatcher GetSharedBatcher(string url)
     {

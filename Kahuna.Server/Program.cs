@@ -110,6 +110,8 @@ try
     if (!standalone)
         NodeTransportSecurityPolicy.ValidateRaftPortListener(opts, httpsConfigured);
 
+    NodeTransportSecurityPolicy.ValidateNativeListeners(opts, httpsConfigured);
+
     bool bindPlaintextListeners = NodeTransportSecurityPolicy.ShouldBindPlaintextListeners(httpsConfigured, opts.AllowPlaintextListener);
 
     if (standalone)
@@ -212,6 +214,9 @@ try
     // Guards the node-only gRPC surfaces with the same trust policy Raft applies.
     builder.Services.AddNodeTransportGate();
 
+    // The open native connections, so a leave of the cluster can send GoAway on each.
+    builder.Services.AddSingleton<NativeConnectionRegistry>();
+
     // Registered outside both branches: the dashboard's summary endpoint reads the resolved storage
     // paths and the node name from here, and it answers on a standalone node as well as a clustered one.
     builder.Services.AddSingleton(opts);
@@ -281,11 +286,11 @@ try
                     listenOptions.Protocols = HttpProtocols.Http2;
                 });
 
-            // The native client protocol: plain TCP with no HTTP layer, handled by a connection handler.
+            // The native client protocol: TCP with no HTTP layer, handled by a connection handler.
             foreach (int port in NodeTransportSecurityPolicy.ParsePorts(opts.NativeCleartextPorts, "--native-cleartext-ports"))
                 options.Listen(IPAddress.Any, port, listenOptions =>
                 {
-                    listenOptions.UseConnectionHandler<NativeKeyValueConnectionHandler>();
+                    listenOptions.UseConnectionHandler<NativeConnectionHandler>();
                 });
         }
 
@@ -305,6 +310,16 @@ try
                     httpsOptions => NodeTransportSecurityPolicy.ConfigureClientCertificate(httpsOptions, clusterListener));
             });
         }
+
+        // The native client protocol over TLS. It takes the certificate and the client certificate policy of the
+        // HTTPS client listeners: a native listener is never the cluster listener.
+        foreach (int port in NodeTransportSecurityPolicy.ParsePorts(opts.NativePorts, "--native-ports"))
+            options.Listen(IPAddress.Any, port, listenOptions =>
+            {
+                listenOptions.UseHttps(opts.HttpsCertificate, opts.HttpsCertificatePassword,
+                    httpsOptions => NodeTransportSecurityPolicy.ConfigureClientCertificate(httpsOptions, clusterListener: false));
+                listenOptions.UseConnectionHandler<NativeConnectionHandler>();
+            });
     });
 
     ThreadPool.SetMinThreads(256, 128);

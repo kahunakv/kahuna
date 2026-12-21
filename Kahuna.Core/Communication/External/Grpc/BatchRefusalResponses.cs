@@ -285,6 +285,34 @@ internal static class BatchRefusalResponses
                 response.RollbackTransaction = KeyValueMustRetry.RollbackTransaction();
                 break;
 
+            case GrpcClientBatchType.TryGetManyValues when request.TryGetManyValues is not null:
+                response.TryGetManyValues = KeyValueMustRetry.TryGetManyValues(request.TryGetManyValues);
+                break;
+
+            case GrpcClientBatchType.TryExistsManyValues when request.TryExistsManyValues is not null:
+                response.TryExistsManyValues = KeyValueMustRetry.TryExistsManyValues(request.TryExistsManyValues);
+                break;
+
+            case GrpcClientBatchType.TryAcquireExclusivePrefixLock:
+                response.TryAcquireExclusivePrefixLock = KeyValueMustRetry.TryAcquireExclusivePrefixLock();
+                break;
+
+            case GrpcClientBatchType.TryReleaseExclusivePrefixLock:
+                response.TryReleaseExclusivePrefixLock = KeyValueMustRetry.TryReleaseExclusivePrefixLock();
+                break;
+
+            case GrpcClientBatchType.TryAcquireExclusiveRangeLock:
+                response.TryAcquireExclusiveRangeLock = KeyValueMustRetry.TryAcquireExclusiveRangeLock();
+                break;
+
+            case GrpcClientBatchType.TryReleaseExclusiveRangeLock:
+                response.TryReleaseExclusiveRangeLock = KeyValueMustRetry.TryReleaseExclusiveRangeLock();
+                break;
+
+            case GrpcClientBatchType.TryGetByRange:
+                response.GetByRange = KeyValueMustRetry.GetByRange();
+                break;
+
             case GrpcClientBatchType.TypeNone:
             default:
                 response.Type = GrpcClientBatchType.TypeNone;

@@ -109,12 +109,16 @@ internal sealed class BenchmarkOptions
     public int GrpcChannels { get; set; } = 2;
 
     [Option("transport", Default = "grpc",
-        HelpText = "grpc | native | native-protobuf. The native transports send single-key set and get over the native client protocol (plain TCP, no HTTP) and every other operation over gRPC. 'native' encodes the fixed-width binary layout; 'native-protobuf' carries the gRPC messages in native frames. Both need --native-port")]
+        HelpText = "grpc | native | native-protobuf. The native transports send the unary key/value, lock and sequence operations over the native client protocol and every other operation over gRPC. 'native' encodes single-key set and get in the fixed-width binary layout; 'native-protobuf' sends them as protobuf envelopes, as it sends every other operation")]
     public string Transport { get; set; } = "grpc";
 
     [Option("native-port", Default = 0,
-        HelpText = "For the native transports: the port of the native listener (--native-cleartext-ports on the node), on the host of each endpoint. --grpc-channels sets the TCP connections per endpoint")]
+        HelpText = "For the native transports: the port of the native listener on the host of each endpoint. 0 asks each node for the native endpoint it advertises. --grpc-channels sets the connections per endpoint")]
     public int NativePort { get; set; }
+
+    [Option("native-tls",
+        HelpText = "With --native-port: open TLS on the native connections (a --native-ports listener on the node). Without it the connections are plain TCP (a --native-cleartext-ports listener)")]
+    public bool NativeTls { get; set; }
 
     [Option("no-request-frames",
         HelpText = "Send every key-value request as its own stream message, even to a node that reads multi-request frames. For A/B runs; frames are on by default")]

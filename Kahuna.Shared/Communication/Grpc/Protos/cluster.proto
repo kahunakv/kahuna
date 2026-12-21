@@ -71,6 +71,9 @@ message GrpcGetMembershipResponse {
   // Whether the node has completed cluster initialization. Until true the node refuses
   // every key/value request, even though it already answers membership queries.
   bool Initialized = 4;
+  // The native client endpoint of the answering node, as "tls://host:port" or "tcp://host:port". Empty when
+  // the node has no native listener: a client then sends that node its requests through gRPC.
+  string LocalNativeEndpoint = 5;
 }
 
 enum GrpcClusterMemberRole {

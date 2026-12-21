@@ -24,8 +24,20 @@ public sealed class KahunaCommandLineOptions
     [Option("grpc-cleartext-ports", Required = false, HelpText = "Ports to bind cleartext HTTP/2 (h2c) connections to. gRPC-only: these listeners speak HTTP/2 without TLS and reject HTTP/1.1, so REST clients must use the http/https ports instead. A standalone node defaults to 8083; a node joining a cluster binds nothing unless this option is given. Not bound when an HTTPs certificate is configured, unless --allow-plaintext-listener is given")]
     public IEnumerable<string>? GrpcCleartextPorts { get; set; }
 
-    [Option("native-cleartext-ports", Required = false, HelpText = "Ports to bind the native client protocol to: a binary protocol over plain TCP that serves single-key set and get. Experimental. These listeners carry no TLS and no authentication. Not bound when an HTTPs certificate is configured, unless --allow-plaintext-listener is given")]
+    [Option("native-cleartext-ports", Required = false, HelpText = "Ports to bind the native client protocol to without TLS: a binary protocol over TCP for the client operations of key/values, locks and sequences. These listeners carry no TLS and no authentication. Not bound when an HTTPs certificate is configured, unless --allow-plaintext-listener is given")]
     public IEnumerable<string>? NativeCleartextPorts { get; set; }
+
+    [Option("native-ports", Required = false, HelpText = "Ports to bind the native client protocol to with TLS. They use the HTTPs certificate and the client certificate policy of the HTTPs client listeners, so --https-certificate is required")]
+    public IEnumerable<string>? NativePorts { get; set; }
+
+    [Option("advertised-native-endpoint", Required = false, HelpText = "The native endpoint this node advertises to clients, as host:port, tls://host:port or tcp://host:port (e.g. tls://node1:8090). A bare host:port takes tls:// when --native-ports is set. Empty advertises the first native port on the host of --advertised-client-endpoint or --raft-host; with no native port the node advertises none, and clients reach it through gRPC", Default = "")]
+    public string AdvertisedNativeEndpoint { get; set; } = "";
+
+    [Option("native-max-requests-in-flight", Required = false, HelpText = "Most answers a native connection can owe its client at once. At the bound the node stops reading the connection until it sends answers. Default 4096", Default = 4096)]
+    public int NativeMaxRequestsInFlight { get; set; } = 4096;
+
+    [Option("native-idle-timeout-ms", Required = false, HelpText = "Time a native connection can stay with no request before the node sends GoAway and closes it. 0 turns the limit off. Default 300000 (5 minutes)", Default = 300_000)]
+    public int NativeIdleTimeoutMs { get; set; } = 300_000;
     
     [Option("https-certificate", Required = false, HelpText = "Path to the HTTPs certificate")]
     public string HttpsCertificate { get; set; } = "";

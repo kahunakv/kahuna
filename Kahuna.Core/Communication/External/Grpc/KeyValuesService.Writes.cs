@@ -12,6 +12,7 @@ using Kommander.Time;
 using Google.Protobuf;
 using Google.Protobuf.Collections;
 using Grpc.Core;
+using Kahuna.Communication.External;
 using Kahuna.Communication.External.Grpc.KeyValues;
 using Kahuna.Server.Communication.Internode.Grpc;
 using Kahuna.Server.Communication;
@@ -39,12 +40,34 @@ public sealed partial class KeyValuesService
     /// <param name="request">The request containing the key-value data to be set.</param>
     /// <param name="context">The server call context providing information about the call.</param>
     /// <returns>A task representing the asynchronous operation, with a response indicating the result of the set operation.</returns>
-    public override Task<GrpcTrySetKeyValueResponse> TrySetKeyValue(GrpcTrySetKeyValueRequest request, ServerCallContext context)
+    public override async Task<GrpcTrySetKeyValueResponse> TrySetKeyValue(GrpcTrySetKeyValueRequest request, ServerCallContext context)
     {
-        if (RejectOversizedSet(request) is { } rejected)
-            return Task.FromResult(rejected);
+        KeyValueSetResult result = await ClientSet(KeyValueWriteHandler.ToCall(request), context.CancellationToken);
 
-        return TrySetKeyValueInternal(request, context).AsTask();
+        return KeyValueWriteHandler.ToGrpc(in result);
+    }
+
+    /// <summary>
+    /// The client entry of a single-key set: the gRPC service, its batch stream and the native protocol all
+    /// call it. It refuses a key or a value above the input limits, then runs the set, and answers MustRetry for a
+    /// failure that produced no outcome, as <see cref="TrySetKeyValueInternal"/> does.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<KeyValueSetResult> ClientSet(KeyValueSetCall call, CancellationToken cancellationToken)
+    {
+        if (!inputLimits.KeyFits(call.Key) || !inputLimits.ValueFits(call.Value) || !inputLimits.ValueFits(call.CompareValue))
+            return KeyValueSetResult.Refused(KeyValueResponseType.InvalidInput);
+
+        try
+        {
+            return await writes.SetAsync(call, cancellationToken);
+        }
+        catch (Exception ex) when (RetryableFailureClassifier.IsRetryable(ex))
+        {
+            logger.LogWarning("Mapping retryable {ExceptionType} on {Handler} to MustRetry: {Message}", ex.GetType().Name, nameof(ClientSet), ex.Message);
+
+            return KeyValueSetResult.Refused(KeyValueResponseType.MustRetry);
+        }
     }
 
     /// <summary>
@@ -116,11 +139,6 @@ public sealed partial class KeyValuesService
     // and a node must not refuse a forwarded request a larger bound on another node let in. A refused batch runs none
     // of its items. The gRPC batch responses carry no envelope outcome, so a refusal answers every item; that answer
     // is no larger than the request, and costs no routing or actor work.
-
-    internal GrpcTrySetKeyValueResponse? RejectOversizedSet(GrpcTrySetKeyValueRequest request) =>
-        inputLimits.KeyFits(request.Key) && inputLimits.ValueFits(request.Value.Length) && inputLimits.ValueFits(request.CompareValue.Length)
-            ? null
-            : new() { Type = GrpcKeyValueResponseType.TypeInvalidInput };
 
     internal GrpcTrySetManyKeyValueResponse? RejectOversizedSetMany(GrpcTrySetManyKeyValueRequest request)
     {

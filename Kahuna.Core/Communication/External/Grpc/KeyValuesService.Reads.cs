@@ -12,6 +12,7 @@ using Kommander.Time;
 using Google.Protobuf;
 using Google.Protobuf.Collections;
 using Grpc.Core;
+using Kahuna.Communication.External;
 using Kahuna.Communication.External.Grpc.KeyValues;
 using Kahuna.Server.Communication.Internode.Grpc;
 using Kahuna.Server.Communication;
@@ -69,7 +70,28 @@ public sealed partial class KeyValuesService
     /// <returns>A <see cref="GrpcTryGetKeyValueResponse"/> containing the retrieved value if the key exists, or an appropriate response indicating failure.</returns>
     public override async Task<GrpcTryGetKeyValueResponse> TryGetKeyValue(GrpcTryGetKeyValueRequest request, ServerCallContext context)
     {
-        return await TryGetKeyValueInternal(request, context);
+        KeyValueGetResult result = await ClientGet(KeyValueReadHandler.ToCall(request), context.CancellationToken);
+
+        return KeyValueReadHandler.ToGrpc(in result);
+    }
+
+    /// <summary>
+    /// The client entry of a single-key get: the gRPC service, its batch stream and the native protocol all call
+    /// it. It answers MustRetry for a failure that produced no outcome, as <see cref="TryGetKeyValueInternal"/> does.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<KeyValueGetResult> ClientGet(KeyValueGetCall call, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await reads.GetAsync(call, cancellationToken);
+        }
+        catch (Exception ex) when (RetryableFailureClassifier.IsRetryable(ex))
+        {
+            logger.LogWarning("Mapping retryable {ExceptionType} on {Handler} to MustRetry: {Message}", ex.GetType().Name, nameof(ClientGet), ex.Message);
+
+            return KeyValueGetResult.Refused(KeyValueResponseType.MustRetry);
+        }
     }
 
     public override Task<GrpcTryGetManyValuesResponse> TryGetManyValues(GrpcTryGetManyValuesRequest request, ServerCallContext context)

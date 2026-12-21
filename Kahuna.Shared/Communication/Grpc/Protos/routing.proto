@@ -80,6 +80,9 @@ message GrpcGetRoutingMetadataResponse {
   // hash runs over. A key space without it is its own group. Key spaces naming the same group hash
   // to the same partition.
   string GroupSeparator = 14;
+  // The answering node's own native client endpoint, as "tls://host:port" or "tcp://host:port". Empty when the
+  // node has no native listener.
+  string LocalNativeEndpoint = 15;
 }
 
 message GrpcRoutingKeySpace {

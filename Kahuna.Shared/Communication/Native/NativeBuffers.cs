@@ -8,6 +8,7 @@
 
 using System.Buffers.Binary;
 using System.Text;
+using System.Text.Unicode;
 using Kommander.Time;
 
 namespace Kahuna.Shared.Communication.Native;
@@ -31,6 +32,12 @@ public ref struct NativeWriter
     public readonly int Position => position;
 
     public void WriteByte(byte value) => buffer[position++] = value;
+
+    public void WriteUInt16(ushort value)
+    {
+        BinaryPrimitives.WriteUInt16LittleEndian(buffer[position..], value);
+        position += 2;
+    }
 
     public void WriteInt32(int value)
     {
@@ -108,6 +115,12 @@ public ref struct NativeReader
 
     public bool Failed { get; private set; }
 
+    /// <summary>The bytes read so far.</summary>
+    public readonly int Position => position;
+
+    /// <summary>Whether the reader read every byte and no read failed. A decoder refuses bytes left over.</summary>
+    public readonly bool IsComplete => !Failed && position == buffer.Length;
+
     private bool Has(int count)
     {
         if (!Failed && count >= 0 && buffer.Length - position >= count)
@@ -118,6 +131,16 @@ public ref struct NativeReader
     }
 
     public byte ReadByte() => Has(1) ? buffer[position++] : (byte)0;
+
+    public ushort ReadUInt16()
+    {
+        if (!Has(2))
+            return 0;
+
+        ushort value = BinaryPrimitives.ReadUInt16LittleEndian(buffer[position..]);
+        position += 2;
+        return value;
+    }
 
     public int ReadInt32()
     {
@@ -168,6 +191,10 @@ public ref struct NativeReader
         return new(node, physical, counter);
     }
 
+    /// <summary>
+    /// Reads a UTF-8 string after a 16-bit byte count. Bytes that are not valid UTF-8 fail the read: a decoder that put
+    /// replacement chars in their place would make two different byte strings into the same key.
+    /// </summary>
     public string ReadString16()
     {
         if (!Has(2))
@@ -179,7 +206,15 @@ public ref struct NativeReader
         if (!Has(length))
             return "";
 
-        string value = Encoding.UTF8.GetString(buffer.Slice(position, length));
+        ReadOnlySpan<byte> text = buffer.Slice(position, length);
+
+        if (!Utf8.IsValid(text))
+        {
+            Failed = true;
+            return "";
+        }
+
+        string value = Encoding.UTF8.GetString(text);
         position += length;
         return value;
     }

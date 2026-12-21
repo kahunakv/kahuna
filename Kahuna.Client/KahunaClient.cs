@@ -9,6 +9,7 @@
 using System.Text;
 using Grpc.Core;
 using Kahuna.Client.Communication;
+using Kahuna.Client.Communication.Native;
 using Kahuna.Client.Routing;
 using Kahuna.Shared.Communication.Rest;
 using Kahuna.Shared.Routing;
@@ -27,10 +28,19 @@ namespace Kahuna.Client;
 
 /// <summary>
 /// Represents a client for interacting with the Kahuna locking and key-value system.
+///
+/// <para>Dispose the client when it is no longer used. It closes the connections of a transport the client created,
+/// such as the native connections of <see cref="KahunaTransport.Native"/>. A transport passed to the constructor
+/// belongs to the caller, and the client does not dispose it.</para>
 /// </summary>
-public class KahunaClient
+public class KahunaClient : IDisposable
 {
     private readonly string[] urls;
+
+    // The transport the client created and disposes; null when the caller passed one.
+    private readonly IDisposable? ownedTransport;
+
+    private int disposed;
 
     /// <summary>
     /// Creates a 32-byte ASCII lock-owner token from a new GUID without allocating an intermediate string.
@@ -162,6 +172,11 @@ public class KahunaClient
         return resolver;
     }
     
+    private static IKahunaCommunication CreateTransport(KahunaOptions options, ILogger? logger) =>
+        options.Transport == KahunaTransport.Native
+            ? new NativeCommunication(options, logger)
+            : new GrpcCommunication(options, logger);
+
     /// <summary>
     /// Constructor
     /// </summary>
@@ -174,7 +189,8 @@ public class KahunaClient
         this.urls = [url];
         this.logger = logger;
         this.Options = options ?? new();
-        IKahunaCommunication transport = communication ?? new GrpcCommunication(Options, logger);
+        IKahunaCommunication transport = communication ?? CreateTransport(Options, logger);
+        this.ownedTransport = communication is null ? transport as IDisposable : null;
         this.communication = new InstrumentedKahunaCommunication(transport);
         this.router = BuildRouter(transport);
     }
@@ -191,9 +207,26 @@ public class KahunaClient
         this.urls = urls;
         this.logger = logger;
         this.Options = options ?? new();
-        IKahunaCommunication transport = communication ?? new GrpcCommunication(Options, logger);
+        IKahunaCommunication transport = communication ?? CreateTransport(Options, logger);
+        this.ownedTransport = communication is null ? transport as IDisposable : null;
         this.communication = new InstrumentedKahunaCommunication(transport);
         this.router = BuildRouter(transport);
+    }
+
+    /// <summary>Closes the connections of the transport the client created. A second call does nothing.</summary>
+    public void Dispose()
+    {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>Releases the transport the client created when <paramref name="disposing"/> is true.</summary>
+    protected virtual void Dispose(bool disposing)
+    {
+        if (!disposing || Interlocked.Exchange(ref disposed, 1) != 0)
+            return;
+
+        ownedTransport?.Dispose();
     }
 
     /// <summary>

@@ -348,4 +348,35 @@ public sealed class SequencesService : Sequencer.SequencerBase
             return refusal(request);
         }
     }
+
+    /// <summary>
+    /// Runs one operation of the sequence envelope of the native protocol and returns its answer, or null for an
+    /// envelope with no operation. Each case calls the method the unary RPC of that operation calls.
+    /// </summary>
+    internal async Task<GrpcBatchClientSequenceResponse?> ExecuteClientItem(GrpcBatchClientSequenceRequest request, ServerCallContext context)
+    {
+        switch (request.PayloadCase)
+        {
+            case GrpcBatchClientSequenceRequest.PayloadOneofCase.CreateSequence:
+                return new() { Sequence = await CreateSequence(request.CreateSequence, context) };
+
+            case GrpcBatchClientSequenceRequest.PayloadOneofCase.UpdateSequence:
+                return new() { Sequence = await UpdateSequence(request.UpdateSequence, context) };
+
+            case GrpcBatchClientSequenceRequest.PayloadOneofCase.GetSequence:
+                return new() { Sequence = await GetSequence(request.GetSequence, context) };
+
+            case GrpcBatchClientSequenceRequest.PayloadOneofCase.NextSequenceValue:
+                return new() { Allocation = await NextSequenceValue(request.NextSequenceValue, context) };
+
+            case GrpcBatchClientSequenceRequest.PayloadOneofCase.ReserveSequenceRange:
+                return new() { Allocation = await ReserveSequenceRange(request.ReserveSequenceRange, context) };
+
+            case GrpcBatchClientSequenceRequest.PayloadOneofCase.DeleteSequence:
+                return new() { Sequence = await DeleteSequence(request.DeleteSequence, context) };
+
+            default:
+                return null;
+        }
+    }
 }

@@ -1440,6 +1440,16 @@ message GrpcBatchClientKeyValueRequest {
     GrpcRollbackTransactionRequest RollbackTransaction = 15;
     GrpcTryDeleteManyKeyValueRequest TryDeleteManyKeyValue = 16;
     GrpcBatchClientKeyValueRequestFrame Frame = 17;
+    // The operations below have unary RPCs, which the gRPC client calls. They are also items of this message,
+    // so the native protocol, whose key/value envelope carries this message, reaches them through the same
+    // dispatch as the operations above.
+    GrpcTryGetManyValuesRequest TryGetManyValues = 18;
+    GrpcTryExistsManyValuesRequest TryExistsManyValues = 19;
+    GrpcTryAcquireExclusivePrefixLockRequest TryAcquireExclusivePrefixLock = 20;
+    GrpcTryReleaseExclusivePrefixLockRequest TryReleaseExclusivePrefixLock = 21;
+    GrpcTryAcquireExclusiveRangeLockRequest TryAcquireExclusiveRangeLock = 22;
+    GrpcTryReleaseExclusiveRangeLockRequest TryReleaseExclusiveRangeLock = 23;
+    GrpcGetByRangeRequest GetByRange = 24;
   }
 }
 
@@ -1469,6 +1479,13 @@ message GrpcBatchClientKeyValueResponse
     GrpcRollbackTransactionResponse RollbackTransaction = 15;
     GrpcTryDeleteManyKeyValueResponse TryDeleteManyKeyValue = 16;
     GrpcBatchClientKeyValueResponseFrame Frame = 17;
+    GrpcTryGetManyValuesResponse TryGetManyValues = 18;
+    GrpcTryExistsManyValuesResponse TryExistsManyValues = 19;
+    GrpcTryAcquireExclusivePrefixLockResponse TryAcquireExclusivePrefixLock = 20;
+    GrpcTryReleaseExclusivePrefixLockResponse TryReleaseExclusivePrefixLock = 21;
+    GrpcTryAcquireExclusiveRangeLockResponse TryAcquireExclusiveRangeLock = 22;
+    GrpcTryReleaseExclusiveRangeLockResponse TryReleaseExclusiveRangeLock = 23;
+    GrpcGetByRangeResponse GetByRange = 24;
   }
 }
 
@@ -1990,6 +2007,13 @@ enum GrpcClientBatchType {
   TRY_ROLLBACK_TRANSACTION = 13;
   TRY_DELETE_MANY_KEY_VALUE = 14;
   CLIENT_BATCH_FRAME = 15;
+  TRY_GET_MANY_VALUES = 16;
+  TRY_EXISTS_MANY_VALUES = 17;
+  TRY_ACQUIRE_EXCLUSIVE_PREFIX_LOCK = 18;
+  TRY_RELEASE_EXCLUSIVE_PREFIX_LOCK = 19;
+  TRY_ACQUIRE_EXCLUSIVE_RANGE_LOCK = 20;
+  TRY_RELEASE_EXCLUSIVE_RANGE_LOCK = 21;
+  TRY_GET_BY_RANGE = 22;
 }
 
 enum GrpcServerBatchType {

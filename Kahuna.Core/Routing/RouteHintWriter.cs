@@ -22,14 +22,26 @@ internal static class RouteHintWriter
         if (capture is null || !capture.TryGet(domain, resource, out RouteRecord record))
             return null;
 
-        return new GrpcRouteHint
-        {
-            PartitionId = record.PartitionId,
-            Endpoint = record.Endpoint,
-            Provenance = (GrpcRouteProvenance)record.Provenance,
-            Generation = record.Generation
-        };
+        return Grpc(record);
     }
+
+    /// <summary>The route recorded for <paramref name="resource"/>, or null when none was resolved.</summary>
+    public static RouteRecord? Find(RouteCapture? capture, KahunaRoutingDomain domain, string resource)
+    {
+        if (capture is null || !capture.TryGet(domain, resource, out RouteRecord record))
+            return null;
+
+        return record;
+    }
+
+    /// <summary>The gRPC hint of a recorded route.</summary>
+    public static GrpcRouteHint Grpc(in RouteRecord record) => new()
+    {
+        PartitionId = record.PartitionId,
+        Endpoint = record.Endpoint,
+        Provenance = (GrpcRouteProvenance)record.Provenance,
+        Generation = record.Generation
+    };
 
     /// <summary>The REST hint for <paramref name="resource"/>, or null when none was resolved.</summary>
     public static KahunaRouteHint? Rest(RouteCapture? capture, KahunaRoutingDomain domain, string resource)

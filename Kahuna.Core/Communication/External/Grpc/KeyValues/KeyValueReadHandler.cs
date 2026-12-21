@@ -12,6 +12,7 @@ using Kommander.Time;
 using Google.Protobuf;
 using Google.Protobuf.Collections;
 using Grpc.Core;
+using Kahuna.Communication.External;
 using Kahuna.Communication.External.Grpc.KeyValues;
 using Kahuna.Server.Communication.Internode.Grpc;
 using Kahuna.Server.Communication;
@@ -94,6 +95,100 @@ internal sealed class KeyValueReadHandler
         type == KeyValueResponseType.DoesNotExist ? ReadObservationRevision.OfAbsence(entry) : ReadObservationRevision.Unknown;
 
     /// <summary>
+    /// Reads one key. The gRPC service and the native protocol both call this method, so a get gets the same
+    /// checks and the same routing whatever carried it.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<KeyValueGetResult> GetAsync(KeyValueGetCall call, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(call.Key))
+            return KeyValueGetResult.Refused(KeyValueResponseType.InvalidInput);
+
+        ValueStopwatch stopwatch = ValueStopwatch.StartNew();
+
+        using RouteCaptureScope.Scope routeScope = RouteCaptureScope.Begin(out RouteCapture? capture);
+
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await keyValues.LocateAndTryGetValue(
+            call.TransactionId,
+            call.Key,
+            call.Revision,
+            call.ReadTimestamp,
+            call.Durability,
+            cancellationToken,
+            call.CoordinatorKey,
+            call.OperationId,
+            call.ReadMode,
+            call.IntentWait
+        );
+
+        // "The key does not exist" is a terminal answer about a key whose owner was resolved. Left without a
+        // hint, a read-mostly workload over absent keys would never learn a route.
+        return new(type, entry, (int)stopwatch.GetElapsedMilliseconds(), RouteHintWriter.Find(capture, KahunaRoutingDomain.KeyValue, call.Key));
+    }
+
+    /// <summary>The arguments of a gRPC get.</summary>
+    internal static KeyValueGetCall ToCall(GrpcTryGetKeyValueRequest request) => new(
+        new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
+        request.Key,
+        request.Revision,
+        new(request.ReadTimestampNode, request.ReadTimestampPhysical, request.ReadTimestampCounter),
+        (KeyValueDurability)request.Durability,
+        request.CoordinatorKey,
+        new TransactionOperationId(request.OperationIdHigh, request.OperationIdLow),
+        (KeyValueReadMode)request.ReadMode,
+        new KeyValueIntentWait(request.IntentWaitMs, request.IntentWaitHoldsLocks)
+    );
+
+    /// <summary>The gRPC answer of a get.</summary>
+    internal static GrpcTryGetKeyValueResponse ToGrpc(in KeyValueGetResult result)
+    {
+        GrpcTryGetKeyValueResponse response;
+
+        if (result.Entry is { } entry)
+        {
+            long absentRevision = AbsentRevisionOf(result.Type, entry);
+
+            response = new()
+            {
+                ServedFrom = "",
+                Type = (GrpcKeyValueResponseType)result.Type,
+                Revision = absentRevision >= 0 ? 0 : entry.Revision,
+                ExpiresNode = entry.Expires.N,
+                ExpiresPhysical = entry.Expires.L,
+                ExpiresCounter = entry.Expires.C,
+                LastUsedNode = entry.LastUsed.N,
+                LastUsedPhysical = entry.LastUsed.L,
+                LastUsedCounter = entry.LastUsed.C,
+                LastModifiedNode = entry.LastModified.N,
+                LastModifiedPhysical = entry.LastModified.L,
+                LastModifiedCounter = entry.LastModified.C,
+                State = (GrpcKeyValueState)(absentRevision >= 0 ? KeyValueState.Undefined : entry.State),
+                OwnStagedWrite = entry.IsOwnStagedWrite,
+                TimeElapsedMs = result.TimeElapsedMs
+            };
+
+            if (entry.Value is not null)
+                response.Value = UnsafeByteOperations.UnsafeWrap(entry.Value);
+
+            if (absentRevision >= 0)
+                response.AbsentRevision = absentRevision;
+        }
+        else
+        {
+            response = new()
+            {
+                Type = (GrpcKeyValueResponseType)result.Type,
+                TimeElapsedMs = result.TimeElapsedMs
+            };
+        }
+
+        if (result.Route is { } route)
+            response.Route = RouteHintWriter.Grpc(route);
+
+        return response;
+    }
+
+    /// <summary>
     /// Attempts to retrieve a key-value pair based on the specified request.
     /// </summary>
     /// <param name="request">The request containing details such as key, transaction IDs, revision, and durability settings.</param>
@@ -101,78 +196,9 @@ internal sealed class KeyValueReadHandler
     /// <returns>Returns a <see cref="GrpcTryGetKeyValueResponse"/> object indicating the result of the retrieval operation.</returns>
     internal async Task<GrpcTryGetKeyValueResponse> TryGetKeyValueCore(GrpcTryGetKeyValueRequest request, ServerCallContext context)
     {
-        if (string.IsNullOrEmpty(request.Key))
-            return new()
-            {
-                Type = GrpcKeyValueResponseType.TypeInvalidInput
-            };
-        
-        ValueStopwatch stopwatch = ValueStopwatch.StartNew();
-        
-        using RouteCaptureScope.Scope routeScope = RouteCaptureScope.Begin(out RouteCapture? capture);
+        KeyValueGetResult result = await GetAsync(ToCall(request), context.CancellationToken);
 
-        (KeyValueResponseType type, ReadOnlyKeyValueEntry? keyValueContext) = await keyValues.LocateAndTryGetValue(
-            new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
-            request.Key,
-            request.Revision,
-            new(request.ReadTimestampNode, request.ReadTimestampPhysical, request.ReadTimestampCounter),
-            (KeyValueDurability)request.Durability,
-            context.CancellationToken,
-            request.CoordinatorKey,
-            new TransactionOperationId(request.OperationIdHigh, request.OperationIdLow),
-            (KeyValueReadMode)request.ReadMode,
-            new KeyValueIntentWait(request.IntentWaitMs, request.IntentWaitHoldsLocks)
-        );
-        
-        if (keyValueContext is not null)
-        {
-            long absentRevision = AbsentRevisionOf(type, keyValueContext);
-
-            GrpcTryGetKeyValueResponse response = new()
-            {
-                ServedFrom = "",
-                Type = (GrpcKeyValueResponseType)type,
-                Revision = absentRevision >= 0 ? 0 : keyValueContext.Revision,
-                ExpiresNode = keyValueContext.Expires.N,
-                ExpiresPhysical = keyValueContext.Expires.L,
-                ExpiresCounter = keyValueContext.Expires.C,
-                LastUsedNode = keyValueContext.LastUsed.N,
-                LastUsedPhysical = keyValueContext.LastUsed.L,
-                LastUsedCounter = keyValueContext.LastUsed.C,
-                LastModifiedNode = keyValueContext.LastModified.N,
-                LastModifiedPhysical = keyValueContext.LastModified.L,
-                LastModifiedCounter = keyValueContext.LastModified.C,
-                State = (GrpcKeyValueState)(absentRevision >= 0 ? KeyValueState.Undefined : keyValueContext.State),
-                OwnStagedWrite = keyValueContext.IsOwnStagedWrite,
-                TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
-            };
-
-            if (keyValueContext.Value is not null)
-                response.Value = UnsafeByteOperations.UnsafeWrap(keyValueContext.Value);
-
-            if (absentRevision >= 0)
-                response.AbsentRevision = absentRevision;
-
-            GrpcRouteHint? foundRoute = RouteHintWriter.Grpc(capture, KahunaRoutingDomain.KeyValue, request.Key);
-            if (foundRoute is not null)
-                response.Route = foundRoute;
-
-            return response;
-        }
-
-        GrpcTryGetKeyValueResponse missing = new()
-        {
-            Type = (GrpcKeyValueResponseType)type,
-            TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
-        };
-
-        // "The key does not exist" is a terminal answer about a key whose owner was resolved. Left
-        // without a hint, a read-mostly workload over absent keys would never learn a route.
-        GrpcRouteHint? missingRoute = RouteHintWriter.Grpc(capture, KahunaRoutingDomain.KeyValue, request.Key);
-        if (missingRoute is not null)
-            missing.Route = missingRoute;
-
-        return missing;
+        return ToGrpc(in result);
     }
 
     /// <summary>
