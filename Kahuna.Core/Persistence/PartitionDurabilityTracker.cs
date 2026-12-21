@@ -49,21 +49,31 @@ internal enum DurabilityChannel : byte
 /// one — a transactional key-value entry needs its flushed row AND the receipt snapshot that
 /// covers its derived completion receipt — and stays pending until each channel resolves it.
 /// </para>
+/// <para>
+/// <b>No periodic operation walks the backlog under the lock.</b> Every apply of a partition takes the
+/// partition's lock, so the Raft apply path stops for as long as another caller holds it. Each channel keeps its own
+/// pending indexes: the Flush channel in a sorted set, because its indexes resolve one by one and out of order,
+/// and each snapshot channel in a <see cref="PendingIndexQueue"/>, because its indexes resolve together up to a
+/// ceiling. A snapshot resolution, which covers the entries of a whole checkpoint interval, is then one binary
+/// search, and the watermark is the lowest of the channels' first indexes.
+/// </para>
 /// </summary>
 internal sealed class PartitionDurabilityTracker
 {
     private sealed class PartitionState
     {
-        /// <summary>Unresolved delivered indexes, mapped to a bitmask of the channels that must
-        /// each resolve before the index counts as durable (bit i = channel i). Most entries carry
-        /// one bit; a transactional key-value entry carries Flush + Receipts, because its apply
-        /// produces two durable artifacts — the flushed row and the derived completion receipt —
-        /// and the floor must not pass the index until both have landed.</summary>
-        public readonly SortedDictionary<long, byte> Pending = [];
+        /// <summary>The indexes that wait for a flushed row. An index that also waits for a store snapshot is in
+        /// the queue of that channel too, and counts as durable when no channel holds it.</summary>
+        public readonly SortedSet<long> PendingFlush = [];
+
+        /// <summary>Per snapshot channel, the indexes that wait for a snapshot of its store (see
+        /// <see cref="Snapshot"/>).</summary>
+        private readonly PendingIndexQueue[] pendingSnapshots = [new(), new(), new()];
 
         /// <summary>For an index that carries more than one flushed row (see <see cref="AddPendingFlushRow"/>),
-        /// how many of its rows have not yet landed. The Flush bit clears only when this reaches zero. Null until
-        /// the first such index; most partitions never allocate it.</summary>
+        /// how many of its rows have not yet landed. The index leaves <see cref="PendingFlush"/> only when this
+        /// reaches zero. Every index here is also in <see cref="PendingFlush"/>. Null until the first such index;
+        /// most partitions never allocate it.</summary>
         public Dictionary<long, int>? PendingFlushRows;
 
         /// <summary>Highest index ever registered (pending or durable).</summary>
@@ -78,13 +88,78 @@ internal sealed class PartitionDurabilityTracker
         /// and fetches a fresh one instead of mutating an orphan (whose updates would be lost,
         /// letting a later watermark advance over an entry that was never resolved).</summary>
         public bool Removed;
+
+        /// <summary>The pending indexes of a snapshot channel.</summary>
+        public PendingIndexQueue Snapshot(DurabilityChannel channel) => pendingSnapshots[(int)channel - 1];
+
+        /// <summary>Makes <paramref name="index"/> wait for <paramref name="channel"/>. Idempotent.</summary>
+        public void Require(long index, DurabilityChannel channel)
+        {
+            if (channel == DurabilityChannel.Flush)
+                PendingFlush.Add(index);
+            else
+                Snapshot(channel).Add(index);
+        }
+
+        /// <summary>Whether <paramref name="index"/> waits for any channel.</summary>
+        public bool IsPending(long index)
+        {
+            foreach (PendingIndexQueue pending in pendingSnapshots)
+                if (pending.Contains(index))
+                    return true;
+
+            return PendingFlush.Contains(index);
+        }
+
+        /// <summary>Whether any index waits for a store snapshot.</summary>
+        public bool HasPendingSnapshots()
+        {
+            foreach (PendingIndexQueue pending in pendingSnapshots)
+                if (pending.Count > 0)
+                    return true;
+
+            return false;
+        }
+
+        /// <summary>The highest index below every pending one, or <see cref="HighestRegistered"/> when nothing is
+        /// pending.</summary>
+        public long Watermark()
+        {
+            long first = PendingFlush.Count > 0 ? PendingFlush.Min : long.MaxValue;
+
+            foreach (PendingIndexQueue pending in pendingSnapshots)
+                if (pending.Count > 0)
+                    first = Math.Min(first, pending.First);
+
+            return first == long.MaxValue ? HighestRegistered : first - 1;
+        }
+
+        /// <summary>Drops every pending index at or below <paramref name="upToIndex"/> on every channel.</summary>
+        public void DropThrough(long upToIndex)
+        {
+            foreach (PendingIndexQueue pending in pendingSnapshots)
+                pending.RemoveThrough(upToIndex);
+
+            if (PendingFlush.Count == 0)
+                return;
+
+            if (PendingFlush.Max <= upToIndex)
+            {
+                PendingFlush.Clear();
+                PendingFlushRows = null;
+                return;
+            }
+
+            // An index above the boundary remains, so the set does not become empty in this loop.
+            for (long index = PendingFlush.Min; index <= upToIndex; index = PendingFlush.Min)
+            {
+                PendingFlush.Remove(index);
+                PendingFlushRows?.Remove(index);
+            }
+        }
     }
 
     private readonly ConcurrentDictionary<int, PartitionState> partitions = new();
-
-    private static byte Mask(DurabilityChannel channel) => (byte)(1 << (int)channel);
-
-    private static readonly byte FlushMask = Mask(DurabilityChannel.Flush);
 
     /// <summary>
     /// Registers a delivered entry as pending on its resolution channel. Idempotent by index: an
@@ -92,7 +167,7 @@ internal sealed class PartitionDurabilityTracker
     /// tracked or already certified durable).
     /// </summary>
     public void RegisterPending(int partitionId, long logIndex, DurabilityChannel channel) =>
-        RegisterPendingMask(partitionId, logIndex, Mask(channel));
+        RegisterPending(partitionId, logIndex, channel, channel);
 
     /// <summary>
     /// Registers a delivered entry that must resolve on <b>two</b> channels before the floor may
@@ -100,10 +175,7 @@ internal sealed class PartitionDurabilityTracker
     /// flush AND derives a completion receipt that is durable only when the receipt store's
     /// partition snapshot lands. Resolving one channel keeps the index pending on the other.
     /// </summary>
-    public void RegisterPending(int partitionId, long logIndex, DurabilityChannel first, DurabilityChannel second) =>
-        RegisterPendingMask(partitionId, logIndex, (byte)(Mask(first) | Mask(second)));
-
-    private void RegisterPendingMask(int partitionId, long logIndex, byte channels)
+    public void RegisterPending(int partitionId, long logIndex, DurabilityChannel first, DurabilityChannel second)
     {
         if (logIndex < 0)
             return;
@@ -122,7 +194,11 @@ internal sealed class PartitionDurabilityTracker
                 if (state.HighestRegistered >= logIndex)
                     return;
 
-                state.Pending[logIndex] = channels;
+                state.Require(logIndex, first);
+
+                if (second != first)
+                    state.Require(logIndex, second);
+
                 state.HighestRegistered = logIndex;
                 return;
             }
@@ -143,10 +219,10 @@ internal sealed class PartitionDurabilityTracker
 
         lock (state)
         {
-            if (state.Removed || !state.Pending.TryGetValue(logIndex, out byte channels))
+            if (state.Removed || !state.IsPending(logIndex))
                 return false;
 
-            state.Pending[logIndex] = (byte)(channels | Mask(channel));
+            state.Require(logIndex, channel);
             return true;
         }
     }
@@ -166,10 +242,10 @@ internal sealed class PartitionDurabilityTracker
 
         lock (state)
         {
-            if (state.Removed || !state.Pending.TryGetValue(logIndex, out byte channels))
+            if (state.Removed || !state.IsPending(logIndex))
                 return false;
 
-            state.Pending[logIndex] = (byte)(channels | FlushMask);
+            state.PendingFlush.Add(logIndex);
 
             Dictionary<long, int> rows = state.PendingFlushRows ??= [];
             rows[logIndex] = rows.TryGetValue(logIndex, out int pending) ? pending + 1 : 1;
@@ -231,24 +307,7 @@ internal sealed class PartitionDurabilityTracker
                 if (state.Removed)
                     continue;
 
-                List<long>? superseded = null;
-
-                foreach (KeyValuePair<long, byte> kv in state.Pending)
-                {
-                    if (kv.Key > upToIndex)
-                        break;
-
-                    (superseded ??= []).Add(kv.Key);
-                }
-
-                if (superseded is not null)
-                {
-                    foreach (long index in superseded)
-                    {
-                        state.Pending.Remove(index);
-                        state.PendingFlushRows?.Remove(index);
-                    }
-                }
+                state.DropThrough(upToIndex);
 
                 if (upToIndex > state.HighestRegistered)
                     state.HighestRegistered = upToIndex;
@@ -314,10 +373,8 @@ internal sealed class PartitionDurabilityTracker
 
         lock (state)
         {
-            if (!state.Pending.TryGetValue(logIndex, out byte channels))
-                return;
-
-            // An index with several counted rows keeps its Flush requirement until the last one lands.
+            // An index with several counted rows keeps its Flush requirement until the last one lands. Rows are
+            // counted only for an index in PendingFlush, so an index that is not there has no entry here either.
             if (state.PendingFlushRows is { } rows && rows.TryGetValue(logIndex, out int pendingRows))
             {
                 if (pendingRows > 1)
@@ -329,59 +386,29 @@ internal sealed class PartitionDurabilityTracker
                 rows.Remove(logIndex);
             }
 
-            channels &= unchecked((byte)~FlushMask);
-
-            if (channels == 0)
-                state.Pending.Remove(logIndex);
-            else
-                state.Pending[logIndex] = channels;
+            state.PendingFlush.Remove(logIndex);
         }
     }
 
     /// <summary>
     /// Resolves every pending index of <paramref name="channel"/> at or below
     /// <paramref name="upToLogIndex"/>: the store snapshot that covers their applies persisted.
-    /// Never creates tracking state (see <see cref="Resolve"/>).
+    /// Never creates tracking state (see <see cref="Resolve"/>). The cost does not depend on how many
+    /// indexes resolve. The channel must be a snapshot channel: a flushed row certifies its own index only.
     /// </summary>
     public void ResolveUpTo(int partitionId, DurabilityChannel channel, long upToLogIndex)
     {
+        if (channel == DurabilityChannel.Flush)
+            throw new ArgumentOutOfRangeException(nameof(channel), channel, "Flush entries resolve one index at a time.");
+
         if (upToLogIndex < 0)
             return;
 
         if (!partitions.TryGetValue(partitionId, out PartitionState? state))
             return;
 
-        byte channelMask = Mask(channel);
-
         lock (state)
-        {
-            List<long>? resolved = null;
-            List<(long Index, byte Remaining)>? narrowed = null;
-
-            foreach (KeyValuePair<long, byte> kv in state.Pending)
-            {
-                if (kv.Key > upToLogIndex)
-                    break;
-
-                if ((kv.Value & channelMask) == 0)
-                    continue;
-
-                byte remaining = (byte)(kv.Value & ~channelMask);
-
-                if (remaining == 0)
-                    (resolved ??= []).Add(kv.Key);
-                else
-                    (narrowed ??= []).Add((kv.Key, remaining));
-            }
-
-            if (resolved is not null)
-                foreach (long index in resolved)
-                    state.Pending.Remove(index);
-
-            if (narrowed is not null)
-                foreach ((long index, byte remaining) in narrowed)
-                    state.Pending[index] = remaining;
-        }
+            state.Snapshot(channel).RemoveThrough(upToLogIndex);
     }
 
     /// <summary>
@@ -394,13 +421,7 @@ internal sealed class PartitionDurabilityTracker
             return false;
 
         lock (state)
-        {
-            foreach (KeyValuePair<long, byte> kv in state.Pending)
-                if ((kv.Value & ~FlushMask) != 0)
-                    return true;
-
-            return false;
-        }
+            return state.HasPendingSnapshots();
     }
 
     /// <summary>
@@ -413,12 +434,7 @@ internal sealed class PartitionDurabilityTracker
             return -1;
 
         lock (state)
-        {
-            foreach (KeyValuePair<long, byte> kv in state.Pending)
-                return kv.Key - 1;
-
-            return state.HighestRegistered;
-        }
+            return state.Watermark();
     }
 
     /// <summary>Partitions this tracker has observed, for floor-persistence sweeps.</summary>
