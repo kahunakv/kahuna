@@ -239,7 +239,7 @@ namespace RadLine
             }
 
             var paragraph = new Paragraph();
-            foreach (var token in StringTokenizer.Tokenize(text))
+            foreach (var token in StringTokenizer.Tokenize(text, (highlighter as WordHighlighter)?.CompoundWords))
             {
                 var style = string.IsNullOrWhiteSpace(token) ? null : highlighter.Highlight(token);
                 paragraph.Append(token, style);

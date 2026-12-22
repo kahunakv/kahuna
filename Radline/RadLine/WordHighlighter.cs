@@ -11,6 +11,10 @@ namespace RadLine
         
         private readonly Dictionary<string, (Regex, Style)> _regexes;
 
+        private readonly List<string> _compoundWords = new();
+
+        internal IReadOnlyList<string> CompoundWords => _compoundWords;
+
         public WordHighlighter(StringComparer? comparer = null)
         {
             _words = new(comparer ?? StringComparer.OrdinalIgnoreCase);
@@ -19,6 +23,9 @@ namespace RadLine
 
         public WordHighlighter AddWord(string word, Style style)
         {
+            if (word.Contains('-') && !_words.ContainsKey(word))
+                _compoundWords.Add(word);
+
             _words[word] = style;
             return this;
         }
