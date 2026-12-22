@@ -7,6 +7,7 @@
  */
 
 using Grpc.Core;
+using Grpc.Net.Client;
 using Kahuna.Shared.Communication.Grpc;
 
 namespace Kahuna.Client.Communication;
@@ -22,6 +23,9 @@ internal sealed class GrpcSharedStreaming : IDisposable
     /// Unique identifier for this shared streaming pair.
     /// </summary>
     public long Id { get; }
+
+    /// <summary>The channels the stream pair was opened on, as the shared pool holds them. Null in tests.</summary>
+    public Lazy<List<GrpcChannel>>? Channels { get; init; }
 
     /// <summary>
     /// Provides a lightweight synchronization mechanism used to control concurrent access

@@ -679,9 +679,11 @@ internal sealed class GrpcBatcher : IClientBatchSender
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
+            GrpcSharedStreaming? sharedStreaming = null;
+
             try
             {
-                GrpcSharedStreaming sharedStreaming = GetSharedStreaming();
+                sharedStreaming = GetSharedStreaming();
 
                 // Read once per batch: the answer can turn true while this batch runs, and a batch that
                 // started in one mode finishes in it.
@@ -724,6 +726,12 @@ internal sealed class GrpcBatcher : IClientBatchSender
                                 throw new KahunaException("Unknown batch type", LockResponseType.Errored);
                         }
                     }
+                    catch (ObjectDisposedException)
+                    {
+                        requestRefs.TryRemove(request.RequestId, out _);
+                        requestStreamRefs.TryRemove(request.RequestId, out _);
+                        throw;
+                    }
                     catch (OperationCanceledException)
                     {
                         // This request's token fired during its own semaphore wait. CT1's
@@ -745,8 +753,10 @@ internal sealed class GrpcBatcher : IClientBatchSender
             }
             catch (RpcException ex) when (RetryableTransportFailure.IsRetryable(ex))
             {
-                InvalidateSharedConnections(MakeCacheKey(url, securityOptions));
                 RemoveRequestRefs(requests);
+
+                if (sharedStreaming is not null)
+                    CloseFailedStreaming(MakeCacheKey(url, securityOptions), sharedStreaming.Id, ex);
 
                 RouteSink?.ReportEndpointFailure(url);
 
@@ -755,6 +765,24 @@ internal sealed class GrpcBatcher : IClientBatchSender
 
                 FailRequests(requests, ex);
                 return;
+            }
+            catch (ObjectDisposedException ex)
+            {
+                // Another request closed the connection before this write. The items of the failed write left no
+                // reference, and they go out on the next connection, once. An item that still has one was written before
+                // on the same connection, and its result is not known.
+                RpcException closed = new(new(StatusCode.Unavailable, "The connection closed before the answer."));
+
+                foreach (GrpcBatcherItem request in requests)
+                {
+                    requestStreamRefs.TryRemove(request.RequestId, out _);
+
+                    if (requestRefs.TryRemove(request.RequestId, out _))
+                        request.Promise.TrySetException(closed);
+                }
+
+                if (attempt > 0)
+                    FailRequests(requests, ex);
             }
             catch (Exception ex)
             {
@@ -872,7 +900,15 @@ internal sealed class GrpcBatcher : IClientBatchSender
                     requestStreamRefs[item.RequestId] = sharedStreaming.Id;
                 }
 
-                await WriteKeyValueFrame(sharedStreaming, frameEnvelope);
+                try
+                {
+                    await WriteKeyValueFrame(sharedStreaming, frameEnvelope);
+                }
+                catch (ObjectDisposedException)
+                {
+                    RemoveRequestRefs(frameItems);
+                    throw;
+                }
             }
         }
         finally
@@ -1063,13 +1099,11 @@ internal sealed class GrpcBatcher : IClientBatchSender
             }
 
             RpcException ex = new(new(StatusCode.Unavailable, "gRPC key-value stream closed."));
-            InvalidateSharedConnections(cacheKey);
-            FailPendingRequests(sharedStreamingId, ex);
+            CloseFailedStreaming(cacheKey, sharedStreamingId, ex);
         }
         catch (RpcException ex) when (RetryableTransportFailure.IsRetryable(ex))
         {
-            InvalidateSharedConnections(cacheKey);
-            FailPendingRequests(sharedStreamingId, ex);
+            CloseFailedStreaming(cacheKey, sharedStreamingId, ex);
         }
     }
 
@@ -1096,13 +1130,11 @@ internal sealed class GrpcBatcher : IClientBatchSender
             }
 
             RpcException ex = new(new(StatusCode.Unavailable, "gRPC lock stream closed."));
-            InvalidateSharedConnections(cacheKey);
-            FailPendingRequests(sharedStreamingId, ex);
+            CloseFailedStreaming(cacheKey, sharedStreamingId, ex);
         }
         catch (RpcException ex) when (RetryableTransportFailure.IsRetryable(ex))
         {
-            InvalidateSharedConnections(cacheKey);
-            FailPendingRequests(sharedStreamingId, ex);
+            CloseFailedStreaming(cacheKey, sharedStreamingId, ex);
         }
     }
 
@@ -1171,22 +1203,91 @@ internal sealed class GrpcBatcher : IClientBatchSender
             static (_, arg) => new(() => CreateSharedStreamings(arg.url, arg.cacheKey, arg.opts)),
             (url, cacheKey, opts: securityOptions));
 
-        List<GrpcSharedStreaming> nodeStreamings = lazyStreamings.Value;
+        List<GrpcSharedStreaming> nodeStreamings;
+
+        try
+        {
+            nodeStreamings = lazyStreamings.Value;
+        }
+        catch
+        {
+            // The entry keeps the exception of its factory, so it would fail every later request to the node.
+            streamings.TryRemove(new(cacheKey, lazyStreamings));
+            throw;
+        }
 
         return nodeStreamings[Random.Shared.Next(0, nodeStreamings.Count)];
     }
 
-    private static void InvalidateSharedConnections(string cacheKey)
+    /// <summary>Removes the connections of a stream pair that failed, and fails the requests that wait on the pair.</summary>
+    private static void CloseFailedStreaming(string cacheKey, long sharedStreamingId, RpcException ex)
     {
-        if (streamings.TryRemove(cacheKey, out Lazy<List<GrpcSharedStreaming>>? lazyStreamings) && lazyStreamings.IsValueCreated)
+        // The removal comes first, so a new request does not register on the pair after its requests failed. The
+        // disposal comes last, so those requests get this failure and not the one that the disposal causes.
+        SharedConnections? removed = RemoveSharedConnections(cacheKey, sharedStreamingId);
+
+        FailPendingRequests(sharedStreamingId, ex);
+
+        removed?.Close(TransportFailure.IsConnectFailure(ex));
+    }
+
+    /// <summary>
+    /// Removes the connections that hold the stream pair <paramref name="sharedStreamingId"/>, so the next request opens
+    /// new ones. Returns null when newer connections replaced them already: a late failure of an old pair must not close
+    /// the connections that other requests use now.
+    /// </summary>
+    private static SharedConnections? RemoveSharedConnections(string cacheKey, long sharedStreamingId)
+    {
+        if (!streamings.TryGetValue(cacheKey, out Lazy<List<GrpcSharedStreaming>>? lazyStreamings) || !lazyStreamings.IsValueCreated)
+            return null;
+
+        List<GrpcSharedStreaming> nodeStreamings = lazyStreamings.Value;
+        GrpcSharedStreaming? failed = nodeStreamings.Find(streaming => streaming.Id == sharedStreamingId);
+
+        if (failed is null)
+            return null;
+
+        // The channels leave first. New stream pairs are created only after the old pairs leave, so they never take
+        // channels that are about to close.
+        bool ownsChannels = failed.Channels is not null && channels.TryRemove(new(cacheKey, failed.Channels));
+
+        if (!streamings.TryRemove(new(cacheKey, lazyStreamings)))
+            return null;
+
+        return new(nodeStreamings, ownsChannels ? failed.Channels!.Value : []);
+    }
+
+    /// <summary>The stream pairs and the channels of one node, removed from the shared pool.</summary>
+    private sealed record SharedConnections(List<GrpcSharedStreaming> Streamings, List<GrpcChannel> Channels)
+    {
+        // Longer than the time in which the other connection attempts to the same node get their refusal.
+        private static readonly TimeSpan RefusalTime = TimeSpan.FromSeconds(2);
+
+        /// <summary>
+        /// Closes the connections. When <paramref name="refused"/> is true the node refused a connection, and the other
+        /// attempts to it are about to be refused too. They get that time, because a disposal would hide from their
+        /// requests that they were not sent.
+        /// </summary>
+        public void Close(bool refused)
         {
-            foreach (GrpcSharedStreaming streaming in lazyStreamings.Value)
-                streaming.Dispose();
+            if (refused)
+                _ = CloseLater();
+            else
+                CloseNow();
         }
 
-        if (channels.TryRemove(cacheKey, out Lazy<List<GrpcChannel>>? lazyChannels) && lazyChannels.IsValueCreated)
+        private async Task CloseLater()
         {
-            foreach (GrpcChannel channel in lazyChannels.Value)
+            await Task.Delay(RefusalTime).ConfigureAwait(false);
+            CloseNow();
+        }
+
+        private void CloseNow()
+        {
+            foreach (GrpcSharedStreaming streaming in Streamings)
+                streaming.Dispose();
+
+            foreach (GrpcChannel channel in Channels)
                 channel.Dispose();
         }
     }
@@ -1247,7 +1348,7 @@ internal sealed class GrpcBatcher : IClientBatchSender
             _ = ReadLockMessages(cacheKey, id, lockStreaming);
             _ = ReadKeyValueMessages(cacheKey, id, keyValueStreaming);
 
-            nodeStreamings.Add(new(id, lockStreaming, keyValueStreaming));
+            nodeStreamings.Add(new(id, lockStreaming, keyValueStreaming) { Channels = lazyChannels });
         }
 
         return nodeStreamings;
@@ -1320,10 +1421,22 @@ internal sealed class GrpcBatcher : IClientBatchSender
             }
         };
 
+        // The client repeats these calls itself, on another node when it has one, and only when a second run is safe.
+        // A retry inside the channel would hold each call on a node that is down for several seconds.
+        MethodConfig dataMethodConfig = new()
+        {
+            Names =
+            {
+                new MethodName { Service = Locker.Descriptor.FullName },
+                new MethodName { Service = KeyValuer.Descriptor.FullName },
+                new MethodName { Service = Sequencer.Descriptor.FullName }
+            }
+        };
+
         return GrpcChannel.ForAddress(url, new()
         {
             HttpHandler = handler,
-            ServiceConfig = new() { MethodConfigs = { defaultMethodConfig } },
+            ServiceConfig = new() { MethodConfigs = { defaultMethodConfig, dataMethodConfig } },
             // Above the 4 MiB default: a value written over REST is not bound by the gRPC request limit, and a read
             // or a watch event that carries it must still arrive. A watch response packs frames up to 1 MiB, so
             // only a single large value comes near this.

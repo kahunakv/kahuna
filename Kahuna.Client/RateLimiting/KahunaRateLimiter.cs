@@ -263,7 +263,7 @@ public abstract class KahunaRateLimiter : RateLimiter
         {
             try
             {
-                return await client.ExecuteKeyValueTransactionScript(script.Bytes, script.Hash, parameters, cancellationToken).ConfigureAwait(false);
+                return await client.ExecuteScriptWithoutWait(script.Bytes, script.Hash, parameters, cancellationToken).ConfigureAwait(false);
             }
             catch (KahunaException ex) when (
                 ex.ErrorDomain == KahunaErrorDomain.KeyValue

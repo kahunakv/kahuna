@@ -6,6 +6,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Runtime.ExceptionServices;
 using System.Text;
 using Grpc.Core;
 using Kahuna.Client.Communication;
@@ -19,7 +20,6 @@ using Kahuna.Shared.Sequences;
 using Kommander.Diagnostics;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
-using Polly.Contrib.WaitAndRetry;
 
 // ReSharper disable ConvertToAutoProperty
 // ReSharper disable ConvertToAutoPropertyWhenPossible
@@ -58,6 +58,9 @@ public class KahunaClient : IDisposable
 
     private readonly IKahunaCommunication communication;
 
+    /// <summary>The same transport and endpoint state, with no wait between attempts.</summary>
+    private readonly IKahunaCommunication briefCommunication;
+
     /// <summary>
     /// Learns and reuses destinations. Null in <see cref="KahunaRoutingMode.RoundRobin"/> — the
     /// default — so an operation on that mode reaches its transport through exactly the code it
@@ -66,8 +69,18 @@ public class KahunaClient : IDisposable
     private readonly ClientRouteResolver? router;
 
     private int currentServer;
+
+    /// <summary>How many times a transaction may lose against another one before the client gives up.</summary>
+    private const int MaxTransactionConflicts = 10;
     
     internal IKahunaCommunication Communication => communication;
+
+    /// <summary>
+    /// Runs a script with no wait for an election: a caller with its own retry limit and failure policy, such as a rate
+    /// limiter, must learn of a refusal at once. A request that did not reach a node still goes to another endpoint.
+    /// </summary>
+    internal Task<KahunaKeyValueTransactionResult> ExecuteScriptWithoutWait(byte[] script, string? hash, List<KeyValueParameter>? parameters, CancellationToken cancellationToken) =>
+        briefCommunication.TryExecuteKeyValueTransactionScript(GetRoundRobinUrl(), script, hash, parameters, cancellationToken);
     
     internal KahunaOptions Options { private set; get; }
 
@@ -191,7 +204,9 @@ public class KahunaClient : IDisposable
         this.Options = options ?? new();
         IKahunaCommunication transport = communication ?? CreateTransport(Options, logger);
         this.ownedTransport = communication is null ? transport as IDisposable : null;
-        this.communication = new InstrumentedKahunaCommunication(transport);
+        ClientEndpoints endpoints = new(this.urls, Options.RoutingEndpointCooldown);
+        this.communication = new InstrumentedKahunaCommunication(new RetryingKahunaCommunication(transport, endpoints, Options.RetryTimeout));
+        this.briefCommunication = new InstrumentedKahunaCommunication(new RetryingKahunaCommunication(transport, endpoints, TimeSpan.Zero));
         this.router = BuildRouter(transport);
     }
     
@@ -209,7 +224,9 @@ public class KahunaClient : IDisposable
         this.Options = options ?? new();
         IKahunaCommunication transport = communication ?? CreateTransport(Options, logger);
         this.ownedTransport = communication is null ? transport as IDisposable : null;
-        this.communication = new InstrumentedKahunaCommunication(transport);
+        ClientEndpoints endpoints = new(this.urls, Options.RoutingEndpointCooldown);
+        this.communication = new InstrumentedKahunaCommunication(new RetryingKahunaCommunication(transport, endpoints, Options.RetryTimeout));
+        this.briefCommunication = new InstrumentedKahunaCommunication(new RetryingKahunaCommunication(transport, endpoints, TimeSpan.Zero));
         this.router = BuildRouter(transport);
     }
 
@@ -1777,7 +1794,10 @@ public class KahunaClient : IDisposable
     }
 
     /// <summary>
-    /// Executes a transaction with retry logic.
+    /// Runs <paramref name="retryCallback"/> in a transaction, and runs it again from its start when the transaction
+    /// lost against another one, when a node asked for a retry, or when a node stopped before the commit was sent. The
+    /// callback can run more than once, so keep other side effects out of it. A transport failure of the commit itself
+    /// reaches the caller when the client cannot learn the decision.
     /// </summary>
     /// <param name="options"></param>
     /// <param name="retryCallback"></param>
@@ -1789,34 +1809,57 @@ public class KahunaClient : IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        IEnumerable<TimeSpan> backoffDelays = Backoff.DecorrelatedJitterBackoffV2(
-            medianFirstRetryDelay: TimeSpan.FromMilliseconds(50),
-            retryCount: 10
-        );
+        int conflicts = 0;
+        int attempt = 0;
+        ValueStopwatch elapsed = ValueStopwatch.StartNew();
 
-        foreach (TimeSpan backoffDelay in backoffDelays)
+        while (true)
         {
-            TimeSpan timeSpan = backoffDelay.TotalMilliseconds > 500 ? TimeSpan.FromMilliseconds(500) : backoffDelay;
             await using KahunaTransactionSession session = await StartTransactionSession(options, cancellationToken).ConfigureAwait(false);
-            
+            ExceptionDispatchInfo failure;
+
             try
             {
                 await retryCallback(session, cancellationToken).ConfigureAwait(false);
                 return;
             }
-            catch (KahunaException ex)
+            catch (KahunaException ex) when (ex.KeyValueErrorCode is KeyValueResponseType.Aborted or KeyValueResponseType.AlreadyLocked)
             {
-                if (ex.KeyValueErrorCode is KeyValueResponseType.Aborted or KeyValueResponseType.MustRetry or KeyValueResponseType.AlreadyLocked)
-                {
-                    await Task.Delay(timeSpan, cancellationToken).ConfigureAwait(false);
-                    continue;
-                }
+                if (++conflicts >= MaxTransactionConflicts)
+                    throw new KahunaException("Transaction aborted", KeyValueResponseType.Aborted);
 
-                throw;
+                failure = ExceptionDispatchInfo.Capture(ex);
             }
-        }
+            catch (KahunaException ex) when (ex.KeyValueErrorCode is KeyValueResponseType.MustRetry && elapsed.GetElapsedTime() < Options.RetryTimeout)
+            {
+                failure = ExceptionDispatchInfo.Capture(ex);
+            }
+            catch (Exception ex) when (
+                !session.CommitAttempted
+                && !cancellationToken.IsCancellationRequested
+                && elapsed.GetElapsedTime() < Options.RetryTimeout
+                && TransportFailure.Classify(ex) != TransportFailureKind.None)
+            {
+                failure = ExceptionDispatchInfo.Capture(ex);
+            }
 
-        throw new KahunaException("Transaction aborted", KeyValueResponseType.Aborted);
+            try
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The status of the session tells whether the rollback is confirmed.
+            }
+
+            // A commit without a known decision can still be applied, and a second run would then apply the transaction
+            // twice. A session that sent no commit can only expire, so its rollback needs no confirmation.
+            if (session.CommitAttempted && session.Status is not (KahunaTransactionStatus.Rolledback or KahunaTransactionStatus.Aborted))
+                failure.Throw();
+
+            int ceiling = Math.Min(500, 50 << Math.Min(attempt++, 4));
+            await Task.Delay(Random.Shared.Next(ceiling / 2, ceiling + 1), cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>

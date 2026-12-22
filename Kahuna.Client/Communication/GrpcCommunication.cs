@@ -636,7 +636,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 return new(false, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
 
             if (++retries >= 5)
-                throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
+                throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
 
         } while (transactionId == HLCTimestamp.Zero && response.Type is GrpcKeyValueResponseType.TypeMustRetry or GrpcKeyValueResponseType.TypeWaitingForReplication);
             
@@ -1012,7 +1012,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 return new(false, response.Revision, response.TimeElapsedMs, response.HasRecordAnchorKey ? response.RecordAnchorKey : null);
             
             if (++retries >= 5)
-                throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
+                throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
 
         } while (transactionId == HLCTimestamp.Zero && response.Type is GrpcKeyValueResponseType.TypeMustRetry or GrpcKeyValueResponseType.TypeWaitingForReplication);
             
@@ -1098,7 +1098,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 logger?.LogDebug("Server asked to retry set key/value");
             
             if (++retries >= 5)
-                throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
+                throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
 
         } while (transactionId == HLCTimestamp.Zero && response.Type is GrpcKeyValueResponseType.TypeMustRetry or GrpcKeyValueResponseType.TypeWaitingForReplication);
             
@@ -1202,7 +1202,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                         logger?.LogDebug("Server asked to retry get key/value");
             
                     if (++retries >= 5)
-                        throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
+                        throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
             
                 } while (transactionId == HLCTimestamp.Zero && response.Type is GrpcKeyValueResponseType.TypeMustRetry or GrpcKeyValueResponseType.TypeWaitingForReplication);
                     
@@ -1291,7 +1291,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 logger?.LogDebug("Server asked to retry exists key/value");
             
             if (++retries >= 5)
-                throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
+                throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
             
         } while (transactionId == HLCTimestamp.Zero && response.Type is GrpcKeyValueResponseType.TypeMustRetry or GrpcKeyValueResponseType.TypeWaitingForReplication);
             
@@ -1358,7 +1358,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 logger?.LogDebug("Server asked to retry delete key/value");
             
             if (++retries >= 5)
-                throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
+                throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
             
         } while (transactionId == HLCTimestamp.Zero && response.Type is GrpcKeyValueResponseType.TypeMustRetry or GrpcKeyValueResponseType.TypeWaitingForReplication);
             
@@ -1428,7 +1428,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 logger?.LogDebug("Server asked to retry extend key/value");
             
             if (++retries >= 5)
-                throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
+                throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
             
         } while (transactionId == HLCTimestamp.Zero && response.Type is GrpcKeyValueResponseType.TypeMustRetry or GrpcKeyValueResponseType.TypeWaitingForReplication);
             
@@ -1502,7 +1502,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 logger?.LogDebug("Server asked to retry transaction");
 
                 if (++retries >= 5)
-                    throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
+                    throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
 
                 mustRetryBackoff ??= new MustRetryBackoff();
                 await mustRetryBackoff.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1792,7 +1792,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             await WaitBeforeMustRetry(retries, cancellationToken).ConfigureAwait(false);
         }
 
-        throw new KahunaException("Retries exhausted.", KeyValueResponseType.Errored);
+        throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
     }
 
     // A watch is a long-lived stream on the shared channel, not a per-key operation; the batcher's per-item
@@ -1957,7 +1957,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 logger?.LogDebug("Server asked to retry get key/value by prefix");
             
             if (++retries >= 5)
-                throw new KahunaException("Retries exhausted.", KeyValueResponseType.Errored);
+                throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
             
         } while (response.Type is GrpcKeyValueResponseType.TypeMustRetry or GrpcKeyValueResponseType.TypeWaitingForReplication);
             
@@ -2015,7 +2015,7 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 logger?.LogDebug("Server asked to retry scan key/value by prefix");
             
             if (++retries >= 5)
-                throw new KahunaException("Retries exhausted.", KeyValueResponseType.Errored);
+                throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
             
         } while (response.Type is GrpcKeyValueResponseType.TypeMustRetry or GrpcKeyValueResponseType.TypeWaitingForReplication);
             

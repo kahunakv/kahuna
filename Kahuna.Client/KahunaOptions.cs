@@ -93,6 +93,17 @@ public class KahunaOptions
     public TimeSpan DefaultOperationTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// How long the client repeats an operation that a node asked it to retry, for example while the nodes elect a
+    /// leader, and the longest time it looks for a node that answers. The client repeats an operation only when a
+    /// second run is safe. A plain write whose connection failed after the request left is not repeated, and its
+    /// failure reaches the caller. The <see cref="CancellationToken"/> of the call ends the repeats sooner.
+    ///
+    /// <para>Zero turns the waits off: an operation then makes at most one attempt on each endpoint. Lock calls keep
+    /// their own wait for an election. Defaults to 30 s.</para>
+    /// </summary>
+    public TimeSpan RetryTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
     /// Number of gRPC channels (and matching streaming pairs) created per server URL.
     /// A higher value increases parallelism at the cost of additional connections.
     /// Must be at least 1; defaults to 2.

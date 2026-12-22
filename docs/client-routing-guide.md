@@ -181,7 +181,8 @@ These are tuning values to measure, not consistency guarantees. Nothing in the c
 
 A transport failure says the request did not complete, not that it did not run. A failure after the
 request was submitted has an ambiguous outcome. The routing cache never decides that an operation may
-be retried; that stays each operation's own contract, exactly as it was before routing existed.
+be retried. The client decides that from the operation and the failure. See the
+[client retries guide](client-retries-guide.md).
 
 The gRPC transport reports a failure from the point where every operation to a node passes through.
 The REST transport reports one from its shared send path. Neither report changes any operation's

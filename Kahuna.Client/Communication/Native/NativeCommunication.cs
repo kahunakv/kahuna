@@ -529,7 +529,7 @@ public sealed class NativeCommunication : GrpcCommunication, IDisposable
                 return new(false, reply.Revision, reply.TimeElapsedMs, reply.RecordAnchorKey);
 
             if (++retries >= 5)
-                throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
+                throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
 
         } while (transactionId == HLCTimestamp.Zero && reply.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication);
 
@@ -599,7 +599,7 @@ public sealed class NativeCommunication : GrpcCommunication, IDisposable
                         logger.LogDebug("Server asked to retry get key/value");
 
                     if (++retries >= 5)
-                        throw new KahunaException("Retries exhausted.", KeyValueResponseType.Aborted);
+                        throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
 
                 } while (transactionId == HLCTimestamp.Zero && reply.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication);
 

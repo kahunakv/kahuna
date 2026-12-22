@@ -192,6 +192,9 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             }));
     }
     
+    // Repeats a call that the server or a proxy answered with a temporary status. A connection that failed is not
+    // repeated here: whether the operation can run again is the decision of the layer above, which can also use
+    // another node.
     private static AsyncRetryPolicy BuildRetryPolicy(ILogger? logger, int medianFirstRetryDelay = 1)
     {
         IEnumerable<TimeSpan> delay = Backoff.DecorrelatedJitterBackoffV2(
@@ -199,7 +202,7 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
             retryCount: 5
         );
 
-        AsyncRetryPolicy retryPolicy = Policy.Handle<FlurlHttpException>(IsTransientError)
+        AsyncRetryPolicy retryPolicy = Policy.Handle<FlurlHttpException>(static ex => ex.StatusCode is int status && CanHttpCodeBeRetried(status))
             .WaitAndRetryAsync(delay, (ex, timeSpan) => OnRetry(ex, timeSpan, logger));
 
         return retryPolicy;

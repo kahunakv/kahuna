@@ -89,6 +89,9 @@ public class KahunaTransactionSession : IAsyncDisposable
     /// </summary>
     public string? RecordAnchorKey => Volatile.Read(ref recordAnchorKey);
 
+    /// <summary>Whether a commit was sent. After that, a failure can hide a transaction that committed.</summary>
+    internal bool CommitAttempted { get; private set; }
+
     /// <summary>The backing field of <see cref="RecordAnchorKey"/>. Written one time, by an atomic exchange,
     /// because the writes of one session can run at the same time.</summary>
     private string? recordAnchorKey;
@@ -961,6 +964,7 @@ public class KahunaTransactionSession : IAsyncDisposable
             // Close the session to new operations before the finalize RPC leaves; a failed finalize
             // reverts to Pending so the caller can retry.
             Status = KahunaTransactionStatus.Finalizing;
+            CommitAttempted = true;
 
             try
             {
