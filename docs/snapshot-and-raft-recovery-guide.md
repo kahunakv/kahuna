@@ -216,3 +216,9 @@ also constrain compaction. A replica outside retained history still needs snapsh
 `--raft-grpc-max-message-bytes` defaults to 16 MiB and bounds peer send/receive messages. Keep outbound
 batch/backfill payload limits below it to allow protocol overhead. Raise receivers' message limits
 before raising senders' payload sizes. These transport limits do not replace snapshot staging caps.
+
+`--raft-transport-send-timeout` defaults to 15000 ms and needs Kommander 1.16.14 or later. It bounds each
+send step to a peer: the wait for the stream, the stream write and the handshake. A write that reaches the
+limit is abandoned, its channel is rebuilt, and Raft sends the lost message again. A whole send is abandoned
+after three times the limit. Keep the value above 10000 ms, the connect budget of a peer channel: a lower
+value rebuilds the channel to a peer that is slow to accept a connection. `0` disables these limits.

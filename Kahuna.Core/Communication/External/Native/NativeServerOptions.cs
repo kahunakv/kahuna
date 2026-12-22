@@ -7,6 +7,7 @@
  */
 
 using Kahuna.Server.Configuration;
+using Kahuna.Server.Time;
 using Kahuna.Shared.Communication.Native;
 
 namespace Kahuna.Communication.External.Native;
@@ -41,6 +42,9 @@ internal sealed record NativeServerOptions
     /// </summary>
     public TimeSpan DrainTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
+    /// <summary>The clock that measures the timeouts of a connection.</summary>
+    public NodeClock Clock { get; init; } = NodeClock.System;
+
     /// <summary>
     /// The options of a node. The maximum frame length fits the largest message the gRPC services accept,
     /// <paramref name="grpcReceiveLimit"/>, because an envelope carries the same message. It also fits a binary set
@@ -62,7 +66,8 @@ internal sealed record NativeServerOptions
         {
             MaxFrameLength = (int)Math.Clamp(maxFrame, NativeProtocol.MinMaxFrameLength, int.MaxValue),
             MaxRequestsInFlight = configuration.NativeMaxRequestsInFlight > 0 ? configuration.NativeMaxRequestsInFlight : 4096,
-            IdleTimeout = TimeSpan.FromMilliseconds(Math.Max(0, configuration.NativeIdleTimeoutMs))
+            IdleTimeout = TimeSpan.FromMilliseconds(Math.Max(0, configuration.NativeIdleTimeoutMs)),
+            Clock = configuration.Clock
         };
     }
 }

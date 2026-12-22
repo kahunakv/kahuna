@@ -10,11 +10,14 @@ using System.IO.Pipelines;
 using System.Text;
 using Google.Protobuf;
 using Kahuna.Communication.External.Native;
+using Kahuna.Server.Configuration;
 using Kahuna.Server.Routing;
+using Kahuna.Server.Time;
 using Kahuna.Shared.Communication.Grpc;
 using Kahuna.Shared.Communication.Native;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Routing;
+using Kommander.Simulation.Time;
 
 namespace Kahuna.Server.Tests;
 
@@ -685,6 +688,77 @@ public sealed class TestNativeServerConnection
         await using NativeServerHarness harness = new(operations, options);
 
         Assert.True(await harness.EndsAsync(Wait));
+    }
+
+    [Fact]
+    public void TheOptionsOfANodeCarryTheNodeClock()
+    {
+        KahunaConfiguration configuration = new() { Clock = SimulatedClock(out _) };
+
+        Assert.Same(configuration.Clock, NativeServerOptions.From(configuration, grpcReceiveLimit: 1024 * 1024).Clock);
+    }
+
+    /// <summary>The limit is ten minutes, so the connection ends in the test only when the node clock measures it.</summary>
+    [Fact]
+    public async Task ThePrefaceLimitFollowsTheNodeClock()
+    {
+        TimeSpan limit = TimeSpan.FromMinutes(10);
+        NativeServerOptions options = NativeServerHarness.Options() with { Clock = SimulatedClock(out VirtualTickSource ticks), PrefaceTimeout = limit };
+
+        await using NativeServerHarness harness = new(new FakeNativeOperations(), options);
+
+        Assert.True(SpinWait.SpinUntil(() => ticks.PendingDelayCount == 1, Wait));
+
+        ticks.AdvanceBy((long)limit.TotalMilliseconds - 1);
+        Assert.Equal(1, ticks.PendingDelayCount);
+        Assert.False(harness.Server.IsCompleted);
+
+        ticks.AdvanceBy(1);
+        Assert.True(await harness.EndsAsync(Wait));
+    }
+
+    /// <summary>Both limits are ten minutes, so the connection ends in the test only when the node clock measures them.</summary>
+    [Fact]
+    public async Task TheIdleLimitAndTheDrainTimeFollowTheNodeClock()
+    {
+        TimeSpan limit = TimeSpan.FromMinutes(10);
+        NativeServerOptions options = NativeServerHarness.Options() with { Clock = SimulatedClock(out VirtualTickSource ticks), IdleTimeout = limit, DrainTimeout = limit };
+
+        await using NativeServerHarness harness = new(new FakeNativeOperations(), options);
+        await harness.StartAsync();
+
+        Task<NativeTestFrame?> goAway = harness.ReadFrameAsync();
+        await AdvanceUntilAsync(ticks, goAway);
+
+        NativeTestFrame? frame = await goAway;
+
+        Assert.NotNull(frame);
+        Assert.Equal(NativeProtocol.OpGoAway, frame.Value.Opcode);
+        Assert.False(harness.Connection.Aborted);
+
+        await AdvanceUntilAsync(ticks, harness.Server);
+
+        Assert.True(harness.Connection.Aborted);
+    }
+
+    private static NodeClock SimulatedClock(out VirtualTickSource ticks)
+    {
+        ticks = new();
+        return new(ticks, new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+    }
+
+    /// <summary>Moves the simulated clock one minute at a time until <paramref name="task"/> completes.</summary>
+    private static async Task AdvanceUntilAsync(VirtualTickSource ticks, Task task)
+    {
+        long deadline = Environment.TickCount64 + (long)Wait.TotalMilliseconds;
+
+        while (!task.IsCompleted && Environment.TickCount64 < deadline)
+        {
+            ticks.AdvanceBy(60_000);
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+        }
+
+        Assert.True(task.IsCompleted);
     }
 
     [Theory]

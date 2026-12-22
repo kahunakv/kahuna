@@ -133,6 +133,7 @@ public sealed class TestKommanderConfigurationSurface
         [nameof(RaftConfiguration.EnableLoadReports)] = nameof(KahunaCommandLineOptions.RaftEnableLoadReports),
         [nameof(RaftConfiguration.MaxOutboundQueueBytesPerPeer)] = nameof(KahunaCommandLineOptions.RaftMaxOutboundQueueBytesPerPeer),
         [nameof(RaftConfiguration.MaxOutboundBatchBytes)] = nameof(KahunaCommandLineOptions.RaftMaxOutboundBatchBytes),
+        [nameof(RaftConfiguration.TransportSendTimeout)] = nameof(KahunaCommandLineOptions.RaftTransportSendTimeout),
         [nameof(RaftConfiguration.MaxBackfillBytesPerRound)] = nameof(KahunaCommandLineOptions.RaftMaxBackfillBytesPerRound),
         [nameof(RaftConfiguration.SnapshotRescueMaxConsecutiveCycles)] = nameof(KahunaCommandLineOptions.RaftSnapshotRescueMaxConsecutiveCycles),
         [nameof(RaftConfiguration.SnapshotRescueProbeInterval)] = nameof(KahunaCommandLineOptions.RaftSnapshotRescueProbeInterval),
@@ -265,6 +266,27 @@ public sealed class TestKommanderConfigurationSurface
         Assert.Equal(3, overridden.Value.RaftSnapshotMaxPendingSessions);
         Assert.Equal(64L * 1024 * 1024, overridden.Value.RaftSnapshotMaxPendingBytes);
         Assert.True(overridden.Value.RaftAllowLegacySnapshotSenders);
+    }
+
+    /// <summary>
+    /// The peer send limit parses from the command line in milliseconds, accepts 0 to turn the limit off, and has
+    /// the default that Kommander has.
+    /// </summary>
+    [Theory]
+    [InlineData(null, 15_000)]
+    [InlineData("0", 0)]
+    [InlineData("20000", 20_000)]
+    public void TestTransportSendTimeoutOptionParsesFromTheCommandLine(string? value, int expectedMilliseconds)
+    {
+        string[] args = value is null ? [] : ["--raft-transport-send-timeout", value];
+
+        ParserResult<KahunaCommandLineOptions> result = Parser.Default.ParseArguments<KahunaCommandLineOptions>(args);
+
+        Assert.Equal(ParserResultType.Parsed, result.Tag);
+        Assert.Equal(expectedMilliseconds, result.Value.RaftTransportSendTimeout);
+
+        if (value is null)
+            Assert.Equal(new RaftConfiguration().TransportSendTimeout, TimeSpan.FromMilliseconds(result.Value.RaftTransportSendTimeout));
     }
 
     /// <summary>

@@ -625,6 +625,9 @@ public sealed class KahunaCommandLineOptions
     [Option("raft-max-outbound-batch-bytes", Required = false, HelpText = "Byte cap on log-payload packed into one BatchRequests frame to a peer, also bounding an AppendLogs-coalescing frame. Must stay below raft-grpc-max-message-bytes. Values <= 0 disable the byte cap (count cap only).", Default = 4L * 1024 * 1024)]
     public long RaftMaxOutboundBatchBytes { get; set; } = 4L * 1024 * 1024;
 
+    [Option("raft-transport-send-timeout", Required = false, HelpText = "Longest time one send step to a peer may stay in flight, in milliseconds. A gRPC write that reaches it is abandoned and its channel is rebuilt; Raft sends the lost message again. A whole send is abandoned after three times this value. Keep it above 10000, the connect budget of a peer channel. 0 disables these limits.", Default = 15000)]
+    public int RaftTransportSendTimeout { get; set; } = 15000;
+
     [Option("raft-max-backfill-bytes-per-round", Required = false, HelpText = "Byte cap on a single backfill round in addition to raft-max-backfill-entries-per-round, so a large-payload workload cannot materialize an oversized batch on the heartbeat path. Also keeps a batch under the gRPC receiver's default 4 MB message cap.", Default = 4 * 1024 * 1024)]
     public int RaftMaxBackfillBytesPerRound { get; set; } = 4 * 1024 * 1024;
 

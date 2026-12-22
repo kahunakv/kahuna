@@ -13,6 +13,7 @@ using Google.Protobuf;
 using Kahuna.Communication.External.Grpc;
 using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.Routing;
+using Kahuna.Server.Time;
 using Kahuna.Shared.Communication.Grpc;
 using Kahuna.Shared.Communication.Native;
 using Kahuna.Shared.KeyValue;
@@ -103,6 +104,8 @@ internal sealed class NativeServerConnection
 
     private readonly NativeServerOptions options;
 
+    private readonly NodeClock clock;
+
     private readonly ILogger logger;
 
     private readonly ConnectionContext connection;
@@ -142,8 +145,8 @@ internal sealed class NativeServerConnection
     // 1 after the connection aborted.
     private int aborted;
 
-    // The tick count of the last request that arrived or completed, for the idle limit.
-    private long lastActivityTicks = Environment.TickCount64;
+    // The tick count of the node clock at the last request that arrived or completed, for the idle limit.
+    private long lastActivityTicks;
 
     public NativeServerConnection(
         INativeOperations operations,
@@ -155,6 +158,8 @@ internal sealed class NativeServerConnection
     {
         this.operations = operations;
         this.options = options;
+        clock = options.Clock;
+        lastActivityTicks = clock.TickCount64;
         this.logger = logger;
         this.connection = connection;
         this.registry = registry;
@@ -215,7 +220,7 @@ internal sealed class NativeServerConnection
 
     private async Task CloseAfterDrainAsync()
     {
-        if (await Task.WhenAny(Task.Delay(options.DrainTimeout), ended.Task).ConfigureAwait(false) == ended.Task)
+        if (await Task.WhenAny(clock.Delay(options.DrainTimeout), ended.Task).ConfigureAwait(false) == ended.Task)
             return;
 
         Abort("The native connection did not drain within its drain time");
@@ -282,7 +287,7 @@ internal sealed class NativeServerConnection
 
         // Disposed when the connection ends, which ends the wait of the monitor.
         using PeriodicTimer? idleTimer = options.IdleTimeout > TimeSpan.Zero
-            ? new(TimeSpan.FromMilliseconds(Math.Clamp((long)options.IdleTimeout.TotalMilliseconds / 4, 10, 1000)))
+            ? new(TimeSpan.FromMilliseconds(Math.Clamp((long)options.IdleTimeout.TotalMilliseconds / 4, 10, 1000)), clock.TimeProvider)
             : null;
 
         Task idleTask = idleTimer is null ? Task.CompletedTask : MonitorIdleAsync(idleTimer);
@@ -333,7 +338,7 @@ internal sealed class NativeServerConnection
     private async Task<bool> ExchangePrefaceAsync(PipeReader input, PipeWriter output)
     {
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(closed);
-        timeout.CancelAfter(options.PrefaceTimeout);
+        clock.CancelAfter(timeout, options.PrefaceTimeout);
 
         byte version;
 
@@ -632,7 +637,7 @@ internal sealed class NativeServerConnection
             return true;
         }
 
-        Volatile.Write(ref lastActivityTicks, Environment.TickCount64);
+        Volatile.Write(ref lastActivityTicks, clock.TickCount64);
 
         if (Volatile.Read(ref goingAway) != 0)
         {
@@ -817,7 +822,7 @@ internal sealed class NativeServerConnection
     private void CompleteRequest(in Answer answer)
     {
         answers.TryEnqueue(answer);
-        Volatile.Write(ref lastActivityTicks, Environment.TickCount64);
+        Volatile.Write(ref lastActivityTicks, clock.TickCount64);
         NativeServerMetrics.RequestsInFlight.Add(-1);
         ExitRunning();
     }
@@ -1074,7 +1079,7 @@ internal sealed class NativeServerConnection
                 if (Volatile.Read(ref running) > 1)
                     continue;
 
-                if (Environment.TickCount64 - Volatile.Read(ref lastActivityTicks) < limitMs)
+                if (clock.TickCount64 - Volatile.Read(ref lastActivityTicks) < limitMs)
                     continue;
 
                 GoAway(NativeGoAwayReason.Idle);
