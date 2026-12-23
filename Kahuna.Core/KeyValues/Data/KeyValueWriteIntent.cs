@@ -258,6 +258,11 @@ internal static class KeyValueWriteIntentSafeTime
         return false;
     }
 
+    /// <summary>The rule that made a snapshot read wait for <paramref name="intent"/>, after
+    /// <see cref="MustWait"/> answered true for it.</summary>
+    internal static KeyValueScanBlockRule RuleOf(KeyValueWriteIntent intent) =>
+        intent.CommitTimestamp.IsNull() ? KeyValueScanBlockRule.ClaimedIntent : KeyValueScanBlockRule.PreparedWriteIntent;
+
     /// <summary>
     /// Whether the owner's commit timestamp is not fixed yet, so a snapshot read may push it above itself
     /// instead of waiting: the intent is not prepared (no known commit timestamp) and the commit probe has not

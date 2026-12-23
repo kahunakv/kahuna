@@ -431,7 +431,7 @@ internal sealed class RoutedScanOperations
         // A completion that did not land must not hand the page back over a still-pending record. The refusal
         // keeps what the scan cost, so the retried page reports the sum over its attempts.
         if (!await CompleteRegisteredOperation(coordinatorKey, transactionId, operationId, result.Type, payload))
-            return new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, result.Observation);
+            return new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, result.Observation, result.Blocker);
 
         return result;
     }
@@ -731,11 +731,11 @@ internal sealed class RoutedScanOperations
                     // permanent invisible hang this budget exists to end.
                     Transactions.DurableTransactionMetrics.ScanPageRetryBudgetExhausted.Add(1);
                     logger.LogError(
-                        "Range scan page over {Prefix} [{Cursor},{EndKey}) still answers {Type} after {BudgetMs} ms of retries; failing the scan",
-                        prefix, cursorKey ?? "-inf", endKey ?? "+inf", page.Type, ScanPageRetryBudgetMs);
+                        "Range scan page over {Prefix} [{Cursor},{EndKey}) still answers {Type} after {BudgetMs} ms of retries ({Blocker}); failing the scan",
+                        prefix, cursorKey ?? "-inf", endKey ?? "+inf", page.Type, ScanPageRetryBudgetMs, KeyValueScanBlocker.Describe(page.Blocker));
                     throw new KahunaServerException(
                         $"Range scan page over '{prefix}' did not settle within {ScanPageRetryBudgetMs} ms " +
-                        $"(last response: {page.Type}); a key in the page may hold an unresolved write intent. Retry the scan.",
+                        $"(last response: {page.Type}, {KeyValueScanBlocker.Describe(page.Blocker)}). Retry the scan.",
                         page.Type);
                 }
 

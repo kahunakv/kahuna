@@ -454,7 +454,8 @@ outcome string — never a key, partition id, or transaction id):
   submission that would have added state to a key range whose data is being moved to another
   partition (a prepare, a one-phase bundle, a record initialization, or a direct write that waited in
   the aggregator while the quiesce arrived); it is released retryably, and the move's decisions and
-  settlement are never released for it.
+  settlement are never released for it. The coordinator of a released prepare, bundle or record
+  initialization aborts the transaction, because the move waits for its claimed intents.
 - **Histograms** — entries per batch, serialized bytes per batch, oldest-item queue age, and Raft-call
   duration (`kahuna.kv.write.raft_duration`, measured on the high-resolution `Stopwatch` clock: a
   coarse tick clock under-read the few-millisecond rounds a post-completion hold produces by 4–5×).

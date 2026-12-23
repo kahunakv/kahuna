@@ -373,6 +373,30 @@ build served the page). It never means zero. The sink counts such pages in `Page
 its `Total` is exact only when that count is zero. Observations are advisory and never change
 paging, retries or results.
 
+#### Scan pages that wait
+
+A page that has to be retried carries a `KeyValueScanBlocker` (`KeyValueGetByRangeResult.Blocker`): the
+rule that kept it from being served, the first key the rule applied to, and the transaction that holds
+the key when the rule involves one. The leader that refused the page supplies it, and it travels to the
+node that asked. A reader that gives up names it in its message: a range scan that used its retry
+budget, the copy of a split or a merge, and a range export.
+
+`kahuna.scan.pages_blocked_total{rule}` counts the refused attempts on the node that served them. One
+page that waits counts once for each attempt.
+
+| Rule | Tag | What the page waits for |
+|---|---|---|
+| `ReplicationIntent` | `replication_intent` | The replication of a direct write of the key. |
+| `ClaimedIntent` | `claimed_intent` | A foreign write intent that the commit of its transaction claimed. Its commit timestamp can be at or below the snapshot. |
+| `PreparedWriteIntent` | `prepared_write_intent` | A foreign write intent with a commit timestamp at or below the snapshot. |
+| `UndecidedIntent` | `undecided_intent` | A durable prepared intent whose decision this node does not know. |
+| `UnflushedHistory` | `unflushed_history` | The flush of revisions that the snapshot can need. |
+| `HeadNotRead` | `head_not_read` | A new read of the page, because an intent arrived after the read stepped over the key. |
+| `ReadRefused` | `read_refused` | Room in the queue of the backend read scheduler. No key is involved. |
+
+A page without a blocker was refused before a scan handler evaluated a key, for example at a leader
+change, or by a peer on an older build. The message then says `no key named`.
+
 ### 7.1 Point reads that skip the actor: published head records
 
 A point read of a resident key does about a microsecond of work on the actor, and pays a mailbox

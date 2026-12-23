@@ -52,6 +52,9 @@ internal sealed partial class DurableTransactionFinalizer
         return PreparedIntentStore.SerializeDelta(BuildSettleCommands(unsettled, commit: true, materializeOnResolve: true));
     }
 
+    /// <summary>The reason of a fence whose caller names no other.</summary>
+    internal const string AbandonedAttemptReason = "The unresolved attempt was fenced through the record before a new attempt";
+
     /// <summary>
     /// Fences an abandoned finalize attempt whose decision proposal may still be in flight: drives a durable
     /// Abort through the record CAS and classifies from the record that results. If the stalled attempt's commit
@@ -63,10 +66,15 @@ internal sealed partial class DurableTransactionFinalizer
     /// outcome. The terminal decision's resolution (materialize or roll back the prepared intents) runs before
     /// returning, exactly as after a normal finalize.
     /// </summary>
-    public async Task<DurableFinalizeOutcome> FenceAbandonedAsync(DurableFinalizeInput input, HLCTimestamp opId, CancellationToken cancellationToken)
+    /// <param name="refusal">Why the attempt was given up, named on the outcome when this abort wins.</param>
+    /// <param name="reason">The text that goes with <paramref name="refusal"/>.</param>
+    public async Task<DurableFinalizeOutcome> FenceAbandonedAsync(
+        DurableFinalizeInput input, HLCTimestamp opId, CancellationToken cancellationToken,
+        CommitRefusalClass refusal = CommitRefusalClass.PresumedAbort,
+        string reason = AbandonedAttemptReason)
     {
         DurableFinalizeOutcome outcome = await DecideAsync(input, commit: false, TransactionAbortClass.PresumedAbort, opId, cancellationToken,
-            CommitRefusalClass.PresumedAbort, "The unresolved attempt was fenced through the record before a new attempt").ConfigureAwait(false);
+            refusal, reason).ConfigureAwait(false);
 
         await FinishResolutionAsync(input, outcome, cancellationToken).ConfigureAwait(false);
 

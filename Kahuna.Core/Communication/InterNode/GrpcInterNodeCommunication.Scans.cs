@@ -125,7 +125,8 @@ public partial class GrpcInterNodeCommunication
             GetReadOnlyItem(remoteResponse.Items),
             remoteResponse.HasNextCursor ? remoteResponse.NextCursor : null,
             remoteResponse.HasMore,
-            ScanObservationWire.FromGrpc(remoteResponse.Observation));
+            ScanObservationWire.FromGrpc(remoteResponse.Observation),
+            ScanObservationWire.FromGrpc(remoteResponse.Blocker));
     }
 
     public async Task<KeyValueGetByBucketResult> ScanByPrefix(string node, string prefixedKey, HLCTimestamp readTimestamp, KeyValueDurability durability, bool includeTombstones, CancellationToken cancellationToken)

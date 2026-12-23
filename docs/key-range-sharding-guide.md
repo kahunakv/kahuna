@@ -456,6 +456,26 @@ Step by step:
    during the window. Releases are counted under `kahuna.kv.write.rejections{reason="range_quiesced"}`
    and coordinator refusals under `kahuna.durable_tx.range_quiesce_refusals`.
 
+   A quiesce can also arrive **while a commit is in progress**, after the coordinator's check and
+   before the commit is decided. The commit probe has then claimed the staged intents, and a snapshot
+   read waits for a claimed intent, because its transaction can commit at a timestamp that the read
+   must see. The catch-up copy is a snapshot read, so the move waits for the commit, and the commit
+   cannot prepare until the move ends. The coordinator ends such a commit: it aborts the transaction
+   through its record (`TransactionCoordinator.ConcludeCaughtByRangeMove`), which releases the intents,
+   and the copy continues. An interactive session answers `Aborted` with the refusal class
+   `RangeQuiesced`, and a script answers `MustRetry` with the same class. A commit whose decision
+   applied first is reported as `Committed`. If the coordinator's map does not show the quiesce yet,
+   the first call answers `MustRetry` and the next call ends the commit. Each conclusion is counted
+   under `kahuna.durable_tx.commits_caught_by_range_move{outcome}` and logs one Warning line. A first
+   commit call that arrives inside the window is not affected: its intents are not claimed, the copy
+   reads past them, and the same handle can commit after the window.
+
+   A copy that still waits at its limit (5 s for each page inside the quiesce) gives up with
+   `TransferFailed`. Its log line names the rule, the key and the transaction it waited for, for example
+   `ClaimedIntent on key 'users/0300' held by transaction HLC(…)`. The leader that refused the page
+   supplies the name, so the line is complete when another node runs the move. See
+   [pages that wait](keyvalue-caching-and-eviction-guide.md#scan-pages-that-wait).
+
    The dispatch fence reads the map of the node that dispatches, and the quiesce reaches that node
    a replication round after the node that runs the move commits it. So before the move settles or
    copies anything, it asks the **source partition's leader to confirm the quiesce**

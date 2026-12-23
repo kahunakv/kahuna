@@ -326,6 +326,9 @@ internal sealed class LocalScanOperations
         KeyValueScanObservation retriedAttempts = default;
         int retries = 0;
 
+        // What the last refused attempt waited for. The answer that ends the retries carries it to the caller.
+        KeyValueScanBlocker? blocker = null;
+
         try
         {
             LazyRetryDelays retryDelays = new(TimeSpan.FromMilliseconds(1), MaxRetries);
@@ -340,6 +343,12 @@ internal sealed class LocalScanOperations
 
                 if (response is null)
                     return new(KeyValueResponseType.Errored, [], null, false);
+
+                if (response.RangeResult?.Blocker is { } blockedBy)
+                {
+                    blocker = blockedBy;
+                    KeyValueScanMetrics.PageBlocked(blockedBy.Rule);
+                }
 
                 if (response.Type == KeyValueResponseType.WaitingForReplication)
                 {
@@ -391,7 +400,7 @@ internal sealed class LocalScanOperations
             }
 
             return new(KeyValueResponseType.MustRetry, [], null, false,
-                retriedAttempts with { PageRetries = retriedAttempts.PageRetries + retries });
+                retriedAttempts with { PageRetries = retriedAttempts.PageRetries + retries }, blocker);
         }
         finally
         {

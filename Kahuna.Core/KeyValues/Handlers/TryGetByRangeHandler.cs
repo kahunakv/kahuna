@@ -103,7 +103,7 @@ internal sealed class TryGetByRangeHandler : BaseHandler
             }
 
             if (response.Type != KeyValueResponseType.Get || response.Entry is null)
-                return new(response.Type, new KeyValueGetByRangeResult(response.Type, [], null, false, tally.ToObservation(diskFallback: false)));
+                return new(response.Type, new KeyValueGetByRangeResult(response.Type, [], null, false, tally.ToObservation(diskFallback: false), response.RangeResult?.Blocker));
 
             items.Add((key, response.Entry));
 
@@ -166,7 +166,8 @@ internal sealed class TryGetByRangeHandler : BaseHandler
                     i => DurableSnapshotSource.HeadSupersedesIntent(context, i, excludedHeads: null, intentReadTs));
                 if (merge.MustRetry)
                     return new(KeyValueResponseType.MustRetry,
-                        new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, tally.ToObservation(diskFallback: false)));
+                        new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, tally.ToObservation(diskFallback: false),
+                            new(KeyValueScanBlockRule.UndecidedIntent, merge.Undecided?.Key, merge.Undecided?.TransactionId ?? HLCTimestamp.Zero)));
 
                 tally.IntentsMerged += merge.IntentsMerged;
                 return BuildMergedResponse(prefix, message.Durability, merge, snapshotTs, tally.ToObservation(diskFallback: false));
@@ -558,6 +559,12 @@ internal sealed class TryGetByRangeHandler : BaseHandler
         return null;
     }
 
+    /// <summary>The answer of <see cref="Get"/> for a key that keeps the page from being served. It carries no rows,
+    /// only what the page has to wait for.</summary>
+    private static KeyValueResponse WaitOn(KeyValueScanBlockRule rule, string key, HLCTimestamp holder) =>
+        new(KeyValueResponseType.WaitingForReplication,
+            new KeyValueGetByRangeResult(KeyValueResponseType.WaitingForReplication, [], null, false, observation: null, new(rule, key, holder)));
+
     /// <summary>
     /// Resolves a single key for a range scan.
     ///
@@ -590,7 +597,7 @@ internal sealed class TryGetByRangeHandler : BaseHandler
         if (entry?.ReplicationIntent is not null)
         {
             if (entry.ReplicationIntent.Expires - currentTime > TimeSpan.Zero)
-                return KeyValueStaticResponses.WaitingForReplicationResponse;
+                return WaitOn(KeyValueScanBlockRule.ReplicationIntent, key, HLCTimestamp.Zero);
 
             entry.ReplicationIntent = null;
         }
@@ -614,7 +621,7 @@ internal sealed class TryGetByRangeHandler : BaseHandler
                          && KeyValueWriteIntentSafeTime.MustWait(entry, entry.WriteIntent, readTimestamp))
                 {
                     KeyValueWriteIntentLease.StartOrphanCheckIfDue(context, key, durability, entry.WriteIntent, currentTime);
-                    return KeyValueStaticResponses.WaitingForReplicationResponse;
+                    return WaitOn(KeyValueWriteIntentSafeTime.RuleOf(entry.WriteIntent), key, entry.WriteIntent.TransactionId);
                 }
                 // live write intent from another tx: fall through to committed state
             }
@@ -670,7 +677,7 @@ internal sealed class TryGetByRangeHandler : BaseHandler
                 switch (DurableSnapshotSource.Resolve(context, key, transactionId, entry, currentTime, out KeyValueMvccEntry intentSnapshot))
                 {
                     case SnapshotDecision.Retry:
-                        return KeyValueStaticResponses.WaitingForReplicationResponse;
+                        return WaitOn(KeyValueScanBlockRule.UndecidedIntent, key, context.PreparedIntentStore?.Get(key)?.TransactionId ?? HLCTimestamp.Zero);
                     case SnapshotDecision.UseIntent:
                         newMvcc = intentSnapshot;
                         break;

@@ -351,9 +351,9 @@ internal sealed class RangeMerger
         // -- 3. Copy [B,C) at snapshotTs -> survivor ------------------------------
         // Routed through partition leaders: the right range is paged via the locator and every
         // page is replicated onto the survivor's Raft log, so the copy is correct even when this
-        // node hosts neither side. Read as the quiesce lock's owner: the exclusive range lock
-        // stamped a write intent on every resident key of [B,C), and a foreign snapshot read meeting
-        // those live intents answers MustRetry forever.
+        // node hosts neither side. Read as the quiesce owner. As in the splitter's catch-up copy, the
+        // write fence of the quiesce plants no per-key intent, and the copy waits only for a commit in
+        // progress over a key of [B,C), which its coordinator ends when the move caught it.
         //
         // The copy goes through the survivor's log under full replication too. Each replica of the
         // survivor then gets the moved rows from that log, also a replica that did not apply the end

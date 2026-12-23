@@ -1057,6 +1057,17 @@ message GrpcScanObservation {
   bool DiskFallback = 8;
 }
 
+// Why a range-scan page has to be retried: the rule, the first key it applied to, and the transaction that holds
+// the key when the rule involves one. Advisory, for the message of a reader that gives up on the page. Absent on
+// a served page and when the server predates it. A receiver reads a rule number it does not know as unknown.
+message GrpcScanBlocker {
+  int32 Rule = 1;
+  optional string Key = 2;
+  int32 TransactionIdNode = 3;
+  int64 TransactionIdPhysical = 4;
+  uint32 TransactionIdCounter = 5;
+}
+
 message GrpcGetByRangePageResponse {
   GrpcKeyValueResponseType Type = 1;
   repeated GrpcKeyValueByPrefixItemResponse Items = 2;
@@ -1072,6 +1083,7 @@ message GrpcGetByRangeResponse {
   optional string NextCursor = 4;
   bool HasMore = 5;
   GrpcScanObservation Observation = 6;
+  GrpcScanBlocker Blocker = 7;
 }
 
 message GrpcScanAllByPrefixRequest {

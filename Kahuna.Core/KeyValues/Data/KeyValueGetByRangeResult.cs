@@ -37,17 +37,25 @@ public sealed class KeyValueGetByRangeResult
     /// </summary>
     public KeyValueScanObservation? Observation { get; internal set; }
 
+    /// <summary>
+    /// What kept the page from being served, on an answer that has to be retried. Null on every other answer, and
+    /// when the node that answered cannot name it (see <see cref="KeyValueScanBlocker.Describe"/>).
+    /// </summary>
+    public KeyValueScanBlocker? Blocker { get; }
+
     public KeyValueGetByRangeResult(
         KeyValueResponseType type,
         List<(string, ReadOnlyKeyValueEntry)> items,
         string? nextCursor,
         bool hasMore,
-        KeyValueScanObservation? observation = null)
+        KeyValueScanObservation? observation = null,
+        KeyValueScanBlocker? blocker = null)
     {
         Type = type;
         Items = items;
         NextCursor = nextCursor;
         HasMore = hasMore;
         Observation = observation;
+        Blocker = blocker;
     }
 }

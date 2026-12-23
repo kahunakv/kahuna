@@ -92,10 +92,8 @@ internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
     /// at <paramref name="snapshotTs"/> (MVCC: entries modified after it are excluded). Null bounds
     /// mean the whole key space. The returned stream is positioned at 0.
     /// </summary>
-    /// <param name="readerTransactionId">The identity the pages are read under. A split's catch-up
-    /// export runs while its quiesce range lock has stamped a write intent on every resident key of
-    /// the range; a foreign snapshot read meeting those live intents answers MustRetry forever, so
-    /// that export must read as the lock's owner. Zero for reads outside a quiesce window.</param>
+    /// <param name="readerTransactionId">The identity the pages are read under: the owner of the quiesce
+    /// for a split's catch-up export, Zero for reads outside a quiesce window.</param>
     public async Task<Stream> ExportRangeAsync(
         string keySpacePrefix,
         string? startKey,
@@ -161,7 +159,7 @@ internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
             // reports a retryable transfer failure instead of cutting over a partial copy.
             if (page.Type != KeyValueResponseType.Get)
                 throw new KahunaServerException(
-                    $"ExportRange: page for [{cursorKey ?? "-inf"},{endKey ?? "+inf"}) could not be served ({page.Type}); refusing to emit a truncated snapshot.");
+                    $"ExportRange: page for [{cursorKey ?? "-inf"},{endKey ?? "+inf"}) could not be served ({page.Type}, {KeyValueScanBlocker.Describe(page.Blocker)}); refusing to emit a truncated snapshot.");
 
             if (page.Items.Count == 0)
             {

@@ -72,10 +72,13 @@ public enum CommitRefusalClass
     /// 5 s ahead of the participant's leader. Nothing was committed; a retry mints a new commit timestamp.</summary>
     CommitTimestampOutsideWindow = 16,
 
-    /// <summary>Retryable: a written key, or the transaction's record anchor, lies in a key range whose data is
-    /// being moved to another partition (a split or merge in its copy window). Nothing was prepared. The window
-    /// is short and bounded by a deadline; the same commit can be retried after a short backoff, and is then
-    /// routed to the partition that owns the range.</summary>
+    /// <summary>A written key, or the transaction's record anchor, lies in a key range whose data is being moved to
+    /// another partition (a split or merge in its copy window). Nothing was committed. With
+    /// <see cref="KeyValueResponseType.MustRetry"/>, the commit was refused before it started: the window is short
+    /// and bounded by a deadline, and the same commit can be retried after a short backoff. With
+    /// <see cref="KeyValueResponseType.Aborted"/>, the move started while the commit of an interactive session was
+    /// in progress. The move waits for such a commit, so the coordinator ended it, and the caller starts a new
+    /// transaction. A script answers MustRetry in both cases and can run again.</summary>
     RangeQuiesced = 17,
 
     /// <summary>The node that held the session no longer answers for it, and the transaction had no record at

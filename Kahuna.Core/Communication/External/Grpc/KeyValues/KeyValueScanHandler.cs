@@ -117,6 +117,9 @@ internal sealed class KeyValueScanHandler
         if (result.Observation is { } observation)
             response.Observation = ScanObservationWire.ToGrpc(observation);
 
+        if (result.Blocker is not null)
+            response.Blocker = ScanObservationWire.ToGrpc(result.Blocker);
+
         AddKeyValueItems(response.Items, result.Items);
 
         return response;

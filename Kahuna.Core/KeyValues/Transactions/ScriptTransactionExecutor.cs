@@ -692,11 +692,13 @@ internal sealed class ScriptTransactionExecutor
                 //
                 // A commit timestamp the commit admission window refused is not a conflict either: the frozen
                 // timestamp can never be admitted, nothing committed, and a new run mints a new one. The same holds
-                // for a commit that the maximum clock offset refused: a new run has a new id and new stamps.
+                // for a commit that the maximum clock offset refused: a new run has a new id and new stamps. It also
+                // holds for a commit that the move of a key range ended: no other transaction touched its keys, and
+                // a new run is refused before it starts or runs on the partition that owns the range after the move.
                 if (context.Result is { Type: KeyValueResponseType.Aborted } aborted)
                     return new()
                     {
-                        Type = aborted.ExclusionLost || aborted.Refusal is CommitRefusalClass.CommitTimestampOutsideWindow or CommitRefusalClass.ClockOffset
+                        Type = aborted.ExclusionLost || aborted.Refusal is CommitRefusalClass.CommitTimestampOutsideWindow or CommitRefusalClass.ClockOffset or CommitRefusalClass.RangeQuiesced
                             ? KeyValueResponseType.MustRetry
                             : KeyValueResponseType.Aborted,
                         Reason = aborted.Reason ?? "Transaction aborted",

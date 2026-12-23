@@ -257,9 +257,9 @@ internal sealed class RangeSplitter
 
         // ── 3b. Zero-impact admission gate: settle what can settle, judge the rest ──────────
         // Everything past this point costs the cluster real work — the bulk copy replicates the
-        // whole moving half, and the quiesce that follows stamps write intents on every resident
-        // key and refuses the range's writes for up to the full drain budget. An attempt that the
-        // in-quiesce barrier would refuse pays all of that for nothing, and under sustained load
+        // whole moving half, and the quiesce that follows refuses the range's writes for up to the
+        // full drain budget. An attempt that the in-quiesce barrier would refuse pays all of that
+        // for nothing, and under sustained load
         // those refused attempts are what depress client throughput. The gate settles the decided
         // backlog with nothing held, and refuses here — before any of that cost — when an undecided
         // intent has already out-waited a full drain budget, because its coordinator would very
@@ -450,9 +450,15 @@ internal sealed class RangeSplitter
             }
 
             // ── 7. Final catch-up copy: capture writes since snapshotTs ──────────
-            // Read as the quiesce lock's owner: the exclusive range lock stamped a write intent
-            // on every resident key of [K,E), and a foreign snapshot read meeting those live
-            // intents answers MustRetry forever.
+            // Read as the quiesce owner. The quiesce lock is a write fence: it plants no per-key
+            // intent, so the copy does not wait for it. What the copy waits for is a commit that is in
+            // progress over a key of [K,E): a write intent that the commit probe claimed. The settle
+            // step above sees prepared intents only. A claimed intent whose prepare the source leader
+            // released is ended by its coordinator (TransactionCoordinator.ConcludeCaughtByRangeMove): in
+            // the commit call that was refused, or in the next one when the range map of the coordinator
+            // did not show the quiesce yet. The copy does not step around such an intent: its transaction
+            // can be durable already while the actor does not show the value yet, and the cutover would
+            // lose it.
             HLCTimestamp catchupTs = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
 
             try

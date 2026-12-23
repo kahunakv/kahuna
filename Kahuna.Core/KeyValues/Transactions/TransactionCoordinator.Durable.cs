@@ -31,8 +31,9 @@ internal sealed partial class TransactionCoordinator
     /// <summary>Test access to the lazily built finalizer, for installing its interleaving hooks.</summary>
     internal DurableTransactionFinalizer DurableFinalizerForTests => DurableFinalizer;
 
-    /// <summary>Test-only: skips the coordinator's range-quiesce admission gate so a prepare into a quiesced
-    /// range reaches its partition leader, where the dispatch fence must refuse it on its own.</summary>
+    /// <summary>Test-only: this coordinator acts as if its range map did not show any quiesce yet. Its admission
+    /// gate then lets a prepare into a quiesced range reach the partition leader, where the dispatch fence must
+    /// refuse it on its own, and the refused attempt is not concluded here.</summary>
     internal bool TestSkipRangeQuiesceAdmissionGate;
 
     // Deferred-settlement background resolutions in flight. Dispose drains them (bounded) and cancels stragglers.
@@ -370,10 +371,16 @@ internal sealed partial class TransactionCoordinator
         // another partition; a prepare appended during the move's catch-up copy is stranded on the source. The
         // mover's range lock is leader-local and lost on leader change, so this checks the replicated quiesce
         // flag. The binding check is the leader's dispatch fence; this gate keeps the prepare off the wire and
-        // names the refusal. A retry proceeds once the move ends. Re-driven attempts are refused too: the move
-        // waits for their intents to decide, so they are delayed, never deadlocked.
-        if (!TestSkipRangeQuiesceAdmissionGate && FindQuiescedKey(input) is { } quiescedKey)
+        // names the refusal.
+        //
+        // A first attempt is refused and keeps its working set: its staged intents are not claimed yet, so the copy
+        // of the move reads past them, and the same handle can commit once the window ends. A re-driven attempt
+        // holds claimed or prepared intents that the move waits for, so it is ended here.
+        if (FindQuiescedKey(input) is { } quiescedKey)
         {
+            if (!frozenHere)
+                return ApplyDurableOutcome(context, await ConcludeCaughtByRangeMove(context, input, opId, quiescedKey, cancellationToken).ConfigureAwait(false));
+
             DurableTransactionMetrics.RangeQuiesceRefusals.Add(1);
             context.Result = new KeyValueTransactionResult
             {
@@ -521,7 +528,48 @@ internal sealed partial class TransactionCoordinator
             ReleaseDurableSlot();
         }
 
+        // The attempt passed gate 0 before the range was quiesced and is unresolved now. Every retry of it would
+        // meet the same quiesce while the move waits for its intents, so it ends here.
+        if (outcome.Result == DurableFinalizeResult.MustRetry && FindQuiescedKey(input) is { } caughtKey)
+            outcome = await ConcludeCaughtByRangeMove(context, input, opId, caughtKey, cancellationToken).ConfigureAwait(false);
+
         return ApplyDurableOutcome(context, outcome);
+    }
+
+    /// <summary>
+    /// Ends a commit that a range move caught after gate 0: a prepare, a bundle or a record initialization of the
+    /// frozen input was released at the dispatch fence of the moving range, or some of its prepares are durable and
+    /// its decision is not.
+    ///
+    /// <para>The move and such a commit wait for each other. The commit probe claimed the staged intents, and a
+    /// snapshot read waits for a claimed intent because its transaction can commit at a timestamp the read must see
+    /// (see <see cref="KeyValueWriteIntentSafeTime"/>). The copy that the move runs inside the quiesce is a snapshot
+    /// read. The settle step of the move waits in the same way for a prepared intent with no decision. The frozen
+    /// input cannot prepare before the quiesce ends, and after a cutover it cannot prepare at all, because its range
+    /// moved. So the only outcome that lets both continue is an abort now.</para>
+    ///
+    /// <para>The abort goes through the record, as for every abandoned attempt: a decision passes the dispatch fence
+    /// of a quiesced range, and a commit that applied first wins and is reported as Committed. The terminal outcome
+    /// releases the working set, and the claims with it. When the abort cannot be recorded the outcome stays
+    /// MustRetry, and the next commit call tries again.</para>
+    /// </summary>
+    private async Task<DurableFinalizeOutcome> ConcludeCaughtByRangeMove(
+        TransactionContext context, DurableFinalizeInput input, HLCTimestamp opId, string quiescedKey, CancellationToken cancellationToken)
+    {
+        context.CommitTimeline?.Enter(CommitCallStage.Decision);
+
+        (DurableFinalizeOutcome concluded, _) = await FenceUnresolvedDurableFinalize(
+            input, opId, cancellationToken,
+            CommitRefusalClass.RangeQuiesced,
+            $"Key {quiescedKey} lies in a key range whose data is being moved to another partition, and the move started while the transaction was in its commit").ConfigureAwait(false);
+
+        DurableTransactionMetrics.CommitCaughtByRangeMoveConcluded(concluded.Result);
+
+        logger.LogWarning(
+            "Durable commit of transaction {TransactionId} was caught by the move of the range of key {Key}; concluded through the record fence as {Outcome}",
+            input.TransactionId, quiescedKey, concluded.Result);
+
+        return concluded;
     }
 
     /// <summary>
@@ -531,6 +579,9 @@ internal sealed partial class TransactionCoordinator
     /// </summary>
     private string? FindQuiescedKey(DurableFinalizeInput input)
     {
+        if (TestSkipRangeQuiesceAdmissionGate)
+            return null;
+
         if (manager.IsKeyQuiesced(input.RecordAnchorKey))
             return input.RecordAnchorKey;
 

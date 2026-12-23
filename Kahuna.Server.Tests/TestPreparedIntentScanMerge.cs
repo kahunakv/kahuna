@@ -123,9 +123,10 @@ public sealed class TestPreparedIntentScanMerge
     public void PendingIntent_MakesPageRetry()
     {
         var result = MergeExhausted(
-            Page("a", "b"), [Intent("a", PreparedIntentResolution.Pending)], HLCTimestamp.Zero);
+            Page("a", "b"), [Intent("b", PreparedIntentResolution.Aborted), Intent("a", PreparedIntentResolution.Pending)], HLCTimestamp.Zero);
 
         Assert.True(result.MustRetry);
+        Assert.Equal("a", result.Undecided?.Key);
     }
 
     [Fact]

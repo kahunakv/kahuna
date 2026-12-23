@@ -32,8 +32,9 @@ internal enum PrepareRejectionKind
 
     /// <summary>Never sent on the wire: the origin's own classification of a refused prepare whose key lies in a
     /// range that is quiesced for a data move (the leader's dispatch fence released the submission instead of
-    /// appending it after the move's catch-up copy). Not final: the same frozen input prepares once the window
-    /// ends, so the caller answers a clean retry at once instead of helping or backing off.</summary>
+    /// appending it after the move's catch-up copy). No helping pass or backoff can end the quiesce, so the
+    /// attempt ends at once, and the coordinator aborts the transaction because the move waits for its
+    /// intents.</summary>
     RangeQuiesced = 6
 }
 

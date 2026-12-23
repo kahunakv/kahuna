@@ -223,11 +223,12 @@ internal sealed partial class TransactionCoordinator
             // land. Hold the working set until a retry resolves the attempt or the reaper/rollback fences it
             // through the record CAS.
             //
-            // And EXCEPT when the commit was refused, before anything durable, because a written key is in a
-            // range quiesced for a data move: that answer promises a retry under the same handle once the window
-            // ends, which needs the staged writes and their locks. The staged-intent lease and the session
-            // deadline bound a client that never returns; a retry after the range cut over fails its lock proof
-            // and intent probe like any moved range.
+            // And EXCEPT when the commit was refused, before its intents were claimed and before anything durable,
+            // because a written key is in a range quiesced for a data move: that answer promises a retry under the
+            // same handle once the window ends, which needs the staged writes and their locks. The staged-intent
+            // lease and the session deadline bound a client that never returns; a retry after the range cut over
+            // fails its lock proof and intent probe like any moved range. A commit that the move caught later is
+            // Aborted (see ConcludeCaughtByRangeMove) and releases its working set here.
             bool heldForRetry = context.UnresolvedDurableFinalize is not null
                 || context.Result is { Type: KeyValueResponseType.MustRetry, Refusal: CommitRefusalClass.RangeQuiesced };
 
@@ -513,12 +514,16 @@ internal sealed partial class TransactionCoordinator
     /// whether the fence itself reached a record-backed outcome, so a caller counting deadline-gate rejections
     /// does not count a classified throw.
     /// </summary>
+    /// <param name="refusal">What the outcome names when the abort of this fence wins.</param>
+    /// <param name="reason">The text that goes with <paramref name="refusal"/>.</param>
     private async Task<(DurableFinalizeOutcome Outcome, bool Fenced)> FenceUnresolvedDurableFinalize(
-        DurableFinalizeInput input, HLCTimestamp opId, CancellationToken cancellationToken)
+        DurableFinalizeInput input, HLCTimestamp opId, CancellationToken cancellationToken,
+        CommitRefusalClass refusal = CommitRefusalClass.PresumedAbort,
+        string reason = DurableTransactionFinalizer.AbandonedAttemptReason)
     {
         try
         {
-            return (await DurableFinalizer.FenceAbandonedAsync(input, opId, cancellationToken).ConfigureAwait(false), true);
+            return (await DurableFinalizer.FenceAbandonedAsync(input, opId, cancellationToken, refusal, reason).ConfigureAwait(false), true);
         }
         catch (Exception ex)
         {

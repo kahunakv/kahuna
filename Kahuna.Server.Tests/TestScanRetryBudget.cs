@@ -129,6 +129,7 @@ public sealed class TestScanRetryBudget
                 KeyValueDurability.Persistent, ct)));
 
         Assert.Contains("did not settle", thrown.Message);
+        Assert.Contains($"ClaimedIntent on key '{prefix}/k06' held by transaction {foreignTx}", thrown.Message);
 
         // Once the foreign intent is released the same scan completes: the budget only converts a
         // permanent obstruction into an error, it never fails a range that can serve.

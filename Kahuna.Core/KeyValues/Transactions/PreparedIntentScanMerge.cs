@@ -27,14 +27,16 @@ internal static class PreparedIntentScanMerge
 {
     /// <summary>The reconciled page plus its pagination outcome: the ordinal-ordered items, whether the whole page
     /// must retry (an undecided intent within the snapshot), whether a further page exists, the resume cursor
-    /// key (the last key accounted for on this page; the next page resumes strictly after it), and how many
-    /// committed intents the merge applied to the page (overrides, injections and removals).</summary>
+    /// key (the last key accounted for on this page; the next page resumes strictly after it), how many
+    /// committed intents the merge applied to the page (overrides, injections and removals), and the undecided
+    /// intent that made the page retry.</summary>
     public readonly record struct ScanMergeResult(
         List<(string Key, ReadOnlyKeyValueEntry Entry)> Items,
         bool MustRetry,
         bool HasMore,
         string? NextCursorKey,
-        int IntentsMerged = 0);
+        int IntentsMerged = 0,
+        PreparedIntent? Undecided = null);
 
     /// <param name="items">The page the scan produced from MVCC/disk, ordinal-ordered by key, up to
     /// <paramref name="limit"/>+1 rows (the pagination sentinel included when present).</param>
@@ -91,7 +93,7 @@ internal static class PreparedIntentScanMerge
             switch (PreparedIntentVisibility.Resolve(intent, snapshotTs, decision))
             {
                 case ReadVisibilityAction.Retry:
-                    return new(items, MustRetry: true, HasMore: false, NextCursorKey: null);
+                    return new(items, MustRetry: true, HasMore: false, NextCursorKey: null, Undecided: intent);
 
                 case ReadVisibilityAction.UseIntentValue:
                     // A later committed write already moved the head past this intent: the page's own view of the

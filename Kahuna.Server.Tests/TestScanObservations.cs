@@ -408,6 +408,31 @@ public sealed class TestScanObservations : BaseCluster
     }
 
     [Fact]
+    public void BlockerOfARefusedPage_SurvivesTheWire_AndAnOlderServerNamesNone()
+    {
+        static KeyValueScanBlocker? RoundTrip(GrpcScanBlocker? sent) =>
+            ScanObservationWire.FromGrpc(GrpcGetByRangeResponse.Parser.ParseFrom(
+                new GrpcGetByRangeResponse { Type = GrpcKeyValueResponseType.TypeMustRetry, Blocker = sent }.ToByteArray()).Blocker);
+
+        KeyValueScanBlocker held = new(KeyValueScanBlockRule.ClaimedIntent, "obs/k1", new HLCTimestamp(3, 1_234_567, 8));
+        Assert.Equal(held, RoundTrip(ScanObservationWire.ToGrpc(held)));
+        Assert.Equal($"ClaimedIntent on key 'obs/k1' held by transaction {held.TransactionId}", KeyValueScanBlocker.Describe(held));
+
+        KeyValueScanBlocker noHolder = new(KeyValueScanBlockRule.UnflushedHistory, "obs/k2", HLCTimestamp.Zero);
+        Assert.Equal(noHolder, RoundTrip(ScanObservationWire.ToGrpc(noHolder)));
+        Assert.Equal("UnflushedHistory on key 'obs/k2'", KeyValueScanBlocker.Describe(noHolder));
+
+        Assert.Equal(KeyValueScanBlocker.ReadRefused, RoundTrip(ScanObservationWire.ToGrpc(KeyValueScanBlocker.ReadRefused)));
+        Assert.Equal("ReadRefused", KeyValueScanBlocker.Describe(KeyValueScanBlocker.ReadRefused));
+
+        // A newer server can refuse a page by a rule that this build does not know.
+        Assert.Equal(KeyValueScanBlockRule.Unknown, RoundTrip(new GrpcScanBlocker { Rule = 99, Key = "obs/k3" })!.Rule);
+
+        Assert.Null(RoundTrip(null));
+        Assert.Equal("no key named", KeyValueScanBlocker.Describe(null));
+    }
+
+    [Fact]
     public async Task ThreeNodeCluster_PeerServedPage_CarriesTheSameNumbersAsTheLocalPage()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

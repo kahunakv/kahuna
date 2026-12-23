@@ -1173,10 +1173,12 @@ fields of the gRPC and REST commit replies) also names **which arm refused** thr
 node answered for the session, and the transaction was aborted at its record anchor, §6.6.1),
 `SessionExpired` (the session was older than its maximum lifespan when the commit minted its timestamp) or
 `ClockOffset` (a timestamp that the commit must land above leads the wall clock of the coordinator by more than
-the maximum clock offset; nothing was proposed, and a script answers `MustRetry` with the same class) on an
-`Aborted`;
+the maximum clock offset; nothing was proposed, and a script answers `MustRetry` with the same class) or
+`RangeQuiesced` (the move of a key range started while the transaction was in its commit, and the commit was
+aborted so that the move can continue; a script answers `MustRetry` with the same class) on an `Aborted`;
 `SettlementLag`, `Unresolved`, `AdmissionCapacity` or `RangeQuiesced` (a written key or the record anchor lies in
-a key range whose data is being moved to another partition; retry after a short backoff) on a `MustRetry`;
+a key range whose data is being moved to another partition, and the commit did not start; retry with the same
+identity after a short backoff) on a `MustRetry`;
 `UnknownTransaction` on an `Errored`.
 The answer deconstructs to the `(type, anchor)` pair it answered before the class existed, so a caller that
 only reads the outcome is unchanged; the client SDK puts the class and reason in the exception message of a
@@ -1213,7 +1215,8 @@ whole script. A script that ends by its own control flow (`ROLLBACK`, `RETURN`, 
 | `RaftConfiguration.GrpcMaxMessageBytes` (`--raft-grpc-max-message-bytes`, 16 MiB) | One inter-node gRPC message, both ways. The shared channels send at most this. `MapGrpcKahunaRoutes` raises the receive limit of every Kahuna gRPC service to it when the host's limit is lower (a plain `AddGrpc()` gives 4 MB). A forwarded request above the send limit fails on the sender with `ResourceExhausted` and its size, and the stream to the peer stays open (`kahuna.internode.requests_refused_oversized_total`) |
 
 Observability: `kahuna.durable_tx.resident_prepared_intents`, `…resident_prepared_intent_bytes`,
-`…outstanding`, `…resident_records`, `…admission_rejections`, `…range_quiesce_refusals`, `…late_commit_rejections`,
+`…outstanding`, `…resident_records`, `…admission_rejections`, `…range_quiesce_refusals`,
+`…commits_caught_by_range_move{outcome}`, `…late_commit_rejections`,
 `…late_commit_conclusions{outcome}`, `…retries_past_deadline{outcome}`, `…deadline_extensions{outcome}`,
 `…prepare_retry_loops{outcome}`,
 `…replica_fence_lagging_replicas`, `…replica_fence_lag_transitions{state,reason}`, `…replica_fence_lagging_asks{kind}`.

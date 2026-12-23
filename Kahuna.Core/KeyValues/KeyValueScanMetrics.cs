@@ -158,4 +158,27 @@ internal static class KeyValueScanMetrics
         Meter.CreateCounter<long>(
             "kahuna.scan.merge_pages_reordered_total",
             description: "Scan pages re-sorted before an overlay or intent merge because they arrived out of ordinal order.");
+
+    /// <summary>
+    /// Attempts of range-scan pages that this node answered with a retry, by the <c>rule</c> that kept the page
+    /// from being served (see <see cref="KeyValueScanBlockRule"/>). One page that waits counts once for each attempt,
+    /// so the rate shows how much the scans wait and the tag shows for what. A page refused before a scan handler
+    /// evaluated a key, for example at a leader change, is not counted.
+    /// </summary>
+    private static readonly Counter<long> PagesBlocked =
+        Meter.CreateCounter<long>(
+            "kahuna.scan.pages_blocked_total",
+            description: "Attempts of range scan pages answered with a retry, tagged by the rule that kept the page from being served.");
+
+    internal static void PageBlocked(KeyValueScanBlockRule rule) => PagesBlocked.Add(1, new KeyValuePair<string, object?>("rule", rule switch
+    {
+        KeyValueScanBlockRule.ReplicationIntent => "replication_intent",
+        KeyValueScanBlockRule.ClaimedIntent => "claimed_intent",
+        KeyValueScanBlockRule.PreparedWriteIntent => "prepared_write_intent",
+        KeyValueScanBlockRule.UndecidedIntent => "undecided_intent",
+        KeyValueScanBlockRule.UnflushedHistory => "unflushed_history",
+        KeyValueScanBlockRule.HeadNotRead => "head_not_read",
+        KeyValueScanBlockRule.ReadRefused => "read_refused",
+        _ => "unknown"
+    }));
 }

@@ -504,6 +504,21 @@ internal sealed class RangeScanContinuation : ReadContinuation
         return true;
     }
 
+    /// <summary>What ended the page with an answer that has to be retried, set by <see cref="Block"/>.</summary>
+    private KeyValueScanBlocker? blocker;
+
+    /// <summary>Records what keeps the page from being served, and returns <paramref name="verdict"/>.</summary>
+    private KeyValueResponseType Block(KeyValueResponseType verdict, KeyValueScanBlockRule rule, string key, HLCTimestamp holder)
+    {
+        blocker = new(rule, key, holder);
+        return verdict;
+    }
+
+    /// <summary>The MustRetry answer of the page, with what it cost and what kept it from being served.</summary>
+    private KeyValueResponse RetryPage(KeyValueScanBlocker cause) =>
+        new(KeyValueResponseType.MustRetry,
+            new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, Observation, cause));
+
     /// <summary>
     /// Merges <see cref="RangeScanPage"/> into the accumulated result (actor thread). Returns the page's
     /// response when the scan is complete or must stop, or null when the disk page ran out with more rows
@@ -547,19 +562,17 @@ internal sealed class RangeScanContinuation : ReadContinuation
                         continue;
 
                     RangeScanPage = null;
-                    return new(KeyValueResponseType.MustRetry,
-                        new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, Observation));
+                    return RetryPage(new(KeyValueScanBlockRule.UnflushedHistory, fencedKey, HLCTimestamp.Zero));
                 }
             }
 
             // A fenced key without a row in the page is walked through its resident entry. Its place in the
             // key order has passed only if the merge consumed a resident key above it, which the page order
             // rules out; the page fails closed if it ever does.
-            if (arrived.HistoryFencedKeysWithoutRow is { } withoutRow && !WalkResidentEntriesOf(context, withoutRow, fencedKeys!))
+            if (arrived.HistoryFencedKeysWithoutRow is { } withoutRow && !WalkResidentEntriesOf(context, withoutRow, fencedKeys!, out string? notWalked))
             {
                 RangeScanPage = null;
-                return new(KeyValueResponseType.MustRetry,
-                    new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, Observation));
+                return RetryPage(new(KeyValueScanBlockRule.UnflushedHistory, notWalked, HLCTimestamp.Zero));
             }
         }
 
@@ -779,7 +792,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
             {
                 // Scan-aborting answer (WaitingForReplication, Aborted, etc.). It still carries what the
                 // attempt cost, so a page retried from the same cursor can report the sum over its attempts.
-                return new(verdict, new KeyValueGetByRangeResult(verdict, [], null, false, Observation));
+                return new(verdict, new KeyValueGetByRangeResult(verdict, [], null, false, Observation, blocker));
             }
 
             accumulated.Add((keyToProcess, served));
@@ -816,14 +829,13 @@ internal sealed class RangeScanContinuation : ReadContinuation
             string? intentEnd = kvHasMore ? kvCeilingKey : memEnd;
             bool intentEndIncl = kvHasMore || memEndInclusive;
 
-            IReadOnlyList<PreparedIntent> ranged = CollectPageIntents(intentStore, intentEnd, intentEndIncl, out bool headNotRead);
+            IReadOnlyList<PreparedIntent> ranged = CollectPageIntents(intentStore, intentEnd, intentEndIncl, out PreparedIntent? headNotRead);
 
             // An intent reached the store after the page read that covers its key, and that read stepped
             // over the stored head of the key. The head can be a newer delete record that replaced the
             // intent, so the page cannot judge the intent. The next attempt captures the intent first.
-            if (headNotRead)
-                return new(KeyValueResponseType.MustRetry,
-                    new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, Observation));
+            if (headNotRead is not null)
+                return RetryPage(new(KeyValueScanBlockRule.HeadNotRead, headNotRead.Key, headNotRead.TransactionId));
 
             if (ranged.Count > 0)
             {
@@ -839,8 +851,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
                     k => DurableSnapshotSource.ReaderHasOwnVersion(context, k, transactionId, stagedWritesOnly),
                     i => DurableSnapshotSource.HeadSupersedesIntent(context, i, excludedHeads, intentReadTs));
                 if (merge.MustRetry)
-                    return new(KeyValueResponseType.MustRetry,
-                        new KeyValueGetByRangeResult(KeyValueResponseType.MustRetry, [], null, false, Observation));
+                    return RetryPage(new(KeyValueScanBlockRule.UndecidedIntent, merge.Undecided?.Key, merge.Undecided?.TransactionId ?? HLCTimestamp.Zero));
 
                 tally.IntentsMerged += merge.IntentsMerged;
                 return TryGetByRangeHandler.BuildMergedResponse(prefix, durability, merge, snapshotTs, Observation);
@@ -881,7 +892,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
             context.Logger.LogWarning(
                 "KeyValueActor/RangeScan: read scheduler rejected page enqueue for prefix {Prefix} cursor {Cursor}: {Ex}",
                 prefix, diskCursor, ex.Message);
-            Resolve(KeyValueStaticResponses.MustRetryResponse);
+            Resolve(RetryPage(KeyValueScanBlocker.ReadRefused));
             return;
         }
 
@@ -971,18 +982,18 @@ internal sealed class RangeScanContinuation : ReadContinuation
     /// ceiling. A captured intent that settled meanwhile is still here — that is the point — and its decision is
     /// read from the transaction record when its own resolution is still pending.
     /// <para>
-    /// <paramref name="headNotRead"/> is true when the live window holds an intent that no capture held, on a
+    /// <paramref name="headNotRead"/> is an intent of the live window that no capture held, on a
     /// key whose stored head a page of this scan stepped over and did not evaluate. A captured intent has its
     /// head in the page (<see cref="AddHeadsToKeep"/>); this one does not.
     /// </para>
     /// </summary>
     private IReadOnlyList<PreparedIntent> CollectPageIntents(
-        PreparedIntentStore intentStore, string? intentEnd, bool intentEndIncl, out bool headNotRead)
+        PreparedIntentStore intentStore, string? intentEnd, bool intentEndIncl, out PreparedIntent? headNotRead)
     {
         IReadOnlyList<PreparedIntent> live =
             intentStore.SnapshotScanWindow(startKey ?? prefix, startInclusive || startKey is null, intentEnd, intentEndIncl);
 
-        headNotRead = false;
+        headNotRead = null;
 
         if (steppedInScan is not null)
         {
@@ -994,7 +1005,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 if (!steppedInScan.CoversKey(intent.Key) || (excludedHeads is not null && excludedHeads.ContainsKey(intent.Key)))
                     continue;
 
-                headNotRead = true;
+                headNotRead = intent;
                 return live;
             }
         }
@@ -1044,17 +1055,23 @@ internal sealed class RangeScanContinuation : ReadContinuation
     ///
     /// <para>A key above the last key of a full batch is left to <see cref="RefillMemory"/>, which reads it from
     /// the store. A key at or below the last disk key merged belongs to a page that was merged already. Returns
-    /// false when a key is not resident or its place is behind the merge, and the page then answers MustRetry.</para>
+    /// false when a key is not resident or its place is behind the merge, with that key in
+    /// <paramref name="notWalked"/>, and the page then answers MustRetry.</para>
     /// </summary>
-    private bool WalkResidentEntriesOf(KeyValueContext context, List<string> keys, Dictionary<string, long> fencedKeys)
+    private bool WalkResidentEntriesOf(KeyValueContext context, List<string> keys, Dictionary<string, long> fencedKeys, out string? notWalked)
     {
+        notWalked = null;
+
         foreach (string key in keys)
         {
             if (lastDiskKeyMerged is not null && string.CompareOrdinal(key, lastDiskKeyMerged) <= 0)
                 continue;
 
             if (!context.Store.TryGetValue(key, out KeyValueEntry? entry))
+            {
+                notWalked = key;
                 return false;
+            }
 
             int low = 0, high = memItems.Count - 1, at = -1;
             while (low <= high)
@@ -1086,7 +1103,10 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 continue;
 
             if (low < memIdx)
+            {
+                notWalked = key;
                 return false;
+            }
 
             memItems.Insert(low, (key, entry));
             (walkedFencedCeilings ??= new(StringComparer.Ordinal))[key] = fencedKeys[key];
@@ -1150,7 +1170,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
         if (entry?.ReplicationIntent is not null)
         {
             if (entry.ReplicationIntent.Expires - currentTime > TimeSpan.Zero)
-                return KeyValueResponseType.WaitingForReplication;
+                return Block(KeyValueResponseType.WaitingForReplication, KeyValueScanBlockRule.ReplicationIntent, key, HLCTimestamp.Zero);
             entry.ReplicationIntent = null;
         }
 
@@ -1170,7 +1190,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
                      && KeyValueWriteIntentSafeTime.MustWait(entry, entry.WriteIntent, snapshotTs))
             {
                 KeyValueWriteIntentLease.StartOrphanCheckIfDue(context, key, durability, entry.WriteIntent, currentTime);
-                return KeyValueResponseType.WaitingForReplication;
+                return Block(KeyValueResponseType.WaitingForReplication, KeyValueWriteIntentSafeTime.RuleOf(entry.WriteIntent), key, entry.WriteIntent.TransactionId);
             }
         }
 
@@ -1225,7 +1245,8 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 switch (DurableSnapshotSource.Resolve(context, key, transactionId, entry, currentTime, out KeyValueMvccEntry intentSnapshot))
                 {
                     case SnapshotDecision.Retry:
-                        return KeyValueResponseType.WaitingForReplication;
+                        return Block(KeyValueResponseType.WaitingForReplication, KeyValueScanBlockRule.UndecidedIntent, key,
+                            context.PreparedIntentStore?.Get(key)?.TransactionId ?? HLCTimestamp.Zero);
                     case SnapshotDecision.UseIntent:
                         newMvcc = intentSnapshot;
                         break;
@@ -1286,13 +1307,13 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 // aborts the page, and the caller's page retry loop re-reads once the queued
                 // flushes are acknowledged.
                 if (entry.SnapshotAtRiskFromUnflushedGap(snapshotTs))
-                    return KeyValueResponseType.MustRetry;
+                    return Block(KeyValueResponseType.MustRetry, KeyValueScanBlockRule.UnflushedHistory, key, HLCTimestamp.Zero);
 
                 // The disk projection was read from the persisted history, which is missing any
                 // revision still queued for the background writer; if one of those is not in the
                 // archive either, the projection may be an older row than the committed answer.
                 if (UnflushedHistoryFence.HistoryMayLag(context.UnflushedWrites, key, entry.Revisions, entry.Revision - 1))
-                    return KeyValueResponseType.MustRetry;
+                    return Block(KeyValueResponseType.MustRetry, KeyValueScanBlockRule.UnflushedHistory, key, HLCTimestamp.Zero);
 
                 // Every revision queued now is in the archive and past the snapshot, so the row's as-of image
                 // is in the flushed history below them, which is what the projection of a fenced row was taken
@@ -1306,7 +1327,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 if (((fencedKeys is not null && fencedKeys.TryGetValue(key, out projectedCeiling))
                         || (walkedFencedCeilings is not null && walkedFencedCeilings.TryGetValue(key, out projectedCeiling)))
                     && UnflushedHistoryFence.FlushedHistoryCeiling(context.UnflushedWrites, key) != projectedCeiling)
-                    return KeyValueResponseType.MustRetry;
+                    return Block(KeyValueResponseType.MustRetry, KeyValueScanBlockRule.UnflushedHistory, key, HLCTimestamp.Zero);
 
                 // In-memory revision archive does not reach as far back as snapshotTs.
                 // Fall back to the stage-2 disk projection carried in from the off-actor task.

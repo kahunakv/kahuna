@@ -2563,6 +2563,25 @@ internal static class DurableTransactionMetrics
             description: "Durable commits refused before any prepare because a written key or the record anchor lies in a key range quiesced for a data move.");
 
     /// <summary>
+    /// Durable commits that passed the coordinator's range-quiesce gate before the range was quiesced, or before this
+    /// node's range map showed it, and that the coordinator then ended through the record because the move waits for
+    /// their intents, tagged by <c>outcome</c>. An <c>aborted</c> one costs its caller one new transaction. A
+    /// <c>retry</c> one could not record the abort and still holds the move.
+    /// </summary>
+    internal static readonly Counter<long> CommitsCaughtByRangeMove =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.commits_caught_by_range_move",
+            description: "Durable commits that a range move caught in progress, concluded through the record so that the move can continue, tagged by outcome (aborted, committed, retry).");
+
+    internal static void CommitCaughtByRangeMoveConcluded(DurableFinalizeResult result) =>
+        CommitsCaughtByRangeMove.Add(1, result switch
+        {
+            DurableFinalizeResult.Aborted => OutcomeAborted,
+            DurableFinalizeResult.Committed => OutcomeCommitted,
+            _ => OutcomeRetry
+        });
+
+    /// <summary>
     /// Completion receipts dropped by the age backstop rather than by a coordinator acknowledgement. These are
     /// receipts no surviving transaction record owns — re-recorded by a log replay after their record was already
     /// reclaimed — so a sustained non-zero rate is expected after restarts and leader changes, and is the signal

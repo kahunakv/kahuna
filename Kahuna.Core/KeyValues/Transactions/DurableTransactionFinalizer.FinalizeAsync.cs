@@ -572,10 +572,10 @@ internal sealed partial class DurableTransactionFinalizer
             return Retry() with { DecisionDeadline = lease.Deadline };
 
         // A refused participant's key lies in a range quiesced for a data move: its leader released the prepare
-        // at dispatch rather than append it after the move's catch-up copy. Nothing decided is durable, and the
-        // same frozen input prepares once the window ends (the move cuts over or its deadline lapses), so the
-        // attempt answers a clean retry at once instead of spending helping passes and backoff on a window no
-        // other transaction holds.
+        // at dispatch rather than append it after the move's catch-up copy. Nothing decided is durable, and no
+        // helping pass can end the quiesce, so the attempt answers at once instead of spending backoff on it. The
+        // move waits for the claimed and prepared intents of this attempt, so the coordinator concludes the attempt
+        // through the record rather than let the caller retry it (see ConcludeCaughtByRangeMove).
         if (!allPrepared && rangeQuiesced && !staleBase && !identitySettled)
             return Retry(CommitRefusalClass.RangeQuiesced, "A written key lies in a key range whose data is being moved to another partition; retry after the move")
                 with { DecisionDeadline = lease.Deadline };

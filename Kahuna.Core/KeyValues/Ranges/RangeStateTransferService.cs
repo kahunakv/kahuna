@@ -739,11 +739,17 @@ internal sealed class RangeStateTransferService
     /// nothing, and a replica that is down catches up from the retained log. Returns false when
     /// the copy could not complete; the caller must abort before cutover.
     /// <para>
-    /// <paramref name="readerTransactionId"/> is the identity the pages are read under. The
-    /// split's catch-up copy runs while its quiesce range lock has stamped a write intent on every
-    /// resident key of the range; a foreign snapshot read meeting those live intents answers
-    /// MustRetry forever, so the catch-up must read as the lock's owner. Zero for reads outside a
-    /// quiesce window (the bulk copy, the merge).
+    /// <paramref name="readerTransactionId"/> is the identity the pages are read under: the owner of
+    /// the quiesce for a copy inside a quiesce window (the split's catch-up copy, the merge), and
+    /// Zero for the split's bulk copy. The quiesce lock itself plants no write intent, so no page waits
+    /// for it.
+    /// </para>
+    /// <para>
+    /// A page waits while a key in it carries a write intent that can commit at or before
+    /// <paramref name="snapshotTs"/> with a timestamp that is already fixed: a prepared intent, or one
+    /// that the commit probe of its transaction claimed (<see cref="KeyValueWriteIntentSafeTime"/>). The
+    /// wait is bounded by <paramref name="pageDeadlineMs"/>, and a copy that gives up names the rule, the
+    /// key and the transaction it waited for.
     /// </para>
     /// <para>
     /// <paramref name="throughDestinationLog"/> selects the paged copy through the destination's log under
@@ -766,9 +772,7 @@ internal sealed class RangeStateTransferService
     {
         if (!throughDestinationLog && !IsPlacedPartition(sourcePartitionId) && !IsPlacedPartition(destinationPartitionId))
         {
-            // The reader identity matters here exactly as on the paged path below: a split's catch-up
-            // export runs under its own quiesce range lock, and a tx-zero read meeting the lock's
-            // write intents would answer MustRetry for every resident key of the range.
+            // Reads under the same identity as the paged path below.
             Stream snapshot = await kvStateMachineTransfer.ExportRangeAsync(
                 keySpace, startKey, endKey, snapshotTs, KeyValueDurability.Persistent, cancellationToken,
                 readerTransactionId).ConfigureAwait(false);
@@ -786,6 +790,7 @@ internal sealed class RangeStateTransferService
 
             KeyValueGetByRangeResult? page = null;
             KeyValueResponseType lastType = KeyValueResponseType.MustRetry;
+            KeyValueScanBlocker? blocker = null;
 
             long readDeadline = clock.TickCount64 + pageDeadlineMs;
 
@@ -801,6 +806,7 @@ internal sealed class RangeStateTransferService
                         KeyValueDurability.Persistent, cancellationToken).ConfigureAwait(false);
 
                     lastType = candidate.Type;
+                    blocker = candidate.Blocker;
 
                     if (candidate.Type is KeyValueResponseType.Get)
                     {
@@ -833,8 +839,8 @@ internal sealed class RangeStateTransferService
             if (page is null)
             {
                 logger.LogWarning(
-                    "Range copy read did not settle within {Deadline}ms KeySpace={KeySpace} LastType={Type}",
-                    pageDeadlineMs, keySpace, lastType);
+                    "Range copy read did not settle within {Deadline}ms KeySpace={KeySpace} LastType={Type}: {Blocker}",
+                    pageDeadlineMs, keySpace, lastType, KeyValueScanBlocker.Describe(blocker));
                 return false;
             }
 
