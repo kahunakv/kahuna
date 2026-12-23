@@ -785,6 +785,49 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
     }
 
     /// <summary>
+    /// The format of the table files, for every database that writes files a node serves reads from: the
+    /// live store, and the checkpoint copies that become the store of a restored node. Memory settings
+    /// (cache, pinning of L0) are not part of the format; the live store adds its own.
+    /// <para>The index and the filter of a file are split into partitions of about one data block (4 KiB),
+    /// with a small top level that says which partition holds a key. A whole index or filter of a 64 MiB
+    /// file is one block of 0.5 to 1 MiB. The block cache is divided into shards of a few megabytes, and
+    /// memtables charged to the cache take space in each shard that cannot be evicted. A block of that size
+    /// then does not stay in a full shard, and every point read loads it again. A partition that is evicted
+    /// costs a read of a few kilobytes.</para>
+    /// <para>The top level stays pinned in the cache while the file is open. It is about 1% of the index and
+    /// the filter.</para>
+    /// <para>Each file records its own format, so files with a whole index and partitioned files are read
+    /// side by side. An existing file changes when a compaction rewrites it.</para>
+    /// </summary>
+    private static BlockBasedTableOptions CreateTableFormat()
+    {
+        BlockBasedTableOptions format = new BlockBasedTableOptions()
+            .SetFilterPolicy(BloomFilterPolicy.Create(10, false))
+            .SetWholeKeyFiltering(true)
+            .SetIndexType(BlockBasedTableIndexType.TwoLevelIndex);
+
+        Native.Instance.rocksdb_block_based_options_set_partition_filters(format.Handle, 1);
+        Native.Instance.rocksdb_block_based_options_set_pin_top_level_index_and_filter(format.Handle, 1);
+
+        return format;
+    }
+
+    /// <summary>
+    /// The column families of a checkpoint copy that is opened to be trimmed or merged. The compaction at
+    /// the end of that work writes the files a restored node reads, so they get the format of the live store.
+    /// </summary>
+    private static ColumnFamilies CreateCheckpointCopyFamilies()
+    {
+        BlockBasedTableOptions format = CreateTableFormat();
+
+        return new()
+        {
+            { "kv", new ColumnFamilyOptions().SetBlockBasedTableFactory(format) },
+            { "locks", new ColumnFamilyOptions().SetBlockBasedTableFactory(format) }
+        };
+    }
+
+    /// <summary>
     /// Opens the store at its configured path with the retained open-time settings. Used by the
     /// constructor and by the storage-failure recovery reopen
     /// (<see cref="TryRecoverFromStorageFailure"/>).
@@ -866,12 +909,12 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
         // Pinning the L0 filter/index blocks keeps them resident instead of evictable: with direct reads
         // the page cache no longer backs a re-read, so an evicted filter/index block would cost a
         // synchronous disk read on the point-lookup hot path, and L0 is consulted on every lookup.
-        BlockBasedTableOptions tableOptions = new BlockBasedTableOptions()
+        // Below L0 only the top level of each index and filter is pinned (see CreateTableFormat); their
+        // partitions are evictable.
+        BlockBasedTableOptions tableOptions = CreateTableFormat()
             .SetBlockCache(sharedResources?.BlockCache ?? BlockCache)
-            .SetFilterPolicy(BloomFilterPolicy.Create(10, false))
             .SetCacheIndexAndFilterBlocks(true)
-            .SetPinL0FilterAndIndexBlocksInCache(true)
-            .SetWholeKeyFiltering(true);
+            .SetPinL0FilterAndIndexBlocksInCache(true);
 
         // Per-column-family memtable sizing. These are column-family options in RocksDB, so they must be
         // set on each ColumnFamilyOptions — setting them on DbOptions does not reach the "kv"/"locks"
@@ -5731,13 +5774,7 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
         DbOptions options, ReadOptions scanReadOptions, string checkpointPath, HLCTimestamp cut,
         Func<string, bool>? retainKey, CancellationToken ct)
     {
-        ColumnFamilies columnFamilies = new()
-        {
-            { "kv", new ColumnFamilyOptions() },
-            { "locks", new ColumnFamilyOptions() }
-        };
-
-        using RocksDb copy = RocksDb.Open(options, checkpointPath, columnFamilies);
+        using RocksDb copy = RocksDb.Open(options, checkpointPath, CreateCheckpointCopyFamilies());
         ColumnFamilyHandle kv = copy.GetColumnFamily("kv");
         ColumnFamilyHandle locksCf = copy.GetColumnFamily("locks");
 
@@ -5941,14 +5978,8 @@ internal sealed class RocksDbPersistenceBackend : IPersistenceBackend, IDisposab
             .SetCreateIfMissing(false)
             .SetCreateMissingColumnFamilies(false);
 
-        ColumnFamilies TrimFamilies() => new()
-        {
-            { "kv", new ColumnFamilyOptions() },
-            { "locks", new ColumnFamilyOptions() }
-        };
-
-        using RocksDb target = RocksDb.Open(options, targetPath, TrimFamilies());
-        using RocksDb source = RocksDb.Open(options, sourcePath, TrimFamilies());
+        using RocksDb target = RocksDb.Open(options, targetPath, CreateCheckpointCopyFamilies());
+        using RocksDb source = RocksDb.Open(options, sourcePath, CreateCheckpointCopyFamilies());
         ColumnFamilyHandle targetKv = target.GetColumnFamily("kv");
         ColumnFamilyHandle sourceKv = source.GetColumnFamily("kv");
 

@@ -80,6 +80,30 @@ Two deliberate safety choices make this stable under write load:
 - The WBM is **non-stalling**. Cross-database flush coupling never turns into a write stall; size the
   budget conservatively instead of relying on stalls for back-pressure.
 
+### Index and filter blocks
+
+The index and the Bloom filter of each table file are also in the block cache, so they count against the
+budget. The cache is divided into up to 64 shards, and a block can stay only in the shard its key hashes to:
+6.4 MiB per shard for a cache of 409 MiB. The memtable charge takes part of each shard, and that part cannot be
+evicted.
+
+The KV/locks store writes its table files with a **partitioned index and partitioned filters**. Each partition
+is about 4 KiB, the size of a data block, and a small top level says which partition holds a key. A whole index
+or filter of a 64 MiB file is one block of 0.5 to 1 MiB. When a block of that size does not stay in a full
+shard, each point read loads it again. A partition that was evicted costs a read of a few kilobytes.
+
+- The format is the same with sharing on or off.
+- The top level of each file stays in the cache while the file is open. The partitions of level-0 files stay
+  too. All other partitions can be evicted.
+- As-of backup images and merged images have the same format, so a restored node gets it too.
+- The format belongs to each file. A store written by an earlier version opens as before, and reads work with
+  both kinds of file. An existing file changes when a compaction rewrites it.
+- A file in the bottom level that no write overlaps is not rewritten, whatever its age. It keeps its whole
+  index and filter. If point reads on such data are slow, make the shared cache larger.
+- A point read that finds every block in the cache takes about 0.4 µs more in RocksDB than with a whole index
+  and filter.
+- The Raft WAL does not use partitions. Kommander sets the format of its files.
+
 ---
 
 ## 3. Turning it on
