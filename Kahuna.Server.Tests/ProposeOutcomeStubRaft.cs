@@ -171,7 +171,13 @@ internal sealed class ProposeOutcomeStubRaft : IRaft
     public IWAL WalAdapter => throw new NotImplementedException();
     public ICommunication Communication => throw new NotImplementedException();
     public IDiscovery Discovery => throw new NotImplementedException();
-    public HybridLogicalClock HybridLogicalClock { get; } = new();
+    public HybridLogicalClock HybridLogicalClock { get; init; } = new();
+
+    /// <summary>What <see cref="GetClockStatus"/> answers.</summary>
+    public RaftClockStatus ClockStatus { get; set; } = RaftClockStatus.Unknown;
+
+    public RaftClockStatus GetClockStatus() => ClockStatus;
+
     public IRaftReadScheduler ReadScheduler => throw new NotImplementedException();
     public IRaftWalScheduler WalScheduler => throw new NotImplementedException();
 

@@ -209,8 +209,9 @@ the repo-wide rule that cross-node ordering uses the HLC and never a wall clock.
 
 `HybridLogicalClock.ReceiveEvent` sets `L = max(local, remote, physical)`, and Kahuna feeds peer
 transaction ids into the shared clock from several hot handlers. A single peer with a skewed-forward
-clock could therefore drag the local HLC forward by seconds, instantly aging every queued waiter to the
-front at once and collapsing the priority separation the gate exists to provide.
+clock could therefore drag the local HLC forward by seconds, up to the maximum clock offset (15 s by
+default), instantly aging every queued waiter to the front at once and collapsing the priority separation
+the gate exists to provide.
 
 The rule's purpose is to stop wall-clock time from deciding *distributed* happened-before questions. How
 long a caller has sat in one node's local queue is a local duration, and a monotonic source measures

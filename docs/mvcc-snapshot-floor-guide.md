@@ -146,9 +146,17 @@ If `T` is more than **5 seconds ahead** of the serving node's HLC, the read is r
 the clock fence, because an unfenced read at `T` could be followed by a commit stamped below `T` and
 a later read at `T` would then disagree with it. The refusal is short for a cluster-minted `T`: a
 forward wall-clock jump on one node mints such timestamps until its next Raft message (one heartbeat)
-folds the jump into every other node, after which the same read is served fenced. A timestamp minted
+folds the jump into every other node, after which the same read is served fenced. A jump past the
+maximum clock offset (`--raft-max-clock-offset`, 15 s by default) is not folded: Raft refuses the
+messages of that node, and its snapshots stay refused on the other nodes. A timestamp minted
 outside the cluster's clocks stays refused until the serving node's clock reaches it, so use
 cluster-minted timestamps.
+
+The fold itself has the same limit, relative to the wall clock of the serving node. The 5-second bound
+is relative to the HLC, which each served read can raise, so it cannot stop a series of reads that
+each lead by a little. A read past the limit is refused with `MustRetry` and also counts in
+`kahuna.clock.refusals_total` with the source `snapshot_read`. See
+[Clock offset limit](cluster-membership-operations-guide.md#clock-offset-limit).
 
 Persisted history may lag committed state. The archive retains unflushed revisions, and a disk
 fallback that could omit a queued revision answers `MustRetry` until flush progress makes it safe.

@@ -206,7 +206,7 @@ internal static class KeyValueOrphanedIntent
 /// staged write bounds it from below. <c>TrySetHandler.ExecuteTransactional</c> and the transactional
 /// delete stamp the staged MVCC entry from the actor's clock, and that stamp is the lowest the commit can
 /// carry: the durable coordinator mints the commit timestamp strictly above every staged stamp
-/// (<c>TransactionCoordinator.MintDurableCommitTimestamp</c>), and the manual prepare copies the stamp
+/// (<c>TransactionCoordinator.TryMintDurableCommitTimestamp</c>), and the manual prepare copies the stamp
 /// itself into <see cref="KeyValueWriteIntent.CommitTimestamp"/>. A write staged above the snapshot
 /// therefore commits above it, and the read must not wait for it.</para>
 ///

@@ -217,7 +217,8 @@ internal sealed partial class TransactionCoordinator
     /// memory, keyed on this decision. Returns false (fall back to the ticket path) when there is no persistent
     /// key, no anchor, or a persistent key has no staged value. A pending unresolved finalize is re-driven as is.
     /// Returns false with an <c>Aborted</c> result on the context when the session is past its maximum lifespan
-    /// (<see cref="TransactionContext.CommitTimestampCeiling"/>).
+    /// (<see cref="TransactionContext.CommitTimestampCeiling"/>), and when the clock of this node cannot follow the
+    /// timestamps of the transaction (<see cref="CommitRefusalClass.ClockOffset"/>).
     /// </summary>
     private bool TryBuildDurableFinalizeInput(TransactionContext context,
         IReadOnlyCollection<(string Key, KeyValueDurability Durability)> persistentKeys,
@@ -257,8 +258,12 @@ internal sealed partial class TransactionCoordinator
         // T. It must also exceed every commit floor the commit probe reported: a snapshot read served over the
         // staged write answered the committed head at that floor, and the commit must not land inside it. And it
         // must exceed the read dependency floor, so the transaction commits after every commit whose value it read.
-        HLCTimestamp commitTimestamp = MintDurableCommitTimestamp(
-            raft.HybridLogicalClock, raft.GetLocalNodeId(), txId, staged, context.ClaimedCommitFloor, context.ReadDependencyFloor);
+        if (!TryMintDurableCommitTimestamp(
+                raft, logger, txId, staged, out HLCTimestamp commitTimestamp, context.ClaimedCommitFloor, context.ReadDependencyFloor))
+        {
+            context.Result = RefusedForClockOffset();
+            return false;
+        }
 
         // A session freezes no commit timestamp past its maximum lifespan. The reaper reclaims a session long
         // before that, so only a node that was stopped for the whole span, and then served a commit that waited
@@ -494,7 +499,13 @@ internal sealed partial class TransactionCoordinator
                 context.UnresolvedDurableFinalize = null;
 
                 if (!TryBuildDurableFinalizeInput(context, persistentKeys, out DurableFinalizeInput? refrozen, out HLCTimestamp refrozenOpId))
+                {
+                    // Nothing was proposed under the old identity, so a refused freeze is the outcome.
+                    if (FreezeRefused(context))
+                        return DurableFinalizeResult.Aborted;
+
                     break;
+                }
 
                 DurableTransactionMetrics.CommitFloorRefrozen();
 

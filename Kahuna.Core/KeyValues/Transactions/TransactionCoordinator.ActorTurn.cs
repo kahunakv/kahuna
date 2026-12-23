@@ -8,6 +8,7 @@ using Kommander.Time;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.Replication;
+using Kahuna.Server.Time;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Communication.Grpc;
@@ -28,10 +29,12 @@ internal sealed partial class TransactionCoordinator
     /// transaction's reads; Zero if none). The last bound orders a transaction after every commit it read, on any
     /// partition: a value committed on a node whose clock runs ahead carries a timestamp that this coordinator's
     /// clock, the clock of the leader that staged the write, and the transaction id can all be below.
+    /// <para>Returns false, with nothing minted, when the highest of these leads the wall clock by more than the
+    /// maximum clock offset (see <see cref="ReceivedTimestampFence"/>).</para>
     /// </summary>
-    internal static HLCTimestamp MintDurableCommitTimestamp(
-        HybridLogicalClock clock, int nodeId, HLCTimestamp transactionId, Dictionary<string, StagedValue> staged,
-        HLCTimestamp commitFloor = default, HLCTimestamp readDependencyFloor = default)
+    internal static bool TryMintDurableCommitTimestamp(
+        IRaft raft, ILogger<IKahuna> logger, HLCTimestamp transactionId, Dictionary<string, StagedValue> staged,
+        out HLCTimestamp commitTimestamp, HLCTimestamp commitFloor = default, HLCTimestamp readDependencyFloor = default)
     {
         HLCTimestamp highest = transactionId;
 
@@ -47,22 +50,47 @@ internal sealed partial class TransactionCoordinator
         if (readDependencyFloor > highest)
             highest = readDependencyFloor;
 
-        return clock.ReceiveEvent(nodeId, highest);
+        return ReceivedTimestampFence.TryMergeForCommit(raft, logger, highest, transactionId, out commitTimestamp);
     }
+
+    /// <summary>
+    /// The result of a commit whose timestamp the clock of this node cannot follow. Nothing was proposed. The
+    /// timestamps that the commit must land above belong to the transaction, so the same commit would be refused
+    /// again until real time comes within the limit: a session answers Aborted and its caller starts a new
+    /// transaction, and a script answers MustRetry (see <see cref="ScriptTransactionExecutor"/>).
+    /// </summary>
+    private static KeyValueTransactionResult RefusedForClockOffset() => new()
+    {
+        Type = KeyValueResponseType.Aborted,
+        Reason = "A timestamp of the transaction leads the wall clock of its coordinator by more than the maximum clock offset",
+        Refusal = CommitRefusalClass.ClockOffset
+    };
+
+    /// <summary>
+    /// Whether <see cref="TryBuildDurableFinalizeInput"/> refused the transaction and named the refusal on its result,
+    /// which is then the outcome of the commit.
+    /// </summary>
+    private static bool FreezeRefused(TransactionContext context) =>
+        context.Result is { Type: KeyValueResponseType.Aborted, Refusal: CommitRefusalClass.SessionExpired or CommitRefusalClass.ClockOffset };
 
     /// <summary>
     /// Commit id for the manual (ephemeral) prepare: a fresh HLC event past the highest LastModified the
     /// transaction's confirmed writes observed, so the prepare's "modified after the commit id" check cannot
-    /// trip on the transaction's own staged write.
+    /// trip on the transaction's own staged write. Returns false, with the refusal as the result of the
+    /// transaction, when that time leads the wall clock by more than the maximum clock offset.
     /// </summary>
-    private HLCTimestamp MintManualCommitId(TransactionContext context)
+    private bool TryMintManualCommitId(TransactionContext context, out HLCTimestamp commitId)
     {
         HLCTimestamp highestModifiedTime = context.TransactionId;
 
         if (context.HighestWriteTime > highestModifiedTime)
             highestModifiedTime = context.HighestWriteTime;
 
-        return raft.HybridLogicalClock.ReceiveEvent(raft.GetLocalNodeId(), highestModifiedTime);
+        if (ReceivedTimestampFence.TryMergeForCommit(raft, logger, highestModifiedTime, context.TransactionId, out commitId))
+            return true;
+
+        context.Result = RefusedForClockOffset();
+        return false;
     }
 
     /// <summary>
@@ -144,10 +172,13 @@ internal sealed partial class TransactionCoordinator
     {
         const KeyValueDurability durability = KeyValueDurability.Ephemeral;
 
+        // Before the state changes, so a refused commit leaves the transaction as it was. The refusal is the
+        // outcome: the three-message path would mint from the same timestamps.
+        if (!TryMintManualCommitId(context, out HLCTimestamp commitId))
+            return true;
+
         if (!context.SetState(KeyValueTransactionState.Preparing, KeyValueTransactionState.Pending))
             throw new KahunaAbortedException("Failed to set transaction state to Preparing");
-
-        HLCTimestamp commitId = MintManualCommitId(context);
 
         // Inside an actor turn the running actor serves the request. The locator is skipped: whoever started
         // the turn already confirmed the key is led here.

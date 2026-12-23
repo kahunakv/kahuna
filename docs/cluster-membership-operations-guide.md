@@ -130,6 +130,10 @@ catches up, and is promoted — while the existing Voters keep serving throughou
 
 You do **not** restart or reconfigure the existing nodes.
 
+If `raft.clock.limit_suspended` is `1` on the existing nodes, the clock of the cluster is ahead of real time.
+A node with an empty store then refuses their messages and does not join. Start it with
+`--raft-max-clock-offset 0`, and see [Clock offset limit](#clock-offset-limit).
+
 ---
 
 ## 5. Removing a node
@@ -335,6 +339,8 @@ detection requires the periodic ping to be enabled (it is, for cluster mode, by 
 | `--raft-indirect-ping-fanout` | How many peers are asked to ping a suspect indirectly | `2` |
 | `--raft-suspicion-timeout` | Milliseconds a member stays *suspect* before being declared dead | `5000` |
 | `--raft-dead-member-eviction-grace` | Milliseconds a member stays dead before its removal is committed | `600000` |
+| `--raft-max-clock-offset` | Farthest, in milliseconds, that a received timestamp may lead the wall clock of the node (`0` turns the limit off) | `15000` |
+| `--raft-clock-offset-warn-threshold` | Difference in milliseconds between the wall clocks of two nodes above which a warning is logged (`0` turns the log lines off) | `500` |
 
 > **Guidance — set the suspicion and eviction-grace timeouts generously.** A "dead" verdict is
 > irreversible. On a network with occasional latency spikes or nodes that pause under load, give
@@ -348,6 +354,57 @@ detection requires the periodic ping to be enabled (it is, for cluster mode, by 
 > Eviction pays off on clusters with spare nodes, where the placement pass re-replicates the evicted
 > member's ranges. While evicted members are out, the meta-partition leader logs a Warning once a
 > minute. Embedded hosts set the same value through `EmbeddedKahunaOptions.RaftDeadMemberEvictionGrace`.
+
+### Clock offset limit
+
+Each node orders events with a hybrid logical clock (HLC). The HLC follows the wall clock and the highest
+timestamp that the node received, and it never goes back. The limit stops one node with a fast wall clock from
+moving the HLC of the other nodes. It needs Kommander 1.17.1 or later. It applies in two places:
+
+- Raft refuses a peer message whose timestamp leads the wall clock of the receiver by more than the limit.
+- Kahuna refuses a request, a snapshot read or a commit that carries such a timestamp. The request answers
+  `MustRetry`. A commit answers as described in the
+  [outcome contract](transaction-lifecycle-guide.md#12-outcome-contract), with the class `ClockOffset`.
+
+Set the same value on every node. A limit must be above 10000 ms, and a lower one fails the start of the node.
+Embedded hosts set `EmbeddedKahunaOptions.RaftMaxClockOffset` and
+`EmbeddedKahunaOptions.RaftClockOffsetWarnThreshold`. Both options also apply to a standalone node.
+
+These metrics show the state of the clocks:
+
+| Metric | Meaning |
+|---|---|
+| `raft.clock.peer_offset_ms` | Wall clock of each peer minus the wall clock of this node |
+| `raft.clock.hlc_lead_ms` | Lead of the HLC of this node over its own wall clock |
+| `raft.clock.out_of_line` | `1` while the node gives up leadership because its wall clock differs from a majority |
+| `raft.clock.limit_suspended` | `1` while the node does not enforce the limit, because its own log is past it |
+| `raft.clock.refusals_total` | Raft messages refused, by message type and peer |
+| `kahuna.clock.refusals_total` | Requests and commits refused, by the source of the timestamp |
+
+The `source` tag of `kahuna.clock.refusals_total` has these values:
+
+| Source | Timestamp |
+|---|---|
+| `transaction_id` | The id of the transaction that sent the request |
+| `snapshot_read` | The timestamp of a snapshot read |
+| `replaced_head` | The stamp of the value that a write replaces |
+| `commit_floor` | The highest snapshot read that was served over a staged write |
+| `commit` | The highest timestamp that a commit must land above |
+
+**A node with a wrong wall clock.** Find the peer that stands out in `raft.clock.peer_offset_ms` on the other
+nodes, and correct its wall clock. Its HLC stays ahead until real time is within the limit of it. Until then
+the node follows but does not lead.
+
+**A key that refuses its writes.** The value of the key has a stamp past the limit, so a write to it answers
+`MustRetry` with the source `replaced_head`. Reads of the key continue. The key accepts writes again when real
+time is within the limit of the stamp. A backup from a cluster with a fast clock can hold such values, and a
+restore brings them to a cluster whose clock is correct.
+
+**A cluster whose clock already moved.** An upgrade from a version without the limit can find timestamps from
+the future in the log. Each node that restores them suspends the limit, logs an error, and accepts its peers
+and its requests as before. The limit is on again when the HLC of the node is within it. A node with an empty
+store has nothing to restore, so it needs `--raft-max-clock-offset 0` to join. When
+`raft.clock.hlc_lead_ms` on the new node is below the limit, remove the setting and restart the node.
 
 ---
 

@@ -257,7 +257,7 @@ public sealed class TestPredicateLockLifecycle : RaftTrackingTest
         (KeyValueContext context, RaftManager raft) = CreateContext(CreateConfiguration());
         HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
 
-        HLCTimestamp holderTx = now + 3_600_000;
+        HLCTimestamp holderTx = now + 1_000;
         InsertEntry(context, "ext/key", now);
 
         context.LocksByRange["ext"] = [RangeLock(holderTx, now + 60_000, "ext/a", "ext/z")];

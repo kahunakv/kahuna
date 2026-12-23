@@ -308,6 +308,44 @@ public sealed class TestEmbeddedRaftConfigurationSurface
         configured.Validate();
     }
 
+    [Fact]
+    public void TestTheClockOffsetOptionsAreMapped_AndNullKeepsKommandersDefaults()
+    {
+        RaftConfiguration byDefault = EmbeddedKahunaNode.CreateRaftConfiguration(new EmbeddedKahunaOptions());
+        Assert.Equal(new RaftConfiguration().MaxClockOffset, byDefault.MaxClockOffset);
+        Assert.Equal(new RaftConfiguration().ClockOffsetWarnThreshold, byDefault.ClockOffsetWarnThreshold);
+
+        RaftConfiguration configured = EmbeddedKahunaNode.CreateRaftConfiguration(new EmbeddedKahunaOptions
+        {
+            RaftMaxClockOffset = TimeSpan.FromSeconds(30),
+            RaftClockOffsetWarnThreshold = TimeSpan.FromMilliseconds(250)
+        });
+        Assert.Equal(TimeSpan.FromSeconds(30), configured.MaxClockOffset);
+        Assert.Equal(TimeSpan.FromMilliseconds(250), configured.ClockOffsetWarnThreshold);
+        configured.Validate();
+
+        // Zero turns the limit off: a node with an empty store joins a cluster whose clock already moved.
+        RaftConfiguration off = EmbeddedKahunaNode.CreateRaftConfiguration(new EmbeddedKahunaOptions { RaftMaxClockOffset = TimeSpan.Zero });
+        Assert.Equal(TimeSpan.Zero, off.MaxClockOffset);
+        off.Validate();
+    }
+
+    /// <summary>A limit that Raft cannot keep, because it is not above the slack of its restored clock, fails the node.</summary>
+    [Theory]
+    [InlineData(10_000)]
+    [InlineData(-1)]
+    public void TestAClockOffsetLimitThatRaftCannotKeepIsRefused(int milliseconds)
+    {
+        EmbeddedKahunaOptions options = new()
+        {
+            NodeName = "clock-offset",
+            RaftMaxClockOffset = TimeSpan.FromMilliseconds(milliseconds)
+        };
+
+        Exception refused = Assert.ThrowsAny<Exception>(() => new EmbeddedKahunaNode(options));
+        Assert.Contains("MaxClockOffset", refused.Message);
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(-1)]

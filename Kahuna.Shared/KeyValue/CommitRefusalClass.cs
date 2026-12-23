@@ -86,5 +86,12 @@ public enum CommitRefusalClass
     /// <summary>The session was older than its maximum lifespan (the maximum transaction timeout plus the
     /// reclaim grace) when the commit minted its timestamp. Nothing was proposed or committed; the caller
     /// starts a new transaction.</summary>
-    SessionExpired = 19
+    SessionExpired = 19,
+
+    /// <summary>A timestamp that the commit must land above (the transaction id, the stamp of a staged write, or the
+    /// commit timestamp of a value it read) leads the wall clock of the coordinator by more than the maximum clock
+    /// offset: one of the two nodes has a wrong wall clock. Nothing was proposed or committed. A script answers
+    /// <see cref="KeyValueResponseType.MustRetry"/> and can run again. An interactive session answers
+    /// <see cref="KeyValueResponseType.Aborted"/>, and the caller starts a new transaction.</summary>
+    ClockOffset = 20
 }

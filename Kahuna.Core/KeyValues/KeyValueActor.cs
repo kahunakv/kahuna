@@ -12,6 +12,7 @@ using Kahuna.Shared.KeyValue;
 using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kahuna.Utils;
 using Nixie.Routers;
 
@@ -638,9 +639,13 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
     /// refused (false) so the caller retries. Serving it unfenced is not an option: a wall clock that jumps
     /// forward by more than the bound on one node mints snapshots that far ahead, and an unfenced read at such a
     /// T followed by a commit stamped below T is exactly a non-repeatable read inside one snapshot. The refusal
-    /// is transient for a cluster-minted timestamp: the jumped node's next Raft message folds its clock into this
-    /// one, after which the same read is served fenced. Only a timestamp minted outside the cluster's clocks stays
-    /// refused, until this node's clock reaches it.</para>
+    /// is transient for a timestamp of a clock that Raft accepts: the jumped node's next Raft message folds its clock
+    /// into this one, after which the same read is served fenced. A timestamp minted outside the cluster's clocks, or
+    /// on a node whose jump is past the maximum clock offset, stays refused until this node's clock reaches it.</para>
+    ///
+    /// <para>The bound above is relative to this node's HLC, which each served read raises, so reads that each lead by
+    /// a little could move it without end. The merge has its own limit, relative to the wall clock (see
+    /// <see cref="ReceivedTimestampFence"/>), and a read past that one is refused too.</para>
     /// </summary>
     private bool FenceClockAtSnapshot(string key, HLCTimestamp readTimestamp)
     {
@@ -668,8 +673,11 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
             return false;
         }
 
-        clock.ReceiveEvent(nodeId, readTimestamp);
-        return true;
+        if (ReceivedTimestampFence.TryMerge(kvContext.Raft, kvContext.Logger, readTimestamp, ReceivedTimestampFence.SnapshotRead, key, out _))
+            return true;
+
+        KeyValueSnapshotReadMetrics.SnapshotClockFenceRefused.Add(1);
+        return false;
     }
 
     /// <summary>

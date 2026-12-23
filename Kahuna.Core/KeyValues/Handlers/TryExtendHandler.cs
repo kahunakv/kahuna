@@ -24,14 +24,14 @@ internal sealed class TryExtendHandler : BaseHandler
     public async ValueTask<KeyValueResponse> Execute(KeyValueRequest message)
     {
         // Minted before the entry load: the load's expiry check and a staged intent's lease read this stamp, and
-        // the ReceiveEvent branch keeps the clock ahead of the transaction id. A direct write re-stamps after a
+        // the merge of the transaction id keeps the clock ahead of it. A direct write re-stamps after a
         // backend read (see StampAfterBackendRead), so the read is not charged to the commit admission window.
         HLCTimestamp currentTime;
 
         if (message.TransactionId == HLCTimestamp.Zero)
             currentTime = context.Raft.HybridLogicalClock.TrySendOrLocalEvent(context.Raft.GetLocalNodeId());
-        else
-            currentTime = context.Raft.HybridLogicalClock.ReceiveEvent(context.Raft.GetLocalNodeId(), message.TransactionId);
+        else if (!TryReceiveTransactionId(message, out currentTime))
+            return KeyValueStaticResponses.MustRetryResponse;
 
         // A yielding transaction that already lost this key learns of it here instead of at the finalize pin.
         if (message.TransactionId != HLCTimestamp.Zero && context.HasYieldedIntent(message.Key, message.TransactionId))
@@ -168,7 +168,8 @@ internal sealed class TryExtendHandler : BaseHandler
                 return KeyValueStaticResponses.AbortedResponse;
 
             // The staged stamp becomes the commit's lower bound, so it must be later than the stamp it replaces.
-            currentTime = StampAfter(currentTime, StagedBaseLastModified(entry, mvccEntry));
+            if (!TryStampAfter(message.Key, currentTime, StagedBaseLastModified(entry, mvccEntry), out currentTime))
+                return KeyValueStaticResponses.MustRetryResponse;
 
             mvccEntry.Expires = currentTime + message.ExpiresMs;
             mvccEntry.LastUsed = currentTime;
@@ -198,7 +199,8 @@ internal sealed class TryExtendHandler : BaseHandler
         // reject a same-revision notification that is not strictly newer). A backend read is not charged to the
         // commit admission window, and the load can raise the head to a committed intent stamped on a faster
         // clock: stamp after both.
-        currentTime = StampAfter(StampAfterBackendRead(currentTime, readFromBackend), entry.LastModified);
+        if (!TryStampAfter(message.Key, StampAfterBackendRead(currentTime, readFromBackend), entry.LastModified, out currentTime))
+            return KeyValueStaticResponses.MustRetryResponse;
 
         KeyValueProposal proposal = new(
             message.Type,

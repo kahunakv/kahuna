@@ -39,7 +39,8 @@ internal sealed class TrySetManyHandler : BaseHandler
 
         // One stamp for the whole turn: every item is checked, and then staged, at the same time, so an expiry that
         // the check evaluated one way cannot evaluate the other way in the stage that follows.
-        HLCTimestamp currentTime = context.Raft.HybridLogicalClock.ReceiveEvent(context.Raft.GetLocalNodeId(), message.TransactionId);
+        if (!TryReceiveTransactionId(message, out HLCTimestamp currentTime))
+            return KeyValueStaticResponses.MustRetryResponse;
 
         Dictionary<string, ReadOnlyKeyValueEntry?>? preloadedHeads = null;
 

@@ -506,6 +506,12 @@ public sealed class KahunaCommandLineOptions
     [Option("raft-ping-interval", Required = false, HelpText = "Interval between SWIM ping rounds in milliseconds (0 disables the failure detector). Must be > 0 and < raft-start-election-timeout when quiescence is enabled.", Default = 1000)]
     public int RaftPingInterval { get; set; } = 1000;
 
+    [Option("raft-max-clock-offset", Required = false, HelpText = "Farthest that a received timestamp may lead the wall clock of this node, in milliseconds. A Raft message, a request, a snapshot read or a commit past it is refused, so one node with a fast wall clock cannot move the clock of the others. Must be above 10000 when it is set. 0 turns the limit off, which a node with an empty store needs to join a cluster whose clock already moved.", Default = 15000)]
+    public int RaftMaxClockOffset { get; set; } = 15000;
+
+    [Option("raft-clock-offset-warn-threshold", Required = false, HelpText = "Difference between the wall clock of this node and the wall clock of a peer, in milliseconds, above which the node logs a warning. 0 turns the log lines off.", Default = 500)]
+    public int RaftClockOffsetWarnThreshold { get; set; } = 500;
+
     // Nullable so it takes an explicit value: a bare switch cannot turn a true default off.
     [Option("raft-enable-auto-rejoin", Required = false, HelpText = "A node that finds itself removed from the committed roster (dead-member eviction firing across a slow restart) re-runs the join flow against the remaining members instead of staying NotMember. Disable only when an operator workflow removes live nodes and expects them to stay out: true or false (default true)")]
     public bool? RaftEnableAutoRejoin { get; set; }

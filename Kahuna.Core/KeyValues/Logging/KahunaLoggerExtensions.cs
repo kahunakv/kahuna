@@ -493,6 +493,9 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "Snapshot read of {Key} at {ReadTimestamp} refused: the timestamp leads this node's clock ({Now}) by {LeadMs} ms, past the {MaxLeadMs} ms clock-fence bound. Served unfenced it could disagree with a later read at the same timestamp; the caller retries once the clocks converge (a wall-clock jump on the node that minted it spreads with its next Raft message)")]
     public static partial void LogSnapshotReadRefusedClockLead(this ILogger<IKahuna> logger, string key, HLCTimestamp readTimestamp, HLCTimestamp now, long leadMs, long maxLeadMs);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Refused a timestamp ({Source}) of {Subject}: {Timestamp} leads the wall clock of this node by {LeadMs} ms, past the maximum clock offset of {MaxOffsetMs} ms. The node that made the timestamp has a fast wall clock, or the wall clock of this node is slow. Compare raft.clock.peer_offset_ms on all nodes. This line is written at most once per second; kahuna.clock.refusals_total counts every refusal")]
+    public static partial void LogReceivedTimestampRefused(this ILogger<IKahuna> logger, string source, string subject, HLCTimestamp timestamp, long leadMs, long maxOffsetMs);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "Snapshot read of {Key} at {ReadTimestamp} refused: partition #{PartitionId} was installed on this node by a snapshot that does not carry that timestamp. A replica that kept its history can answer it; a timestamp below the install that a client needs must be named by a snapshot hold before the install.")]
     public static partial void LogSnapshotReadRefusedInstalledHistory(this ILogger<IKahuna> logger, string key, HLCTimestamp readTimestamp, int partitionId);
 

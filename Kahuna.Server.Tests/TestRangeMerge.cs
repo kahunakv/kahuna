@@ -586,8 +586,8 @@ public sealed class TestRangeMerge : BaseCluster
     /// minted on the counting node could sit below the stamp, the scan would skip the intent as "cannot
     /// commit inside this snapshot", and a busy range would count as empty and quiet.
     ///
-    /// <para>The writer here stages its intent under a transaction id sixty seconds ahead of the counting
-    /// node's clock, has its commit probe claim it, and the count runs on a node that does not lead the
+    /// <para>The writer here stages its intent under a transaction id twelve seconds ahead of the counting
+    /// node's clock (a lead that the maximum clock offset still accepts), has its commit probe claim it, and the count runs on a node that does not lead the
     /// range's partition, so nothing on the count's own path advances that node's clock past the intent.
     /// The count must still be refused: the snapshot is minted on the range's leader, whose clock every
     /// intent planted there has already advanced.</para>
@@ -629,9 +629,9 @@ public sealed class TestRangeMerge : BaseCluster
                 await counter.RangeMerger.FindMergeCandidatesAsync(spaceSkew, minMergeSize: 10, ct);
             Assert.Single(before);
 
-            // A writer whose coordinator clock runs sixty seconds ahead of the counting node.
+            // A writer whose coordinator clock runs twelve seconds ahead of the counting node.
             HLCTimestamp aheadWriter =
-                counterRaft.HybridLogicalClock.TrySendOrLocalEvent(counterRaft.GetLocalNodeId()) + 60_000;
+                counterRaft.HybridLogicalClock.TrySendOrLocalEvent(counterRaft.GetLocalNodeId()) + 12_000;
 
             (KeyValueResponseType writeType, _, _) = await counter.LocateAndTrySetKeyValue(
                 aheadWriter, spaceSkew + "/k005", Encoding.UTF8.GetBytes("staged"), null, -1,

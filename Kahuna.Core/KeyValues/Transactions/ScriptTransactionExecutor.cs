@@ -691,11 +691,12 @@ internal sealed class ScriptTransactionExecutor
                 // keeps Aborted for the same refusal: its reads under the lost exclusion cannot be repeated.
                 //
                 // A commit timestamp the commit admission window refused is not a conflict either: the frozen
-                // timestamp can never be admitted, nothing committed, and a new run mints a new one.
+                // timestamp can never be admitted, nothing committed, and a new run mints a new one. The same holds
+                // for a commit that the maximum clock offset refused: a new run has a new id and new stamps.
                 if (context.Result is { Type: KeyValueResponseType.Aborted } aborted)
                     return new()
                     {
-                        Type = aborted.ExclusionLost || aborted.Refusal == CommitRefusalClass.CommitTimestampOutsideWindow
+                        Type = aborted.ExclusionLost || aborted.Refusal is CommitRefusalClass.CommitTimestampOutsideWindow or CommitRefusalClass.ClockOffset
                             ? KeyValueResponseType.MustRetry
                             : KeyValueResponseType.Aborted,
                         Reason = aborted.Reason ?? "Transaction aborted",

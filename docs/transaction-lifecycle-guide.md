@@ -192,6 +192,9 @@ The commit timestamp is also minted strictly above the transaction's **read depe
 The coordinator mints the commit timestamp on its own clock. The clocks of two nodes do not agree. Kommander
 carries a clock lead from one node to another only in Raft appends and acknowledgements, so a node follows the
 fastest clock about one heartbeat behind (500 ms by default in `kahuna-server`, longer on a quiesced partition).
+A lead past the maximum clock offset (`--raft-max-clock-offset`, 15 s by default) is not carried: Raft refuses
+the message, and Kahuna refuses the request that holds the timestamp. A commit that must land above such a
+timestamp is refused with the class `ClockOffset` (§12), so the rules below hold for every commit that succeeds.
 These rules state which conflicts between two transactions T1 and T2 the commit timestamps put in order.
 
 **Write-write on one key.** Each mutation of a key has a later commit timestamp than the mutation before it. See
@@ -1167,8 +1170,10 @@ The commit answer (`TransactionCommitAnswer` from `LocateAndCommitTransaction`, 
 fields of the gRPC and REST commit replies) also names **which arm refused** through `CommitRefusalClass`:
 `Conflict`, `StagedBaseMoved`, `DecisionDeadline`, `PrepareExhausted`, `LostLock`, `LostStagedIntent`,
 `StagedChainBreak`, `PresumedAbort`, `ExplicitRollback`, `InvalidWorkingSet`, `Faulted`, `SessionLost` (no
-node answered for the session, and the transaction was aborted at its record anchor, §6.6.1) or
-`SessionExpired` (the session was older than its maximum lifespan when the commit minted its timestamp) on an
+node answered for the session, and the transaction was aborted at its record anchor, §6.6.1),
+`SessionExpired` (the session was older than its maximum lifespan when the commit minted its timestamp) or
+`ClockOffset` (a timestamp that the commit must land above leads the wall clock of the coordinator by more than
+the maximum clock offset; nothing was proposed, and a script answers `MustRetry` with the same class) on an
 `Aborted`;
 `SettlementLag`, `Unresolved`, `AdmissionCapacity` or `RangeQuiesced` (a written key or the record anchor lies in
 a key range whose data is being moved to another partition; retry after a short backoff) on a `MustRetry`;

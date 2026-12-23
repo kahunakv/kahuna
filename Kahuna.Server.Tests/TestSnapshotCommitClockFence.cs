@@ -7,6 +7,7 @@ using Kahuna.Server.Time;
 using Kommander;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Kahuna.Server.Tests;
 
@@ -72,9 +73,9 @@ public sealed class TestSnapshotCommitClockFence : BaseCluster
     [Fact]
     public void DurableCommitTimestamp_IsMintedAboveEveryStagedStamp()
     {
-        HybridLogicalClock lagging = new(() => 1_000);
+        ProposeOutcomeStubRaft lagging = new() { HybridLogicalClock = new HybridLogicalClock(() => 1_000) };
         HLCTimestamp transactionId = new(1, 900, 0);
-        HLCTimestamp ahead = new(2, 50_000, 3);
+        HLCTimestamp ahead = new(2, 5_000, 3);
 
         Dictionary<string, StagedValue> staged = new(StringComparer.Ordinal)
         {
@@ -83,27 +84,37 @@ public sealed class TestSnapshotCommitClockFence : BaseCluster
             ["c"] = new StagedValue("y"u8.ToArray(), KeyValueState.Set, 2, 0, false) // stamp unknown
         };
 
-        HLCTimestamp commit = TransactionCoordinator.MintDurableCommitTimestamp(lagging, 1, transactionId, staged);
+        HLCTimestamp commit = Mint(lagging, transactionId, staged);
 
         Assert.True(commit > ahead, $"commit {commit} is not above the staged stamp {ahead}");
         Assert.True(commit > transactionId);
 
         // A snapshot read served over one of the staged writes left a commit floor above every stamp: the
         // commit must land above the floor too.
-        HLCTimestamp floor = new(3, 70_000, 2);
-        HLCTimestamp aboveFloor = TransactionCoordinator.MintDurableCommitTimestamp(lagging, 1, transactionId, staged, floor);
+        HLCTimestamp floor = new(3, 7_000, 2);
+        HLCTimestamp aboveFloor = Mint(lagging, transactionId, staged, floor);
 
         Assert.True(aboveFloor > floor, $"commit {aboveFloor} is not above the commit floor {floor}");
 
         // A floor below the stamps changes nothing.
         HLCTimestamp lowFloor = new(3, 10, 0);
-        Assert.True(TransactionCoordinator.MintDurableCommitTimestamp(lagging, 1, transactionId, staged, lowFloor) > ahead);
+        Assert.True(Mint(lagging, transactionId, staged, lowFloor) > ahead);
 
         // The transaction read a value committed above every stamp and every floor: the commit lands above it.
-        HLCTimestamp readDependency = new(4, 90_000, 1);
-        HLCTimestamp aboveRead = TransactionCoordinator.MintDurableCommitTimestamp(lagging, 1, transactionId, staged, floor, readDependency);
+        HLCTimestamp readDependency = new(4, 9_000, 1);
+        HLCTimestamp aboveRead = Mint(lagging, transactionId, staged, floor, readDependency);
 
         Assert.True(aboveRead > readDependency, $"commit {aboveRead} is not above the read dependency {readDependency}");
+    }
+
+    private static HLCTimestamp Mint(
+        IRaft raft, HLCTimestamp transactionId, Dictionary<string, StagedValue> staged,
+        HLCTimestamp commitFloor = default, HLCTimestamp readDependencyFloor = default)
+    {
+        Assert.True(TransactionCoordinator.TryMintDurableCommitTimestamp(
+            raft, NullLogger<IKahuna>.Instance, transactionId, staged, out HLCTimestamp commitTimestamp, commitFloor, readDependencyFloor));
+
+        return commitTimestamp;
     }
 
     /// <summary>Restaging a key within one transaction keeps the highest participant stamp the key took.</summary>

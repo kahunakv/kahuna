@@ -35,7 +35,8 @@ internal sealed class TryAcquireExclusiveLockHandler : BaseHandler
             return KeyValueStaticResponses.AbortedResponse;
         }
 
-        HLCTimestamp currentTime = context.Raft.HybridLogicalClock.ReceiveEvent(context.Raft.GetLocalNodeId(), message.TransactionId);
+        if (!TryReceiveTransactionId(message, out HLCTimestamp currentTime))
+            return KeyValueStaticResponses.MustRetryResponse;
 
         if (!context.Store.TryGetValue(message.Key, out KeyValueEntry? entry))
         {

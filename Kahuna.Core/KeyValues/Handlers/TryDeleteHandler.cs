@@ -65,7 +65,8 @@ internal sealed class TryDeleteHandler : BaseHandler
 
         // A backend read is not charged to the commit admission window, and the load can raise the head to a
         // committed intent stamped on a faster clock: stamp after both.
-        currentTime = StampAfter(StampAfterBackendRead(currentTime, readFromBackend), entry.LastModified);
+        if (!TryStampAfter(message.Key, StampAfterBackendRead(currentTime, readFromBackend), entry.LastModified, out currentTime))
+            return (KeyValueStaticResponses.MustRetryResponse, null, null, currentTime);
 
         // Operation type is always TryDelete here. Use the literal rather than message.Type so the proposal the
         // aggregator carries records a TryDelete, which is what CompleteProposal and the replicated log record
@@ -99,9 +100,12 @@ internal sealed class TryDeleteHandler : BaseHandler
     private async ValueTask<(KeyValueResponse? Terminal, KeyValueEntry? Entry, HLCTimestamp CurrentTime, bool ReadFromBackend)> LoadAndValidateEntry(KeyValueRequest message)
     {
         // Make sure the current time is ahead of the transactionId
-        HLCTimestamp currentTime = message.TransactionId == HLCTimestamp.Zero
-            ? context.Raft.HybridLogicalClock.TrySendOrLocalEvent(context.Raft.GetLocalNodeId())
-            : context.Raft.HybridLogicalClock.ReceiveEvent(context.Raft.GetLocalNodeId(), message.TransactionId);
+        HLCTimestamp currentTime;
+
+        if (message.TransactionId == HLCTimestamp.Zero)
+            currentTime = context.Raft.HybridLogicalClock.TrySendOrLocalEvent(context.Raft.GetLocalNodeId());
+        else if (!TryReceiveTransactionId(message, out currentTime))
+            return (KeyValueStaticResponses.MustRetryResponse, null, currentTime, false);
 
         bool readFromBackend = !context.Store.TryGetValue(message.Key, out KeyValueEntry? entry) && message.Durability == KeyValueDurability.Persistent;
         if (entry is null)
@@ -263,7 +267,8 @@ internal sealed class TryDeleteHandler : BaseHandler
             return new(KeyValueResponseType.DoesNotExist, mvccEntry.Revision);
 
         // The staged stamp becomes the commit's lower bound, so it must be later than the revision it replaces.
-        currentTime = StampAfter(currentTime, StagedBaseLastModified(entry, mvccEntry));
+        if (!TryStampAfter(message.Key, currentTime, StagedBaseLastModified(entry, mvccEntry), out currentTime))
+            return KeyValueStaticResponses.MustRetryResponse;
 
         // The staged tombstone takes a new revision, exactly as a staged set does. Keeping the live
         // revision number would commit the tombstone over the last live value's persisted revision

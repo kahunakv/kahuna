@@ -8,6 +8,7 @@ using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Nixie;
 
@@ -166,7 +167,12 @@ internal sealed class TryPrepareMutationsHandler : BaseHandler
         if (entry.WriteIntent is { } held
             && !held.CommitFloor.IsNull()
             && mvccEntry.LastModified.CompareTo(held.CommitFloor) <= 0)
-            mvccEntry.LastModified = StampAfter(prepareTime, held.CommitFloor);
+        {
+            if (!TryStampAfter(message.Key, prepareTime, held.CommitFloor, out HLCTimestamp aboveFloor, ReceivedTimestampFence.CommitFloor))
+                return KeyValueStaticResponses.MustRetryResponse;
+
+            mvccEntry.LastModified = aboveFloor;
+        }
 
         if (entry.WriteIntent is null)
         {

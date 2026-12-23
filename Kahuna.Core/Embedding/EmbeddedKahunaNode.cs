@@ -892,6 +892,12 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
         if (options.RaftDeadMemberEvictionGrace is TimeSpan evictionGrace)
             configuration.DeadMemberEvictionGrace = evictionGrace;
 
+        if (options.RaftMaxClockOffset is TimeSpan maxClockOffset)
+            configuration.MaxClockOffset = maxClockOffset;
+
+        if (options.RaftClockOffsetWarnThreshold is TimeSpan clockOffsetWarnThreshold)
+            configuration.ClockOffsetWarnThreshold = clockOffsetWarnThreshold;
+
         if (options.RaftLostAcknowledgedEntriesPolicy is { } lostEntriesPolicy)
             configuration.LostAcknowledgedEntriesPolicy = lostEntriesPolicy;
 

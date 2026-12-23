@@ -49,6 +49,8 @@ public static class EmbeddedOptionsFactory
         TransportSecurity = transportSecurity,
         RaftLostAcknowledgedEntriesPolicy = ParseLostAcknowledgedEntriesPolicy(opts.RaftLostAcknowledgedEntriesPolicy),
         RaftDeadMemberEvictionGrace = TimeSpan.FromMilliseconds(opts.RaftDeadMemberEvictionGrace),
+        RaftMaxClockOffset = TimeSpan.FromMilliseconds(opts.RaftMaxClockOffset),
+        RaftClockOffsetWarnThreshold = TimeSpan.FromMilliseconds(opts.RaftClockOffsetWarnThreshold),
         StorageProviders = storageProviders ?? StorageProviders.CreateDefault(),
         ExtensionOptions = opts.GetExtensionOptions(),
         Functions = functions ?? new(),

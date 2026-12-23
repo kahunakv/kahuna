@@ -773,6 +773,24 @@ public sealed class EmbeddedKahunaOptions
     public TimeSpan? RaftDeadMemberEvictionGrace { get; set; }
 
     /// <summary>
+    /// The farthest that a received timestamp may lead the wall clock of this node. Raft refuses a message past it,
+    /// and Kahuna refuses a request, a snapshot read or a commit past it, so one node with a fast wall clock cannot
+    /// move the clock of the others. Mirrors <c>RaftConfiguration.MaxClockOffset</c> (<c>--raft-max-clock-offset</c>
+    /// on <c>Kahuna.Server</c>); null keeps Kommander's default (15 s). A limit must be above 10 s.
+    /// <see cref="TimeSpan.Zero"/> turns it off, which a node with an empty store needs to join a cluster whose clock
+    /// already moved past the limit.
+    /// </summary>
+    public TimeSpan? RaftMaxClockOffset { get; set; }
+
+    /// <summary>
+    /// The difference between the wall clock of this node and the wall clock of a peer above which the node logs a
+    /// warning. Mirrors <c>RaftConfiguration.ClockOffsetWarnThreshold</c> (<c>--raft-clock-offset-warn-threshold</c>
+    /// on <c>Kahuna.Server</c>); null keeps Kommander's default (500 ms). <see cref="TimeSpan.Zero"/> turns the log
+    /// lines off.
+    /// </summary>
+    public TimeSpan? RaftClockOffsetWarnThreshold { get; set; }
+
+    /// <summary>
     /// What a partition does when its WAL restore finds the log shorter than what this node had acknowledged as
     /// durably held (a synced tail truncated or lost after the leader may have counted it). Mirrors
     /// <c>RaftConfiguration.LostAcknowledgedEntriesPolicy</c> (<c>--raft-lost-acknowledged-entries-policy</c> on

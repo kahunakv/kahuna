@@ -74,6 +74,8 @@ public sealed class TestKommanderConfigurationSurface
         [nameof(RaftConfiguration.DeadMemberEvictionGrace)] = nameof(KahunaCommandLineOptions.RaftDeadMemberEvictionGrace),
         [nameof(RaftConfiguration.SelfRepairPeerDownGrace)] = nameof(KahunaCommandLineOptions.RaftSelfRepairPeerDownGrace),
         [nameof(RaftConfiguration.PingInterval)] = nameof(KahunaCommandLineOptions.RaftPingInterval),
+        [nameof(RaftConfiguration.MaxClockOffset)] = nameof(KahunaCommandLineOptions.RaftMaxClockOffset),
+        [nameof(RaftConfiguration.ClockOffsetWarnThreshold)] = nameof(KahunaCommandLineOptions.RaftClockOffsetWarnThreshold),
         [nameof(RaftConfiguration.GrpcChannelsPerNode)] = nameof(KahunaCommandLineOptions.RaftGrpcChannelsPerNode),
         [nameof(RaftConfiguration.GrpcEnableMultipleHttp2Connections)] = nameof(KahunaCommandLineOptions.RaftGrpcEnableMultipleHttp2Connections),
         [nameof(RaftConfiguration.GrpcEnableSnapshotCompression)] = nameof(KahunaCommandLineOptions.RaftGrpcEnableSnapshotCompression),
@@ -287,6 +289,35 @@ public sealed class TestKommanderConfigurationSurface
 
         if (value is null)
             Assert.Equal(new RaftConfiguration().TransportSendTimeout, TimeSpan.FromMilliseconds(result.Value.RaftTransportSendTimeout));
+    }
+
+    /// <summary>
+    /// The clock offset limit and its warning threshold parse from the command line in milliseconds, accept 0 to turn
+    /// them off, have the defaults that Kommander has, and reach the options of a standalone node.
+    /// </summary>
+    [Theory]
+    [InlineData(null, 15_000, 500)]
+    [InlineData("0", 0, 0)]
+    [InlineData("20000", 20_000, 20_000)]
+    public void TestClockOffsetOptionsParseFromTheCommandLine(string? value, int expectedLimit, int expectedThreshold)
+    {
+        string[] args = value is null ? [] : ["--raft-max-clock-offset", value, "--raft-clock-offset-warn-threshold", value];
+
+        ParserResult<KahunaCommandLineOptions> result = Parser.Default.ParseArguments<KahunaCommandLineOptions>(args);
+
+        Assert.Equal(ParserResultType.Parsed, result.Tag);
+        Assert.Equal(expectedLimit, result.Value.RaftMaxClockOffset);
+        Assert.Equal(expectedThreshold, result.Value.RaftClockOffsetWarnThreshold);
+
+        EmbeddedKahunaOptions standalone = EmbeddedOptionsFactory.CreateEmbeddedOptions(result.Value);
+        Assert.Equal(TimeSpan.FromMilliseconds(expectedLimit), standalone.RaftMaxClockOffset);
+        Assert.Equal(TimeSpan.FromMilliseconds(expectedThreshold), standalone.RaftClockOffsetWarnThreshold);
+
+        if (value is null)
+        {
+            Assert.Equal(new RaftConfiguration().MaxClockOffset, TimeSpan.FromMilliseconds(result.Value.RaftMaxClockOffset));
+            Assert.Equal(new RaftConfiguration().ClockOffsetWarnThreshold, TimeSpan.FromMilliseconds(result.Value.RaftClockOffsetWarnThreshold));
+        }
     }
 
     /// <summary>

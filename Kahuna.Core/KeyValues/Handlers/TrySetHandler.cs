@@ -62,7 +62,8 @@ internal sealed class TrySetHandler : BaseHandler
 
         // A backend read is not charged to the commit admission window, and the load can raise the head to a
         // committed intent stamped on a faster clock: stamp after both.
-        currentTime = StampAfter(StampAfterBackendRead(currentTime, readFromBackend), entry.LastModified);
+        if (!TryStampAfter(message.Key, StampAfterBackendRead(currentTime, readFromBackend), entry.LastModified, out currentTime))
+            return (KeyValueStaticResponses.MustRetryResponse, null, null, currentTime);
 
         HLCTimestamp newExpires = message.ExpiresMs > 0 ? (currentTime + message.ExpiresMs) : HLCTimestamp.Zero;
 
@@ -322,7 +323,8 @@ internal sealed class TrySetHandler : BaseHandler
     /// </summary>
     private ValueTask<KeyValueResponse> ExecuteTransactional(KeyValueRequest message)
     {
-        HLCTimestamp currentTime = context.Raft.HybridLogicalClock.ReceiveEvent(context.Raft.GetLocalNodeId(), message.TransactionId);
+        if (!TryReceiveTransactionId(message, out HLCTimestamp currentTime))
+            return new(KeyValueStaticResponses.MustRetryResponse);
 
         return ExecuteTransactional(message, currentTime, null);
     }
@@ -384,6 +386,13 @@ internal sealed class TrySetHandler : BaseHandler
             lastModified = entry.LastModified;
             state = entry.State;
         }
+
+        // The stage stamps the write after the stamp it replaces, and refuses when the clock cannot follow that
+        // stamp. Asked here, the refusal comes before the batch stages anything. An accepted stamp is merged into the
+        // clock, so the stage of the same turn accepts it too.
+        HLCTimestamp replaced = entry.LastModified > lastModified ? entry.LastModified : lastModified;
+        if (!TryStampAfter(message.Key, currentTime, replaced, out currentTime))
+            return KeyValueStaticResponses.MustRetryResponse;
 
         bool exists = state is not (KeyValueState.Deleted or KeyValueState.Undefined)
             && !(expires != HLCTimestamp.Zero && expires - currentTime < TimeSpan.Zero);
@@ -448,7 +457,8 @@ internal sealed class TrySetHandler : BaseHandler
 
         // The staged stamp becomes the commit's lower bound (the coordinator mints the commit timestamp above
         // it), so it must be later than the revision the transaction replaces, whatever clock stamped that.
-        currentTime = StampAfter(currentTime, StagedBaseLastModified(entry, mvccEntry));
+        if (!TryStampAfter(message.Key, currentTime, StagedBaseLastModified(entry, mvccEntry), out currentTime))
+            return KeyValueStaticResponses.MustRetryResponse;
 
         HLCTimestamp newExpires = message.ExpiresMs > 0 ? (currentTime + message.ExpiresMs) : HLCTimestamp.Zero;
 

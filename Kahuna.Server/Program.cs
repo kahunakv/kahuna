@@ -628,6 +628,8 @@ static RaftConfiguration CreateRaftConfiguration(KahunaCommandLineOptions opts, 
         DeadMemberEvictionGrace = TimeSpan.FromMilliseconds(opts.RaftDeadMemberEvictionGrace),
         SelfRepairPeerDownGrace = TimeSpan.FromMilliseconds(opts.RaftSelfRepairPeerDownGrace),
         PingInterval = opts.RaftPingInterval == 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(opts.RaftPingInterval),
+        MaxClockOffset = TimeSpan.FromMilliseconds(opts.RaftMaxClockOffset),
+        ClockOffsetWarnThreshold = TimeSpan.FromMilliseconds(opts.RaftClockOffsetWarnThreshold),
         // A node evicted from the roster while it was down (dead-member eviction firing across a
         // slow restart) re-runs the join flow instead of parking as NotMember forever. KAHUNA_AUTO_REJOIN=0
         // forces it off (the CLI bool is a bare switch and cannot express "false").

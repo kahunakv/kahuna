@@ -9,6 +9,7 @@ using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Replication;
 using Kahuna.Server.Replication.Protos;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Utils;
 using Kommander;
@@ -737,7 +738,16 @@ internal abstract class BaseHandler
     }
 
     /// <summary>
-    /// Returns the stamp for a write that replaces a head stamped <paramref name="baseLastModified"/>: the
+    /// Merges the transaction id of <paramref name="message"/> into the clock of this node, so that every stamp of
+    /// the request is later than the id. Returns false when the id leads the wall clock by more than the maximum
+    /// clock offset (see <see cref="ReceivedTimestampFence"/>): the caller then answers MustRetry and stages nothing.
+    /// </summary>
+    protected bool TryReceiveTransactionId(KeyValueRequest message, out HLCTimestamp currentTime) =>
+        ReceivedTimestampFence.TryMerge(
+            context.Raft, context.Logger, message.TransactionId, ReceivedTimestampFence.TransactionId, message.Key, out currentTime);
+
+    /// <summary>
+    /// Gives the stamp for a write that replaces a head stamped <paramref name="baseLastModified"/>: the
     /// handler's <paramref name="currentTime"/> when it is already later, otherwise a clock event received from
     /// the base stamp, which is strictly later and keeps every later event on this node after it.
     /// <para>The head's stamp is not always minted on this node's clock. A committed durable intent carries the
@@ -745,13 +755,23 @@ internal abstract class BaseHandler
     /// leader's stamp. When that clock runs ahead, a write that keeps its pre-load stamp would give the key a
     /// newer revision with an older LastModified. Snapshot reads, the revision archive, and same-revision
     /// ordering of extends and deletes all assume LastModified grows with every write to a key.</para>
+    /// <para>Returns false when the base stamp leads the wall clock by more than the maximum clock offset (see
+    /// <see cref="ReceivedTimestampFence"/>). The caller then answers MustRetry and changes nothing. The key accepts
+    /// writes again when real time is within the limit of its stamp. A write that moved the clock instead would cut
+    /// this node off from its Raft peers, and the next leader would meet the same stamp.</para>
     /// </summary>
-    protected HLCTimestamp StampAfter(HLCTimestamp currentTime, HLCTimestamp baseLastModified)
+    protected bool TryStampAfter(
+        string key, HLCTimestamp currentTime, HLCTimestamp baseLastModified, out HLCTimestamp stamp,
+        string source = ReceivedTimestampFence.ReplacedHead)
     {
         if (currentTime > baseLastModified)
-            return currentTime;
+        {
+            stamp = currentTime;
+            return true;
+        }
 
-        return context.Raft.HybridLogicalClock.ReceiveEvent(context.Raft.GetLocalNodeId(), baseLastModified);
+        return ReceivedTimestampFence.TryMerge(
+            context.Raft, context.Logger, baseLastModified, source, key, out stamp);
     }
 
     /// <summary>

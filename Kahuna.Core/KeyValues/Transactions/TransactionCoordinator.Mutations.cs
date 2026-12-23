@@ -38,10 +38,11 @@ internal sealed partial class TransactionCoordinator
         if (keys.Count == 0)
             return (true, []);
 
+        if (!TryMintManualCommitId(context, out HLCTimestamp commitId))
+            return (false, null);
+
         if (!context.SetState(KeyValueTransactionState.Preparing, KeyValueTransactionState.Pending))
             throw new KahunaAbortedException("Failed to set transaction state to Preparing");
-
-        HLCTimestamp commitId = MintManualCommitId(context);
 
         if (keys.Count == 1)
         {
