@@ -189,15 +189,15 @@ internal sealed class TryDeleteHandler : BaseHandler
             if (intent.TransactionId != message.TransactionId)
             {
                 if (KeyValueWriteIntentLease.IsLive(context, entry.Bucket, intent, currentTime))
-                    return (new(KeyValueResponseType.MustRetry, 0), entry, currentTime, readFromBackend);
+                    return (KeyValueResponse.Denied(KeyValueResponseType.MustRetry, intent.TransactionId), entry, currentTime, readFromBackend);
 
                 context.LocksByPrefix.Remove(entry.Bucket);
             }
         }
 
         // Validate if the key falls within any active range lock from another transaction
-        if (RangeLockChecks.KeyCoveredByForeignRangeLock(context, message.Key, entry.Bucket, message.Durability, message.TransactionId, currentTime))
-            return (new(KeyValueResponseType.MustRetry, 0), entry, currentTime, readFromBackend);
+        if (RangeLockChecks.KeyCoveredByForeignRangeLock(context, message.Key, entry.Bucket, message.Durability, message.TransactionId, currentTime, out HLCTimestamp rangeLockHolder))
+            return (KeyValueResponse.Denied(KeyValueResponseType.MustRetry, rangeLockHolder), entry, currentTime, readFromBackend);
 
         return (null, entry, currentTime, readFromBackend);
     }
@@ -232,11 +232,8 @@ internal sealed class TryDeleteHandler : BaseHandler
             return terminal;
 
         // A delete gives way to an older running reader of the key as a set does.
-        if ((message.Flags & KeyValueFlags.YieldToOlderReaders) != 0 && HasOlderLiveReader(entry!, message.TransactionId))
-        {
-            IntentWaitMetrics.OlderReaderYields.Add(1);
-            return KeyValueStaticResponses.AbortedResponse;
-        }
+        if (RefuseForOlderReader(message, entry!) is { } olderReaderRefusal)
+            return olderReaderRefusal;
 
         entry!.MvccEntries ??= new();
 

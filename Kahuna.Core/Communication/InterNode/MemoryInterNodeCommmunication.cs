@@ -775,45 +775,20 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            ConcurrentBag<KahunaDeleteKeyValueResponseItem>? bag = await DispatchAsync<ConcurrentBag<KahunaDeleteKeyValueResponseItem>?>(
+            // The whole batch goes to the receiver, as in TrySetManyNodeKeyValue: a single-key delete cannot carry
+            // the flags and the conflict policy of an item, and its answer cannot name the conflict holder.
+            List<KahunaDeleteKeyValueResponseItem>? remote = await DispatchAsync<List<KahunaDeleteKeyValueResponseItem>?>(
                 node,
                 nameof(TryDeleteManyNodeKeyValue),
                 kahunaNode,
-                async target =>
-                {
-                    ConcurrentBag<KahunaDeleteKeyValueResponseItem> deleted = [];
-
-                    foreach (KahunaDeleteKeyValueRequestItem item in items)
-                    {
-                        (KeyValueResponseType, long, HLCTimestamp) resp = await target.LocateAndTryDeleteKeyValue(
-                            item.TransactionId,
-                            item.Key ?? "",
-                            item.Durability,
-                            cancellationToken
-                        );
-
-                        deleted.Add(new()
-                        {
-                            Key = item.Key,
-                            Type = resp.Item1,
-                            Revision = resp.Item2,
-                            LastModified = resp.Item3,
-                            Durability = item.Durability
-                        });
-                    }
-
-                    return deleted;
-                },
+                async target => await target.LocateAndTryDeleteManyKeyValue(items, cancellationToken),
                 static () => null,
                 cancellationToken);
 
-            if (bag is not null)
+            if (remote is not null)
             {
-                foreach (KahunaDeleteKeyValueResponseItem responseBag in bag)
-                {
-                    lock (lockSync)
-                        responses.Add(responseBag);
-                }
+                lock (lockSync)
+                    responses.AddRange(remote);
 
                 return;
             }

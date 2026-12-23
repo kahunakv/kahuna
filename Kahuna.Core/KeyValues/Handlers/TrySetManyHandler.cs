@@ -8,9 +8,10 @@ namespace Kahuna.Server.KeyValues.Handlers;
 ///
 /// <para>The turn runs two passes. The check pass evaluates each item exactly as a single transactional set would
 /// (a key this yielding transaction lost, a live replication intent, a foreign lock or intent and its conflict policy,
-/// a committed head past the transaction's copy, the condition flags) and stages nothing. The stage pass runs only
-/// when every item passed, and stages each item exactly as the single-item path does. Nothing else runs on the actor
-/// between the two passes, which is what makes check-then-stage atomic without a lock.</para>
+/// an older running reader the item gives way to, a committed head past the transaction's copy, the condition flags)
+/// and stages nothing. The stage pass runs only when every item passed, and stages each item exactly as the
+/// single-item path does. Nothing else runs on the actor between the two passes, which is what makes check-then-stage
+/// atomic without a lock.</para>
 ///
 /// <para>When an item did not pass, every item answers its own result: the refused item <see cref="KeyValueResponseType.NotSet"/>,
 /// a transient item its transient type with the holder, and every item that passed <see cref="KeyValueResponseType.NotApplied"/>.
@@ -87,7 +88,9 @@ internal sealed class TrySetManyHandler : BaseHandler
             results[i] = KeyValueSetManyResult.From(staged);
 
             // The stage re-evaluates what the check evaluated in this same turn, at the same stamp, so it cannot
-            // disagree. A disagreement would leave the batch partially staged: count it and name the key.
+            // disagree. The one input that another thread can change is the set of open sessions, and an older reader
+            // of the key can only leave it. A disagreement would leave the batch partially staged: count it and name
+            // the key.
             if (staged.Type != KeyValueResponseType.Set)
             {
                 Transactions.DurableTransactionMetrics.SetManyStageDisagreements.Add(1);

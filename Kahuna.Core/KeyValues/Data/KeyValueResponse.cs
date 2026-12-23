@@ -29,7 +29,12 @@ public enum WriteDenialCause
 
     /// <summary>A foreign write intent whose transaction is already durably decided still covers the key: only
     /// its deferred settlement has to run to clear it.</summary>
-    SettlingWriteIntent = 2
+    SettlingWriteIntent = 2,
+
+    /// <summary>An older transaction that has read the key is still running, and the write asked to give way to it
+    /// (<see cref="KeyValueFlags.YieldToOlderReaders"/>). A lock conflict and not lag: the reader can still wait for
+    /// other transactions.</summary>
+    OlderReader = 3
 }
 
 public sealed class KeyValueResponse

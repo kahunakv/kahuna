@@ -10,7 +10,8 @@ namespace Kahuna.Server.KeyValues;
 /// item that passed its own condition and conflicts but was not staged, because the batch stages every item or none
 /// and another item was refused or transient, or because the request was a check round.</para>
 /// <para><see cref="HolderTransactionId"/> names the transaction whose intent or lock a <see cref="KeyValueResponseType.MustRetry"/>
-/// or <see cref="KeyValueResponseType.WaitingForReplication"/> item ran into; Zero when no holder applies.</para>
+/// or <see cref="KeyValueResponseType.WaitingForReplication"/> item ran into, or the older reader the item gives way
+/// to; Zero when no holder applies.</para>
 /// </summary>
 public readonly record struct KeyValueSetManyResult(
     KeyValueResponseType Type,

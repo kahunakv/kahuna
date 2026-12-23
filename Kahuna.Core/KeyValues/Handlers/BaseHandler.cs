@@ -665,26 +665,56 @@ internal abstract class BaseHandler
             : KeyValueStaticResponses.DoesNotExistOwnStagedWriteResponse;
 
     /// <summary>
-    /// Whether a transaction older than <paramref name="writer"/> has read the key and is still running: it holds a
-    /// read pin on the entry, staged nothing there, its session is open in this process, and this actor recorded
-    /// no outcome for it. A writer that already staged the key is past this check. See
-    /// <see cref="KeyValueFlags.YieldToOlderReaders"/>.
+    /// The refusal of a transactional write that asked to give way (<see cref="KeyValueFlags.YieldToOlderReaders"/>)
+    /// to an older transaction that has read the key and is still running: <c>MustRetry</c> with that reader as the
+    /// holder. Null when the write does not have to give way. When the key has several such readers, the answer names
+    /// one of them: all are older than the writer, so each one orders the conflict the same way.
+    ///
+    /// <para>The caller runs this after the lock and intent validation, and before it compares the revision that its
+    /// transaction read with the committed head. The check pass and the stage pass of a batch both call it at that
+    /// point, so they answer the same.</para>
     /// </summary>
-    protected bool HasOlderLiveReader(KeyValueEntry entry, HLCTimestamp writer)
+    protected KeyValueResponse? RefuseForOlderReader(KeyValueRequest message, KeyValueEntry entry)
     {
+        if ((message.Flags & KeyValueFlags.YieldToOlderReaders) == 0 || !TryFindOlderLiveReader(entry, message.TransactionId, out HLCTimestamp reader))
+            return null;
+
+        IntentWaitMetrics.OlderReaderYields.Add(1);
+        return KeyValueResponse.Denied(KeyValueResponseType.MustRetry, reader, WriteDenialCause.OlderReader);
+    }
+
+    /// <summary>
+    /// Finds a transaction older than <paramref name="writer"/> that has read the key and is still running: it holds a
+    /// read pin on the entry, staged nothing there, its session is open on this node, and this actor recorded no
+    /// outcome for it.
+    ///
+    /// <para>Finds none for a writer that already staged the key, and none for a writer whose own read of the key is
+    /// below the committed head. The second writer aborts whatever the reader does, so it must not wait for it.</para>
+    /// </summary>
+    private bool TryFindOlderLiveReader(KeyValueEntry entry, HLCTimestamp writer, out HLCTimestamp olderReader)
+    {
+        olderReader = HLCTimestamp.Zero;
+
         if (entry.MvccEntries is null)
             return false;
 
-        if (entry.MvccEntries.TryGetValue(writer, out KeyValueMvccEntry? own) && own.StagedUnder is not null)
+        if (entry.MvccEntries.TryGetValue(writer, out KeyValueMvccEntry? own) && (own.StagedUnder is not null || entry.Revision > own.Revision))
             return false;
+
+        // A foreign intent that is still here after the validation is a yielding one that the writer takes over when
+        // it stages. The takeover removes the read pin of the owner too, so the owner is no reader to wait for.
+        HLCTimestamp intentOwner = entry.WriteIntent?.TransactionId ?? HLCTimestamp.Zero;
 
         foreach ((HLCTimestamp reader, KeyValueMvccEntry pin) in entry.MvccEntries)
         {
-            if (pin.StagedUnder is not null || reader.CompareTo(writer) >= 0)
+            if (pin.StagedUnder is not null || reader.CompareTo(writer) >= 0 || reader == intentOwner)
                 continue;
 
             if (context.LiveTransactions.IsOpen(reader) && !context.WasCommittedHere(reader) && !context.WasRolledBackHere(reader))
+            {
+                olderReader = reader;
                 return true;
+            }
         }
 
         return false;

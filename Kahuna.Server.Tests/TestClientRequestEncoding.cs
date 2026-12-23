@@ -307,7 +307,7 @@ public sealed class TestClientRequestEncoding
     {
         List<KahunaDeleteKeyValueRequestItem> source =
         [
-            new() { Key = "z", TransactionId = new HLCTimestamp(1, 2, 3) },
+            new() { Key = "z", TransactionId = new HLCTimestamp(1, 2, 3), Flags = KeyValueFlags.YieldToOlderReaders },
             new() { Key = "a", TransactionId = new HLCTimestamp(4, 5, 6) }
         ];
 
@@ -322,6 +322,8 @@ public sealed class TestClientRequestEncoding
         Assert.Equal("a", target[1].Key);
         Assert.Equal(1, target[0].TransactionIdNode);
         Assert.Equal(6u, target[1].TransactionIdCounter);
+        Assert.Equal((GrpcKeyValueFlags)KeyValueFlags.YieldToOlderReaders, target[0].Flags);
+        Assert.Equal((GrpcKeyValueFlags)KeyValueFlags.None, target[1].Flags);
     }
 
     [Fact]

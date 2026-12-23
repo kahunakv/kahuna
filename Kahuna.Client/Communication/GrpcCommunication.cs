@@ -908,7 +908,8 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 // An empty key reaches the server and comes back as one InvalidInput item; the generated
                 // setter would reject a null outright.
                 Key = item.Key ?? "",
-                Durability = (GrpcKeyValueDurability)item.Durability
+                Durability = (GrpcKeyValueDurability)item.Durability,
+                Flags = (GrpcKeyValueFlags)item.Flags
             });
         }
     }
@@ -925,7 +926,8 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 Type = (KeyValueResponseType)item.Type,
                 Revision = item.Revision,
                 LastModified = new(item.LastModifiedNode, item.LastModifiedPhysical, item.LastModifiedCounter),
-                Durability = (KeyValueDurability)item.Durability
+                Durability = (KeyValueDurability)item.Durability,
+                HolderTransactionId = new(item.HolderTransactionIdNode, item.HolderTransactionIdPhysical, item.HolderTransactionIdCounter)
             });
         }
 

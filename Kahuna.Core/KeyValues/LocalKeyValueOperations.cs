@@ -145,6 +145,11 @@ internal sealed class LocalKeyValueOperations
 
                 lastAnswerWasWait = false;
 
+                // This answer has no place for the older reader. A MustRetry without a name would keep the caller in
+                // its retry loop until its deadline, with every lock it holds, so the caller is told to give way.
+                if (response.DenialCause == WriteDenialCause.OlderReader)
+                    return (KeyValueResponseType.Aborted, 0, HLCTimestamp.Zero);
+
                 // A MustRetry over a foreign prepared intent whose canonical record is remote (an older actor
                 // answer): resolve the decision off the mailbox once and re-issue so a committed intent is
                 // materialized instead of bouncing the caller until settlement.
@@ -470,6 +475,8 @@ internal sealed class LocalKeyValueOperations
 
             try
             {
+                HLCTimestamp waitedForHolder = HLCTimestamp.Zero;
+
                 LazyRetryDelays retryDelays = new(TimeSpan.FromMilliseconds(1), MaxRetries);
                 for (int retryAttempt = 0; retryAttempt < MaxRetries; retryAttempt++)
                 {
@@ -492,6 +499,8 @@ internal sealed class LocalKeyValueOperations
 
                     if (response.Type == KeyValueResponseType.WaitingForReplication)
                     {
+                        waitedForHolder = response.HolderTransactionId;
+
                         Transactions.DurableTransactionMetrics.AddKvRetryWait("DeleteManyNodeKeyValue_3760");
                         if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay);
                         continue;
@@ -503,7 +512,9 @@ internal sealed class LocalKeyValueOperations
                         Type = response.Type,
                         Revision = response.Revision,
                         LastModified = response.Ticket,
-                        Durability = item.Durability
+                        Durability = item.Durability,
+                        // A denial over a foreign writer or an older reader names it so the caller can apply wait-die.
+                        HolderTransactionId = response.HolderTransactionId
                     };
                 }
 
@@ -515,7 +526,8 @@ internal sealed class LocalKeyValueOperations
                     Type = KeyValueResponseType.WaitingForReplication,
                     Revision = -1,
                     LastModified = HLCTimestamp.Zero,
-                    Durability = item.Durability
+                    Durability = item.Durability,
+                    HolderTransactionId = waitedForHolder
                 };
             }
             finally

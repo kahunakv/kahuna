@@ -41,12 +41,18 @@ public enum KeyValueFlags
     AbortWhenDoomed = 1 << 8,        // 256
 
     /// <summary>
-    /// A transactional set, or a delete of a batched delete, of a key that an older transaction has read, and is
-    /// still running, answers <c>Aborted</c> at once instead of staging the write. Without the flag the write is staged, and the older
-    /// reader is refused at its commit, after it did all its work, because a key it read carries a write intent.
-    /// With it the younger of the two gives way at its first write, which is the order a shared lock on the key
-    /// would give. The reader counts only while its coordinator session is open on the node that leads the key.
-    /// Ignored outside a transaction. Experimental.
+    /// A transactional set or batched delete of a key is refused, and stages nothing, while an older transaction that
+    /// has read the key is still running. Without the flag the write is staged, and the older reader is refused at its
+    /// commit, after it did all its work, because a key it read carries a write intent. With it the younger of the two
+    /// gives way at its first write, which is the order a shared lock on the key would give.
+    /// <para>An item of a batched set or a batched delete answers <c>MustRetry</c> and names the reader in its
+    /// <c>HolderTransactionId</c>. The writer is always younger than that reader. A writer that holds nothing can wait
+    /// for the reader and send the item again: it keeps its age, so transactions that start later do not block it. A
+    /// writer that holds a lock or a staged write must give way at once, because the reader can wait for it.</para>
+    /// <para>The answer of a single-key set has no place for a holder, so a single-key set answers <c>Aborted</c>.
+    /// A single-key delete takes no flags and does not give way.</para>
+    /// <para>The reader counts only while its coordinator session is open on the node that leads the key. Ignored
+    /// outside a transaction. Experimental.</para>
     /// </summary>
     YieldToOlderReaders = 1 << 9     // 512
 }

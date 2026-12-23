@@ -31,6 +31,17 @@ public sealed class KahunaDeleteKeyValueResponseItem
     public int RouteIndex { get; set; }
 
     /// <summary>
+    /// The transaction that this delete ran into: the holder of the write intent, prefix lock or range lock behind a
+    /// <see cref="KeyValueResponseType.MustRetry"/>, the older reader that a delete with
+    /// <see cref="KeyValueFlags.YieldToOlderReaders"/> gives way to, or the owner of the undecided or settling intent
+    /// behind a <see cref="KeyValueResponseType.WaitingForReplication"/>. Advisory: a caller can order the conflict by
+    /// age (wait-die) with it instead of a retry until its deadline. <see cref="HLCTimestamp.Zero"/> when the answer
+    /// names no holder: a success, an infrastructure MustRetry, or a node older than this field.
+    /// </summary>
+    [JsonPropertyName("holderTransactionId")]
+    public HLCTimestamp HolderTransactionId { get; set; }
+
+    /// <summary>
     /// The record anchor of the transaction that the batch belongs to, as the coordinator holds it after it
     /// folded the batch: the first confirmed persistent modified key of the transaction. Every item of one
     /// answer carries the same string instance. Null when the transaction has no anchor yet, when the

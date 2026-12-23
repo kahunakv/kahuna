@@ -341,8 +341,9 @@ internal sealed class TrySetHandler : BaseHandler
 
     /// <summary>
     /// Evaluates a transactional set without staging it: every refusal the staged write would meet (a key this
-    /// yielding transaction already lost, a live replication intent, a foreign lock or intent, a committed head past
-    /// the transaction's copy, a failed condition) is answered exactly as <see cref="ExecuteTransactional(KeyValueRequest, HLCTimestamp, Dictionary{string, ReadOnlyKeyValueEntry?}?)"/>
+    /// yielding transaction already lost, a live replication intent, a foreign lock or intent, an older running reader
+    /// the write gives way to, a committed head past the transaction's copy, a failed condition) is answered exactly as
+    /// <see cref="ExecuteTransactional(KeyValueRequest, HLCTimestamp, Dictionary{string, ReadOnlyKeyValueEntry?}?)"/>
     /// answers it, and null means the write would be staged. Touches no MVCC entry and no write intent, so a batch
     /// can check every item before it stages any; a stealable yielding intent counts as no conflict and is taken
     /// over by the stage that follows in the same turn.
@@ -358,6 +359,9 @@ internal sealed class TrySetHandler : BaseHandler
         (KeyValueResponse? terminal, KeyValueEntry entry, _, _) = await LoadAndValidateEntry(message, currentTime, preloadedHeads, takeOverYielding: false);
         if (terminal is not null)
             return terminal;
+
+        if (RefuseForOlderReader(message, entry) is { } olderReaderRefusal)
+            return olderReaderRefusal;
 
         // The transaction's own view of the key: its staged copy when it has one, else the committed head. The
         // staged write would copy the head into a new MVCC entry, so the two views evaluate the same way.
@@ -425,11 +429,8 @@ internal sealed class TrySetHandler : BaseHandler
         if (terminal is not null)
             return terminal;
 
-        if ((message.Flags & KeyValueFlags.YieldToOlderReaders) != 0 && HasOlderLiveReader(entry, message.TransactionId))
-        {
-            IntentWaitMetrics.OlderReaderYields.Add(1);
-            return KeyValueStaticResponses.AbortedResponse;
-        }
+        if (RefuseForOlderReader(message, entry) is { } olderReaderRefusal)
+            return olderReaderRefusal;
 
         // Temporarily store the value in the MVCC entry
         exists = true;
