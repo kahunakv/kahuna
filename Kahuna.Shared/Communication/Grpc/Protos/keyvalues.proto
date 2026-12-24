@@ -383,6 +383,9 @@ message GrpcTryProbeManyRequest {
   // GrpcTryGetKeyValueRequest. An older receiver ignores it and does not wait.
   int32 IntentWaitMs = 12;
   bool IntentWaitHoldsLocks = 13;
+  // The caller needs the types and the revisions only: the answers carry no Value. An older receiver
+  // ignores it and sends the values.
+  bool OmitValues = 14;
 }
 
 enum GrpcProbeLockMode {

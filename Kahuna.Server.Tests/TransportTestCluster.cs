@@ -1,0 +1,158 @@
+using System.Net;
+using System.Net.Sockets;
+
+using Kahuna.Communication.External.Grpc;
+using Kahuna.Server.Communication;
+using Kahuna.Server.Communication.Internode;
+using Kahuna.Server.Configuration;
+
+using Kommander;
+using Kommander.Communication.Memory;
+using Kommander.Discovery;
+
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace Kahuna.Server.Tests;
+
+/// <summary>
+/// Three nodes that replicate in memory. Their key-value calls to each other travel in memory, or over loopback
+/// through the production transport and the production services, where an answer is only what its message says.
+/// </summary>
+internal sealed class TransportTestCluster : IAsyncDisposable
+{
+    public const int Size = 3;
+
+    private readonly List<EmbeddedKahunaNode> nodes = [];
+
+    private readonly List<WebApplication> listeners = [];
+
+    public IRaft[] Rafts => [.. nodes.Select(static node => node.Raft)];
+
+    public IKahuna[] Kahunas => [.. nodes.Select(static node => node.Kahuna)];
+
+    /// <summary>
+    /// Starts the three nodes. <paramref name="serve"/> can replace what a node answers the calls of the other nodes
+    /// with, by the index of the node. It applies to the gRPC transport only.
+    /// </summary>
+    public static async Task<TransportTestCluster> Start(
+        bool grpc, Func<EmbeddedKahunaOptions> nodeOptions, int partitions, ILoggerFactory loggerFactory, CancellationToken ct,
+        Func<int, IKahuna, IKahuna>? serve = null)
+    {
+        TransportTestCluster cluster = new();
+
+        try
+        {
+            int[] ports = FreePorts();
+            InMemoryCommunication raftTransport = new();
+            MemoryInterNodeCommmunication memory = new();
+            Dictionary<string, IRaft> rafts = [];
+            Dictionary<string, IKahuna> kahunas = [];
+
+            for (int i = 0; i < Size; i++)
+            {
+                EmbeddedKahunaOptions options = nodeOptions();
+                options.NodeId = i + 1;
+                options.NodeName = $"transport-{i + 1}";
+                options.Port = ports[i];
+                options.InitialPartitions = partitions;
+
+                IInterNodeCommunication interNode = grpc
+                    ? new GrpcInterNodeCommunication(
+                        new KahunaConfiguration { InterNodeGrpcScheme = "http://" }, new RaftTransportSecurityOptions(),
+                        NullLogger<GrpcInterNodeCommunication>.Instance)
+                    : memory;
+
+                EmbeddedKahunaNode node = new(
+                    options, interNode, raftTransport,
+                    new StaticDiscovery([.. ports.Where(port => port != ports[i]).Select(static port => new RaftNode($"localhost:{port}"))]),
+                    loggerFactory);
+
+                cluster.nodes.Add(node);
+                rafts[$"localhost:{ports[i]}"] = node.Raft;
+                kahunas[$"localhost:{ports[i]}"] = node.Kahuna;
+
+                if (grpc)
+                    cluster.listeners.Add(await Listen(node.Raft, serve is null ? node.Kahuna : serve(i, node.Kahuna), ports[i], ct));
+            }
+
+            raftTransport.SetNodes(rafts);
+            memory.SetNodes(kahunas);
+
+            await Task.WhenAll(cluster.nodes.Select(node => node.StartAsync(ct)));
+            return cluster;
+        }
+        catch
+        {
+            await cluster.DisposeAsync();
+            throw;
+        }
+    }
+
+    /// <summary>The data partition a key routes to.</summary>
+    public int PartitionOf(string key) => ((KahunaManager)nodes[0].Kahuna).KeyValues.LocateDurablePartition(key).PartitionId;
+
+    /// <summary>The index of the node that leads the partition of a key, or -1 while no node does.</summary>
+    public async Task<int> LeaderOf(string key, CancellationToken ct)
+    {
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            int partition = ((KahunaManager)nodes[i].Kahuna).KeyValues.LocateDurablePartition(key).PartitionId;
+            if (await nodes[i].Raft.AmILeaderIfHosted(partition, ct))
+                return i;
+        }
+
+        return -1;
+    }
+
+    private static async Task<WebApplication> Listen(IRaft raft, IKahuna kahuna, int port, CancellationToken ct)
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.Services.AddSingleton(kahuna);
+        builder.Services.AddSingleton(raft);
+        builder.Services.AddSingleton(new KahunaConfiguration());
+        builder.Services.AddSingleton(NodeTransportGate.Disabled);
+        builder.Services.AddSingleton<ILogger<IKahuna>>(NullLogger<IKahuna>.Instance);
+        builder.Services.AddGrpc();
+        builder.WebHost.ConfigureKestrel(kestrel =>
+            kestrel.Listen(IPAddress.Loopback, port, static listen => listen.Protocols = HttpProtocols.Http2));
+
+        WebApplication app = builder.Build();
+        app.MapGrpcKahunaRoutes();
+        await app.StartAsync(ct);
+        return app;
+    }
+
+    private static int[] FreePorts()
+    {
+        TcpListener[] reserved = [.. Enumerable.Range(0, Size).Select(static _ => new TcpListener(IPAddress.Loopback, 0))];
+
+        foreach (TcpListener listener in reserved)
+            listener.Start();
+
+        int[] ports = [.. reserved.Select(static listener => ((IPEndPoint)listener.LocalEndpoint).Port)];
+
+        foreach (TcpListener listener in reserved)
+            listener.Dispose();
+
+        return ports;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (EmbeddedKahunaNode node in nodes)
+            await node.DisposeAsync();
+
+        foreach (WebApplication listener in listeners)
+        {
+            using CancellationTokenSource stop = new(TimeSpan.FromSeconds(2));
+            try { await listener.StopAsync(stop.Token); } catch (OperationCanceledException) { }
+            await listener.DisposeAsync();
+        }
+    }
+}

@@ -24,7 +24,8 @@ internal static class ProbeManyWire
         int expiresMs,
         KeyValueDurability durability,
         KeyValueReadMode readMode = KeyValueReadMode.Default,
-        KeyValueIntentWait intentWait = default)
+        KeyValueIntentWait intentWait = default,
+        bool omitValues = false)
     {
         GrpcTryProbeManyRequest request = new()
         {
@@ -39,7 +40,8 @@ internal static class ProbeManyWire
             ExpiresMs = expiresMs,
             ReadMode = (GrpcKeyValueReadMode)readMode,
             IntentWaitMs = intentWait.LimitMs,
-            IntentWaitHoldsLocks = intentWait.HoldsLocks
+            IntentWaitHoldsLocks = intentWait.HoldsLocks,
+            OmitValues = omitValues
         };
 
         Reserve(request.Keys, keys.Count);
@@ -49,7 +51,11 @@ internal static class ProbeManyWire
         return request;
     }
 
-    public static void AddItems(RepeatedField<GrpcTryProbeManyResponseItem> target, KeyValueProbeResult[] results)
+    /// <summary>
+    /// Encodes the answers. With <paramref name="omitValues"/> an entry is sent without its value, so the size of the
+    /// message does not depend on what the keys hold.
+    /// </summary>
+    public static void AddItems(RepeatedField<GrpcTryProbeManyResponseItem> target, KeyValueProbeResult[] results, bool omitValues = false)
     {
         Reserve(target, results.Length);
 
@@ -80,7 +86,7 @@ internal static class ProbeManyWire
                 item.State = (GrpcKeyValueState)entry.State;
                 item.OwnStagedWrite = entry.IsOwnStagedWrite;
 
-                if (entry.Value is not null)
+                if (entry.Value is not null && !omitValues)
                     item.Value = UnsafeByteOperations.UnsafeWrap(entry.Value);
             }
 

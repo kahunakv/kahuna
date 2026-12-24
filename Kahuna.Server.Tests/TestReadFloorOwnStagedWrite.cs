@@ -1,27 +1,13 @@
-using System.Net;
-using System.Net.Sockets;
 using System.Text;
 
-using Kahuna.Communication.External.Grpc;
-using Kahuna.Server.Communication;
-using Kahuna.Server.Communication.Internode;
-using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
 
-using Kommander;
-using Kommander.Communication.Memory;
-using Kommander.Discovery;
 using Kommander.Time;
 
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Kahuna.Server.Tests;
 
@@ -42,6 +28,9 @@ public sealed class TestReadFloorOwnStagedWrite : BaseCluster, IClassFixture<Tes
     }
 
     private static readonly ReadShape[] Shapes = [ReadShape.Get, ReadShape.Exists, ReadShape.Probe];
+
+    /// <summary>The data partitions of the three-node cases.</summary>
+    private const int Partitions = 2;
 
     private readonly SharedNode fixture;
 
@@ -378,12 +367,12 @@ public sealed class TestReadFloorOwnStagedWrite : BaseCluster, IClassFixture<Tes
     public async Task OwnStagedWrites_AreNotJudged_WhicheverNodeLeadsTheKeys(bool grpc, bool remoteLeader)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await using TestCluster cluster = await TestCluster.Start(grpc, loggerFactory, ct);
+        await using TransportTestCluster cluster = await TransportTestCluster.Start(grpc, NodeOptions, Partitions, loggerFactory, ct);
 
         foreach (ReadShape shape in Shapes)
-            await RunUnderStableLeadership(cluster.Raft, TestCluster.Partitions, async () =>
+            await RunUnderStableLeadership(cluster.Rafts[0], Partitions, async () =>
             {
-                (Keys keys, IKahuna kahuna) = await cluster.SeedAndPickNode(remoteLeader, ct);
+                (Keys keys, IKahuna kahuna) = await SeedAndPickNode(cluster, remoteLeader, ct);
 
                 TransactionHandle tx = await Begin(kahuna, keys.Prefix + "tx", ct);
                 Assert.Equal("earlier", (await Read(kahuna, tx, ReadShape.Get, keys.Earlier, ct)).Value);
@@ -404,7 +393,7 @@ public sealed class TestReadFloorOwnStagedWrite : BaseCluster, IClassFixture<Tes
                     Assert.Equal("staged", await CommittedValue(reader, keys.Third, ct));
                 }
 
-                await cluster.AssertLeadership(kahuna, keys.Written, leads: !remoteLeader, ct);
+                await AssertLeadership(cluster, kahuna, keys.Written, leads: !remoteLeader, ct);
             });
     }
 
@@ -413,12 +402,12 @@ public sealed class TestReadFloorOwnStagedWrite : BaseCluster, IClassFixture<Tes
     public async Task OwnStagedSet_ReadThroughTheGrpcTransport_IsNotJudged(bool remoteLeader)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await using TestCluster cluster = await TestCluster.Start(grpc: true, loggerFactory, ct);
+        await using TransportTestCluster cluster = await TransportTestCluster.Start(grpc: true, NodeOptions, Partitions, loggerFactory, ct);
 
         foreach (ReadShape shape in Shapes)
-            await RunUnderStableLeadership(cluster.Raft, TestCluster.Partitions, async () =>
+            await RunUnderStableLeadership(cluster.Rafts[0], Partitions, async () =>
             {
-                (Keys keys, IKahuna kahuna) = await cluster.SeedAndPickNode(remoteLeader, ct);
+                (Keys keys, IKahuna kahuna) = await SeedAndPickNode(cluster, remoteLeader, ct);
 
                 TransactionHandle tx = await Begin(kahuna, keys.Prefix + "tx", ct);
                 Assert.Equal(KeyValueResponseType.Set, await Set(kahuna, tx, keys.Third, "staged", ct));
@@ -427,7 +416,7 @@ public sealed class TestReadFloorOwnStagedWrite : BaseCluster, IClassFixture<Tes
                 Assert.Equal(KeyValueResponseType.Committed, await Commit(kahuna, tx, ct));
 
                 Assert.Equal("staged", await CommittedValue(kahuna, keys.Third, ct));
-                await cluster.AssertLeadership(kahuna, keys.Written, leads: !remoteLeader, ct);
+                await AssertLeadership(cluster, kahuna, keys.Written, leads: !remoteLeader, ct);
             });
     }
 
@@ -439,12 +428,12 @@ public sealed class TestReadFloorOwnStagedWrite : BaseCluster, IClassFixture<Tes
     public async Task ChangeOfAnEarlierKey_IsRefused_WhicheverNodeLeadsTheKeys(bool grpc, bool remoteLeader)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await using TestCluster cluster = await TestCluster.Start(grpc, loggerFactory, ct);
+        await using TransportTestCluster cluster = await TransportTestCluster.Start(grpc, NodeOptions, Partitions, loggerFactory, ct);
 
         foreach (ReadShape shape in Shapes)
-            await RunUnderStableLeadership(cluster.Raft, TestCluster.Partitions, async () =>
+            await RunUnderStableLeadership(cluster.Rafts[0], Partitions, async () =>
             {
-                (Keys keys, IKahuna kahuna) = await cluster.SeedAndPickNode(remoteLeader, ct);
+                (Keys keys, IKahuna kahuna) = await SeedAndPickNode(cluster, remoteLeader, ct);
 
                 TransactionHandle tx = await Begin(kahuna, keys.Prefix + "tx", ct);
                 Assert.Equal("earlier", (await Read(kahuna, tx, ReadShape.Get, keys.Earlier, ct)).Value);
@@ -457,165 +446,35 @@ public sealed class TestReadFloorOwnStagedWrite : BaseCluster, IClassFixture<Tes
                 Assert.NotEqual(KeyValueResponseType.Committed, await Commit(kahuna, tx, ct));
 
                 Assert.Equal("written", await CommittedValue(kahuna, keys.Written, ct));
-                await cluster.AssertLeadership(kahuna, keys.Written, leads: !remoteLeader, ct);
+                await AssertLeadership(cluster, kahuna, keys.Written, leads: !remoteLeader, ct);
             });
     }
 
     /// <summary>
-    /// Three nodes that replicate in memory. Their key-value calls to each other travel in memory, or over loopback
-    /// through the production transport and the production services, where an answer is only what its message says.
+    /// Commits the keys of one test and picks the node the transaction is started on: the leader of the keys, or a
+    /// node that forwards every call on them. Each key space routes to one partition, so one node leads all of its
+    /// keys.
     /// </summary>
-    private sealed class TestCluster : IAsyncDisposable
+    private static async Task<(Keys Keys, IKahuna Kahuna)> SeedAndPickNode(TransportTestCluster cluster, bool remoteLeader, CancellationToken ct)
     {
-        public const int Partitions = 2;
+        Keys keys = await Keys.Seed(cluster.Kahunas[0], ct);
+        int leader = -1;
 
-        private const int Size = 3;
-
-        private readonly List<EmbeddedKahunaNode> nodes = [];
-
-        private readonly List<WebApplication> listeners = [];
-
-        public IEnumerable<IKahuna> Kahunas => nodes.Select(static node => node.Kahuna);
-
-        public IRaft Raft => nodes[0].Raft;
-
-        public static async Task<TestCluster> Start(bool grpc, ILoggerFactory loggerFactory, CancellationToken ct)
+        await WaitUntilAsync(async () =>
         {
-            TestCluster cluster = new();
+            leader = await cluster.LeaderOf(keys.Written, ct);
+            return leader >= 0;
+        }, timeoutMs: 30_000);
 
-            try
-            {
-                int[] ports = FreePorts();
-                InMemoryCommunication raftTransport = new();
-                MemoryInterNodeCommmunication memory = new();
-                Dictionary<string, IRaft> rafts = [];
-                Dictionary<string, IKahuna> kahunas = [];
+        return (keys, cluster.Kahunas[remoteLeader ? (leader + 1) % TransportTestCluster.Size : leader]);
+    }
 
-                for (int i = 0; i < Size; i++)
-                {
-                    EmbeddedKahunaOptions options = NodeOptions();
-                    options.NodeId = i + 1;
-                    options.NodeName = $"ownstaged-{i + 1}";
-                    options.Port = ports[i];
-                    options.InitialPartitions = Partitions;
-
-                    IInterNodeCommunication interNode = grpc
-                        ? new GrpcInterNodeCommunication(
-                            new KahunaConfiguration { InterNodeGrpcScheme = "http://" }, new RaftTransportSecurityOptions(),
-                            NullLogger<GrpcInterNodeCommunication>.Instance)
-                        : memory;
-
-                    EmbeddedKahunaNode node = new(
-                        options, interNode, raftTransport,
-                        new StaticDiscovery([.. ports.Where(port => port != ports[i]).Select(static port => new RaftNode($"localhost:{port}"))]),
-                        loggerFactory);
-
-                    cluster.nodes.Add(node);
-                    rafts[$"localhost:{ports[i]}"] = node.Raft;
-                    kahunas[$"localhost:{ports[i]}"] = node.Kahuna;
-
-                    if (grpc)
-                        cluster.listeners.Add(await Listen(node, ports[i], ct));
-                }
-
-                raftTransport.SetNodes(rafts);
-                memory.SetNodes(kahunas);
-
-                await Task.WhenAll(cluster.nodes.Select(node => node.StartAsync(ct)));
-                return cluster;
-            }
-            catch
-            {
-                await cluster.DisposeAsync();
-                throw;
-            }
-        }
-
-        /// <summary>
-        /// Commits the keys of one test and picks the node the transaction is started on: the leader of the keys, or
-        /// a node that forwards every call on them. Each key space routes to one partition, so one node leads all of
-        /// its keys.
-        /// </summary>
-        public async Task<(Keys Keys, IKahuna Kahuna)> SeedAndPickNode(bool remoteLeader, CancellationToken ct)
-        {
-            Keys keys = await Keys.Seed(nodes[0].Kahuna, ct);
-            int leader = -1;
-
-            await WaitUntilAsync(async () =>
-            {
-                leader = await LeaderOf(keys.Written, ct);
-                return leader >= 0;
-            }, timeoutMs: 30_000);
-
-            return (keys, nodes[remoteLeader ? (leader + 1) % Size : leader].Kahuna);
-        }
-
-        /// <summary>The leadership did not move while the test ran, so its calls took the path the case names.</summary>
-        public async Task AssertLeadership(IKahuna kahuna, string key, bool leads, CancellationToken ct)
-        {
-            int leader = await LeaderOf(key, ct);
-            Assert.True(leader >= 0);
-            Assert.Equal(leads, ReferenceEquals(nodes[leader].Kahuna, kahuna));
-        }
-
-        private async Task<int> LeaderOf(string key, CancellationToken ct)
-        {
-            for (int i = 0; i < nodes.Count; i++)
-            {
-                int partition = ((KahunaManager)nodes[i].Kahuna).KeyValues.LocateDurablePartition(key).PartitionId;
-                if (await nodes[i].Raft.AmILeaderIfHosted(partition, ct))
-                    return i;
-            }
-
-            return -1;
-        }
-
-        private static async Task<WebApplication> Listen(EmbeddedKahunaNode node, int port, CancellationToken ct)
-        {
-            WebApplicationBuilder builder = WebApplication.CreateBuilder();
-            builder.Logging.ClearProviders();
-            builder.Services.AddSingleton(node.Kahuna);
-            builder.Services.AddSingleton(node.Raft);
-            builder.Services.AddSingleton(new KahunaConfiguration());
-            builder.Services.AddSingleton(NodeTransportGate.Disabled);
-            builder.Services.AddSingleton<ILogger<IKahuna>>(NullLogger<IKahuna>.Instance);
-            builder.Services.AddGrpc();
-            builder.WebHost.ConfigureKestrel(kestrel =>
-                kestrel.Listen(IPAddress.Loopback, port, static listen => listen.Protocols = HttpProtocols.Http2));
-
-            WebApplication app = builder.Build();
-            app.MapGrpcKahunaRoutes();
-            await app.StartAsync(ct);
-            return app;
-        }
-
-        private static int[] FreePorts()
-        {
-            TcpListener[] reserved = [.. Enumerable.Range(0, Size).Select(static _ => new TcpListener(IPAddress.Loopback, 0))];
-
-            foreach (TcpListener listener in reserved)
-                listener.Start();
-
-            int[] ports = [.. reserved.Select(static listener => ((IPEndPoint)listener.LocalEndpoint).Port)];
-
-            foreach (TcpListener listener in reserved)
-                listener.Dispose();
-
-            return ports;
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            foreach (EmbeddedKahunaNode node in nodes)
-                await node.DisposeAsync();
-
-            foreach (WebApplication listener in listeners)
-            {
-                using CancellationTokenSource stop = new(TimeSpan.FromSeconds(2));
-                try { await listener.StopAsync(stop.Token); } catch (OperationCanceledException) { }
-                await listener.DisposeAsync();
-            }
-        }
+    /// <summary>The leadership did not move while the test ran, so its calls took the path the case names.</summary>
+    private static async Task AssertLeadership(TransportTestCluster cluster, IKahuna kahuna, string key, bool leads, CancellationToken ct)
+    {
+        int leader = await cluster.LeaderOf(key, ct);
+        Assert.True(leader >= 0);
+        Assert.Equal(leads, ReferenceEquals(cluster.Kahunas[leader], kahuna));
     }
 
     // ── reads and writes of a transaction ────────────────────────────────────

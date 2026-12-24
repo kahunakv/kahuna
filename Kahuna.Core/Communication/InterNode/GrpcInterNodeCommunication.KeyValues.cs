@@ -511,12 +511,13 @@ public partial class GrpcInterNodeCommunication
         KeyValueDurability durability,
         CancellationToken cancellationToken,
         KeyValueReadMode readMode = KeyValueReadMode.Default,
-        KeyValueIntentWait intentWait = default
+        KeyValueIntentWait intentWait = default,
+        bool omitValues = false
     )
     {
         GrpcServerBatcher batcher = GetSharedBatcher(node);
 
-        GrpcTryProbeManyRequest request = ProbeManyWire.ToRequest(transactionId, readTimestamp, keys, lockMode, expiresMs, durability, readMode, intentWait);
+        GrpcTryProbeManyRequest request = ProbeManyWire.ToRequest(transactionId, readTimestamp, keys, lockMode, expiresMs, durability, readMode, intentWait, omitValues);
 
         GrpcServerBatcherResponse response = await ForwardAsync(batcher.Enqueue(request).WaitAsync(cancellationToken), "TryProbeMany", node).ConfigureAwait(false);
         if (!response.IsAnswered)

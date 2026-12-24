@@ -975,6 +975,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         UnansweredResults.TryGetManyNodeValues(keys, lockSync, responses);
     }
 
+    /// <remarks>The answers are passed by reference, so they keep their values whatever <paramref name="omitValues"/> says.</remarks>
     public async Task<KeyValueProbeResult[]> TryProbeMany(
         string node,
         HLCTimestamp transactionId,
@@ -985,7 +986,8 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         KeyValueDurability durability,
         CancellationToken cancellationToken,
         KeyValueReadMode readMode = KeyValueReadMode.Default,
-        KeyValueIntentWait intentWait = default
+        KeyValueIntentWait intentWait = default,
+        bool omitValues = false
     )
     {
         if (TryGetNode(node, out IKahuna? kahunaNode))

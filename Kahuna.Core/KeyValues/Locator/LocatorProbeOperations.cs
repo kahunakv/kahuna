@@ -71,6 +71,9 @@ internal sealed class LocatorProbeOperations
     /// grant. A lock taken on the partition the key no longer routes to is released again and the key answers
     /// <c>MustRetry</c>, which is the generation fence a single range-lock acquire applies. A lock whose release
     /// does not land keeps <see cref="KeyValueProbeResult.Locked"/>, so the caller still records and releases it.</para>
+    ///
+    /// <para>With <paramref name="omitRemoteValues"/> another node is asked to leave the values out of its answer, for
+    /// a caller that needs the types and the revisions only. An answer can still carry a value.</para>
     /// </summary>
     public async Task<KeyValueProbeResult[]> LocateAndTryProbeMany(
         HLCTimestamp transactionId,
@@ -81,7 +84,8 @@ internal sealed class LocatorProbeOperations
         KeyValueDurability durability,
         CancellationToken cancellationToken,
         KeyValueReadMode readMode = KeyValueReadMode.Default,
-        KeyValueIntentWait intentWait = default
+        KeyValueIntentWait intentWait = default,
+        bool omitRemoteValues = false
     )
     {
         if (!IsWellFormedProbe(transactionId, keys, lockMode, expiresMs) || !KeyValueReadModeChecks.IsWellFormed(readMode, readTimestamp))
@@ -229,7 +233,7 @@ internal sealed class LocatorProbeOperations
                 logger.LogDebug("PROBE-MANY {Count} keys redirected to {Leader}", positions.Count, leader);
 
             KeyValueProbeResult[] answers = await interNodeCommunication.TryProbeMany(
-                leader, transactionId, readTimestamp, Subset(keys, positions), lockMode, expiresMs, durability, cancellationToken, readMode, intentWait);
+                leader, transactionId, readTimestamp, Subset(keys, positions), lockMode, expiresMs, durability, cancellationToken, readMode, intentWait, omitRemoteValues);
 
             results ??= new KeyValueProbeResult[keys.Count];
 

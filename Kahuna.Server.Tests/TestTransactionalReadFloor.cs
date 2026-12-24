@@ -218,11 +218,25 @@ public sealed class TestTransactionalReadFloor
         Assert.All(refused, result => Assert.Equal(KeyValueResponseType.Aborted, result.Type));
     }
 
-    /// <summary>
-    /// A transaction that ends while one of its reads is being judged, and another waits to be judged: both reads
-    /// finish with an answer. The state of an ended transaction is released only after the last read that had
-    /// found it is done, so neither read faults on it and the waiting read is not left waiting.
-    /// </summary>
+    /// <summary>A batched read of heads that asks a single-key reader for each key, one after the other.</summary>
+    private static async Task<KeyValueProbeResult[]> AnswerEach(
+        IReadOnlyList<string> keys, KeyValueDurability durability, TransactionReadFloors.HeadReader readHead, CancellationToken cancellationToken)
+    {
+        KeyValueProbeResult[] answers = new KeyValueProbeResult[keys.Count];
+
+        for (int i = 0; i < answers.Length; i++)
+        {
+            (KeyValueResponseType type, long revision) = await readHead(keys[i], durability, cancellationToken);
+            ReadOnlyKeyValueEntry? entry = type == KeyValueResponseType.Get
+                ? new(null, revision, HLCTimestamp.Zero, HLCTimestamp.Zero, HLCTimestamp.Zero, KeyValueState.Set)
+                : null;
+
+            answers[i] = new(type, entry, HLCTimestamp.Zero, false);
+        }
+
+        return answers;
+    }
+
     /// <summary>A floor judge on a virtual clock that stands still, and a head reader that answers fixed heads.</summary>
     private sealed class FrozenFloor
     {
@@ -238,7 +252,7 @@ public sealed class TestTransactionalReadFloor
 
         public FrozenFloor()
         {
-            Floors = new(new NodeClock(Ticks, new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero)));
+            Floors = new(new NodeClock(Ticks, new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero)), 512, ReadHead, ReadHeads);
             Floors.Track(TransactionId);
         }
 
@@ -254,8 +268,11 @@ public sealed class TestTransactionalReadFloor
                 : (KeyValueResponseType.DoesNotExist, 0L));
         }
 
+        private async Task<KeyValueProbeResult[]> ReadHeads(IReadOnlyList<string> keys, KeyValueDurability durability, CancellationToken cancellationToken) =>
+            await AnswerEach(keys, durability, ReadHead, cancellationToken);
+
         public ValueTask<bool> Admit(CancellationToken ct, params TransactionReadFloors.Observation[] observed) =>
-            Floors.Admit(TransactionId, observed, ReadHead, ct);
+            Floors.Admit(TransactionId, observed, ct);
 
         public static TransactionReadFloors.Observation Read(string key, long revision, long headSeen, long served) =>
             new(key, KeyValueDurability.Persistent, Exists: true, Revision: revision, HeadSeenTicks: headSeen, ServedTicks: served);
@@ -347,18 +364,20 @@ public sealed class TestTransactionalReadFloor
             FrozenFloor.Read("b", 1, headSeen: seen, served: served),
             FrozenFloor.Read("c", 1, headSeen: seen, served: served)));
 
-        Assert.Equal(["a", "b"], floor.Checked);
+        Assert.Equal(["a", "b", "c"], floor.Checked);
     }
 
+    /// <summary>
+    /// A transaction that ends while one of its reads is being judged, and another waits to be judged: both reads
+    /// finish with an answer. The state of an ended transaction is released only after the last read that had
+    /// found it is done, so neither read faults on it and the waiting read is not left waiting.
+    /// </summary>
     [Fact]
     public async Task TransactionEndsWhileReadsAreJudged_BothReadsFinish()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        TransactionReadFloors floors = new(NodeClock.System);
         HLCTimestamp transactionId = new(0, 100, 0);
-
-        floors.Track(transactionId);
 
         TaskCompletionSource<(KeyValueResponseType, long)> heldCheck = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource checkStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -374,20 +393,26 @@ public sealed class TestTransactionalReadFloor
             return await heldCheck.Task.WaitAsync(cancellationToken);
         }
 
+        TransactionReadFloors floors = new(
+            NodeClock.System, 512, ReadHead,
+            async (keys, durability, cancellationToken) => await AnswerEach(keys, durability, ReadHead, cancellationToken));
+
+        floors.Track(transactionId);
+
         static TransactionReadFloors.Observation[] Unknown(string key) =>
             [new(key, KeyValueDurability.Persistent, Exists: true, Revision: 1, HeadSeenTicks: 0, ServedTicks: 0)];
 
         Assert.True(await floors.Admit(
             transactionId,
             [new("floor-end/a", KeyValueDurability.Persistent, Exists: true, Revision: 1, HeadSeenTicks: 1, ServedTicks: 2)],
-            ReadHead, ct));
+            ct));
 
         // A key that states nothing refreshes the floor: the earlier key is checked, and the check is held.
-        Task<bool> judged = floors.Admit(transactionId, Unknown("floor-end/b"), ReadHead, ct).AsTask();
+        Task<bool> judged = floors.Admit(transactionId, Unknown("floor-end/b"), ct).AsTask();
         await checkStarted.Task.WaitAsync(ct);
 
         // A second read of the same transaction waits behind the first.
-        Task<bool> waiting = floors.Admit(transactionId, Unknown("floor-end/c"), ReadHead, ct).AsTask();
+        Task<bool> waiting = floors.Admit(transactionId, Unknown("floor-end/c"), ct).AsTask();
         Assert.False(waiting.IsCompleted);
 
         floors.Forget(transactionId);
@@ -399,7 +424,7 @@ public sealed class TestTransactionalReadFloor
         Assert.True(await waiting.WaitAsync(TimeSpan.FromSeconds(10), ct));
 
         // A read that arrives after the transaction ended is not held, and ending it again is harmless.
-        Assert.True(await floors.Admit(transactionId, Unknown("floor-end/d"), ReadHead, ct));
+        Assert.True(await floors.Admit(transactionId, Unknown("floor-end/d"), ct));
         floors.Forget(transactionId);
     }
 }

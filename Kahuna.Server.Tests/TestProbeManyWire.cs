@@ -66,6 +66,31 @@ public sealed class TestProbeManyWire
         Assert.Equal((0, 0), (decoded[7].Entry!.HeadSeenTicks, decoded[7].Entry!.ServedTicks));
     }
 
+    /// <summary>
+    /// Answers asked for without values keep everything else, and their size does not depend on what the keys hold.
+    /// </summary>
+    [Fact]
+    public void ItemsWithoutValues_KeepTheTypeAndTheRevision()
+    {
+        KeyValueProbeResult[] results =
+        [
+            new(KeyValueResponseType.Get, new ReadOnlyKeyValueEntry(new byte[1 << 20], 9, HLCTimestamp.Zero, HLCTimestamp.Zero, new(1, 7, 0), KeyValueState.Set), HLCTimestamp.Zero, false),
+            new(KeyValueResponseType.DoesNotExist, null, HLCTimestamp.Zero, false)
+        ];
+
+        GrpcTryProbeManyResponse response = new();
+        ProbeManyWire.AddItems(response.Items, results, omitValues: true);
+        Assert.InRange(response.CalculateSize(), 1, 256);
+
+        KeyValueProbeResult[] decoded = ProbeManyWire.FromItems(response.Items, results.Length);
+
+        Assert.Equal(KeyValueResponseType.Get, decoded[0].Type);
+        Assert.Equal(9, decoded[0].Entry!.Revision);
+        Assert.Equal(new HLCTimestamp(1, 7, 0), decoded[0].Entry!.LastModified);
+        Assert.Null(decoded[0].Entry!.Value);
+        Assert.Equal(results[1], decoded[1]);
+    }
+
     [Fact]
     public void MisalignedAnswer_IsMustRetryForEveryKey_NeverShifted()
     {

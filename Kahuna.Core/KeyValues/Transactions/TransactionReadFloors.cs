@@ -31,6 +31,11 @@ namespace Kahuna.Server.KeyValues.Transactions;
 /// moment, so all of them held the revisions read at that moment; its tick becomes the floor. If one of them
 /// changed, the read is refused.</para>
 ///
+/// <para><b>How the keys are checked.</b> The keys of one key space and one durability are checked with one batched
+/// probe, which costs one message to a leader on another node however many keys it carries, and the probes run at the
+/// same time. The argument above needs no order between the checks: each one only has to come after the moment the
+/// refresh starts. A key that gave no answer is asked again without the keys that answered.</para>
+///
 /// <para><b>Why the commit timestamp is not used.</b> A key's <c>LastModified</c> is stamped when its write is
 /// prepared, before the write becomes the committed head, and by a clock that may belong to another node. A head
 /// can therefore become visible after the floor while carrying a stamp below it. The time an actor first saw a
@@ -94,6 +99,48 @@ internal sealed class TransactionReadFloors
 
     /// <summary>Reads a key's committed head outside any transaction: whether it exists, and its revision.</summary>
     internal delegate ValueTask<(KeyValueResponseType Type, long Revision)> HeadReader(string key, KeyValueDurability durability, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Reads the committed heads of several keys of one key space outside any transaction, each as
+    /// <see cref="HeadReader"/> reads it. Returns one result per key, in order. A result needs no value.
+    /// </summary>
+    internal delegate Task<KeyValueProbeResult[]> HeadsReader(IReadOnlyList<string> keys, KeyValueDurability durability, CancellationToken cancellationToken);
+
+    /// <summary>How many times a key that gives no answer is asked before it counts as changed.</summary>
+    private const int MaxCheckAttempts = 5;
+
+    /// <summary>
+    /// Most checks of one refresh that run at the same time. A transaction that read keys of many key spaces has one
+    /// check for each, and this keeps one refresh from sending all of them at once.
+    /// </summary>
+    private const int MaxConcurrentChecks = 8;
+
+    /// <summary>A key of the transaction with what it read, to be checked by a refresh.</summary>
+    private readonly record struct HeldKey(string Key, KeyValueDurability Durability, bool Exists, long Revision);
+
+    /// <summary>
+    /// Equal for two keys that one probe can carry: the same durability and the same key space. A key with no
+    /// <c>'/'</c> is its own key space, so it shares a probe with no other key. Compares the keys in place, so
+    /// grouping allocates no key space strings.
+    /// </summary>
+    private sealed class SameProbeComparer : IEqualityComparer<HeldKey>
+    {
+        public static readonly SameProbeComparer Instance = new();
+
+        public bool Equals(HeldKey x, HeldKey y)
+        {
+            int separator = x.Key.LastIndexOf('/');
+
+            return x.Durability == y.Durability
+                && separator == y.Key.LastIndexOf('/')
+                && KeySpace(x.Key, separator).SequenceEqual(KeySpace(y.Key, separator));
+        }
+
+        public int GetHashCode(HeldKey held) =>
+            HashCode.Combine(held.Durability, string.GetHashCode(KeySpace(held.Key, held.Key.LastIndexOf('/')), StringComparison.Ordinal));
+
+        private static ReadOnlySpan<char> KeySpace(string key, int separator) => separator < 0 ? key : key.AsSpan(0, separator);
+    }
 
     private sealed class State : IDisposable
     {
@@ -167,11 +214,21 @@ internal sealed class TransactionReadFloors
     // retry wait of a check.
     private readonly NodeClock clock;
 
+    // The most keys one probe may carry.
+    private readonly int maxProbeKeys;
+
+    private readonly HeadReader readHead;
+
+    private readonly HeadsReader readHeads;
+
     private int admissions;
 
-    internal TransactionReadFloors(NodeClock clock)
+    internal TransactionReadFloors(NodeClock clock, int maxProbeKeys, HeadReader readHead, HeadsReader readHeads)
     {
         this.clock = clock;
+        this.maxProbeKeys = Math.Max(1, maxProbeKeys);
+        this.readHead = readHead;
+        this.readHeads = readHeads;
     }
 
     /// <summary>Transactions with a tracked floor.</summary>
@@ -194,7 +251,7 @@ internal sealed class TransactionReadFloors
     /// Judges the keys one read of <paramref name="transactionId"/> just answered. True when they are consistent
     /// with everything the transaction read before; false when the read must answer <c>Aborted</c>.
     /// </summary>
-    internal async ValueTask<bool> Admit(HLCTimestamp transactionId, IReadOnlyList<Observation> observed, HeadReader readHead, CancellationToken cancellationToken)
+    internal async ValueTask<bool> Admit(HLCTimestamp transactionId, IReadOnlyList<Observation> observed, CancellationToken cancellationToken)
     {
         if (observed.Count == 0)
             return true;
@@ -208,7 +265,7 @@ internal sealed class TransactionReadFloors
 
         try
         {
-            return await AdmitHeld(state, observed, readHead, cancellationToken).ConfigureAwait(false);
+            return await AdmitHeld(state, observed, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -217,7 +274,7 @@ internal sealed class TransactionReadFloors
     }
 
     /// <summary>Judges one read under the transaction's gate, so two reads of one transaction are judged in turn.</summary>
-    private async ValueTask<bool> AdmitHeld(State state, IReadOnlyList<Observation> observed, HeadReader readHead, CancellationToken cancellationToken)
+    private async ValueTask<bool> AdmitHeld(State state, IReadOnlyList<Observation> observed, CancellationToken cancellationToken)
     {
         await state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
 
@@ -290,27 +347,23 @@ internal sealed class TransactionReadFloors
             // Refresh. Every key below was pinned before this line and is checked after it, the new keys too: a new
             // key that is not checked is not known to hold its revision at this moment.
             long floor = clock.GetTimestamp();
-            int checkedKeys = 0;
+            List<HeldKey> held = new(state.Keys.Count + fresh.Count);
 
             foreach (KeyValuePair<(string Key, KeyValueDurability Durability), (bool Exists, long Revision)> earlier in state.Keys)
-            {
-                checkedKeys++;
-
-                if (!await Holds(earlier.Key.Key, earlier.Key.Durability, earlier.Value.Exists, earlier.Value.Revision, readHead, cancellationToken).ConfigureAwait(false))
-                    return Refuse(state, checkedKeys);
-            }
+                held.Add(new(earlier.Key.Key, earlier.Key.Durability, earlier.Value.Exists, earlier.Value.Revision));
 
             for (int i = 0; i < fresh.Count; i++)
-            {
-                checkedKeys++;
+                held.Add(new(fresh[i].Key, fresh[i].Durability, fresh[i].Exists, fresh[i].Revision));
 
-                if (!await Holds(fresh[i].Key, fresh[i].Durability, fresh[i].Exists, fresh[i].Revision, readHead, cancellationToken).ConfigureAwait(false))
-                    return Refuse(state, checkedKeys);
+            if (!await AllHold(held, cancellationToken).ConfigureAwait(false))
+            {
+                state.Refused = true;
+                Decisions.Add(1, Refused);
+                return false;
             }
 
             state.FloorTicks = floor;
             Remember(state, fresh);
-            RefreshedKeys.Add(checkedKeys);
             Decisions.Add(1, nothingBefore ? First : Refreshed);
             return true;
         }
@@ -320,14 +373,6 @@ internal sealed class TransactionReadFloors
         }
     }
 
-    private static bool Refuse(State state, int checkedKeys)
-    {
-        state.Refused = true;
-        RefreshedKeys.Add(checkedKeys);
-        Decisions.Add(1, Refused);
-        return false;
-    }
-
     private static void Remember(State state, List<Observation> fresh)
     {
         for (int i = 0; i < fresh.Count; i++)
@@ -335,35 +380,144 @@ internal sealed class TransactionReadFloors
     }
 
     /// <summary>
-    /// Whether the committed head of <paramref name="key"/> is still what the transaction read. A transient answer
-    /// is asked again a few times; an answer that never comes counts as a change.
+    /// Whether the committed head of every key in <paramref name="held"/> is still what the transaction read. A key
+    /// with a transient answer is asked again a few times, without the keys that answered; an answer that never comes
+    /// counts as a change. The first change ends the refresh: no further check starts.
     /// </summary>
-    private async ValueTask<bool> Holds(string key, KeyValueDurability durability, bool exists, long revision, HeadReader readHead, CancellationToken cancellationToken)
+    private async ValueTask<bool> AllHold(List<HeldKey> held, CancellationToken cancellationToken)
     {
-        for (int attempt = 0; attempt < 5; attempt++)
+        List<HeldKey> pending = held;
+
+        for (int attempt = 0; attempt < MaxCheckAttempts; attempt++)
         {
-            (KeyValueResponseType type, long headRevision) = await readHead(key, durability, cancellationToken).ConfigureAwait(false);
+            if (attempt > 0)
+                await clock.Delay(1 << (attempt - 1), cancellationToken).ConfigureAwait(false);
 
-            switch (type)
+            List<List<HeldKey>> checks = GroupByProbe(pending);
+            List<HeldKey>? unanswered = null;
+
+            for (int first = 0; first < checks.Count; first += MaxConcurrentChecks)
             {
-                case KeyValueResponseType.Get:
-                    return exists && headRevision == revision;
+                Task<CheckOutcome>[] running = new Task<CheckOutcome>[Math.Min(MaxConcurrentChecks, checks.Count - first)];
 
-                case KeyValueResponseType.DoesNotExist:
-                    return !exists;
+                for (int i = 0; i < running.Length; i++)
+                {
+                    List<HeldKey> check = checks[first + i];
 
-                case KeyValueResponseType.MustRetry:
-                case KeyValueResponseType.WaitingForReplication:
-                    await clock.Delay(1 << attempt, cancellationToken).ConfigureAwait(false);
-                    continue;
+                    if (attempt == 0)
+                        RefreshedKeys.Add(check.Count);
 
-                default:
-                    return false;
+                    running[i] = Check(check, cancellationToken);
+                }
+
+                foreach (CheckOutcome outcome in await Task.WhenAll(running).ConfigureAwait(false))
+                {
+                    if (outcome.Changed)
+                        return false;
+
+                    if (outcome.Unanswered is null)
+                        continue;
+
+                    if (unanswered is null)
+                        unanswered = outcome.Unanswered;
+                    else
+                        unanswered.AddRange(outcome.Unanswered);
+                }
             }
+
+            if (unanswered is null)
+                return true;
+
+            pending = unanswered;
         }
 
         return false;
     }
+
+    /// <summary>
+    /// Splits the keys into checks: each holds keys that one probe can carry, at most <see cref="maxProbeKeys"/>.
+    /// </summary>
+    private List<List<HeldKey>> GroupByProbe(List<HeldKey> keys)
+    {
+        if (keys.Count == 1)
+            return [keys];
+
+        List<List<HeldKey>> checks = [];
+        Dictionary<HeldKey, List<HeldKey>> open = new(SameProbeComparer.Instance);
+
+        foreach (HeldKey key in keys)
+        {
+            if (open.TryGetValue(key, out List<HeldKey>? check) && check.Count < maxProbeKeys)
+            {
+                check.Add(key);
+                continue;
+            }
+
+            check = [key];
+            checks.Add(check);
+            open[key] = check;
+        }
+
+        return checks;
+    }
+
+    /// <summary>What one check found: whether a key changed, and the keys that gave no answer.</summary>
+    private readonly record struct CheckOutcome(bool Changed, List<HeldKey>? Unanswered);
+
+    /// <summary>
+    /// Reads the committed heads of the keys of one check once and compares them with what the transaction read. One
+    /// key is read as a single read, which a leader on this node usually answers on the calling thread.
+    /// </summary>
+    private async Task<CheckOutcome> Check(List<HeldKey> keys, CancellationToken cancellationToken)
+    {
+        if (keys.Count == 1)
+        {
+            (KeyValueResponseType type, long revision) =
+                await readHead(keys[0].Key, keys[0].Durability, cancellationToken).ConfigureAwait(false);
+
+            return Holds(keys[0], type, revision) switch
+            {
+                true => default,
+                false => new(true, null),
+                null => new(false, keys)
+            };
+        }
+
+        string[] names = new string[keys.Count];
+
+        for (int i = 0; i < names.Length; i++)
+            names[i] = keys[i].Key;
+
+        KeyValueProbeResult[] answers = await readHeads(names, keys[0].Durability, cancellationToken).ConfigureAwait(false);
+        List<HeldKey>? unanswered = null;
+
+        for (int i = 0; i < names.Length; i++)
+        {
+            switch (Holds(keys[i], answers[i].Type, answers[i].Entry?.Revision ?? -1))
+            {
+                case false:
+                    return new(true, null);
+
+                case null:
+                    (unanswered ??= []).Add(keys[i]);
+                    break;
+            }
+        }
+
+        return new(false, unanswered);
+    }
+
+    /// <summary>
+    /// Whether an answer shows the head the transaction read: true when it does, false when the key changed or its
+    /// state cannot be known, null when the key must be asked again.
+    /// </summary>
+    private static bool? Holds(HeldKey held, KeyValueResponseType type, long revision) => type switch
+    {
+        KeyValueResponseType.Get => held.Exists && revision == held.Revision,
+        KeyValueResponseType.DoesNotExist => !held.Exists,
+        KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication => null,
+        _ => false
+    };
 
     private void Sweep()
     {

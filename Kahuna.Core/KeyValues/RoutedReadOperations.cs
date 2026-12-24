@@ -33,7 +33,7 @@ internal sealed class RoutedReadOperations
     {
         this.runtime = runtime;
         this.registrar = registrar;
-        readFloors = new(runtime.Configuration.Clock);
+        readFloors = new(runtime.Configuration.Clock, runtime.Configuration.MaxProbeBatchSize, ReadCommittedHead, ReadCommittedHeads);
     }
 
     /// <summary>Drops the read floor of a transaction this node committed or rolled back.</summary>
@@ -57,6 +57,15 @@ internal sealed class RoutedReadOperations
 
         return (type, entry?.Revision ?? -1);
     }
+
+    /// <summary>
+    /// The committed heads of several keys of one key space, each answered as <see cref="ReadCommittedHead"/> answers
+    /// it. A head read by another node comes back without its value: the floor compares revisions only, and an answer
+    /// for a full batch of large values would not fit in one message between nodes.
+    /// </summary>
+    private Task<KeyValueProbeResult[]> ReadCommittedHeads(IReadOnlyList<string> keys, KeyValueDurability durability, CancellationToken cancellationToken) =>
+        locator.LocateAndTryProbeMany(
+            HLCTimestamp.Zero, HLCTimestamp.Zero, keys, KeyValueProbeLock.None, 0, durability, cancellationToken, omitRemoteValues: true);
 
     // Aliases matching the field names the moved bodies use, so those bodies stay byte-for-byte as they were.
     private IRaft raft => runtime.Raft;
@@ -247,7 +256,7 @@ internal sealed class RoutedReadOperations
                 new(key, durability, exists, exists ? entry!.Revision : -1, entry?.HeadSeenTicks ?? 0, entry?.ServedTicks ?? 0)
             ];
 
-            admitted = await readFloors.Admit(transactionId, observed, ReadCommittedHead, cancellationToken);
+            admitted = await readFloors.Admit(transactionId, observed, cancellationToken);
         }
 
         // A plain as-of read is pinned to a past timestamp: it owns no live transactional MVCC entry and so
@@ -584,7 +593,7 @@ internal sealed class RoutedReadOperations
                 observed.Add(new(keys[i], durability, exists, exists ? result.Entry!.Revision : -1, result.Entry?.HeadSeenTicks ?? 0, result.Entry?.ServedTicks ?? 0));
             }
 
-            admitted = await readFloors.Admit(transactionId, observed, ReadCommittedHead, cancellationToken);
+            admitted = await readFloors.Admit(transactionId, observed, cancellationToken);
         }
 
         OperationCompletionPayload payload = OperationCompletionPayloadPool.Rent();

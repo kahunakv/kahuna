@@ -238,7 +238,7 @@ internal sealed class KeyValueReadHandler
         );
 
         GrpcTryProbeManyResponse response = new();
-        ProbeManyWire.AddItems(response.Items, results);
+        ProbeManyWire.AddItems(response.Items, results, request.OmitValues);
         AddLockGrantTerms(response.GrantTerms, grants);
         return response;
     }

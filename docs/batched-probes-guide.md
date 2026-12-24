@@ -118,6 +118,10 @@ to fit both bounds; every range limit must be at least one. Shared mode also req
 and a non-negative lock lease. These core
 settings are not exposed as CLI flags or properties on `EmbeddedKahunaOptions`.
 
+A transaction started with `KeyValueTransactionOptions.ReadFloor` checks its earlier reads with point
+probes, one for each key space and durability. It splits a check at `MaxProbeBatchSize`. The probes
+it sends to another node ask for no values, so the answer carries the type and the revision of each key.
+
 Resident reads can finish inline. Backend misses and range pages are grouped to reduce scheduler
 hand-offs and resume messages; a range probe still performs the individual backend seeks. See the
 [backend I/O scheduler guide](backend-io-scheduler-guide.md) for execution and inspection budgets.

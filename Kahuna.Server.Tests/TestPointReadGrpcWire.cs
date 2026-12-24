@@ -202,6 +202,33 @@ public sealed class TestPointReadGrpcWire
         Assert.Equal(new KeyValueIntentWait(400, HoldsLocks: false), kahuna.LastIntentWait);
     }
 
+    /// <summary>
+    /// A forwarded probe that asks for no values is answered without them, and any other probe with them.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProbeForNoValues_IsAnsweredWithoutThem(bool omitValues)
+    {
+        FixedPointReadKahuna kahuna = new(KeyValueResponseType.Get, Entry(Value));
+        KeyValuesService service = new(kahuna, NodeTransportGate.Disabled, NullLogger<IKahuna>.Instance);
+
+        GrpcTryProbeManyRequest probe = GrpcTryProbeManyRequest.Parser.ParseFrom(
+            Kahuna.Server.Communication.Internode.Grpc.ProbeManyWire.ToRequest(
+                HLCTimestamp.Zero, HLCTimestamp.Zero, ["greeting/a", "greeting/b"], KeyValueProbeLock.None, 0,
+                KeyValueDurability.Persistent, omitValues: omitValues).ToByteArray());
+
+        GrpcTryProbeManyResponse response = await service.TryProbeManyInternal(probe, Context());
+
+        Assert.Equal(2, response.Items.Count);
+        Assert.All(response.Items, item =>
+        {
+            Assert.True(item.HasEntry);
+            Assert.Equal(Entry(Value).Revision, item.Revision);
+            Assert.Equal(!omitValues, item.HasValue);
+        });
+    }
+
     /// <summary>Answers the routed point-read entry points with one fixed entry.</summary>
     private sealed class FixedPointReadKahuna : FakeKahunaBase
     {
@@ -230,7 +257,10 @@ public sealed class TestPointReadGrpcWire
             TransactionOperationId operationId = default, KeyValueReadMode readMode = KeyValueReadMode.Default, KeyValueIntentWait intentWait = default)
         {
             LastIntentWait = intentWait;
-            return Task.FromResult(new KeyValueProbeResult[keys.Count]);
+
+            KeyValueProbeResult[] answers = new KeyValueProbeResult[keys.Count];
+            Array.Fill(answers, new(result.Item1, result.Item2, HLCTimestamp.Zero, false));
+            return Task.FromResult(answers);
         }
 
         public override Task<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> LocateAndTryExistsValue(

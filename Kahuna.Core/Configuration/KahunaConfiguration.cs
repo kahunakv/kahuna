@@ -420,7 +420,8 @@ public sealed class KahunaConfiguration
     /// <summary>
     /// Most keys one batched probe may carry. The whole batch is answered in one actor turn, so the bound is what
     /// keeps a single request from holding the key space's actor for an unbounded time; a larger batch is refused
-    /// with <c>InvalidInput</c>. Callers split their batches to fit.
+    /// with <c>InvalidInput</c>. Callers split their batches to fit, and so does a transaction's read floor when it
+    /// checks the keys the transaction read.
     /// </summary>
     public int MaxProbeBatchSize { get; set; } = 512;
 

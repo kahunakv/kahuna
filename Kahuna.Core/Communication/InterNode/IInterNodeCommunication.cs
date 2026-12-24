@@ -62,8 +62,9 @@ public interface IInterNodeCommunication
     /// <summary>
     /// Forwards a batched probe to the node that leads its keys' partitions, which routes the keys again on
     /// arrival. Returns one result per key, in order. A transport failure answers <c>MustRetry</c> for every key.
+    /// With <paramref name="omitValues"/> the answers may come back without their values.
     /// </summary>
-    public Task<KeyValueProbeResult[]> TryProbeMany(string node, HLCTimestamp transactionId, HLCTimestamp readTimestamp, string[] keys, KeyValueProbeLock lockMode, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, KeyValueReadMode readMode = KeyValueReadMode.Default, KeyValueIntentWait intentWait = default);
+    public Task<KeyValueProbeResult[]> TryProbeMany(string node, HLCTimestamp transactionId, HLCTimestamp readTimestamp, string[] keys, KeyValueProbeLock lockMode, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, KeyValueReadMode readMode = KeyValueReadMode.Default, KeyValueIntentWait intentWait = default, bool omitValues = false);
 
     /// <summary>
     /// Forwards a batched range probe to the node that leads its seeks' partitions, which routes the seeks again on
