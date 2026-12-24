@@ -162,4 +162,20 @@ public sealed class TestReplicaFenceMemoryVerdicts
         Assert.Equal(KeyValueStagedBaseVerdict.StaleBase, verdict.Verdict);
         Assert.Equal(6, verdict.HeadRevision);
     }
+
+    [Theory]
+    [InlineData(6, KeyValueState.Set, KeyValueStagedBaseVerdict.Clear)]
+    [InlineData(6, KeyValueState.Deleted, KeyValueStagedBaseVerdict.StaleBase)]
+    [InlineData(7, KeyValueState.Set, KeyValueStagedBaseVerdict.StaleBase)]
+    public void ExtendProbe_IsClearOnlyOverTheValueItExtends(long headRevision, KeyValueState headState, KeyValueStagedBaseVerdict expected)
+    {
+        PreparedIntentStore store = new();
+        CommitThroughStore(store, MakeIntent("mem/extend", Ts(1_000), epoch: 1, headRevision, headRevision - 1, KeyValueState.Set) with { State = headState });
+
+        KeyValueStagedBaseProbe probe = Probe(PreparedIntent.UnknownBaseRevision, revision: 6) with { KeepsRevision = true };
+        KeyValueStagedBaseVerdictEntry verdict = Assert.Single(store.EvaluateReplicaFenceVerdicts(Ts(1_100), 1, ["mem/extend"], [probe]));
+
+        Assert.Equal(expected, verdict.Verdict);
+        Assert.Equal(headRevision, verdict.HeadRevision);
+    }
 }

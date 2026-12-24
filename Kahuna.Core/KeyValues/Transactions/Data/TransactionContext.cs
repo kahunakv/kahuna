@@ -16,8 +16,10 @@ namespace Kahuna.Server.KeyValues.Transactions.Data;
 /// <c>SET NOREV</c> materializes revision-free on the durable path exactly as a direct write would.
 /// <c>StagedAt</c> is the participant actor's clock stamp on the staged write (Zero when unknown); the durable
 /// commit timestamp is minted above it, so a commit never becomes visible below a snapshot read that the
-/// participant served before the write was staged.</summary>
-public readonly record struct StagedValue(byte[]? Value, KeyValueState State, long Revision, long ExpiresMs, bool NoRevision, HLCTimestamp StagedAt = default);
+/// participant served before the write was staged. <c>KeepsRevision</c> says that the transaction only extended the
+/// key: the staged revision is the one the key already had, not a new one.</summary>
+public readonly record struct StagedValue(
+    byte[]? Value, KeyValueState State, long Revision, long ExpiresMs, bool NoRevision, HLCTimestamp StagedAt = default, bool KeepsRevision = false);
 
 /// <summary>
 /// Generic transaction context holding identity, policy, lifecycle state, and confirmed working-set
@@ -354,8 +356,9 @@ internal class TransactionContext
     /// <summary>
     /// Per-key staged committed value for the durable-intent finalize path, accumulated across every mutation
     /// command (unlike <see cref="ModifiedResult"/>, which only reflects the last command's result). A key present
-    /// in <see cref="ModifiedKeys"/> but absent here has no losslessly-stageable value (e.g. an extend), so the
-    /// transaction falls back to the ticket path. Set-versus-delete is carried by <see cref="StagedValue.State"/>,
+    /// in <see cref="ModifiedKeys"/> but absent here has no losslessly-stageable value (e.g. an extend whose value
+    /// could not be read back), so the transaction falls back to the ticket path. An extend stages the value it
+    /// keeps, with <see cref="StagedValue.KeepsRevision"/>. Set-versus-delete is carried by <see cref="StagedValue.State"/>,
     /// not by value presence: a set staged with a null value is a key that exists and holds nothing.
     /// </summary>
     public Dictionary<string, StagedValue>? StagedMutations { get; private set; }
@@ -369,22 +372,27 @@ internal class TransactionContext
     /// stamp seen, since every write the key took in this transaction must sit below the commit timestamp.
     /// <paramref name="advancesRevision"/> says whether the operation allocated a new revision on the
     /// participant (a set or a delete) or kept the staged one (an extend); a restaging whose revision does not
-    /// continue the previous one records a <see cref="StagedChainBreak"/>.</summary>
+    /// continue the previous one records a <see cref="StagedChainBreak"/>. The staged value keeps the key's revision
+    /// only when every operation on the key kept it: an extend after a set stands at the new revision of the set.</summary>
     public void StageMutation(string key, byte[]? value, KeyValueState state, long revision, long expiresMs, bool noRevision, HLCTimestamp stagedAt = default, bool advancesRevision = true)
     {
         lock (registryLock)
         {
             StagedMutations ??= [];
 
+            bool keepsRevision = !advancesRevision;
+
             if (StagedMutations.TryGetValue(key, out StagedValue previous))
             {
+                keepsRevision &= previous.KeepsRevision;
+
                 CheckStagedChainLocked(key, previous, revision, stagedAt, advancesRevision);
 
                 if (previous.StagedAt > stagedAt)
                     stagedAt = previous.StagedAt;
             }
 
-            StagedMutations[key] = new StagedValue(value, state, revision, expiresMs, noRevision, stagedAt);
+            StagedMutations[key] = new StagedValue(value, state, revision, expiresMs, noRevision, stagedAt, keepsRevision);
         }
     }
 
@@ -979,8 +987,10 @@ internal class TransactionContext
         // durable-intent path instead of the manual ticket path.
         if (payload.StagedMutations is { } stagedMutations)
         {
+            bool advancesRevision = kind != OperationKind.Extend;
+
             foreach (StagedMutationEffect staged in stagedMutations)
-                StageMutation(staged.Key, staged.Value, staged.State, staged.Revision, staged.ExpiresMs, staged.NoRevision, staged.StagedAt);
+                StageMutation(staged.Key, staged.Value, staged.State, staged.Revision, staged.ExpiresMs, staged.NoRevision, staged.StagedAt, advancesRevision);
         }
 
         // A write's own point lock on the key it writes is counted by the write; only a lock taken by a lock or read

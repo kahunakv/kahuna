@@ -71,6 +71,11 @@ message PreparedIntentCommandMessage {
   // ordinary transaction. Part of the intent's digest when present. An older reader skips it, so no node may write
   // it until every node reads it.
   optional string origin = 31;
+
+  // Prepare and snapshot entries: the transaction only extended the key, so the intent stands at the revision the
+  // key already has. The staged-revision checks then admit a committed head at that revision. Not part of the
+  // intent's digest. An older reader skips it and refuses such a prepare over a head at its revision.
+  bool   keepsRevision = 32;
 }
 
 // The fields every transition in a delta has in common. A delta almost always carries one transaction attempt's

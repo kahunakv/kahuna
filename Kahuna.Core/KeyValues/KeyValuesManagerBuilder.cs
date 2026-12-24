@@ -556,7 +556,7 @@ internal sealed class KeyValuesManagerBuilder
             try
             {
                 if (KeyValueReplicator.LocalMaterializationMissing(observedOverlay, intent)
-                    && !(persistenceBackend.GetKeyValue(intent.Key) is { } row && row.Revision >= intent.Revision))
+                    && !(persistenceBackend.GetKeyValue(intent.Key) is { } row && KeyValueReplicator.HoldsCommitOf(intent, row.Revision, row.LastModified)))
                     repairReplicator.DeferCommitRepairUntilRestored(partitionId, intent);
             }
             catch (Exception ex)

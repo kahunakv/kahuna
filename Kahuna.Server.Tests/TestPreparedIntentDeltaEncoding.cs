@@ -44,7 +44,7 @@ public sealed class TestPreparedIntentDeltaEncoding
         [
             new PrepareIntentCommand(Intent(txId, epoch, "row/1")),
             new PrepareIntentCommand(Intent(txId, epoch, "row/2")),
-            new PrepareIntentCommand(Intent(txId, epoch, "row/3"))
+            new PrepareIntentCommand(Intent(txId, epoch, "row/3") with { KeepsRevision = true })
         ];
 
         PreparedIntentStore store = new();
@@ -71,6 +71,7 @@ public sealed class TestPreparedIntentDeltaEncoding
             Assert.Equal(5, intent.Revision);
             Assert.Equal(Ts(50000), intent.Expires);
             Assert.Equal(4, intent.BaseRevision);
+            Assert.Equal(key == "row/3", intent.KeepsRevision);
         }
     }
 

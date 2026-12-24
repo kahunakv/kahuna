@@ -371,7 +371,7 @@ internal sealed partial class PreparedIntentStore
             return new(KeyValueStagedBaseVerdict.Clear, -1);
 
         string? conflict = JudgeStagedBase(
-            key, transactionId, hasValidatedBase, probe.BaseRevision, (KeyValueState)probe.BaseState, probe.NoRevision, probe.Revision,
+            key, transactionId, hasValidatedBase, probe.BaseRevision, (KeyValueState)probe.BaseState, probe.NoRevision, probe.KeepsRevision, probe.Revision,
             countAbsentHeadAdmission: false, out long headRevision, out _);
 
         return new(conflict is null ? KeyValueStagedBaseVerdict.Clear : KeyValueStagedBaseVerdict.StaleBase, headRevision);
@@ -634,6 +634,16 @@ internal sealed partial class PreparedIntentStore
     /// snapshot. Returns whether the head moved. Caller holds <see cref="applyGate"/>.</summary>
     private bool RecordCommittedHead(PreparedIntent intent, int partitionId) =>
         RecordCommittedHead(intent.Key, intent.Revision, intent.State, intent.CommitTimestamp, partitionId);
+
+    /// <summary>Whether <paramref name="intent"/> only extends its key and the slice still holds the head at the
+    /// revision it keeps. The head does not move for such a commit, so <see cref="RecordCommittedHead(PreparedIntent, int)"/>
+    /// alone cannot tell it from the repeat of a settled one. The repeat needs a prepare that arrives after the
+    /// settled-identity window, which the commit admission window refuses. Caller holds <see cref="applyGate"/>.</summary>
+    private bool IsExtendOfTheCommittedHead(PreparedIntent intent, int partitionId) =>
+        intent.KeepsRevision
+        && ledgers.TryGetValue(partitionId, out PartitionLedger? ledger)
+        && ledger.Heads.TryGetValue(intent.Key, out CommittedHead head)
+        && head.Revision == intent.Revision;
 
     /// <summary>Applies a range move's seed of one key's committed head into the slice of the partition whose log
     /// carries it (see <see cref="SeedCommittedHeadCommand"/>). The same monotonic record a settlement makes, so
@@ -909,7 +919,7 @@ internal sealed partial class PreparedIntentStore
 
         broker.Publish(
             partitionId,
-            intent.State == KeyValueState.Deleted ? KeyValueWatchEventKind.Deleted : KeyValueWatchEventKind.Set,
+            WatchEventKindOf(intent),
             intent.Key,
             intent.Value,
             intent.Revision,
@@ -919,6 +929,12 @@ internal sealed partial class PreparedIntentStore
             logIndex,
             intent.Origin);
     }
+
+    /// <summary>The kind of the watch event a committed intent gives, live and on a replay.</summary>
+    internal static KeyValueWatchEventKind WatchEventKindOf(PreparedIntent intent) =>
+        intent.State == KeyValueState.Deleted ? KeyValueWatchEventKind.Deleted
+        : intent.KeepsRevision ? KeyValueWatchEventKind.Extended
+        : KeyValueWatchEventKind.Set;
 
     /// <summary>Marks one partition dirty for the checkpoint guard without consulting the routing resolver —
     /// the ledger slice belongs to the partition whose log fed it, whatever the key currently routes to. An

@@ -146,7 +146,8 @@ internal static class DurableFinalizeInputBuilder
                 BaseState: baseState,
                 RecoveryDeadline: decisionDeadline,
                 Resolution: PreparedIntentResolution.Pending,
-                Origin: origin
+                Origin: origin,
+                KeepsRevision: staged.KeepsRevision
             );
 
             DurableKeyRoute route = locate(key);

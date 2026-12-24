@@ -233,6 +233,7 @@ internal sealed partial class PreparedIntentStore
         bool materializeOnResolve = false;
         long admissionLagMs = 0;
         string? origin = null;
+        bool keepsRevision = false;
 
         int pos = 0;
         while (pos < data.Length)
@@ -271,6 +272,7 @@ internal sealed partial class PreparedIntentStore
                 case 29 << 3 | Varint: materializeOnResolve = ReadVarint(data, ref pos) != 0; break;
                 case 30 << 3 | Varint: admissionLagMs = (long)ReadVarint(data, ref pos); break;
                 case 31 << 3 | Len: origin = ReadLengthDelimitedString(data, ref pos); break;
+                case 32 << 3 | Varint: keepsRevision = ReadVarint(data, ref pos) != 0; break;
                 default: SkipField(data, ref pos, tag); break;
             }
         }
@@ -301,7 +303,8 @@ internal sealed partial class PreparedIntentStore
                         ? new HLCTimestamp(header.DeadlineNode, header.DeadlinePhysical, header.DeadlineCounter)
                         : new HLCTimestamp(deadlineNode, deadlinePhysical, deadlineCounter),
                     (PreparedIntentResolution)resolution,
-                    origin),
+                    origin,
+                    keepsRevision),
                     admissionLagMs);
 
             case PreparedIntentCommandKindMessage.PreparedIntentResolve:
@@ -495,6 +498,7 @@ internal sealed partial class PreparedIntentStore
         m.MaterializeOnResolve = false;
         m.AdmissionLagMs = 0;
         m.ClearOrigin();
+        m.KeepsRevision = false;
     }
 
     /// <summary>
@@ -693,6 +697,7 @@ internal sealed partial class PreparedIntentStore
         m.Resolution = (int)i.Resolution;
         if (i.Origin is not null)
             m.Origin = i.Origin;
+        m.KeepsRevision = i.KeepsRevision;
         return m;
     }
 
@@ -715,6 +720,7 @@ internal sealed partial class PreparedIntentStore
             ? new HLCTimestamp(m.RecoveryDeadlineNode, m.RecoveryDeadlinePhysical, m.RecoveryDeadlineCounter)
             : new HLCTimestamp(header.RecoveryDeadlineNode, header.RecoveryDeadlinePhysical, header.RecoveryDeadlineCounter),
         (PreparedIntentResolution)m.Resolution,
-        m.HasOrigin ? m.Origin : null);
+        m.HasOrigin ? m.Origin : null,
+        m.KeepsRevision);
 
 }

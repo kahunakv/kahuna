@@ -137,6 +137,60 @@ public sealed class TestKeyValueWatch : BaseCluster
     }
 
     /// <summary>
+    /// An extend in a transaction keeps the revision that the key's last commit has. Every replica reports it one
+    /// time as an extend, with no value, whether a transaction or a direct write made the key.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task TransactionalExtend_IsReportedOnce_AsAnExtend(bool materializeByReference, bool materializeOnResolve)
+    {
+        await WithCluster(configure: c =>
+        {
+            c.DurableMaterializeByReference = materializeByReference;
+            c.DurableMaterializeOnResolve = materializeOnResolve;
+        }, body: async (nodes, ct) =>
+        {
+            string space = $"watch-extend-{Guid.NewGuid():N}";
+            string written = space + "/written";
+            string direct = space + "/direct";
+            List<Collector> collectors = await OpenOnEveryNode(nodes, KeyValueWatchScope.ForPrefix(space + "/"));
+
+            await RunScript(nodes[1], "BEGIN SET @a 'x' COMMIT END", ("@a", written));
+            await Set(nodes[0], direct, "y", ct);
+
+            await RunScript(nodes[1], "BEGIN EXTEND @a 60000 COMMIT END", ("@a", written));
+            await RunScript(nodes[2], "BEGIN EXTEND @a 90000 COMMIT END", ("@a", written));
+            await RunScript(nodes[1], "BEGIN EXTEND @a 60000 COMMIT END", ("@a", direct));
+
+            // A set and an extend of one key in one transaction are one set with an expiry.
+            await RunScript(nodes[1], "BEGIN SET @a 'z' EXTEND @a 60000 COMMIT END", ("@a", written));
+
+            foreach (Collector collector in collectors)
+            {
+                List<KeyValueWatchEvent> events = await collector.WaitForEvents(6);
+                await collector.AssertNoMoreEvents(6);
+
+                List<KeyValueWatchEvent> ofWritten = [.. events.Where(e => e.Key == written)];
+                Assert.Equal(
+                    [KeyValueWatchEventKind.Set, KeyValueWatchEventKind.Extended, KeyValueWatchEventKind.Extended, KeyValueWatchEventKind.Set],
+                    ofWritten.Select(e => e.Kind));
+                Assert.Equal([0L, 0L, 0L, 1L], ofWritten.Select(e => e.Revision));
+                Assert.Equal(["x", null, null, "z"], ofWritten.Select(e => e.Value is null ? null : Encoding.UTF8.GetString(e.Value)));
+                Assert.Equal([false, true, true, true], ofWritten.Select(e => e.Expires != HLCTimestamp.Zero));
+
+                for (int i = 1; i < ofWritten.Count; i++)
+                    Assert.True(ofWritten[i].CommitTimestamp > ofWritten[i - 1].CommitTimestamp, $"event {i} is not after event {i - 1}");
+
+                List<KeyValueWatchEvent> ofDirect = [.. events.Where(e => e.Key == direct)];
+                Assert.Equal([KeyValueWatchEventKind.Set, KeyValueWatchEventKind.Extended], ofDirect.Select(e => e.Kind));
+                Assert.Null(ofDirect[1].Value);
+            }
+        });
+    }
+
+    /// <summary>
     /// The settles of concurrent commits that leave in one merged entry: every replica reports each key one time, with
     /// the identity of its own transaction, although several transactions settle at the index of one entry.
     /// </summary>

@@ -385,7 +385,17 @@ internal sealed class KeyValueReplicator
     internal static bool LocalMaterializationMissing(UnflushedKeyValueWritesIndex? overlay, PreparedIntent intent) =>
         overlay is null
         || !overlay.TryGet(intent.Key, out UnflushedKeyValueWrite pending)
-        || pending.Revision < intent.Revision;
+        || !HoldsCommitOf(intent, pending.Revision, pending.LastModified);
+
+    /// <summary>
+    /// Whether a durable copy of the key at <paramref name="revision"/>, last modified at
+    /// <paramref name="lastModified"/>, is the commit of <paramref name="intent"/> or a later one. A set and a delete
+    /// take a new revision, so the revision decides for them. An extend keeps the revision of the value it extends,
+    /// so a copy at that revision can be the value under its old expiry: there the commit timestamp decides.
+    /// </summary>
+    internal static bool HoldsCommitOf(PreparedIntent intent, long revision, HLCTimestamp lastModified) =>
+        revision > intent.Revision
+        || (revision == intent.Revision && (!intent.KeepsRevision || lastModified.CompareTo(intent.CommitTimestamp) >= 0));
 
     /// <summary>
     /// Detached coherence reconcile for a key whose resident entry stopped converging with this node's own
@@ -778,8 +788,8 @@ internal sealed class KeyValueReplicator
 
     /// <summary>
     /// Off-actor check that the committed mutation is present in this node's durable state: the unflushed
-    /// overlay at or above the intent's revision (queued for flush), or the hydration read — which folds the
-    /// overlay over the flushed backend — at or above it (already flushed). True means nothing durable is
+    /// overlay with the commit or a later one (queued for flush, see <see cref="HoldsCommitOf"/>), or the hydration
+    /// read — which folds the overlay over the flushed backend — with it (already flushed). True means nothing durable is
     /// missing; the resident entry, if it lags, converges through the ordinary notification or the
     /// streak-triggered reconcile, neither of which needs this repair. An unavailable read (no hydration seam,
     /// or a backpressured scheduler) proves nothing and reports false, letting the drive proceed — the drive
@@ -789,7 +799,7 @@ internal sealed class KeyValueReplicator
     {
         if (unflushedWrites is not null
             && unflushedWrites.TryGet(intent.Key, out UnflushedKeyValueWrite pending)
-            && pending.Revision >= intent.Revision)
+            && HoldsCommitOf(intent, pending.Revision, pending.LastModified))
             return true;
 
         Func<int, string, Task<ReadOnlyKeyValueEntry?>>? hydrate = hydrateFromBackend;
@@ -799,7 +809,7 @@ internal sealed class KeyValueReplicator
         try
         {
             ReadOnlyKeyValueEntry? row = await hydrate(partitionId, intent.Key).ConfigureAwait(false);
-            return row is not null && row.Revision >= intent.Revision;
+            return row is not null && HoldsCommitOf(intent, row.Revision, row.LastModified);
         }
         catch
         {

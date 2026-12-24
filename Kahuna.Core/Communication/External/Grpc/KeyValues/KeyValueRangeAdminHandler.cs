@@ -230,7 +230,7 @@ internal sealed class KeyValueRangeAdminHandler
             for (int i = 0; i < probes.Length; i++)
             {
                 GrpcStagedBaseProbe probe = request.Probes[i];
-                probes[i] = new KeyValueStagedBaseProbe(probe.BaseRevision, probe.BaseState, probe.Revision, probe.NoRevision);
+                probes[i] = new KeyValueStagedBaseProbe(probe.BaseRevision, probe.BaseState, probe.Revision, probe.NoRevision, probe.KeepsRevision);
             }
         }
 

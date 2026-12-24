@@ -439,10 +439,12 @@ internal sealed class KeyValueWatchReplayer
 
             if (committedNow && existing.CommitTimestamp > from && watch.Scope.Matches(key))
             {
+                KeyValueWatchEventKind kind = PreparedIntentStore.WatchEventKindOf(existing);
+
                 KeyValueWatchEvent @event = new(
                     key,
-                    existing.State == KeyValueState.Deleted ? KeyValueWatchEventKind.Deleted : KeyValueWatchEventKind.Set,
-                    watch.KeysOnly || existing.State == KeyValueState.Deleted ? null : existing.Value,
+                    kind,
+                    watch.KeysOnly || kind != KeyValueWatchEventKind.Set ? null : existing.Value,
                     existing.Revision,
                     existing.Expires,
                     existing.CommitTimestamp,

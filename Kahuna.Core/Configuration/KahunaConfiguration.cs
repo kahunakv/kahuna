@@ -1205,6 +1205,10 @@ public sealed class KahunaConfiguration
     /// A node on a build that does not record that revision judges every value head over an absence as a stale
     /// base, so it rejects such a bundle where a current node admits it. Keep this off for the duration of a
     /// rolling upgrade from such a build, and turn it on after the last node of that build is gone.</para>
+    ///
+    /// <para>The gate also admits an extend over the value it extends, although the extend stands at the revision
+    /// of the committed head. A node on a build that does not read the intent's kept-revision flag rejects such a
+    /// bundle where a current node admits it. The same rule for a rolling upgrade applies.</para>
     /// </summary>
     public bool OnePhaseApplyTimeValidation { get; set; }
 

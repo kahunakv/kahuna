@@ -29,9 +29,11 @@ public sealed class TestStagedChainContinuity
 
     private static HLCTimestamp Stamp(int n) => new(1, 1_000 + n, 0);
 
-    private static void CompleteWrite(TransactionContext ctx, int op, long revision, HLCTimestamp stampedAt, KeyValueState state = KeyValueState.Set, long expiresMs = 0)
+    private static void CompleteWrite(
+        TransactionContext ctx, int op, long revision, HLCTimestamp stampedAt, KeyValueState state = KeyValueState.Set, long expiresMs = 0, OperationKind? kind = null)
     {
-        Assert.Equal(OperationRegistrationOutcome.New, ctx.BeginOperation(Op(op), state == KeyValueState.Set ? OperationKind.Set : OperationKind.Delete, null).Outcome);
+        Assert.Equal(OperationRegistrationOutcome.New,
+            ctx.BeginOperation(Op(op), kind ?? (state == KeyValueState.Set ? OperationKind.Set : OperationKind.Delete), null).Outcome);
         OperationCompletionPayload payload = new()
         {
             ModifiedKey = Key,
@@ -112,6 +114,30 @@ public sealed class TestStagedChainContinuity
         broken.StageMutation(Key, [1], KeyValueState.Set, 5, 0, false, Stamp(1));
         broken.StageMutation(Key, [1], KeyValueState.Set, 4, 1000, false, Stamp(2), advancesRevision: false);
         Assert.NotNull(broken.StagedChainBreak);
+    }
+
+    [Fact]
+    public void RegisteredExtend_KeepsTheChain_AndTheRevisionOfTheOperationBeforeIt()
+    {
+        TransactionContext extends = NewContext();
+        CompleteWrite(extends, 1, revision: 5, Stamp(1), expiresMs: 1000, kind: OperationKind.Extend);
+        CompleteWrite(extends, 2, revision: 5, Stamp(2), expiresMs: 2000, kind: OperationKind.Extend);
+        Assert.Null(extends.StagedChainBreak);
+        Assert.Equal(5, extends.StagedMutations![Key].Revision);
+        Assert.True(extends.StagedMutations[Key].KeepsRevision);
+
+        // The set took a new revision, so the staged value no longer stands at the key's committed revision.
+        TransactionContext extendThenSet = NewContext();
+        CompleteWrite(extendThenSet, 1, revision: 5, Stamp(1), expiresMs: 1000, kind: OperationKind.Extend);
+        CompleteWrite(extendThenSet, 2, revision: 6, Stamp(2));
+        CompleteWrite(extendThenSet, 3, revision: 6, Stamp(3), expiresMs: 1000, kind: OperationKind.Extend);
+        Assert.Null(extendThenSet.StagedChainBreak);
+        Assert.False(extendThenSet.StagedMutations![Key].KeepsRevision);
+
+        TransactionContext lostPin = NewContext();
+        CompleteWrite(lostPin, 1, revision: 6, Stamp(1));
+        CompleteWrite(lostPin, 2, revision: 5, Stamp(2), expiresMs: 1000, kind: OperationKind.Extend);
+        Assert.NotNull(lostPin.StagedChainBreak);
     }
 
     [Fact]

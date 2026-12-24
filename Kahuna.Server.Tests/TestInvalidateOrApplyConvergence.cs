@@ -645,6 +645,31 @@ public sealed class TestInvalidateOrApplyConvergence : RaftTrackingTest
     }
 
     [Fact]
+    public void LocalMaterializationGate_DoesNotTakeTheExtendedValueForTheExtend()
+    {
+        PreparedIntent extend = new(
+            TransactionId: Ts(1_000), Epoch: 1, Key: "gate/extend",
+            ManifestHash: 0, RecordAnchorKey: "gate/extend",
+            CommitTimestamp: Ts(1_100),
+            State: KeyValueState.Set, Value: [1], Bucket: null,
+            Revision: 9, Expires: Ts(60_000), NoRevision: false,
+            BaseRevision: PreparedIntent.UnknownBaseRevision, BaseState: KeyValueState.Undefined,
+            RecoveryDeadline: HLCTimestamp.Zero, Resolution: PreparedIntentResolution.Pending,
+            KeepsRevision: true);
+
+        // The set of revision 9 is queued, but the apply of the extend never ran here: the old expiry is served.
+        UnflushedKeyValueWritesIndex overlay = new();
+        overlay.Record("gate/extend", [1], 9, HLCTimestamp.Zero, Ts(900), Ts(900), KeyValueState.Set, noRevision: false);
+        Assert.True(KeyValueReplicator.LocalMaterializationMissing(overlay, extend));
+
+        overlay.Record("gate/extend", [1], 9, Ts(60_000), Ts(1_100), Ts(1_100), KeyValueState.Set, noRevision: false);
+        Assert.False(KeyValueReplicator.LocalMaterializationMissing(overlay, extend));
+
+        overlay.Record("gate/extend", [2], 10, HLCTimestamp.Zero, Ts(1_050), Ts(1_050), KeyValueState.Set, noRevision: false);
+        Assert.False(KeyValueReplicator.LocalMaterializationMissing(overlay, extend));
+    }
+
+    [Fact]
     public void PendingCommitRepairRegistry_StaysArmedUntilConfirmed()
     {
         // Registry semantics only: the drive itself fails immediately against the null router and must leave

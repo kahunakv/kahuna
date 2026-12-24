@@ -380,20 +380,19 @@ internal sealed partial class TransactionCoordinator
             {
                 PreparedIntent staged = intents[i];
 
-                // Every revision-carrying write, blind ones included, must stage a revision above the committed
-                // head. A head already there is another transaction's commit of that revision: this writer staged
-                // under an exclusion lost to a leader change (its lock and intent lived in the deposed leader's
-                // memory), and committing would write a second record at that revision. Local committed-head
-                // memory answers without I/O, but it is a replica's view, so this is only an early check. The
-                // prepare fence and the bundled commit gate apply the same rule at the apply position.
-                if (!staged.NoRevision
-                    && manager.DurablePreparedIntentStore.TryGetCommittedHead(staged.Key, out long headRevision, out _)
-                    && headRevision >= staged.Revision)
+                // Every write that takes a revision, blind ones included, must stage it above the committed head,
+                // and an extend must still stand on the head it extends. A head that breaks this is another
+                // transaction's commit: this writer staged under an exclusion lost to a leader change (its lock
+                // and intent lived in the deposed leader's memory), and committing would write a second record at
+                // that revision or bring back an old value. Local committed-head memory answers without I/O, but
+                // it is a replica's view, so this is only an early check. The prepare fence and the bundled commit
+                // gate apply the same rule at the apply position.
+                if (manager.DurablePreparedIntentStore.CollidesWithCommittedHead(staged, out string? collision))
                 {
                     DurableTransactionMetrics.StagedRevisionCollisions.Add(1);
                     logger.LogWarning(
-                        "Staged revision {Revision} for {Key} is already committed (committed head is revision {HeadRevision}); the write was staged under an exclusion a leader change took away",
-                        staged.Revision, staged.Key, headRevision);
+                        "The write of transaction {TransactionId} was staged under an exclusion a leader change took away: {Reason}",
+                        input.TransactionId, collision);
                     return StagedBaseValidation.Conflict;
                 }
 

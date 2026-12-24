@@ -256,4 +256,51 @@ public sealed class TestPreparedIntentStagedBaseFence
         Assert.Equal(TransactionApplyOutcome.Applied, result.Outcome);
         Assert.False(result.StaleBase);
     }
+
+    private static PreparedIntent MakeExtend(string key, long txPhysical, long revision) =>
+        MakeIntent(key, txPhysical, revision, PreparedIntent.UnknownBaseRevision, KeyValueState.Undefined) with
+        {
+            Expires = new HLCTimestamp(0, txPhysical + 60_000, 0),
+            KeepsRevision = true
+        };
+
+    [Fact]
+    public void Extend_OfTheCommittedValue_IsAcknowledged_AndSoIsTheNextOne()
+    {
+        PreparedIntentStore store = new();
+        CommitThroughStore(store, MakeIntent("k/extend", txPhysical: 1_000, revision: 6, baseRevision: 5, KeyValueState.Set));
+
+        PreparedIntent first = MakeExtend("k/extend", txPhysical: 1_100, revision: 6);
+        Assert.False(store.CollidesWithCommittedHead(first, out _));
+        PreparedIntentApplyResult result = store.Apply(new PrepareIntentCommand(first));
+        Assert.Equal(TransactionApplyOutcome.Applied, result.Outcome);
+        Assert.False(result.StaleBase);
+
+        store.Apply(new ResolveIntentCommand(first.TransactionId, first.Epoch, first.Key, Commit: true));
+        store.Apply(new RemoveIntentCommand(first.TransactionId, first.Epoch, first.Key));
+
+        // The commit of an extend leaves the head at its revision, so the next extend and the next set are judged
+        // against the same head.
+        Assert.False(store.Apply(new PrepareIntentCommand(MakeExtend("k/extend", txPhysical: 1_200, revision: 6))).StaleBase);
+        Assert.True(store.CollidesWithCommittedHead(
+            MakeIntent("k/extend", txPhysical: 1_300, revision: 6, PreparedIntent.UnknownBaseRevision, KeyValueState.Undefined), out _));
+        Assert.False(store.CollidesWithCommittedHead(
+            MakeIntent("k/extend", txPhysical: 1_300, revision: 7, PreparedIntent.UnknownBaseRevision, KeyValueState.Undefined), out _));
+    }
+
+    [Theory]
+    [InlineData(7, KeyValueState.Set)]
+    [InlineData(7, KeyValueState.Deleted)]
+    [InlineData(6, KeyValueState.Deleted)]
+    public void Extend_OfAReplacedValue_IsFlaggedStale(long headRevision, KeyValueState headState)
+    {
+        PreparedIntentStore store = new();
+        CommitThroughStore(store, MakeIntent("k/replaced", txPhysical: 1_000, headRevision, headRevision - 1, KeyValueState.Set, headState));
+
+        // The extend carries the value of revision 6: its commit would bring that value back.
+        PreparedIntent extend = MakeExtend("k/replaced", txPhysical: 1_100, revision: 6);
+        Assert.True(store.CollidesWithCommittedHead(extend, out string? reason));
+        Assert.Contains("k/replaced", reason);
+        Assert.True(store.Apply(new PrepareIntentCommand(extend)).StaleBase);
+    }
 }

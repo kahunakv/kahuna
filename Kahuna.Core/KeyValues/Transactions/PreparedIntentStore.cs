@@ -1804,9 +1804,10 @@ internal sealed partial class PreparedIntentStore
                     // follows (both also reach this branch), not a restart replay, and not history an installed
                     // snapshot already reflects. A re-driven prepare that arrives after the settled-identity window
                     // installs a pending intent again for a transaction that already settled here; its second
-                    // settlement finds the ledger head already at its revision, so it is not reported twice.
+                    // settlement finds the ledger head already at its revision, so it is not reported twice. An
+                    // extend leaves the head at its revision, so it is reported unless a later write moved the head.
                     if (committedNow
-                        && headAdvanced
+                        && (headAdvanced || IsExtendOfTheCommittedHead(existing, partitionId))
                         && result.Outcome == TransactionApplyOutcome.Applied
                         && existing.IsPending
                         && !replay
@@ -1924,8 +1925,11 @@ internal sealed partial class PreparedIntentStore
                             DurableTransactionMetrics.StagedRevisionCollisions.Add(1);
 
                         // The revision the refused write was built on: its validated base, or — for a revision
-                        // collision — the entry it staged over, one below its staged revision.
-                        wedgeBaseRevision = revisionCollision ? fencedPrepare.Intent.Revision - 1 : fencedPrepare.Intent.BaseRevision;
+                        // collision — the entry it staged over, one below its staged revision, or at it for an
+                        // extend.
+                        wedgeBaseRevision = !revisionCollision ? fencedPrepare.Intent.BaseRevision
+                            : fencedPrepare.Intent.KeepsRevision ? fencedPrepare.Intent.Revision
+                            : fencedPrepare.Intent.Revision - 1;
                         wedgeHeadRevision = judgedHeadRevision;
                         wedgeRepairDue = TrackFenceRefusal(fencedPrepare.Intent.Key, wedgeBaseRevision, judgedHeadRevision);
 

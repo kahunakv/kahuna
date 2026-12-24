@@ -109,7 +109,7 @@ internal sealed partial class PreparedIntentStore
     private string? EvaluateStagedBaseFence(PreparedIntent intent, int partitionId, out bool revisionCollision, out long headRevision) =>
         JudgeStagedBase(
             intent.Key, intent.TransactionId, intent.HasValidatedBase, intent.BaseRevision, intent.BaseState,
-            intent.NoRevision, intent.Revision, countAbsentHeadAdmission: true, out headRevision, out revisionCollision,
+            intent.NoRevision, intent.KeepsRevision, intent.Revision, countAbsentHeadAdmission: true, out headRevision, out revisionCollision,
             sliceOf: partitionId, ownCommit: intent.CommitTimestamp);
 
     /// <summary>The ADVISORY fence decision of the replica verdict read (<see cref="EvaluateReplicaFenceVerdicts"/>)
@@ -123,7 +123,7 @@ internal sealed partial class PreparedIntentStore
     private string? JudgeStagedBase(PreparedIntent intent, bool countAbsentHeadAdmission, out long headRevision, out bool revisionCollision) =>
         JudgeStagedBase(
             intent.Key, intent.TransactionId, intent.HasValidatedBase, intent.BaseRevision, intent.BaseState,
-            intent.NoRevision, intent.Revision, countAbsentHeadAdmission, out headRevision, out revisionCollision);
+            intent.NoRevision, intent.KeepsRevision, intent.Revision, countAbsentHeadAdmission, out headRevision, out revisionCollision);
 
     /// <summary>The field form of <see cref="JudgeStagedBase(PreparedIntent, bool, out long, out bool)"/>: the
     /// replica verdict read judges a prepare this node has not applied from the fields the ask carries, against
@@ -134,7 +134,7 @@ internal sealed partial class PreparedIntentStore
     /// Caller holds <see cref="applyGate"/>.</summary>
     private string? JudgeStagedBase(
         string key, HLCTimestamp transactionId, bool hasValidatedBase, long baseRevision, KeyValueState baseState,
-        bool noRevision, long revision, bool countAbsentHeadAdmission, out long headRevision, out bool revisionCollision,
+        bool noRevision, bool keepsRevision, long revision, bool countAbsentHeadAdmission, out long headRevision, out bool revisionCollision,
         int? sliceOf = null, HLCTimestamp ownCommit = default)
     {
         headRevision = -1;
@@ -184,15 +184,15 @@ internal sealed partial class PreparedIntentStore
                 return baseConflict;
         }
 
-        string? revisionConflict = JudgeRevisionAgainstHead(key, noRevision, revision, head);
+        string? revisionConflict = JudgeRevisionAgainstHead(key, noRevision, keepsRevision, revision, head);
         revisionCollision = revisionConflict is not null;
         return revisionConflict;
     }
 
     /// <summary>
-    /// The staged-revision rule shared by the advisory fence and the deterministic bundled commit gate: a
-    /// revision-carrying write must stage a revision strictly above the key's committed head. Returns null to
-    /// admit, or the conflict reason.
+    /// The staged-revision rule shared by the coordinator's check before the proposal, the advisory fence and the
+    /// deterministic bundled commit gate: a write that takes a new revision must stage it strictly above the key's
+    /// committed head. Returns null to admit, or the conflict reason.
     ///
     /// <para>A revision identifies one committed mutation of a key, and every staging site allocates the next
     /// one from the entry it holds exclusively (a set and a delete both stage base+1), so a key's revisions
@@ -202,16 +202,40 @@ internal sealed partial class PreparedIntentStore
     /// records at one revision, the later silently replacing the earlier. A head below the staged revision is
     /// the ordinary case (non-transactional writes never feed the memory, so the head may lag the key).
     /// Revision-free writes allocate nothing and are not judged.</para>
+    ///
+    /// <para>An extend allocates nothing either: it stages the value and the revision of the entry it extends, under
+    /// a new expiry (<paramref name="keepsRevision"/>). A value head at that revision is the write it extends, or
+    /// another extend of it, so committing it cannot replace a value. Two extends of one revision are two writes of
+    /// the expiry, and the one with the later commit timestamp stays. A head above the revision is a set or a delete
+    /// that the extend did not see, and a delete at the revision ended the value: over either one the extend would
+    /// bring back an old value, so it is refused.</para>
     /// </summary>
     private static string? JudgeRevisionAgainstHead(PreparedIntent intent, CommittedHead head) =>
-        JudgeRevisionAgainstHead(intent.Key, intent.NoRevision, intent.Revision, head);
+        JudgeRevisionAgainstHead(intent.Key, intent.NoRevision, intent.KeepsRevision, intent.Revision, head);
 
-    private static string? JudgeRevisionAgainstHead(string key, bool noRevision, long revision, CommittedHead head)
+    private static string? JudgeRevisionAgainstHead(string key, bool noRevision, bool keepsRevision, long revision, CommittedHead head)
     {
         if (noRevision || head.Revision < revision)
             return null;
 
+        if (keepsRevision)
+        {
+            if (head.Revision == revision && head.State == KeyValueState.Set)
+                return null;
+
+            return $"committed head for key {key} is now revision {head.Revision}, {(head.State == KeyValueState.Set ? "a value" : "a delete")}: it replaced revision {revision}, which the staged extend keeps";
+        }
+
         return $"staged revision {revision} for key {key} is already committed: committed head is revision {head.Revision}";
+    }
+
+    /// <summary>Whether this node's committed-head memory shows that <paramref name="staged"/> cannot commit under
+    /// the staged-revision rule (<see cref="JudgeRevisionAgainstHead(PreparedIntent, CommittedHead)"/>), and why. The
+    /// coordinator asks it before it proposes anything. Lock-free, and a replica's view: false proves nothing.</summary>
+    internal bool CollidesWithCommittedHead(PreparedIntent staged, out string? reason)
+    {
+        reason = !staged.NoRevision && TryFindHead(staged.Key, out CommittedHead head) ? JudgeRevisionAgainstHead(staged, head) : null;
+        return reason is not null;
     }
 
     /// <summary>The base-versus-head rule shared by the advisory fence and the deterministic bundled commit
@@ -345,7 +369,8 @@ internal sealed partial class PreparedIntentStore
     /// same atomic batch). When the command asks for apply-time validation, each co-bundled intent's validated
     /// base and staged revision and each carried read-only dependency are additionally judged against the
     /// partition's ledger slice: a foreign undecided or committed intent on a read key, a head above the
-    /// validated base or the observed revision, a head at or above the staged revision, a value above the revision
+    /// validated base or the observed revision, a head at or above the staged revision (for an extend, a head that
+    /// replaced the revision it keeps), a value above the revision
     /// where absence was validated, or a transaction older than the slice's retention horizon or size floor rejects. Only replicated state is consulted — the intent map, the slice's heads and its
     /// watermark — so every replica of the partition reaches the same verdict for the same log entry.
     /// Evaluated under the apply gate so the (intents, heads, watermark) read is one consistent state.

@@ -1792,7 +1792,7 @@ internal sealed class DurableMaintenanceService
 
     /// <summary>The judged fields of one fenced intent, as the replica verdict ask carries them.</summary>
     private static KeyValueStagedBaseProbe ProbeOf(PreparedIntent intent) =>
-        new(intent.BaseRevision, (int)intent.BaseState, intent.Revision, intent.NoRevision);
+        new(intent.BaseRevision, (int)intent.BaseState, intent.Revision, intent.NoRevision, intent.KeepsRevision);
 
     /// <summary>
     /// The pre-decision replica fence confirmation, run by the finalizer between the prepare barrier and the

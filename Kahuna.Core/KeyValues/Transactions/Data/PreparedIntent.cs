@@ -23,6 +23,10 @@ internal enum PreparedIntentResolution
 /// cache miss, or a new leader reconstructs the same unresolved intent. The mutation is invisible as a value
 /// until the transaction's canonical decision says commit.
 /// </summary>
+/// <param name="KeepsRevision">The transaction only extended the key: the intent carries the value the key already
+/// has, at the revision the key already has, under a new expiry. The staged-revision checks read it, because such an
+/// intent stands at the revision of the committed head and not above it. A node that does not know the field reads
+/// false and refuses the prepare.</param>
 internal sealed record PreparedIntent(
     HLCTimestamp TransactionId,
     long Epoch,
@@ -42,7 +46,8 @@ internal sealed record PreparedIntent(
     KeyValueState BaseState,
     HLCTimestamp RecoveryDeadline,
     PreparedIntentResolution Resolution,
-    string? Origin = null)
+    string? Origin = null,
+    bool KeepsRevision = false)
 {
     /// <summary>The <see cref="BaseRevision"/> value marking a mutation with no validated base: the key was
     /// written without a prior read in its transaction (a blind, last-writer-wins write), so the commit-time
@@ -60,7 +65,9 @@ internal sealed record PreparedIntent(
 /// A stable digest of a prepared intent's proposed mutation and validated base, used to distinguish an exact
 /// duplicate prepare (idempotent) from a corrupt re-prepare of the same <c>(TransactionId, Epoch, Key)</c> with a
 /// different mutation (rejected). It deliberately excludes the resolution status and recovery deadline, which are
-/// not part of the mutation's identity. Fixed FNV-1a; never <see cref="object.GetHashCode"/>.
+/// not part of the mutation's identity. It also excludes <see cref="PreparedIntent.KeepsRevision"/>: the flag says
+/// how to judge the revision, and an intent that a node of an older version wrote to its snapshot comes back without
+/// it. Fixed FNV-1a; never <see cref="object.GetHashCode"/>.
 /// </summary>
 internal static class PreparedIntentDigest
 {

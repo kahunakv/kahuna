@@ -132,7 +132,8 @@ Inside the owning `KeyValueActor`, a *transactional* write (one carrying a non-z
 
 Reads inside the transaction see their own MVCC entry (read-your-own-write). Both `SET` and `DELETE`
 advance the staged revision; a delete stages a `Deleted` tombstone at the next revision, preserving the
-previous live revision for historical reads. `EXTEND` changes expiry without advancing the revision.
+previous live revision for historical reads. `EXTEND` changes expiry without advancing the revision. Two
+transactions that extend one value both write its expiry, and the later commit timestamp decides.
 
 A first latest transactional `GET` or `EXISTS` pins the committed state, including a committed-but-unsettled
 intent. If a competing commit advances the head, a follow-up read or write can answer `Aborted` immediately;
@@ -299,7 +300,11 @@ still be durably aborted), while `Commit` **cannot** — a commit requires an `U
 **The staged-base check before the first proposal.** Before step 0, and on the one-phase path again just
 before the bundle is proposed, the finalizer compares the validated base of each read-modify-write key with
 what the coordinator node knows. A committed head in the node's memory at or above the staged revision of any
-write is a conflict. A foreign intent on the key is judged by its record:
+write is a conflict. A key that the transaction only extended is the exception. An `EXTEND` keeps the revision,
+so a committed value at that revision is the value it extends, and the write is accepted. A committed delete at
+that revision, or a head above it, replaced the value and is a conflict. The prepare fence, the replica verdict
+and the one-phase commit gate apply the same rule to an extend. A foreign intent on the key is judged by its
+record:
 
 - An undecided holder decides nothing, and the attempt answers `MustRetry`.
 - A committed holder that is the validated base is accepted: the same revision for an existing base, and a
@@ -357,7 +362,8 @@ metrics scrape.
 
 The gate admits a value head at or below the revision that an absent base or an absent read records. A
 build that does not record that revision rejects such a bundle where a current build admits it, so keep
-`OnePhaseApplyTimeValidation` off during a rolling upgrade from such a build.
+`OnePhaseApplyTimeValidation` off during a rolling upgrade from such a build. The same applies to a build that
+does not know an extend from a set at the gate: it rejects the extend of a value that a transaction wrote.
 
 **A written key that another transaction's intent still holds.** The bundled prepare is refused over a held
 key, and the decision in the same batch cannot be withheld, so the attempt reads the intent store before it
@@ -523,7 +529,7 @@ up to 24).
 
 **A replica attests from its memory, not only from the applied prepare.** The ask carries the judged
 fields of every fenced intent (`KeyValueStagedBaseProbe`: the validated base revision and state, the
-staged revision, and whether the write stages a revision). A replica that holds the transaction's
+staged revision, whether the write stages a revision, and whether it only extends the key). A replica that holds the transaction's
 still-pending intent judges the intent, exactly as its apply did. A replica that does not hold it —
 the prepare has not applied there yet, or the node does not host the partition — judges the probe
 against its committed-head memory and answers `Clear` or `StaleBase` at once

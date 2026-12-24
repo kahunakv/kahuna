@@ -1864,12 +1864,14 @@ message GrpcGetStagedBaseVerdictsRequest {
 }
 
 // One key's judged fields: the validated base revision (int64 min when the write carries none) and its observed
-// state, the staged revision, and whether the write stages no revision.
+// state, the staged revision, whether the write stages no revision, and whether it only extends the key and so
+// stands at the revision the key already has (an older replica ignores that and answers StaleBase at the head).
 message GrpcStagedBaseProbe {
   int64 BaseRevision = 1;
   int32 BaseState = 2;
   int64 Revision = 3;
   bool NoRevision = 4;
+  bool KeepsRevision = 5;
 }
 
 // One key's verdict: 0 NotApplied (this node holds no matching intent and cannot attest), 1 Clear,

@@ -171,6 +171,28 @@ public sealed class TestOnePhaseApplyTimeGate
             ApplyBundle(records, intents, txId, MakeIntent("g/same", txId, revision: 6, baseRevision: 6, KeyValueState.Set), Ts(1_200)));
     }
 
+    /// <summary>An extend stands at the revision of the value it extends. Any other head at or above that revision
+    /// replaced the value.</summary>
+    [Theory]
+    [InlineData(6, KeyValueState.Set, true)]
+    [InlineData(5, KeyValueState.Set, true)]
+    [InlineData(6, KeyValueState.Deleted, false)]
+    [InlineData(7, KeyValueState.Set, false)]
+    [InlineData(7, KeyValueState.Deleted, false)]
+    public void ExtendIsAdmitted_OnlyOverTheValueItExtends(long headRevision, KeyValueState headState, bool admitted)
+    {
+        (TransactionRecordStore records, PreparedIntentStore intents) = Stores();
+        CommitThroughStore(intents, MakeIntent("g/extend", Ts(1_000), headRevision, headRevision - 1, KeyValueState.Set, headState));
+
+        HLCTimestamp txId = Ts(1_100);
+        PreparedIntent extend = MakeIntent("g/extend", txId, revision: 6,
+            baseRevision: PreparedIntent.UnknownBaseRevision, KeyValueState.Undefined) with { KeepsRevision = true };
+
+        Assert.Equal(admitted ? TransactionApplyOutcome.Applied : TransactionApplyOutcome.Rejected,
+            ApplyBundle(records, intents, txId, extend, Ts(1_200)));
+        Assert.Equal(admitted ? TransactionDecision.Commit : TransactionDecision.Undecided, records.Get(txId, 1)!.Decision);
+    }
+
     [Fact]
     public void BlindWriteAtACommittedRevision_WithoutApplyTimeValidation_IsNotJudged()
     {

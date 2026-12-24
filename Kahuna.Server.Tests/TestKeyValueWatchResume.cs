@@ -85,6 +85,52 @@ public sealed class TestKeyValueWatchResume : BaseCluster
         });
     }
 
+    /// <summary>An extend that a transaction committed while no watch was open is replayed as an extend, with no
+    /// value, although it stands at the revision of the set before it.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Resume_ReplaysATransactionalExtend_AsAnExtend(bool bundleEntry)
+    {
+        await WithCluster(lagMs: 1_000, bundleEntry: bundleEntry, body: async (nodes, ct) =>
+        {
+            string group = $"resx{Guid.NewGuid():N}|";
+            string key = group + "k";
+
+            async Task Commit(string script, KeyValueResponseType expected)
+            {
+                KeyValueTransactionResult result = await RetryOnMustRetry(nodes[1], Encoding.UTF8.GetBytes(script), null, [new KeyValueParameter { Key = "@k", Value = key }]);
+                Assert.Equal(expected, result.Type);
+            }
+
+            HLCTimestamp cursor;
+            await using (FrameCollector first = await Open(nodes[0], new(KeyValueWatchScope.ForPrefix(group)), ct))
+            {
+                await Commit("BEGIN SET @k 'v0' COMMIT END", KeyValueResponseType.Set);
+                await first.WaitUntil(c => c.Events(key).Count == 1);
+                HLCTimestamp lastSeen = first.Events(key)[^1].CommitTimestamp;
+                await first.WaitUntil(c => c.Watermarks().Any(w => w >= lastSeen), timeoutMs: 15_000);
+                cursor = first.Watermarks()[^1];
+            }
+
+            await Commit("BEGIN EXTEND @k 600000 COMMIT END", KeyValueResponseType.Extended);
+
+            foreach (KahunaManager node in nodes)
+                await WaitUntilAsync(() => node.DurablePreparedIntentStore.Get(key) is null);
+
+            await using FrameCollector resumed = await Open(nodes[2], new(KeyValueWatchScope.ForPrefix(group), ResumeFrom: cursor), ct);
+            await resumed.WaitUntil(c => c.Events(key).Count >= 1);
+
+            Assert.All(resumed.Events(key), e =>
+            {
+                Assert.Equal(KeyValueWatchEventKind.Extended, e.Kind);
+                Assert.Null(e.Value);
+                Assert.Equal(0, e.Revision);
+                Assert.NotEqual(HLCTimestamp.Zero, e.Expires);
+            });
+        });
+    }
+
     /// <summary>One-phase commits that went to the log as one bundle entry each, missed while no watch was open: the
     /// resume replays the prepare part of each bundle entry and reports each commit once, at its settle.</summary>
     [Fact]

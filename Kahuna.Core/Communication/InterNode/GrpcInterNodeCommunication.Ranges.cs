@@ -314,7 +314,8 @@ public partial class GrpcInterNodeCommunication
                     BaseRevision = probes[i].BaseRevision,
                     BaseState = probes[i].BaseState,
                     Revision = probes[i].Revision,
-                    NoRevision = probes[i].NoRevision
+                    NoRevision = probes[i].NoRevision,
+                    KeepsRevision = probes[i].KeepsRevision
                 });
             }
         }

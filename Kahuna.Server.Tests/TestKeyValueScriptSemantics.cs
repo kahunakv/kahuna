@@ -412,9 +412,7 @@ public class TestKeyValueScriptSemantics : BaseCluster
             string a = GetRandomKey() + "/a";
             string b = GetRandomKey() + "/b";
 
-            foreach (string key in new[] { a, b })
-                Assert.Equal(KeyValueResponseType.Set, (await Run(kahuna1, $"SET `{key}` 'seed'")).Type);
-
+            Assert.Equal(KeyValueResponseType.Set, (await Run(kahuna1, $"BEGIN SET `{a}` 'seed' SET `{b}` 'seed' COMMIT END")).Type);
             Assert.Equal(KeyValueResponseType.Extended, (await Run(kahuna1, $"BEGIN EXTEND `{a}` 600000 EXTEND `{b}` 600000 COMMIT END")).Type);
 
             Assert.Equal(KeyValueResponseType.Set, (await Run(kahuna1, $"BEGIN SET `{a}` 1 SET `{b}` \"two\" COMMIT END")).Type);
@@ -632,10 +630,12 @@ public class TestKeyValueScriptSemantics : BaseCluster
 
             KeyValueTransactionResult extend = await Run(kahuna1, $"BEGIN EXTEND '{key}' 60000 COMMIT END");
 
+            Assert.Equal(KeyValueResponseType.Extended, extend.Type);
             Assert.Null(extend.Value);
 
             KeyValueTransactionResult delete = await Run(kahuna1, $"BEGIN DELETE '{key}' COMMIT END");
 
+            Assert.Equal(KeyValueResponseType.Deleted, delete.Type);
             Assert.Null(delete.Value);
         }
         finally
