@@ -65,7 +65,7 @@ Number          ([0-9]+)|([0][x][0-9A-Fa-f]+)
 Decimal         ([0-9]+)(\.)([0-9]+)
 StrChs          [^\\\"\a\b\f\t\v\0]
 StrChs2         [^\\\'\a\b\f\t\v\0]
-IdChs           [^\\\'\a\b\f\n\r\t\v\0]
+IdChs           [^\\\'\`\a\b\f\n\r\t\v\0]
 DotChr          [^\r\n]
 EscChr          \\{DotChr}
 OctDig          [0-7]

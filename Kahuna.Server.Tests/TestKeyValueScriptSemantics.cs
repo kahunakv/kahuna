@@ -398,6 +398,45 @@ public class TestKeyValueScriptSemantics : BaseCluster
     }
 
     /// <summary>
+    /// A script on one line writes, extends and deletes the key each statement names, also when no single quote
+    /// stands between two keys in backticks.
+    /// </summary>
+    [Theory, CombinatorialData]
+    public async Task TestBacktickKeysOnOneLine([CombinatorialValues("memory")] string storage, [CombinatorialValues(1)] int partitions)
+    {
+        (IRaft node1, IRaft node2, IRaft node3, IKahuna kahuna1, IKahuna _, IKahuna _) =
+            await AssembleThreNodeCluster(storage, partitions, raftLogger, kahunaLogger);
+
+        try
+        {
+            string a = GetRandomKey() + "/a";
+            string b = GetRandomKey() + "/b";
+
+            foreach (string key in new[] { a, b })
+                Assert.Equal(KeyValueResponseType.Set, (await Run(kahuna1, $"SET `{key}` 'seed'")).Type);
+
+            Assert.Equal(KeyValueResponseType.Extended, (await Run(kahuna1, $"BEGIN EXTEND `{a}` 600000 EXTEND `{b}` 600000 COMMIT END")).Type);
+
+            Assert.Equal(KeyValueResponseType.Set, (await Run(kahuna1, $"BEGIN SET `{a}` 1 SET `{b}` \"two\" COMMIT END")).Type);
+            await AssertReturns(kahuna1, $"GET `{a}`", "1");
+            await AssertReturns(kahuna1, $"GET `{b}`", "two");
+            await AssertReturns(kahuna1, $"LET x = GET `{a}` LET y = GET `{b}` RETURN concat(x, y)", "1two");
+
+            await Run(kahuna1, $"FOR i IN 3..4 DO SET `{a}` i SET `{b}` i END");
+            await AssertReturns(kahuna1, $"GET `{a}`", "4");
+            await AssertReturns(kahuna1, $"GET `{b}`", "4");
+
+            Assert.Equal(KeyValueResponseType.Deleted, (await Run(kahuna1, $"BEGIN DELETE `{a}` DELETE `{b}` COMMIT END")).Type);
+            Assert.Equal(KeyValueResponseType.DoesNotExist, (await Run(kahuna1, $"EXISTS `{a}`")).Type);
+            Assert.Equal(KeyValueResponseType.DoesNotExist, (await Run(kahuna1, $"EXISTS `{b}`")).Type);
+        }
+        finally
+        {
+            await LeaveCluster(node1, node2, node3);
+        }
+    }
+
+    /// <summary>
     /// The lexer patterns always recognised backslash escapes, but the actions passed them through as
     /// literal two-character text. A line break can be written either as an escape or as a raw line break
     /// inside the quotes; both must reach the stored value unchanged.

@@ -188,6 +188,78 @@ public sealed class TestKeyValueScriptParserSyntax
         Assert.Throws<KahunaScriptException>(() => parser.Parse("SET x 'a\nSET y 1"));
     }
 
+    private static void CollectIdentifiers(NodeAst? ast, List<string> names)
+    {
+        if (ast is null)
+            return;
+
+        if (ast.nodeType == NodeType.Identifier)
+            names.Add(ast.yytext!);
+
+        CollectIdentifiers(ast.leftAst, names);
+        CollectIdentifiers(ast.rightAst, names);
+        CollectIdentifiers(ast.extendedOne, names);
+        CollectIdentifiers(ast.extendedTwo, names);
+        CollectIdentifiers(ast.extendedThree, names);
+        CollectIdentifiers(ast.extendedFour, names);
+    }
+
+    /// <summary>
+    /// A backtick identifier ends at its own closing backtick, also when the line holds more of them. The scanner
+    /// took everything up to the last backtick of the line as one name, so a script wrote one key with the text of
+    /// the statements in its name and answered success.
+    /// </summary>
+    [Theory]
+    [InlineData("SET `k/a` 1 SET `k/b` 2", NodeType.Set)]
+    [InlineData("SET `k/a` \"x\" SET `k/b` \"y\"", NodeType.Set)]
+    [InlineData("SET `k/a` 'x' SET `k/b` 'y'", NodeType.Set)]
+    [InlineData("SET `k/a` @v SET `k/b` @v", NodeType.Set)]
+    [InlineData("ESET `k/a` 1 ESET `k/b` 2", NodeType.Eset)]
+    [InlineData("DELETE `k/a` DELETE `k/b`", NodeType.Delete)]
+    [InlineData("EDELETE `k/a` EDELETE `k/b`", NodeType.Edelete)]
+    [InlineData("EXTEND `k/a` 1000 EXTEND `k/b` 1000", NodeType.Extend)]
+    [InlineData("GET `k/a` GET `k/b`", NodeType.Get)]
+    [InlineData("EXISTS `k/a` EXISTS `k/b`", NodeType.Exists)]
+    [InlineData("GET BY BUCKET `k/a` GET BY BUCKET `k/b`", NodeType.GetByBucket)]
+    public void TestBacktickIdentifiersOnOneLineAreSeparate(string script, NodeType statement)
+    {
+        NodeAst ast = parser.Parse(script);
+
+        List<string> names = [];
+        CollectIdentifiers(ast, names);
+
+        Assert.Equal(["k/a", "k/b"], names);
+        Assert.Equal(2, CountNodes(ast, statement));
+    }
+
+    /// <summary>
+    /// A backtick inside a backtick identifier is written with a backslash, and so is a single quote.
+    /// </summary>
+    [Theory]
+    [InlineData(@"GET `a\`b`", "a`b")]
+    [InlineData(@"GET `\``", "`")]
+    [InlineData(@"GET `a\\`", @"a\")]
+    [InlineData(@"GET `it\'s`", "it's")]
+    [InlineData("GET `say \"hi\"`", "say \"hi\"")]
+    public void TestBacktickIdentifierEscapes(string script, string expected)
+    {
+        List<string> names = [];
+        CollectIdentifiers(parser.Parse(script), names);
+
+        Assert.Equal([expected], names);
+    }
+
+    /// <summary>A raw backtick ends the name, so the rest of the text is an error and not a part of the name.</summary>
+    [Theory]
+    [InlineData("GET `a`b`")]
+    [InlineData("GET `a`b`c`")]
+    [InlineData("GET `a")]
+    [InlineData("SET `a` 1 SET `b 2")]
+    public void TestRawBacktickInsideAnIdentifierIsRejected(string script)
+    {
+        Assert.Throws<KahunaScriptException>(() => parser.Parse(script));
+    }
+
     /// <summary>
     /// A SWITCH keeps every CASE, every value of a multi-value CASE, and the ELSE body, in source order.
     /// </summary>

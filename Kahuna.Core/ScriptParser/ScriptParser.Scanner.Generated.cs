@@ -5,8 +5,8 @@
 //  See accompanying file GPLEXcopyright.rtf.
 //
 //  GPLEX Version:  1.2.3
-//  DateTime: 4/10/2026 10:05:12 PM
-//  GPLEX input file <ScriptParser/ScriptParser.Language.analyzer.lex - 4/10/2026 10:04:15 PM>
+//  DateTime: 12/23/2026 8:20:50 PM
+//  GPLEX input file <ScriptParser/ScriptParser.Language.analyzer.lex - 12/23/2026 8:20:48 PM>
 //  GPLEX frame file <embedded resource>
 //
 //  Option settings: verbose, parser, stack, minimize
@@ -1315,14 +1315,7 @@ namespace Kahuna.Server.ScriptParser
           30, 30, 30, 30, 30, -1, -1, -1, -1, 30, -1, 30, 30, 30, 30, 30, 
           30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 
           30, 30, 30, 30, 30}),
-/* NxS[ 185] */ // Shortest string "``"
-      new Table(0, 97, 213, new short[] {-1, 213, 213, 213, 213, 213, 
-          213, -1, -1, -1, -1, -1, -1, -1, 213, 213, 213, 213, 213, 213, 213, 213, 
-          213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 
-          213, -1, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 
-          213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 
-          213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 213, 
-          213, 213, 213, 213, 213, 213, 214, 213, 213, 213, 185}),
+/* NxS[ 185] */ new Table(0, 0, -1, null), // Shortest string "``"
 /* NxS[ 186] */ // Shortest string "@0"
       new Table(48, 75, -1, new short[] {186, 186, 186, 186, 186, 186, 
           186, 186, 186, 186, -1, -1, -1, -1, -1, -1, -1, 186, 186, 186, 186, 186, 

@@ -22,7 +22,6 @@ namespace Kahuna.Server.Tests;
 /// </summary>
 public sealed class TestScriptRefusedStatements
 {
-    // The scripts have one statement on each line: a line with two keys in backticks is not two keys for the lexer.
     private const string Waited = "waited/a";
 
     private const string Batched = "other/c";

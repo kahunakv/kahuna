@@ -285,6 +285,16 @@ second line'      -- the value is "first line\nsecond line"
 A backtick identifier must stay on one line. Other raw control characters, such as a tab, are still
 rejected inside a literal; write them as escapes.
 
+A backtick identifier ends at the first backtick that has no backslash before it, so one line can hold several
+of them:
+
+```
+SET `orders/1` 10 SET `orders/2` 20      -- two statements, two keys
+```
+
+A backtick or a single quote inside the name needs a backslash: `` `it\'s` `` is the name `it's`. A raw one is a
+script error.
+
 Any other escape is a script error. Whether `\q` was meant as `q` or as `\q` is unknowable, so neither
 reading is guessed. A literal that holds no backslash is untouched, and costs nothing.
 
