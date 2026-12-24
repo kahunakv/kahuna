@@ -151,6 +151,9 @@ public sealed class KahunaControlOptions
     [Option("cluster-placement", Required = false, HelpText = "Prints the per-partition replica placement table (replicas, roles, effective replication factor, locally hosted partitions)")]
     public bool ClusterPlacement { get; set; }
 
+    [Option("cluster-routing", Required = false, HelpText = "Prints the routing metadata a node publishes to clients: the leader endpoint of each data partition and the ranges of each key space. Narrow the key spaces with --key-space, or ask one node with --node")]
+    public bool ClusterRouting { get; set; }
+
     [Option("set-replication-factor", Required = false, HelpText = "Commits a per-partition replication-factor override; requires --partition. 0 clears the override. Tries each connected endpoint until the meta-partition leader accepts (or target one with --node)")]
     public int? SetReplicationFactor { get; set; }
 

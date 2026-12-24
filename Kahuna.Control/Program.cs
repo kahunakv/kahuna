@@ -222,6 +222,12 @@ if (IsSingleCommand(opts))
             return;
         }
 
+        if (opts.ClusterRouting)
+        {
+            await ClusterRoutingCommand.Execute(connection, opts.KeySpace, opts.Node, format);
+            return;
+        }
+
         if (opts.SetReplicationFactor.HasValue)
         {
             if (opts.Partition is null or <= 0)
@@ -489,6 +495,9 @@ static bool IsSingleCommand(KahunaControlOptions kahunaControlOptions)
     // drops into the interactive shell instead — which looks like a hang when it is driven from a
     // script. --cluster-placement and --set-replication-factor were already in that state.
     if (kahunaControlOptions.ClusterPlacement)
+        return true;
+
+    if (kahunaControlOptions.ClusterRouting)
         return true;
 
     if (kahunaControlOptions.SetReplicationFactor.HasValue)

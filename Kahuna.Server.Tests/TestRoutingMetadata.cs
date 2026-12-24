@@ -1,6 +1,9 @@
+using System.Text.Json;
 using Kahuna.Server.Communication;
 using Google.Protobuf;
 using Grpc.Core;
+using Kahuna.Client;
+using Kahuna.Client.Communication;
 using Kahuna.Client.Routing;
 using Kahuna.Communication.External.Grpc;
 using Kahuna.Server.Configuration;
@@ -456,6 +459,62 @@ public sealed class TestRoutingMetadata : BaseCluster
             await LeaveCluster(raft1, raft2, raft3);
         }
     }
+
+    /// <summary>
+    /// The public client call returns what the node publishes, on both transports, and goes to the
+    /// node the caller names rather than to the endpoint the client was built with.
+    /// </summary>
+    [Theory]
+    [InlineData("grpc")]
+    [InlineData("rest")]
+    public async Task TheClientReadsThePublishedMap_FromTheNamedNode(string transport)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        await using KahunaTestHost host = await KahunaTestHost.StartAsync(NullLoggerFactory.Instance, ct);
+
+        const string keySpace = "routing/ranged";
+        Assert.True((await host.Kahuna.RegisterKeyRangeWithOutcomeAsync(keySpace, ct)).Success);
+
+        KahunaRoutingMetadataResponse published = await host.Kahuna.GetRoutingMetadata();
+        Assert.NotEmpty(published.Leaders);
+        Assert.All(published.Leaders, static leader => Assert.NotEqual("", leader.Endpoint));
+
+        using KahunaClient client = host.Client(transport, null);
+        AssertSameMap(published, await client.GetRoutingMetadata(cancellationToken: ct));
+
+        KahunaRoutingMetadataResponse narrowed = await client.GetRoutingMetadata("routing/hashed", cancellationToken: ct);
+        KahunaRoutingKeySpaceResponse hashed = Assert.Single(narrowed.KeySpaces);
+        Assert.Equal("routing/hashed", hashed.KeySpace);
+        Assert.Equal("Hash", hashed.RoutingMode);
+        Assert.Empty(hashed.Ranges);
+
+        // Nothing listens on the endpoint this client was built with, so only the named node can answer.
+        KahunaOptions options = new();
+        using KahunaClient elsewhere = new(
+            "http://localhost:1",
+            communication: transport == "grpc" ? new GrpcCommunication(options, null) : new RestCommunication(null, options),
+            options: options);
+
+        AssertSameMap(published, await elsewhere.GetRoutingMetadata(
+            nodeUrl: transport == "grpc" ? host.GrpcUrl : host.RestUrl, cancellationToken: ct));
+    }
+
+    /// <summary>Routing metadata is optional for a transport, so a client over one without it says so.</summary>
+    [Fact]
+    public async Task AClientOverATransportWithoutRoutingMetadata_RefusesTheRead()
+    {
+        using KahunaClient client = new("http://localhost", communication: new InProcessKahunaCommunication(new FakeKahuna()));
+
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.GetRoutingMetadata(cancellationToken: TestContext.Current.CancellationToken));
+    }
+
+    private static void AssertSameMap(KahunaRoutingMetadataResponse expected, KahunaRoutingMetadataResponse actual) =>
+        Assert.Equal(
+            JsonSerializer.Serialize(expected, KahunaJsonContext.Default.KahunaRoutingMetadataResponse),
+            JsonSerializer.Serialize(actual, KahunaJsonContext.Default.KahunaRoutingMetadataResponse));
+
+    private sealed class FakeKahuna : FakeKahunaBase;
 
     /// <summary>Reads metadata straight off a node, standing in for the transport in these tests.</summary>
     private sealed class DirectMetadataTransport(IKahuna kahuna) : IKahunaRoutingTransport

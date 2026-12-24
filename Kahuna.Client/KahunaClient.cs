@@ -68,6 +68,9 @@ public class KahunaClient : IDisposable
     /// </summary>
     private readonly ClientRouteResolver? router;
 
+    /// <summary>Reads routing metadata from a node. Null when a caller-supplied transport does not implement it.</summary>
+    private readonly IKahunaRoutingTransport? routingTransport;
+
     private int currentServer;
 
     /// <summary>How many times a transaction may lose against another one before the client gives up.</summary>
@@ -173,7 +176,7 @@ public class KahunaClient : IDisposable
             effectiveRouting,
             new RouteCache(Options.RouteCacheCapacity, Options.RouteHintLifetime),
             new RoutingEndpointPolicy(urls, Options.RoutingEndpointMap, Options.AllowUnlistedRoutingEndpoints),
-            transport as IKahunaRoutingTransport,
+            routingTransport,
             GetRoundRobinUrl,
             Options.RoutingMetadataLifetime,
             Options.RoutingEndpointCooldown,
@@ -207,6 +210,7 @@ public class KahunaClient : IDisposable
         ClientEndpoints endpoints = new(this.urls, Options.RoutingEndpointCooldown);
         this.communication = new InstrumentedKahunaCommunication(new RetryingKahunaCommunication(transport, endpoints, Options.RetryTimeout));
         this.briefCommunication = new InstrumentedKahunaCommunication(new RetryingKahunaCommunication(transport, endpoints, TimeSpan.Zero));
+        this.routingTransport = transport as IKahunaRoutingTransport;
         this.router = BuildRouter(transport);
     }
     
@@ -227,6 +231,7 @@ public class KahunaClient : IDisposable
         ClientEndpoints endpoints = new(this.urls, Options.RoutingEndpointCooldown);
         this.communication = new InstrumentedKahunaCommunication(new RetryingKahunaCommunication(transport, endpoints, Options.RetryTimeout));
         this.briefCommunication = new InstrumentedKahunaCommunication(new RetryingKahunaCommunication(transport, endpoints, TimeSpan.Zero));
+        this.routingTransport = transport as IKahunaRoutingTransport;
         this.router = BuildRouter(transport);
     }
 
@@ -1617,6 +1622,27 @@ public class KahunaClient : IDisposable
     /// <param name="nodeUrl">A specific node to ask; round-robin when omitted.</param>
     public Task<KahunaClusterPlacementResponse> GetClusterPlacement(string? nodeUrl = null, CancellationToken cancellationToken = default) =>
         communication.GetClusterPlacement(string.IsNullOrEmpty(nodeUrl) ? GetRoundRobinUrl() : nodeUrl, cancellationToken);
+
+    /// <summary>
+    /// Returns the routing metadata a node publishes: the node it believes leads each data
+    /// partition, the hash rule, and the ranges of each key space. The answer is advisory and shows
+    /// the view of the answering node. An empty leader endpoint means that node knows no leader for
+    /// the partition. The call only reads: it does not change how this client routes.
+    /// </summary>
+    /// <param name="keySpace">Narrows the key spaces in the answer to one; every space when omitted.</param>
+    /// <param name="nodeUrl">A specific node to ask; round-robin when omitted.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <exception cref="NotSupportedException">The transport passed to the constructor does not implement
+    /// <see cref="IKahunaRoutingTransport"/>.</exception>
+    public Task<KahunaRoutingMetadataResponse> GetRoutingMetadata(
+        string? keySpace = null, string? nodeUrl = null, CancellationToken cancellationToken = default)
+    {
+        if (routingTransport is null)
+            throw new NotSupportedException("The transport of this client cannot read routing metadata.");
+
+        return routingTransport.GetRoutingMetadata(
+            string.IsNullOrEmpty(nodeUrl) ? GetRoundRobinUrl() : nodeUrl, keySpace, cancellationToken);
+    }
 
     /// <summary>
     /// Commits a per-partition replication-factor override (0 clears it, inheriting the global

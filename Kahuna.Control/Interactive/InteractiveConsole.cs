@@ -378,6 +378,13 @@ public static class InteractiveConsole
                     continue;
                 }
 
+                if (commandTrim.Equals("cluster routing", StringComparison.InvariantCultureIgnoreCase))
+                {
+                    history.Add(commandTrim);
+                    await ClusterRoutingCommand.Execute(connection, null, null, null);
+                    continue;
+                }
+
                 if (commandTrim.StartsWith("cluster leave", StringComparison.InvariantCultureIgnoreCase))
                 {
                     history.Add(commandTrim);

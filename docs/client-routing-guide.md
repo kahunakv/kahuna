@@ -220,6 +220,23 @@ The routing modes a node reports are its own and are not replicated, so two node
 disagree about one key space. Reading the map from a different node produces a different, and
 equally advisory, answer.
 
+### Reading the metadata
+
+```bash
+kahuna-cli --cluster-routing                                   # leader per partition, ranges per key space
+kahuna-cli --cluster-routing --key-space users                 # narrow the key spaces to one
+kahuna-cli --cluster-routing --node https://node-3:8082        # ask one node
+kahuna-cli --cluster-routing --format json | jq -c '.leaders[]'
+```
+
+In the interactive console, type `cluster routing`. The JSON output has the same fields as
+`GET /v1/cluster/routing`. In the table, a leader shown as `unknown` is an empty `endpoint` in the
+JSON: the answering node knows no leader for that partition.
+
+From code, call `KahunaClient.GetRoutingMetadata(keySpace, nodeUrl)`. It works in every routing mode
+and does not change how the client routes. A client built over a custom transport that does not
+implement `IKahunaRoutingTransport` throws `NotSupportedException`.
+
 ---
 
 ## 8. Metrics
@@ -279,8 +296,8 @@ hop, because the forward it removes crosses no real network.
 ## 10. Rolling it out
 
 1. Upgrade the servers. Hints are on by default and cost nothing to a client that ignores them.
-2. Check what a node advertises: `GET /v1/cluster/routing` reports `localEndpoint`. Confirm a client
-   can dial it, and add a `RoutingEndpointMap` if it cannot.
+2. Check what a node advertises: `kahuna-cli --cluster-routing` (or `GET /v1/cluster/routing`) reports
+   the node's own endpoint. Confirm a client can dial it, and add a `RoutingEndpointMap` if it cannot.
 3. Upgrade the clients. A client given several endpoints starts learning on its own; one given a
    single endpoint does not change. Watch `cache_hits` against `hints_rejected` — the latter climbing
    with `reason=endpoint_rejected` means step 2 is unfinished.
