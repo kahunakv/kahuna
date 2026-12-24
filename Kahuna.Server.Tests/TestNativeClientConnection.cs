@@ -297,8 +297,9 @@ public sealed class TestNativeClientConnection
         NativeAnswer answer = await next;
 
         Assert.Equal("next"u8.ToArray(), answer.Reply.Value);
-        Assert.Equal(0, connection.LateAnswerSlots);
-        Assert.Equal(0, connection.RequestsInFlight);
+
+        // The node can answer the two requests in any order, so the late answer can arrive after this one.
+        await WaitUntilAsync(() => connection.LateAnswerSlots == 0 && connection.RequestsInFlight == 0);
     }
 
     [Fact]
