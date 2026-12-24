@@ -47,11 +47,9 @@ internal sealed class ScanByPrefixCommand : BaseCommand
             cancellationToken
         );
         
-        if (response.Type is KeyValueResponseType.Aborted or KeyValueResponseType.Errored or KeyValueResponseType.MustRetry)
-        {
-            context.Action = KeyValueTransactionAction.Abort;
-            context.Status = KeyValueExecutionStatus.Stop;
-        }
+        // A refused scan has no items either, so it is told apart from an empty one before the items are counted.
+        if (!ScriptTransactionContext.IsStatementOutcome(response.Type))
+            return context.StopOnStatementFailure("SCAN BY PREFIX", keyName, durability, response.Type);
 
         // The same answer this statement returns: an empty scan is not found.
         context.LastReadType = response.Items.Count == 0 ? KeyValueResponseType.DoesNotExist : KeyValueResponseType.Get;

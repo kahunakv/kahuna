@@ -1193,12 +1193,18 @@ PresumedAbort` when the frozen decision deadline passed before the commit could 
 record is then durably aborted, so retrying the commit cannot succeed and the caller restarts the
 transaction.
 
-A script transaction reports the same three outcomes. A statement that answers `MustRetry`, `Aborted` or
-`Errored` stops the script before commit, and the script reports that statement's outcome as its own. The
-reason names the statement, the key and the durability, for example `SET orders/1 (Persistent) returned
-MustRetry`. Nothing durable happened at that point, so a `MustRetry` from a statement is safe to re-run as a
-whole script. A script that ends by its own control flow (`ROLLBACK`, `RETURN`, or no `COMMIT`) answers
-`Aborted` with the reason `Transaction aborted`.
+A script transaction reports the same outcomes. A statement ran only if it answers `Set`, `NotSet`, `Deleted`,
+`Extended`, `Get`, `Exists` or `DoesNotExist`. Every other answer stops the script before commit, and the
+script reports that answer as its own. The reason names the statement, the key and the durability, for example
+`SET orders/1 (Persistent) returned MustRetry`. Nothing durable happened at that point, so a `MustRetry` from a
+statement is safe to re-run as a whole script. A script that ends by its own control flow (`ROLLBACK`,
+`RETURN`, or no `COMMIT`) answers `Aborted` with the reason `Transaction aborted`.
+
+One answer changes on the way out. A write that meets a commit of another transaction with no decision yet
+answers `WaitingForReplication`, and the script answers `MustRetry` for it. The reason keeps the original
+answer: `SET orders/1 (Persistent) returned WaitingForReplication`. Other refusals keep their type, because a new
+run cannot change them. Examples are `InvalidInput` for an empty key and `SnapshotTooOld` for a read below the
+kept history. A script of one statement, which runs without a transaction, follows the same rules.
 
 ---
 

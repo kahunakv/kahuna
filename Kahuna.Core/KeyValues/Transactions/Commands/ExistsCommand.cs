@@ -52,8 +52,8 @@ internal sealed class ExistsCommand : BaseCommand
                 cancellationToken
             );
         
-        if (type is KeyValueResponseType.Aborted or KeyValueResponseType.Errored or KeyValueResponseType.MustRetry)
-            context.StopOnStatementFailure("EXISTS", keyName, durability, type);
+        if (!ScriptTransactionContext.IsStatementOutcome(type))
+            return context.StopOnStatementFailure("EXISTS", keyName, durability, type);
 
         context.LastReadType = type;
         context.RaiseReadDependencyFloor(ReadDependencies.Of(readTimestamp, type == KeyValueResponseType.Exists ? readOnlyContext : null));

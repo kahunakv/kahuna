@@ -588,8 +588,9 @@ public sealed class TestOnePhaseCommitWorkingSetRelease : BaseCluster
     }
 
     /// <summary>
-    /// A key the commit reported is not a pending release: when the release of the other keys is not
-    /// acknowledged, the list handed to the detached retry names those keys and not the reported one.
+    /// A key the commit reported is not a pending release: when the release of another key is not acknowledged, the
+    /// list handed to the detached retry names that key only. It names neither the reported key, which was not sent,
+    /// nor the written key, whose release was acknowledged.
     /// </summary>
     [Fact]
     public async Task Release_DoesNotRecordAReportedKeyAsUnacknowledged()
@@ -603,8 +604,8 @@ public sealed class TestOnePhaseCommitWorkingSetRelease : BaseCluster
         string reported = $"{bucket}/reported";
         string written = $"{bucket}/written";
 
-        // An empty key makes the batched release answer InvalidInput for the whole batch, so no mandatory key of
-        // the batch is acknowledged.
+        // The batched release answers InvalidInput for an empty key, so that key is not acknowledged. The other
+        // keys of the batch are released.
         TransactionContext context = new(NodeClock.System)
         {
             CoordinatorKey = bucket + "/tx",
@@ -621,7 +622,7 @@ public sealed class TestOnePhaseCommitWorkingSetRelease : BaseCluster
 
         List<PendingLockRelease>? pending = context.TakeUnacknowledgedReleases();
         Assert.NotNull(pending);
-        Assert.Equal([string.Empty, written], pending.Select(static release => release.Key).Order(StringComparer.Ordinal));
+        Assert.Equal(string.Empty, Assert.Single(pending).Key);
     }
 
     /// <summary>

@@ -56,32 +56,29 @@ internal sealed class ExtendCommand : BaseCommand
                 durability,
                 cancellationToken
             );
-        
-        switch (type)
+
+        if (!ScriptTransactionContext.IsStatementOutcome(type))
+            return context.StopOnStatementFailure("EXTEND", keyName, durability, type);
+
+        if (type == KeyValueResponseType.Extended)
         {
-            case KeyValueResponseType.Extended:
-                context.RecordModifiedKey((keyName, durability));
-                context.RaiseHighestWriteTime(lastModified);
+            context.RecordModifiedKey((keyName, durability));
+            context.RaiseHighestWriteTime(lastModified);
 
-                // Stage the extend for the durable-intent path so a transaction containing an extend stays on the
-                // durable path instead of falling back to the ticket path. An extend changes only the expiry, so
-                // the intent carries the key's current value and revision (read back within this transaction, so it
-                // sees the extend's own MVCC snapshot) plus the new relative TTL, resolved to an absolute expiry at
-                // freeze. If the value cannot be read back, staging is skipped and the transaction falls back.
-                (KeyValueResponseType readType, ReadOnlyKeyValueEntry? entry) = context.ActorTurn is { } readTurn
-                    ? await readTurn.TryGet(keyName, -1, HLCTimestamp.Zero, durability)
-                    : await manager.LocateAndTryGetValue(
-                        context.TransactionId, keyName, -1, HLCTimestamp.Zero, durability, cancellationToken);
+            // Stage the extend for the durable-intent path so a transaction containing an extend stays on the
+            // durable path instead of falling back to the ticket path. An extend changes only the expiry, so
+            // the intent carries the key's current value and revision (read back within this transaction, so it
+            // sees the extend's own MVCC snapshot) plus the new relative TTL, resolved to an absolute expiry at
+            // freeze. If the value cannot be read back, staging is skipped and the transaction falls back.
+            (KeyValueResponseType readType, ReadOnlyKeyValueEntry? entry) = context.ActorTurn is { } readTurn
+                ? await readTurn.TryGet(keyName, -1, HLCTimestamp.Zero, durability)
+                : await manager.LocateAndTryGetValue(
+                    context.TransactionId, keyName, -1, HLCTimestamp.Zero, durability, cancellationToken);
 
-                if (readType == KeyValueResponseType.Get && entry is not null)
-                    context.StageMutation(keyName, entry.Value, KeyValueState.Set, entry.Revision, expiresMs, noRevision: false, lastModified, advancesRevision: false); // an extend keeps the staged revision; it re-materializes the value under the new expiry, retaining history
-                break;
-
-            case KeyValueResponseType.Aborted or KeyValueResponseType.Errored or KeyValueResponseType.MustRetry:
-                context.StopOnStatementFailure("EXTEND", keyName, durability, type);
-                break;
+            if (readType == KeyValueResponseType.Get && entry is not null)
+                context.StageMutation(keyName, entry.Value, KeyValueState.Set, entry.Revision, expiresMs, noRevision: false, lastModified, advancesRevision: false); // an extend keeps the staged revision; it re-materializes the value under the new expiry, retaining history
         }
-        
+
         // One list, referenced by both results. The two carried identical values, so building the list
         // twice produced a second copy of the same three objects per statement. Nothing downstream
         // mutates a result's values, and the caller's result is discarded unless this is the script's

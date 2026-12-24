@@ -549,8 +549,10 @@ writes nothing while
 the batch's other writes still commit.
 
 A failed condition is not an error. The script continues, and the transaction commits whatever the
-script did write. A conflict or a retryable refusal is different: it stops the script before the guard
-runs, and the transaction reports that outcome.
+script did write. A statement that the store refused is different: a conflict, a retryable refusal, an
+invalid key, or a snapshot read below the kept history. It did not run, so it stops the script before the guard
+runs. The transaction commits nothing and reports the refusal. `NOT FOUND` is therefore never true for a
+key that could not be read, and `NOT SET` is never true for a write that could not be tried.
 
 ## `SWITCH` runs one branch, chosen by equality
 

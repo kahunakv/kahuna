@@ -15,4 +15,18 @@ internal readonly record struct ScriptStatementFailure(
     KeyValueResponseType Type)
 {
     public string Describe() => $"{Statement} {Key} ({Durability}) returned {Type}";
+
+    /// <summary>
+    /// The outcome the script reports for this statement. It is the response as it is, except for two types that
+    /// become <see cref="KeyValueResponseType.MustRetry"/>: <see cref="KeyValueResponseType.WaitingForReplication"/>,
+    /// which is lag that ends without the caller, and <see cref="KeyValueResponseType.NotApplied"/>, which is an
+    /// item its batch did not stage. Nothing of the script is committed, so a new run is safe. The clients return
+    /// every type below <see cref="KeyValueResponseType.Errored"/> as a success, so the wait must not reach them as
+    /// it is. The reason keeps the response of the statement.
+    /// </summary>
+    public KeyValueTransactionResult ToResult() => new()
+    {
+        Type = Type is KeyValueResponseType.WaitingForReplication or KeyValueResponseType.NotApplied ? KeyValueResponseType.MustRetry : Type,
+        Reason = Describe()
+    };
 }

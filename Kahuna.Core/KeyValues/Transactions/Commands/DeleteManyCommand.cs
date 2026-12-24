@@ -35,12 +35,10 @@ internal sealed class DeleteManyCommand : BaseCommand
 
         foreach (KahunaDeleteKeyValueResponseItem response in responses)
         {
-            switch (response.Type)
-            {
-                case KeyValueResponseType.Aborted or KeyValueResponseType.Errored or KeyValueResponseType.MustRetry or KeyValueResponseType.InvalidInput:
-                    context.StopOnStatementFailure("DELETE", response.Key ?? "", response.Durability, response.Type);
-                    break;
-            }
+            // The items are independent, so the ones that were deleted still join the working set below: its release
+            // removes what they staged.
+            if (!ScriptTransactionContext.IsStatementOutcome(response.Type))
+                context.StopOnStatementFailure("DELETE", response.Key ?? "", response.Durability, response.Type);
 
             if (response.Durability == lastArgument.Durability && string.Equals(response.Key, lastArgument.Key, StringComparison.Ordinal))
                 last = response;
@@ -52,6 +50,9 @@ internal sealed class DeleteManyCommand : BaseCommand
                 context.StageMutation(response.Key ?? "", null, KeyValueState.Deleted, response.Revision, 0, noRevision: false, response.LastModified); // deletes have no TTL and retain history
             }
         }
+
+        if (context.StatementFailure is { } failure)
+            return failure.ToResult();
 
         // A short-circuited answer (an invalid key, no leader) may not name the last statement's key; it then
         // stands for the whole batch.

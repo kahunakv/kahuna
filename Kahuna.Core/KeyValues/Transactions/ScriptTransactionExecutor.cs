@@ -257,11 +257,13 @@ internal sealed class ScriptTransactionExecutor
     ///
     /// <para>A statement whose response stopped the script reports that response as the script's own outcome.
     /// Nothing durable happened: the script never reached two-phase commit, and the working set is released on
-    /// the way out. So a retryable answer (a leader change, a foreign intent still settling, a fenced route)
-    /// stays <see cref="KeyValueResponseType.MustRetry"/> and the client layer retries it, as the outcome
-    /// contract requires; a conflict stays <see cref="KeyValueResponseType.Aborted"/>; a malformed statement
-    /// stays <see cref="KeyValueResponseType.Errored"/>. Flattening all three into a generic abort told clients
-    /// to restart transactions that a retry would have completed, and left no trace of which key refused.</para>
+    /// the way out. So a retryable answer (a leader change, a commit of another transaction with no decision yet,
+    /// a fenced route) is <see cref="KeyValueResponseType.MustRetry"/> and the client layer retries it, as the
+    /// outcome contract requires; a conflict stays <see cref="KeyValueResponseType.Aborted"/>; a malformed
+    /// statement stays <see cref="KeyValueResponseType.Errored"/> or <see cref="KeyValueResponseType.InvalidInput"/>;
+    /// a refusal that a new run cannot change keeps its own type (see <see cref="ScriptStatementFailure.ToResult"/>).
+    /// Flattening them into a generic abort told clients to restart transactions that a retry would have completed,
+    /// and left no trace of which key refused.</para>
     ///
     /// <para>A script that ended by its own control flow (ROLLBACK, RETURN, or no COMMIT) aborted by design and
     /// keeps the plain reason.</para>
@@ -271,7 +273,7 @@ internal sealed class ScriptTransactionExecutor
         if (context.StatementFailure is not { } failure)
             return new() { Type = KeyValueResponseType.Aborted, Reason = "Transaction aborted" };
 
-        return new() { Type = failure.Type, Reason = failure.Describe() };
+        return failure.ToResult();
     }
 
     /// <summary>
@@ -1151,6 +1153,11 @@ internal sealed class ScriptTransactionExecutor
     /// </summary>
     private async Task ExecuteTransactionInternal(ScriptTransactionContext context, NodeAst ast, CancellationToken cancellationToken)
     {
+        // The body of a FOR is entered again for each element, also after an element ended the script. The batched
+        // prefix below runs before the loop that checks the status of each statement, so it is checked here too.
+        if (context.Status == KeyValueExecutionStatus.Stop)
+            return;
+
         NodeAst[]? statements = null;
         int next = 0;
 

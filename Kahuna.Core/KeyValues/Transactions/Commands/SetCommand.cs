@@ -60,22 +60,19 @@ internal sealed class SetCommand : BaseCommand
                 cancellationToken
             );
 
-        switch (type)
+        if (!ScriptTransactionContext.IsStatementOutcome(type))
+            return context.StopOnStatementFailure("SET", keyName, durability, type);
+
+        if (type == KeyValueResponseType.Set)
         {
-            case KeyValueResponseType.Set:
-                context.RecordModifiedKey((keyName, durability));
-                context.RaiseHighestWriteTime(lastModified);
-                // Stage the value for the durable-intent path, carrying the relative TTL (0 = none). The freeze
-                // resolves it to an absolute expiry of commitTimestamp + expiresMs, so a TTL set is durable-atomic
-                // rather than falling back to the ticket path.
-                context.StageMutation(keyName, valueBytes, KeyValueState.Set, revision, options.ExpiresMs, (options.Flags & KeyValueFlags.SetNoRevision) != 0, lastModified);
-                break;
-            
-            case KeyValueResponseType.Aborted or KeyValueResponseType.Errored or KeyValueResponseType.MustRetry:
-                context.StopOnStatementFailure("SET", keyName, durability, type);
-                break;
+            context.RecordModifiedKey((keyName, durability));
+            context.RaiseHighestWriteTime(lastModified);
+            // Stage the value for the durable-intent path, carrying the relative TTL (0 = none). The freeze
+            // resolves it to an absolute expiry of commitTimestamp + expiresMs, so a TTL set is durable-atomic
+            // rather than falling back to the ticket path.
+            context.StageMutation(keyName, valueBytes, KeyValueState.Set, revision, options.ExpiresMs, (options.Flags & KeyValueFlags.SetNoRevision) != 0, lastModified);
         }
-        
+
         // Record the outcome of this statement on the context. The NOT SET guard reads it to ask whether the
         // last write took effect, and the batched forms hand it back as the script's result. It is not what
         // the prepared intent is built from — staged values are accumulated separately per key, which is why

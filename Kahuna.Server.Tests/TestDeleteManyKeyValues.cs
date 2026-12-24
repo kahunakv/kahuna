@@ -199,6 +199,9 @@ END
         }
     }
 
+    /// <summary>
+    /// Deletes that repeat a key run one at a time. The script commits all of them or, when one of them is refused, none.
+    /// </summary>
     [Theory, CombinatorialData]
     public async Task TestTransactionScriptWithDuplicateDeleteKeysDoesNotBatchAndStillBehavesCorrectly(
         [CombinatorialValues("memory")] string storage,
@@ -226,33 +229,43 @@ END
 
             Assert.Equal(KeyValueResponseType.Set, setType);
 
-            string script = $@"
-BEGIN (locking=""optimistic"")
- DELETE `{key}`
- DELETE `{key}`
- DELETE @empty
- COMMIT
-END
-";
-
-            KeyValueTransactionResult resp = await kahuna1.TryExecuteTransactionScript(
-                Encoding.UTF8.GetBytes(script),
+            // The key repeats, so the deletes run one at a time and not as a batch. The invalid delete was not tried,
+            // so it stops the script as it does in a batch, and the deletes before it are not committed.
+            KeyValueTransactionResult refused = await kahuna1.TryExecuteTransactionScript(
+                Encoding.UTF8.GetBytes($"""
+                    BEGIN (locking="optimistic")
+                     DELETE `{key}`
+                     DELETE `{key}`
+                     DELETE @empty
+                     COMMIT
+                    END
+                    """),
                 null,
                 [new() { Key = "@empty", Value = "" }]
             );
 
-            Assert.Equal(KeyValueResponseType.InvalidInput, resp.Type);
+            Assert.Equal(KeyValueResponseType.InvalidInput, refused.Type);
+            Assert.Equal(KeyValueResponseType.Get, await ReadType());
 
-            (KeyValueResponseType getType, _) = await kahuna2.LocateAndTryGetValue(
-                HLCTimestamp.Zero,
-                key,
-                -1,
-                HLCTimestamp.Zero,
-                KeyValueDurability.Persistent,
-                TestContext.Current.CancellationToken
+            // The second delete sees the first one, so it finds no key.
+            KeyValueTransactionResult deleted = await kahuna1.TryExecuteTransactionScript(
+                Encoding.UTF8.GetBytes($"""
+                    BEGIN (locking="optimistic")
+                     DELETE `{key}`
+                     DELETE `{key}`
+                     COMMIT
+                    END
+                    """),
+                null,
+                null
             );
 
-            Assert.Equal(KeyValueResponseType.DoesNotExist, getType);
+            Assert.True(deleted.Type == KeyValueResponseType.DoesNotExist, $"the script answered {deleted.Type} ({deleted.Reason})");
+            Assert.Equal(KeyValueResponseType.DoesNotExist, await ReadType());
+
+            async Task<KeyValueResponseType> ReadType() =>
+                (await kahuna2.LocateAndTryGetValue(
+                    HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, TestContext.Current.CancellationToken)).Item1;
         }
         finally
         {

@@ -46,8 +46,9 @@ internal sealed class GetByBucketCommand : BaseCommand
             cancellationToken
         );
         
-        if (response.Type is KeyValueResponseType.Aborted or KeyValueResponseType.Errored or KeyValueResponseType.MustRetry)
-            context.StopOnStatementFailure("GET BY BUCKET", keyName, durability, response.Type);
+        // A refused read has no items either, so it is told apart from an empty bucket before the items are counted.
+        if (!ScriptTransactionContext.IsStatementOutcome(response.Type))
+            return context.StopOnStatementFailure("GET BY BUCKET", keyName, durability, response.Type);
 
         // The same answer this statement returns: an empty bucket is not found.
         context.LastReadType = response.Items.Count == 0 ? KeyValueResponseType.DoesNotExist : KeyValueResponseType.Get;

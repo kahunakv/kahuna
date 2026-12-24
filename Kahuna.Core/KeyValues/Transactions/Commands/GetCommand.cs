@@ -55,8 +55,8 @@ internal sealed class GetCommand : BaseCommand
                 cancellationToken
             );
         
-        if (type is KeyValueResponseType.Aborted or KeyValueResponseType.Errored or KeyValueResponseType.MustRetry)
-            context.StopOnStatementFailure("GET", keyName, durability, type);
+        if (!ScriptTransactionContext.IsStatementOutcome(type))
+            return context.StopOnStatementFailure("GET", keyName, durability, type);
 
         context.LastReadType = type;
         context.RaiseReadDependencyFloor(ReadDependencies.Of(readTimestamp, type == KeyValueResponseType.Get ? readOnlyContext : null));

@@ -730,6 +730,9 @@ internal sealed class LocatorLockOperations
 
     /// <summary>
     /// Locates the leader node for the given keys and executes the TryReleaseManyExclusiveLocks request.
+    /// An empty key answers <see cref="KeyValueResponseType.InvalidInput"/> for itself only, and the other keys are
+    /// released: a transaction that tried an empty key would otherwise keep every key it staged until its intents
+    /// lapse.
     /// </summary>
     /// <param name="transactionId"></param>
     /// <param name="keys"></param>
@@ -746,11 +749,16 @@ internal sealed class LocatorLockOperations
         Dictionary<string, List<(string key, KeyValueDurability durability)>> acquisitionPlan = [];
 
         Dictionary<int, string> leaderByPartition = [];
-        
+
+        List<(KeyValueResponseType, string, KeyValueDurability)> responses = new(keys.Count);
+
         foreach ((string key, KeyValueDurability durability) key in keys)
         {
             if (string.IsNullOrEmpty(key.key))
-                return [(KeyValueResponseType.InvalidInput, key.key, key.durability)];
+            {
+                responses.Add((KeyValueResponseType.InvalidInput, key.key, key.durability));
+                continue;
+            }
 
             int partitionId = routing.RouteKey(key.key);
             string? leader = await routing.TryWaitForLeader(partitionId, leaderByPartition, cancelationToken);
@@ -765,7 +773,6 @@ internal sealed class LocatorLockOperations
         
         Lock lockSync = new();
         List<Task> tasks = new(acquisitionPlan.Count);
-        List<(KeyValueResponseType, string, KeyValueDurability)> responses = new(keys.Count);
         
         // Requests to nodes are sent in parallel
         foreach ((string leader, List<(string key, KeyValueDurability durability)> xkeys) in acquisitionPlan)

@@ -27,16 +27,33 @@ internal sealed class ScriptTransactionContext(NodeClock clock) : TransactionCon
     internal ScriptStatementFailure? StatementFailure { get; private set; }
 
     /// <summary>
-    /// Stops the script because a statement's response cannot be built on: a retryable refusal, a conflict, or
-    /// a malformed request. Marks the transaction for abort so nothing staged so far is committed, and records
-    /// the statement so the script reports that response, not a generic abort, as its outcome. The first
-    /// failure wins: once the script is stopped no later statement runs, so a second call is a no-op.
+    /// Whether a response says what its statement did or found. Every other response means that the statement did
+    /// not run, so the script must stop on it (<see cref="StopOnStatementFailure"/>): a script that continued would
+    /// commit without that write, or would take a key it could not read for an absent key. The rule names the
+    /// answers and not the refusals, so a response type added later stops a script until it is listed here.
     /// </summary>
-    internal void StopOnStatementFailure(string statement, string key, KeyValueDurability durability, KeyValueResponseType type)
+    internal static bool IsStatementOutcome(KeyValueResponseType type) =>
+        type is KeyValueResponseType.Set or KeyValueResponseType.NotSet or KeyValueResponseType.Deleted
+            or KeyValueResponseType.Extended or KeyValueResponseType.Get or KeyValueResponseType.Exists
+            or KeyValueResponseType.DoesNotExist;
+
+    /// <summary>
+    /// Stops the script because a statement's response is not an answer (<see cref="IsStatementOutcome"/>): a
+    /// retryable refusal, a conflict, or a malformed request. Marks the transaction for abort so nothing staged so
+    /// far is committed, and records the statement so the script reports that response, not a generic abort, as its
+    /// outcome. The first failure wins: once the script is stopped no later statement runs, and the later items of
+    /// a batch do not replace it.
+    /// </summary>
+    /// <returns>The outcome of the script. A script that is one statement answers it directly.</returns>
+    internal KeyValueTransactionResult StopOnStatementFailure(string statement, string key, KeyValueDurability durability, KeyValueResponseType type)
     {
         Action = KeyValueTransactionAction.Abort;
         Status = KeyValueExecutionStatus.Stop;
-        StatementFailure ??= new ScriptStatementFailure(statement, key, durability, type);
+
+        ScriptStatementFailure failure = StatementFailure ?? new ScriptStatementFailure(statement, key, durability, type);
+        StatementFailure = failure;
+
+        return failure.ToResult();
     }
 
     /// <summary>

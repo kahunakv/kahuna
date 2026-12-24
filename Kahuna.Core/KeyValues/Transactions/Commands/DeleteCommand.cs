@@ -47,20 +47,17 @@ internal sealed class DeleteCommand : BaseCommand
                 durability,
                 cancellationToken
             );
-        
-        switch (type)
+
+        if (!ScriptTransactionContext.IsStatementOutcome(type))
+            return context.StopOnStatementFailure("DELETE", keyName, durability, type);
+
+        if (type == KeyValueResponseType.Deleted)
         {
-            case KeyValueResponseType.Deleted:
-                context.RecordModifiedKey((keyName, durability));
-                context.RaiseHighestWriteTime(lastModified);
-                context.StageMutation(keyName, null, KeyValueState.Deleted, revision, 0, noRevision: false, lastModified); // deletes have no TTL and retain history
-                break;
-            
-            case KeyValueResponseType.Aborted or KeyValueResponseType.Errored or KeyValueResponseType.MustRetry:
-                context.StopOnStatementFailure("DELETE", keyName, durability, type);
-                break;
+            context.RecordModifiedKey((keyName, durability));
+            context.RaiseHighestWriteTime(lastModified);
+            context.StageMutation(keyName, null, KeyValueState.Deleted, revision, 0, noRevision: false, lastModified); // deletes have no TTL and retain history
         }
-        
+
         // One list, referenced by both results. The two carried identical values, so building the list
         // twice produced a second copy of the same three objects per statement. Nothing downstream
         // mutates a result's values, and the caller's result is discarded unless this is the script's

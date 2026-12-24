@@ -41,23 +41,23 @@ internal sealed class SetManyCommand : BaseCommand
         // one at a time, so its result is the response of its last statement, found by key and durability.
         KahunaSetKeyValueRequestItem lastArgument = arguments[^1];
         KahunaSetKeyValueResponseItem? last = null;
+        KahunaSetKeyValueResponseItem? unstaged = null;
 
         foreach (KahunaSetKeyValueResponseItem response in responses)
         {
-            switch (response.Type)
-            {
-                case KeyValueResponseType.Aborted or KeyValueResponseType.Errored or KeyValueResponseType.MustRetry:
-                    context.StopOnStatementFailure("SET", response.Key ?? "", response.Durability, response.Type);
-                    break;
-            }
+            // An item that was not staged names no cause of its own, so the refused item of the batch is reported.
+            if (response.Type == KeyValueResponseType.NotApplied)
+                unstaged ??= response;
+            else if (!ScriptTransactionContext.IsStatementOutcome(response.Type))
+                context.StopOnStatementFailure("SET", response.Key ?? "", response.Durability, response.Type);
 
             if (response.Durability == lastArgument.Durability && string.Equals(response.Key, lastArgument.Key, StringComparison.Ordinal))
                 last = response;
 
-            // Only a confirmed write joins the working set, as with the single set. A conditional set whose
-            // condition failed (NotSet) wrote nothing, and the batch then staged none of its siblings either
-            // (NotApplied): recording either would leave a modified key with no staged value, which the commit
-            // refuses.
+            // Only a confirmed write joins the working set, as with the single set, also in a batch that stops the
+            // script: the release of the working set removes what the batch staged. A conditional set whose condition
+            // failed (NotSet) wrote nothing, and an unstaged item (NotApplied) wrote nothing either: recording one
+            // would leave a modified key with no staged value, which the commit refuses.
             if (response.Type != KeyValueResponseType.Set || response.Key is null)
                 continue;
 
@@ -69,6 +69,14 @@ internal sealed class SetManyCommand : BaseCommand
             if (argumentsByKey.TryGetValue((response.Key, response.Durability), out KahunaSetKeyValueRequestItem? argument))
                 context.StageMutation(response.Key, argument.Value, KeyValueState.Set, response.Revision, argument.ExpiresMs, (argument.Flags & KeyValueFlags.SetNoRevision) != 0, response.LastModified);
         }
+
+        // After the items, so the first refused item is the one reported. Without a refused item, the unstaged one
+        // still stops the script: its write is not in the transaction.
+        if (unstaged is not null)
+            context.StopOnStatementFailure("SET", unstaged.Key ?? "", unstaged.Durability, unstaged.Type);
+
+        if (context.StatementFailure is { } failure)
+            return failure.ToResult();
 
         // A short-circuited answer (an invalid key, no leader) may not name the last statement's key; it then
         // stands for the whole batch.
@@ -106,8 +114,8 @@ internal sealed class SetManyCommand : BaseCommand
     /// none: a statement whose condition fails answers <c>NotSet</c> and leaves every other item of the batch unstaged
     /// (<c>NotApplied</c>). Run one at a time, a failed condition stops nothing, so the items the refusal left
     /// unstaged are sent again without the refused ones, until every item has its own answer. Each round removes at
-    /// least the refused items, so the loop ends. A transient answer (a conflict, an abort) ends the statement
-    /// anyway, so nothing is resent after one.
+    /// least the refused items, so the loop ends. An item whose answer is not an outcome (a conflict, a wait, an
+    /// invalid key) stops the script anyway, so nothing is resent after one.
     /// </summary>
     private static async Task<List<KahunaSetKeyValueResponseItem>> SetManyAsStatements(
         KeyValuesManager manager,
@@ -123,8 +131,7 @@ internal sealed class SetManyCommand : BaseCommand
 
             foreach (KahunaSetKeyValueResponseItem response in responses)
             {
-                if (response.Type is KeyValueResponseType.Aborted or KeyValueResponseType.Errored or KeyValueResponseType.MustRetry
-                    or KeyValueResponseType.WaitingForReplication or KeyValueResponseType.InvalidInput)
+                if (response.Type != KeyValueResponseType.NotApplied && !ScriptTransactionContext.IsStatementOutcome(response.Type))
                     return responses;
 
                 if (response.Type == KeyValueResponseType.NotApplied && response.Key is not null
