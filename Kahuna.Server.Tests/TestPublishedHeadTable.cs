@@ -5,6 +5,7 @@ using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Ranges;
+using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
@@ -535,10 +536,15 @@ public sealed class TestPublishedHeadTable : RaftTrackingTest
         Assert.Equal(0, context.PublishedHeads.PinsInFlightCount);
     }
 
+    /// <summary>
+    /// The collector evicted the entry before the reader registered its pin. The reader finds its record retracted,
+    /// so it did not serve the read, and the pin it still sends must not cost the transaction the key.
+    /// </summary>
     [Fact]
-    public void ReadPin_OnAnEvictedEntry_TakesTheKeyFromTheTransaction()
+    public void ReadPin_RegisteredAfterTheEviction_LeavesTheKeyToTheTransaction()
     {
-        (KeyValueContext context, RaftManager raft) = CreateContext();
+        KahunaConfiguration config = CreateConfiguration();
+        (KeyValueContext context, RaftManager raft) = CreateContext(config);
         RecordReadPinHandler pins = new(context);
         HLCTimestamp now = Now(raft);
         HLCTimestamp tx = Now(raft);
@@ -546,12 +552,175 @@ public sealed class TestPublishedHeadTable : RaftTrackingTest
         KeyValueEntry entry = Insert(context, "p/2", "v1", 1, now);
         context.FlushHeadPublications();
         PublishedHead observed = entry.Published!;
-        context.RemoveStoreEntry("p/2");
 
+        config.MaxEntriesPerActor = 0;
+        new TryCollectHandler(context).Execute();
+        context.FlushHeadPublications();
+        Assert.False(context.Store.ContainsKey("p/2"));
+
+        Assert.True(context.PublishedHeads.TryRegisterPin(tx, "p/2", observed, out _));
+        Assert.True(observed.IsRetracted);
         pins.Execute(PinRequest("p/2", tx, observed));
 
-        Assert.True(context.HasYieldedIntent("p/2", tx));
+        Assert.False(context.HasYieldedIntent("p/2", tx));
+        Assert.Equal(0, context.PublishedHeads.PinsInFlightCount);
         Assert.False(context.Store.ContainsKey("p/2"));
+    }
+
+    /// <summary>
+    /// The eviction of a partition does not keep an entry for a pin on its way. A transaction that read the key off
+    /// the actor loses it, whatever the pin finds when it lands. Other transactions and other keys are not touched.
+    /// </summary>
+    [Fact]
+    public void EvictPartition_TakesTheKeyFromATransactionWhosePinIsOnItsWay()
+    {
+        (KeyValueContext context, RaftManager raft) = CreateContext();
+        RecordReadPinHandler pins = new(context);
+        HLCTimestamp now = Now(raft);
+        HLCTimestamp tx = Now(raft);
+        HLCTimestamp other = Now(raft);
+
+        KeyValueEntry entry = Insert(context, "e/1", "v1", 1, now);
+        Insert(context, "e/2", "v1", 1, now);
+        context.FlushHeadPublications();
+        PublishedHead observed = entry.Published!;
+        Assert.True(context.PublishedHeads.TryRegisterPin(tx, "e/1", observed, out _));
+
+        // A pin on a key that this eviction does not remove.
+        Assert.True(context.PublishedHeads.TryRegisterPin(other, "absent/1", observed, out _));
+
+        new EvictPartitionHandler(context).Execute(new KeyValueRequest(KeyValueRequestType.EvictPartition, HLCTimestamp.Zero, HLCTimestamp.Zero, "",
+            null, null, -1, KeyValueFlags.None, 0, HLCTimestamp.Zero, KeyValueDurability.Persistent, 0, OwnerOf(context, raft, "e/1"), default));
+
+        Assert.Equal(0, context.Store.Count);
+        Assert.True(context.HasYieldedIntent("e/1", tx));
+        Assert.Equal(1, context.YieldedIntentCount);
+
+        pins.Execute(PinRequest("e/1", tx, observed));
+        Assert.True(context.HasYieldedIntent("e/1", tx));
+        Assert.Equal(1, context.PublishedHeads.PinsInFlightCount);
+    }
+
+    /// <summary>
+    /// Every pass of the collector keeps an entry that a transaction read off the actor while the pin of that read
+    /// is on its way, and evicts the entries next to it. The kept entry has a live record again after the turn, the
+    /// pin lands on it, and the pass finds it again afterwards.
+    /// </summary>
+    [Theory]
+    [InlineData("tombstone")]
+    [InlineData("expiry")]
+    [InlineData("lru")]
+    [InlineData("idle")]
+    public void Collect_KeepsAnEntryWhosePinIsOnItsWay_AndEvictsItAfterThePinLanded(string pass)
+    {
+        KahunaConfiguration config = CreateConfiguration();
+        (KeyValueContext context, RaftManager raft) = CreateContext(config);
+        TryCollectHandler collector = new(context);
+        RecordReadPinHandler pins = new(context);
+        HLCTimestamp now = Now(raft);
+        HLCTimestamp tx = Now(raft);
+        HLCTimestamp idleSince = new(now.N, now.L - (long)config.CacheEntryTtl.TotalMilliseconds - 60_000, 0);
+        HLCTimestamp? lastUsed = pass == "idle" ? idleSince : null;
+
+        KeyValueEntry read = Insert(context, "c/read", "v1", 1, now, lastUsed);
+        KeyValueEntry unread = Insert(context, "c/unread", "v1", 1, now, lastUsed);
+        context.FlushHeadPublications();
+        PublishedHead observed = read.Published!;
+        Assert.True(context.PublishedHeads.TryRegisterPin(tx, "c/read", observed, out _));
+
+        foreach (KeyValueEntry entry in new[] { read, unread })
+        {
+            switch (pass)
+            {
+                case "tombstone":
+                    entry.State = KeyValueState.Deleted;
+                    entry.Value = null;
+                    context.EnqueueTombstone(entry.StoreKey!);
+                    break;
+
+                case "expiry":
+                    entry.Expires = new HLCTimestamp(now.N, now.L - 1_000, 0);
+                    context.EnqueueExpiry(entry.StoreKey!, entry.Expires);
+                    break;
+            }
+        }
+
+        if (pass == "lru")
+            config.MaxEntriesPerActor = 0;
+
+        context.FlushHeadPublications();
+        collector.Execute();
+        context.FlushHeadPublications();
+
+        Assert.Same(read, context.Store.Get("c/read"));
+        Assert.False(context.Store.ContainsKey("c/unread"));
+        AssertEvictedOnce(collector.LastCycleStats, pass);
+        AssertTableMatchesStore(context);
+
+        // The keep counted as a use of the entry, so the idle pass needs the entry to be idle again.
+        if (pass == "idle")
+            read.LastUsed = idleSince;
+
+        // The pin lands on the entry that was read, and the transaction keeps the key.
+        pins.Execute(PinRequest("c/read", tx, observed));
+        context.FlushHeadPublications();
+        Assert.Equal(1L, read.MvccEntries![tx].Revision);
+        Assert.False(context.HasYieldedIntent("c/read", tx));
+        Assert.Equal(0, context.PublishedHeads.PinsInFlightCount);
+
+        collector.Execute();
+        context.FlushHeadPublications();
+        Assert.False(context.Store.ContainsKey("c/read"));
+        AssertEvictedOnce(collector.LastCycleStats, pass);
+        AssertTableMatchesStore(context);
+    }
+
+    private static void AssertEvictedOnce(CollectCycleStats stats, string pass)
+    {
+        Assert.Equal(1, stats.TotalEvicted);
+        Assert.Equal(pass == "tombstone" ? 1 : 0, stats.TombstoneEvicted);
+        Assert.Equal(pass == "expiry" ? 1 : 0, stats.ExpiryEvicted);
+        Assert.Equal(pass == "lru" ? 1 : 0, stats.LruEvicted);
+        Assert.Equal(pass == "idle" ? 1 : 0, stats.IdleEvicted);
+    }
+
+    /// <summary>
+    /// A registration whose pin never lands holds its entry while the transaction can exist, and not longer.
+    /// </summary>
+    [Fact]
+    public void Collect_EvictsAnEntryWhosePinNeverLands_AfterTheLifespanOfItsTransaction()
+    {
+        KahunaConfiguration config = CreateConfiguration();
+        (KeyValueContext context, RaftManager raft) = CreateContext(config);
+        TryCollectHandler collector = new(context);
+        HLCTimestamp now = Now(raft);
+        long lifespanMs = TransactionCoordinator.SessionMaxLifespanMs(config);
+
+        KeyValueEntry entry = Insert(context, "c/lost", "v1", 1, now);
+        context.FlushHeadPublications();
+        PublishedHead observed = entry.Published!;
+        config.MaxEntriesPerActor = 0;
+
+        HLCTimestamp running = new(now.N, now.L - lifespanMs + 60_000, 0);
+        Assert.True(context.PublishedHeads.TryRegisterPin(running, "c/lost", observed, out _));
+
+        for (int i = 0; i < 3; i++)
+        {
+            collector.Execute();
+            context.FlushHeadPublications();
+            Assert.True(context.Store.ContainsKey("c/lost"));
+        }
+
+        context.PublishedHeads.ForgetPin(running, "c/lost", observed);
+
+        HLCTimestamp gone = new(now.N, now.L - lifespanMs - 1_000, 0);
+        Assert.True(context.PublishedHeads.TryRegisterPin(gone, "c/lost", observed, out _));
+
+        collector.Execute();
+        context.FlushHeadPublications();
+        Assert.False(context.Store.ContainsKey("c/lost"));
+        Assert.Equal(0, context.PublishedHeads.PinsInFlightCount);
+        AssertTableMatchesStore(context);
     }
 
     [Fact]

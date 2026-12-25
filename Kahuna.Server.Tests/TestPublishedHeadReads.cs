@@ -15,6 +15,7 @@ using Kommander.Communication.Memory;
 using Kommander.Discovery;
 using Kommander.Time;
 using Kommander.WAL;
+using Kommander.WAL.IO;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Nixie;
@@ -547,6 +548,143 @@ public sealed class TestPublishedHeadReads : RaftTrackingTest
     }
 
     /// <summary>
+    /// The collector runs between a transaction's read of a key from the record and the landing of its pin. The
+    /// entry stays resident, the pin lands on it, and the transaction writes the key it read.
+    /// </summary>
+    [Fact]
+    public async Task CollectBeforeThePinLands_KeepsTheEntry_AndTheTransactionWritesTheKey()
+    {
+        await using ActorRig rig = await ActorRig.CreateAsync(this, persistent: true);
+        const string key = "evict/served";
+        const string neighbor = "evict/neighbor";
+        rig.InsertPersisted(key, "v1");
+        rig.InsertPersisted(neighbor, "v1");
+        HLCTimestamp tx = rig.Now();
+
+        // A reader that registered its pin and is about to answer from the record and send the pin.
+        KeyValueEntry resident = rig.Context.Store.Get(key)!;
+        Assert.True(rig.Context.PublishedHeads.TryGet(key, out PublishedHead observed) && !observed.IsRetracted);
+        Assert.True(rig.Context.PublishedHeads.TryRegisterPin(tx, key, observed, out _));
+
+        rig.Context.Configuration.MaxEntriesPerActor = 0;
+        await rig.CollectAsync();
+        Assert.Same(resident, rig.Context.Store.Get(key));
+        Assert.False(rig.Context.Store.ContainsKey(neighbor));
+
+        rig.Ring.Send(KeyValueRequestPool.RentReadPin(key, tx, KeyValueDurability.Persistent, observed));
+        await WaitUntil(() => rig.MvccStateOf(key, tx) == PublishedMvccState.PinAtHead);
+        Assert.Equal(0, rig.Context.PublishedHeads.PinsInFlightCount);
+
+        KeyValueResponse? written = await rig.AskAsync(TxSet(key, "v2", tx, KeyValueDurability.Persistent));
+        Assert.Equal(KeyValueResponseType.Set, written!.Type);
+        Assert.Equal(2L, written.Revision);
+    }
+
+    /// <summary>
+    /// The opposite order: the collector evicts the entry after a reader took its record and before the reader
+    /// registered a pin. The reader does not serve the record. The actor answers the read, and the pin that finds
+    /// no entry does not take the key from the transaction.
+    /// </summary>
+    [Fact]
+    public async Task EvictionBeforeTheReaderRegisters_SendsTheReadToTheActor_AndTheTransactionWritesTheKey()
+    {
+        await using ActorRig rig = await ActorRig.CreateAsync(this, persistent: true);
+        const string key = "evict/refused";
+        rig.InsertPersisted(key, "v1");
+        HLCTimestamp tx = rig.Now();
+
+        Assert.True(rig.Context.PublishedHeads.TryGet(key, out PublishedHead taken) && !taken.IsRetracted);
+
+        rig.Context.Configuration.MaxEntriesPerActor = 0;
+        await rig.CollectAsync();
+        Assert.False(rig.Context.Store.ContainsKey(key));
+
+        Assert.False(rig.Reader.TryServe(rig.Ring, rig.Context.PublishedHeads, taken, tx, key, HLCTimestamp.Zero,
+            KeyValueDurability.Persistent, default, rig.Now(), 0, out _, out PublishedReadFallback fallback));
+        Assert.Equal(PublishedReadFallback.Retracted, fallback);
+
+        KeyValueResponse? viaActor = await rig.AskAsync(Get(key, tx, KeyValueDurability.Persistent));
+        Assert.Equal(KeyValueResponseType.Get, viaActor!.Type);
+        Assert.Equal("v1", Encoding.UTF8.GetString(viaActor.Entry!.Value!));
+        Assert.Equal(0, rig.Context.PublishedHeads.PinsInFlightCount);
+
+        KeyValueResponse? written = await rig.AskAsync(TxSet(key, "v2", tx, KeyValueDurability.Persistent));
+        Assert.Equal(KeyValueResponseType.Set, written!.Type);
+        Assert.Equal(2L, written.Revision);
+    }
+
+    /// <summary>
+    /// Transactions that read and then write their own keys, while the collector evicts every clean entry it finds.
+    /// No transaction touches the key of another, so no write is refused, whichever way each read and each eviction
+    /// fall. Both read paths must run for the test to say anything.
+    /// </summary>
+    [Fact]
+    public async Task TransactionsOnTheirOwnKeys_WhileTheCollectorEvicts_AreNeverAborted()
+    {
+        const int workers = 4;
+        const int rounds = 3_000;
+
+        await using ActorRig rig = await ActorRig.CreateAsync(this, persistent: true);
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        for (int w = 0; w < workers; w++)
+            rig.InsertPersisted($"own/{w}", "v1");
+
+        rig.Context.Configuration.MaxEntriesPerActor = 0;
+
+        int served = 0;
+        int viaActor = 0;
+        using CancellationTokenSource done = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        Task collecting = Task.Run(async () =>
+        {
+            while (!done.IsCancellationRequested)
+                await rig.CollectAsync();
+        }, ct);
+
+        async Task RunWorker(string key)
+        {
+            for (int i = 0; i < rounds; i++)
+            {
+                HLCTimestamp tx = rig.Now();
+
+                if (rig.Reader.TryRead(tx, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, KeyValueReadMode.Default, out ReadOnlyKeyValueEntry? entry))
+                    Interlocked.Increment(ref served);
+                else
+                {
+                    KeyValueResponse? read = await rig.AskAsync(Get(key, tx, KeyValueDurability.Persistent));
+                    Assert.Equal(KeyValueResponseType.Get, read!.Type);
+                    entry = read.Entry;
+                    Interlocked.Increment(ref viaActor);
+                }
+
+                Assert.Equal(1L, entry!.Revision);
+
+                KeyValueResponse? written = await rig.AskAsync(TxSet(key, "v2", tx, KeyValueDurability.Persistent));
+                Assert.True(written!.Type == KeyValueResponseType.Set, $"round {i} of {key}: {written.Type}");
+                Assert.Equal(2L, written.Revision);
+
+                KeyValueResponse? released = await rig.AskAsync(Request(KeyValueRequestType.TryReleaseExclusiveLock, key, tx, durability: KeyValueDurability.Persistent));
+                Assert.Equal(KeyValueResponseType.Unlocked, released!.Type);
+            }
+        }
+
+        try
+        {
+            await Task.WhenAll(Enumerable.Range(0, workers).Select(w => Task.Run(() => RunWorker($"own/{w}"), ct)));
+        }
+        finally
+        {
+            await done.CancelAsync();
+            await collecting;
+        }
+
+        Assert.True(served > 0 && viaActor > 0, $"served={served} viaActor={viaActor}");
+        Assert.Equal(0, rig.Context.PublishedHeads.PinsInFlightCount);
+        Assert.Equal(0, rig.Context.YieldedIntentCount);
+    }
+
+    /// <summary>
     /// A durable prepared intent on the key. An intent that is not decided, or that is committed and not installed
     /// in the head yet, is the actor's to answer: it waits for the decision or serves the intent's value. An
     /// intent whose write the head already includes stays in the store until its settlement removes it, and the
@@ -1038,9 +1176,9 @@ public sealed class TestPublishedHeadReads : RaftTrackingTest
         new(KeyValueRequestType.TrySet, HLCTimestamp.Zero, HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes(value), null, -1,
             KeyValueFlags.Set, expiresMs, HLCTimestamp.Zero, KeyValueDurability.Ephemeral, 0, 0, default);
 
-    private static KeyValueRequest TxSet(string key, string value, HLCTimestamp transactionId) =>
+    private static KeyValueRequest TxSet(string key, string value, HLCTimestamp transactionId, KeyValueDurability durability = KeyValueDurability.Ephemeral) =>
         new(KeyValueRequestType.TrySet, transactionId, HLCTimestamp.Zero, key, Encoding.UTF8.GetBytes(value), null, -1,
-            KeyValueFlags.Set, 0, HLCTimestamp.Zero, KeyValueDurability.Ephemeral, 0, 0, default);
+            KeyValueFlags.Set, 0, HLCTimestamp.Zero, durability, 0, 0, default);
 
     private static PreparedIntent Intent(string key, HLCTimestamp transactionId, string? value, long revision, HLCTimestamp commitTimestamp) =>
         new(
@@ -1133,6 +1271,10 @@ public sealed class TestPublishedHeadReads : RaftTrackingTest
                 new HybridLogicalClock(),
                 raftLogger));
 
+            // A persistent key that is not resident is loaded from the backend through the read scheduler.
+            if (persistent)
+                ((FairReadScheduler)rig.raft.ReadScheduler).Start();
+
             rig.actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
 
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
@@ -1206,7 +1348,9 @@ public sealed class TestPublishedHeadReads : RaftTrackingTest
 
         public HLCTimestamp Now() => raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
 
-        public Task<KeyValueResponse?> AskAsync(KeyValueRequest request) => Ring.Ask(request);
+        /// <summary>Asks the actor. A request that gets no answer fails the test instead of stopping it.</summary>
+        public Task<KeyValueResponse?> AskAsync(KeyValueRequest request) =>
+            Ring.Ask(request).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
 
         /// <summary>Makes a clean head resident and published, as a hydration on the actor would, while the actor is idle.</summary>
         public void InsertResident(string key, string value, long revision, HLCTimestamp lastModified)
@@ -1224,9 +1368,27 @@ public sealed class TestPublishedHeadReads : RaftTrackingTest
             Context.FlushHeadPublications();
         }
 
+        /// <summary>Makes a head at revision 1 resident, with its row in the backend, so it can be evicted and
+        /// loaded again.</summary>
+        public void InsertPersisted(string key, string value)
+        {
+            HLCTimestamp now = Now();
+            Assert.True(Context.PersistenceBackend.StoreKeyValues([
+                new PersistenceRequestItem(key, Encoding.UTF8.GetBytes(value), 1, 0, 0, 0, now.N, now.L, now.C, now.N, now.L, now.C, (int)KeyValueState.Set)
+            ]));
+            InsertResident(key, value, 1, now);
+        }
+
+        /// <summary>Runs one cycle of the collector on the actor and returns when it ended.</summary>
+        public Task CollectAsync() => AskAsync(Request(KeyValueRequestType.Collect, "collect", HLCTimestamp.Zero));
+
         public ValueTask DisposeAsync()
         {
             actorSystemLifetime.Dispose();
+
+            if (persistent)
+                ((FairReadScheduler)raft.ReadScheduler).Stop();
+
             return ValueTask.CompletedTask;
         }
     }

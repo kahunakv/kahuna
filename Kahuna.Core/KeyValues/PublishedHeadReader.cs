@@ -291,7 +291,9 @@ internal sealed class PublishedHeadReader
         // and what announced that head (the pending apply, the prepared intent, an earlier pin of this
         // transaction) can be gone again. A record that is still live here was the committed head for the whole
         // time the guards ran. A pin that is already registered is sent in both cases: another read of the
-        // transaction can rely on it, and the actor then answers this read after it processed the pin.
+        // transaction can rely on it, and the actor then answers this read after it processed the pin. A record
+        // that the collector retracted to evict the key lands here too: the collector keeps the entry when it saw
+        // the pin, and a pin that it did not see finds no entry and is dropped.
         if (head.IsRetracted)
         {
             if (sendPin)

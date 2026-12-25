@@ -59,22 +59,50 @@ internal sealed class PublishedHeadTable
     /// the key do not show the transaction. This registration does: a second read of the key by the transaction
     /// is answered from a record of the same head or by the actor, never from a record of a later head, so the
     /// transaction cannot read two heads of one key without the actor's revision check.</para>
+    ///
+    /// <para>The caller checks after this call that its record is still live, and serves the read only then. The
+    /// registration is visible to the actor before that check (see <see cref="PinsAfterRetraction"/>).</para>
     /// </summary>
     public bool TryRegisterPin(HLCTimestamp transactionId, string key, PublishedHead head, out PublishedHead inFlight)
     {
         (HLCTimestamp, string) pin = (transactionId, key);
+        bool registered;
 
         while (true)
         {
             if (pinsInFlight.TryAdd(pin, head))
             {
                 inFlight = head;
-                return true;
+                registered = true;
+                break;
             }
 
             if (pinsInFlight.TryGetValue(pin, out inFlight!))
-                return false;
+            {
+                registered = false;
+                break;
+            }
         }
+
+        // The add releases its lock and nothing more, so the caller's check of its record could be satisfied
+        // before the registration is visible to the actor. The fence orders the two.
+        Interlocked.MemoryBarrier();
+        return registered;
+    }
+
+    /// <summary>
+    /// The read pins on their way to the actor, for an actor that evicts entries and retracted their records
+    /// before this call. Actor thread only; takes no lock.
+    ///
+    /// <para>The actor retracts, then looks for pins. A reader registers its pin, then checks its record. Each
+    /// side has a full fence between its two steps, so at least one of them sees the other: a pin that is absent
+    /// here belongs to a reader that finds its record retracted and does not serve the read. A read that was
+    /// served therefore has its pin in this enumeration, or the pin already landed.</para>
+    /// </summary>
+    internal IEnumerable<KeyValuePair<(HLCTimestamp TransactionId, string Key), PublishedHead>> PinsAfterRetraction()
+    {
+        Interlocked.MemoryBarrier();
+        return pinsInFlight;
     }
 
     /// <summary>

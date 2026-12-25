@@ -19,11 +19,11 @@ namespace Kahuna.Server.KeyValues.Handlers;
 /// The registration ends here, on every path, and only after the pin is in the MVCC table: the add retracts
 /// the record of the key, so the transaction shows in the registry or in a live record at any time.</para>
 ///
-/// <para>The entry can be gone when the pin arrives (evicted in the same turn the read was served). No pin can
-/// be built then without a backend read on the actor, and the transaction's write would otherwise re-pin at
-/// whatever head it finds and overwrite a value it never read. The key is instead marked as taken from the
-/// transaction, so its next write of the key answers <c>Aborted</c> — a retryable outcome for a window that is
-/// one eviction cycle wide.</para>
+/// <para>The entry can be gone when the pin arrives. The collector keeps an entry whose pin is registered, so the
+/// pin was registered after the eviction, no read was served on it, and it is dropped. The reader found its record
+/// retracted and sent the read to the actor, which loads the key and pins what it answers. An eviction of a whole
+/// partition does not keep such an entry. It marks the key as taken from the transaction itself (see
+/// <see cref="EvictPartitionHandler"/>), and the pin is dropped here too.</para>
 /// </summary>
 internal sealed class RecordReadPinHandler : BaseHandler
 {
@@ -37,14 +37,8 @@ internal sealed class RecordReadPinHandler : BaseHandler
         if (head is null || message.TransactionId == HLCTimestamp.Zero)
             return null;
 
-        HLCTimestamp currentTime = context.Raft.HybridLogicalClock.TrySendOrLocalEvent(context.Raft.GetLocalNodeId());
-
         if (!context.Store.TryGetValue(message.Key, out KeyValueEntry? entry))
         {
-            context.RecordYieldedIntent(message.Key, message.TransactionId, currentTime + context.SessionOwnedIntentCeilingMs);
-            context.Logger.LogWarning(
-                "KeyValueActor/RecordReadPin: entry for {Key} was evicted before the read pin of {TransactionId} landed; the transaction's next write of the key aborts",
-                message.Key, message.TransactionId);
             context.PublishedHeads.ForgetPin(message.TransactionId, message.Key, head);
             return null;
         }
@@ -57,6 +51,7 @@ internal sealed class RecordReadPinHandler : BaseHandler
             return null;
         }
 
+        HLCTimestamp currentTime = context.Raft.HybridLogicalClock.TrySendOrLocalEvent(context.Raft.GetLocalNodeId());
         bool mvccDictJustCreated = entry.MvccEntries.Count == 0;
 
         KeyValueMvccEntry pin = new()

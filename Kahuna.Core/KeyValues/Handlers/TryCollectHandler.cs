@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Logging;
+using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Utils;
@@ -32,7 +33,17 @@ internal readonly record struct CollectCycleStats(
 
 internal sealed class TryCollectHandler : BaseHandler
 {
-    private readonly HashSet<string> keysToEvict = [];
+    /// <summary>What selected an entry for eviction. The eviction counters are split by it.</summary>
+    private enum EvictionClass : byte
+    {
+        Tombstone,
+        Expiry,
+        Lru,
+        Idle
+    }
+
+    // The entries the running cycle selected, by key. Empty between cycles.
+    private readonly Dictionary<string, (KeyValueEntry Entry, EvictionClass Class)> keysToEvict = [];
     private CollectCycleStats lastCycleStats;
 
     // Resume point for the bounded LRU walk. Persisted across collect cycles so a large pinned
@@ -75,14 +86,14 @@ internal sealed class TryCollectHandler : BaseHandler
     public void Execute()
     {
         ValueStopwatch stopwatch = ValueStopwatch.StartNew();
-        int tombstoneEvicted = 0;
-        int expiryEvicted = 0;
-        int lruEvicted = 0;
-        int evicted = 0;
+
+        // Entries selected by the tombstone, expiry and LRU passes, which share one budget. The counters of what
+        // was evicted are taken at the removal: a selected entry can still be kept.
+        int selected = 0;
         int batchMax = context.CollectBatchMax;
         // Cap on how many entries a single cycle may *inspect* (not just evict) in the expiry and LRU
         // loops, mirroring the tombstone-drain snapshot cap. Without it, a backlog of expired-but-dirty
-        // entries (which never increment `evicted`) or an all-pinned store would let one cycle scan
+        // entries (which never increment `selected`) or an all-pinned store would let one cycle scan
         // O(backlog) / O(store) on the mailbox thread, parking the actor. Work beyond the budget is
         // carried to a self-scheduled follow-up collect.
         int inspectionMax = batchMax;
@@ -103,11 +114,11 @@ internal sealed class TryCollectHandler : BaseHandler
         // Snapshot the queue depth at entry so deferred (non-evicted) entries don't cause the loop
         // to process more than min(batchMax, snapshot) items per cycle. Without the snapshot the
         // loop would drain the entire queue on every cycle — O(tombstone-backlog) — because
-        // deferred entries never increment `evicted`.
+        // deferred entries never increment `selected`.
         List<string>? deferredTombstones = null;
         int tombstoneDrainLimit = Math.Min(batchMax, context.TombstoneQueue.Count);
         int tombstoneDrained = 0;
-        while (evicted < batchMax && tombstoneDrained < tombstoneDrainLimit && context.TombstoneQueue.TryDequeue(out string? tombstoneKey))
+        while (selected < batchMax && tombstoneDrained < tombstoneDrainLimit && context.TombstoneQueue.TryDequeue(out string? tombstoneKey))
         {
             tombstoneDrained++;
             if (!context.Store.TryGetValue(tombstoneKey, out KeyValueEntry? tombstoneEntry))
@@ -130,9 +141,8 @@ internal sealed class TryCollectHandler : BaseHandler
                 continue;
             }
 
-            keysToEvict.Add(tombstoneKey);
-            evicted++;
-            tombstoneEvicted++;
+            if (keysToEvict.TryAdd(tombstoneKey, (tombstoneEntry, EvictionClass.Tombstone)))
+                selected++;
         }
 
         if (deferredTombstones is not null)
@@ -149,7 +159,7 @@ internal sealed class TryCollectHandler : BaseHandler
         // entry's expiry is already ≤ now), resulting in an infinite spin on the same key.
         List<(string Key, HLCTimestamp Expiry)>? deferredExpiry = null;
         int expiryInspected = 0;
-        while (evicted < batchMax && expiryInspected < inspectionMax)
+        while (selected < batchMax && expiryInspected < inspectionMax)
         {
             if (!context.ExpiryHeap.TryPeek(out string? expiredKey, out HLCTimestamp heapExpiry))
                 break; // heap empty
@@ -183,9 +193,8 @@ internal sealed class TryCollectHandler : BaseHandler
                 continue;
             }
 
-            keysToEvict.Add(expiredKey);
-            evicted++;
-            expiryEvicted++;
+            if (keysToEvict.TryAdd(expiredKey, (expiredEntry, EvictionClass.Expiry)))
+                selected++;
         }
 
         if (deferredExpiry is not null)
@@ -196,7 +205,7 @@ internal sealed class TryCollectHandler : BaseHandler
         // overhead so that stale-node accumulation triggers collection. IsProjectedOverBudget
         // (the LRU loop guard) uses raw store bytes only — heap bloat should be relieved by the
         // drain loops above, not by LRU-evicting live entries to compensate for phantom bytes.
-        long projectedBytes = context.ApproximateStoreBytes - EstimateEvictionBytes(keysToEvict);
+        long projectedBytes = context.ApproximateStoreBytes - EstimateEvictionBytes();
         int projectedCount = context.Store.Count - keysToEvict.Count;
 
         // Step 2: intrusive O(1) LRU — walk from head (coldest) toward tail (hottest), evicting
@@ -217,7 +226,7 @@ internal sealed class TryCollectHandler : BaseHandler
         lruCursor = null;
 
         while (IsProjectedOverBudget(projectedCount, projectedBytes, config)
-            && evicted < batchMax
+            && selected < batchMax
             && lruVisited < inspectionMax
             && lruCandidate is not null)
         {
@@ -233,14 +242,13 @@ internal sealed class TryCollectHandler : BaseHandler
             }
 
             if (candidateKey is not null
-                && !keysToEvict.Contains(candidateKey)
+                && !keysToEvict.ContainsKey(candidateKey)
                 && !HasLiveWriteIntent(candidateKey, lruCandidate, currentTime)
                 && lruCandidate.ReplicationIntent is null
                 && !lruCandidate.IsDirty())
             {
-                keysToEvict.Add(candidateKey);
-                evicted++;
-                lruEvicted++;
+                keysToEvict.Add(candidateKey, (lruCandidate, EvictionClass.Lru));
+                selected++;
                 projectedCount--;
                 projectedBytes -= context.ResidentBytes(candidateKey, lruCandidate);
             }
@@ -266,7 +274,7 @@ internal sealed class TryCollectHandler : BaseHandler
         // so we walk from the head and stop as soon as we reach an entry used within the TTL window
         // (everything hotter is at least as recent). Dirty and intent-held entries are skipped with
         // the same guards as the budget-LRU walk.
-        int idleEvicted = SweepIdleEntries(currentTime, inspectionMax);
+        SweepIdleEntries(currentTime, inspectionMax);
 
         // Step 3: sweep abandoned predicate/range locks. A lock is otherwise cleared only by a
         // matching release, so a transaction that acquires and never releases (crash, abandoned
@@ -284,8 +292,28 @@ internal sealed class TryCollectHandler : BaseHandler
         // late stage-3 completion a no-op. Only registered (coalesceable) reads are swept here.
         SweepExpiredReads(currentTime);
 
-        foreach (string key in keysToEvict)
-            context.RemoveStoreEntry(key);
+        int tombstoneEvicted = 0;
+        int expiryEvicted = 0;
+        int lruEvicted = 0;
+        int idleEvicted = 0;
+
+        if (keysToEvict.Count > 0)
+        {
+            KeepEntriesWithPinsInFlight(currentTime);
+
+            foreach ((string key, (_, EvictionClass evictionClass)) in keysToEvict)
+            {
+                context.RemoveStoreEntry(key);
+
+                switch (evictionClass)
+                {
+                    case EvictionClass.Tombstone: tombstoneEvicted++; break;
+                    case EvictionClass.Expiry: expiryEvicted++; break;
+                    case EvictionClass.Lru: lruEvicted++; break;
+                    case EvictionClass.Idle: idleEvicted++; break;
+                }
+            }
+        }
 
         // Step 5: reclaim dead-session MVCC read snapshots on cold keys. TrimExpiredMvccEntries otherwise
         // only fires when a key is next written/unlocked, so a key that is read once under a transaction and
@@ -318,7 +346,7 @@ internal sealed class TryCollectHandler : BaseHandler
             );
         }
 
-        lastCycleStats = new(tombstoneEvicted, expiryEvicted, expiryInspected, lruEvicted, lruVisited, idleEvicted, evicted + idleEvicted, backlog, stopwatch.GetElapsedMilliseconds());
+        lastCycleStats = new(tombstoneEvicted, expiryEvicted, expiryInspected, lruEvicted, lruVisited, idleEvicted, keysToEvict.Count, backlog, stopwatch.GetElapsedMilliseconds());
 
         // Publish the same numbers the log line above emits only when something was evicted. A cycle
         // that reclaimed nothing but took a long time is exactly the case an operator needs to see, and
@@ -329,6 +357,50 @@ internal sealed class TryCollectHandler : BaseHandler
 
         if (backlog)
             context.ScheduleFollowUpCollect();
+    }
+
+    /// <summary>
+    /// Takes out of the selection every entry that a transaction read off the actor and whose read pin is still on
+    /// its way. Without the entry the pin has no place to land, and the transaction would lose the key although no
+    /// other transaction touched it. Runs after the last pass that selects entries and before the first removal.
+    ///
+    /// <para>The records of the selected entries are retracted before the pins are read. A reader that registers a
+    /// pin after that finds its record retracted and sends the read to the actor (see
+    /// <see cref="PublishedHeadTable.PinsAfterRetraction"/>). A kept entry gets a new record at the end of the turn,
+    /// moves to the hot end, because it was just read, and goes back to the queue that selected it.</para>
+    ///
+    /// <para>A pin lands within a few turns. One that never does holds its entry only while its transaction can
+    /// still exist: past the maximum lifespan of a session the registration is dropped and the entry is evicted.
+    /// The actor reads its registry once per cycle that evicts, so the readers pay nothing for the lookup by
+    /// key.</para>
+    /// </summary>
+    private void KeepEntriesWithPinsInFlight(HLCTimestamp currentTime)
+    {
+        foreach ((KeyValueEntry entry, _) in keysToEvict.Values)
+            entry.Published?.Retract();
+
+        long sessionMaxLifespanMs = TransactionCoordinator.SessionMaxLifespanMs(context.Configuration);
+
+        foreach (((HLCTimestamp transactionId, string key), PublishedHead head) in context.PublishedHeads.PinsAfterRetraction())
+        {
+            if (!keysToEvict.TryGetValue(key, out (KeyValueEntry Entry, EvictionClass Class) kept))
+                continue;
+
+            if ((currentTime - transactionId).TotalMilliseconds > sessionMaxLifespanMs)
+            {
+                context.PublishedHeads.ForgetPin(transactionId, key, head);
+                continue;
+            }
+
+            keysToEvict.Remove(key);
+            kept.Entry.RepublishHead();
+            context.TouchEntry(kept.Entry, currentTime);
+
+            if (kept.Class == EvictionClass.Tombstone)
+                context.EnqueueTombstone(key);
+            else if (kept.Class == EvictionClass.Expiry)
+                context.EnqueueExpiry(key, kept.Entry.Expires);
+        }
     }
 
     /// <summary>
@@ -469,11 +541,11 @@ internal sealed class TryCollectHandler : BaseHandler
     /// Resumes from <c>lruIdleCursor</c> across collect cycles so a large store is not
     /// scanned in a single mailbox turn.
     /// </summary>
-    private int SweepIdleEntries(HLCTimestamp currentTime, int budget)
+    private void SweepIdleEntries(HLCTimestamp currentTime, int budget)
     {
         TimeSpan ttl = context.Configuration.CacheEntryTtl;
         if (ttl <= TimeSpan.Zero)
-            return 0;
+            return;
 
         KeyValueEntry? candidate =
             lruIdleCursor is not null && lruIdleCursor.StoreKey is not null
@@ -481,7 +553,6 @@ internal sealed class TryCollectHandler : BaseHandler
                 : context.LruHead;
         lruIdleCursor = null;
 
-        int idleEvicted = 0;
         int inspected = 0;
         while (candidate is not null && inspected < budget)
         {
@@ -506,13 +577,12 @@ internal sealed class TryCollectHandler : BaseHandler
                 break;
 
             if (candidateKey is not null
-                && !keysToEvict.Contains(candidateKey)
+                && !keysToEvict.ContainsKey(candidateKey)
                 && !HasLiveWriteIntent(candidateKey, candidate, currentTime)
                 && candidate.ReplicationIntent is null
                 && !candidate.IsDirty())
             {
-                keysToEvict.Add(candidateKey);
-                idleEvicted++;
+                keysToEvict.Add(candidateKey, (candidate, EvictionClass.Idle));
             }
 
             candidate = next;
@@ -521,8 +591,6 @@ internal sealed class TryCollectHandler : BaseHandler
         // Stopped on the inspection budget mid-list: resume here next cycle.
         if (candidate is not null)
             lruIdleCursor = candidate;
-
-        return idleEvicted;
     }
 
     /// <summary>
@@ -557,15 +625,13 @@ internal sealed class TryCollectHandler : BaseHandler
             mvccSweepCursor = candidate;
     }
 
-    private long EstimateEvictionBytes(HashSet<string> keys)
+    /// <summary>The bytes that the removal of the entries selected so far reclaims.</summary>
+    private long EstimateEvictionBytes()
     {
         long bytes = 0;
 
-        foreach (string key in keys)
-        {
-            if (context.Store.TryGetValue(key, out KeyValueEntry? entry))
-                bytes += context.ResidentBytes(key, entry);
-        }
+        foreach ((string key, (KeyValueEntry entry, _)) in keysToEvict)
+            bytes += context.ResidentBytes(key, entry);
 
         return bytes;
     }

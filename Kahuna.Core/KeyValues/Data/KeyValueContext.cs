@@ -415,6 +415,14 @@ internal sealed class KeyValueContext
             tombstoneQueue.Enqueue(key);
     }
 
+    /// <summary>
+    /// Removes the resident entry of <paramref name="key"/> and retracts its published record. False when the key
+    /// is not resident.
+    ///
+    /// <para>A read served from the record can have its pin on its way to this actor. The caller accounts for such
+    /// pins (see <see cref="PublishedHeadTable.PinsAfterRetraction"/>): it keeps the entry, or it records the key as
+    /// taken from the transaction. A pin that finds no entry when it lands is dropped.</para>
+    /// </summary>
     public bool RemoveStoreEntry(string key)
     {
         if (!Store.TryGetValue(key, out KeyValueEntry? entry))

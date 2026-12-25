@@ -178,7 +178,9 @@ list gives true recency ordering at the same constant per-access cost.
 ## 5. The two safety rules
 
 The collector may *consider* any entry, but it will **never** evict one that violates either rule
-below. These rules make "drop data to save memory" safe.
+below. These rules make "drop data to save memory" safe. The collector also keeps an entry while the
+read pin of a transaction is on its way to it, which protects the transaction and not the data
+([section 7.1](#71-point-reads-that-skip-the-actor-published-head-records)).
 
 ### 5.1 Never evict an entry with an in-flight intent
 
@@ -459,6 +461,15 @@ caller's thread when it can prove the actor would answer the same.
   hot only through published reads would look idle in the LRU list. The collector folds the record's
   stamp in before it judges an entry idle or cold, and moves such an entry to the hot end instead of
   evicting it.
+- **Eviction and pins on their way.** A pin needs the entry to land on. The collector retracts the
+  records of the entries it selected, and then reads the registered pins one time. It keeps each entry
+  that has one, publishes its record again and moves it to the hot end. A reader that registers its pin
+  after that finds its record retracted, so it does not serve the read. The read goes to the actor,
+  which loads the key and pins what it answers, and the late pin is dropped if it finds no entry. A
+  registration does not hold an entry past the maximum lifespan of a session (the maximum transaction
+  timeout plus 30 seconds), counted from the start of its transaction. The eviction of a whole
+  partition keeps no entry. The next write of a transaction whose pin was on its way then answers
+  `Aborted`, which is retryable, and the actor logs a warning that names the key and the transaction.
 
 The path is on by default (`PublishedHeadReads`; `--disable-published-head-reads` on the server,
 `EmbeddedKahunaOptions.PublishedHeadReads` embedded). With it off the actors publish nothing and

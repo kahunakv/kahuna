@@ -83,6 +83,13 @@ internal sealed class KeyValueEntry
 
         Owner?.QueueHeadPublication(this);
     }
+
+    /// <summary>
+    /// Queues a new record of an unchanged head for the end of the actor turn. For an entry whose record was
+    /// retracted ahead of an eviction that did not happen. Actor thread only.
+    /// </summary>
+    internal void RepublishHead() => HeadChanged();
+
     /// <summary>
     /// The current bucket of the key if any
     /// </summary>
