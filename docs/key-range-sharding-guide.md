@@ -119,8 +119,10 @@ The rest of the system depends on these rules:
 
 - `Find(keySpace, key)` — binary search for the single descriptor whose `[StartKey, EndKey)`
   contains `key`. This is the routing lookup.
-- `FindIntersecting(...)` — all descriptors overlapping a `[start, end)` interval (used by
-  range scans and range locks).
+- `FindIntersecting(...)` — all descriptors that own a key of a query (used by range scans, range
+  locks, range probes and watches). The caller says if the end of the query is inclusive. An
+  inclusive end can be the first key of a range, and then that range is in the result. A split
+  always makes such a key, because it cuts at a key that exists.
 - `Validate()` — asserts no-gap/no-overlap.
 
 ```
@@ -705,9 +707,12 @@ normal.
 
 ### Multi-range ordered scans (`LocateAndGetByRange`)
 
-Once a key space is split, an ordered scan of `[startKey, endKey)` may cross several ranges. The
+Once a key space is split, an ordered scan from `startKey` to `endKey` may cross several ranges. The
 locator resolves the **ordered set of descriptors** the scan spans, pages within each, and
-**stitches** results in key order. The cursor (`KeyValueRangeCursor`) encodes
+**stitches** results in key order. `ClipRange` cuts the scan to the keys that each range owns, so each
+key is read from one partition only. When an inclusive `endKey` is the first key of a range, that
+range serves it, and the part of the range below ends before it. The partition below can still hold
+an old copy of that row. The cursor (`KeyValueRangeCursor`) encodes
 `(rangeGeneration, lastKey)`: if a split happens mid-scan, the generation miss triggers a
 re-resolve and the scan resumes from `lastKey`. Because the cursor is **key-based**, it
 survives splits — the boundaries are keys, not offsets.
@@ -735,9 +740,10 @@ split, so there's nothing to union.
 ### Per-range locks
 
 Per-range locks are the main reason key-range routing exists. `LocateAndTryAcquireExclusiveRangeLock`
-fans out one sub-lock per intersecting descriptor's partition, with clamped bounds. A lock on `[A,B)`
-does **not** block a concurrent operation on the disjoint `[B,C)` — they're on different partitions.
-Hash routing cannot provide this isolation.
+fans out one sub-lock per intersecting descriptor's partition, with clamped bounds. The bounds follow the
+same rule as a scan: a lock on `[A,B]`, where a range starts at `B`, has a sub-lock on the partition
+of that range. A lock on `[A,B)` does **not** block a concurrent operation on the disjoint `[B,C)` —
+they're on different partitions. Hash routing cannot provide this isolation.
 
 Implementation details:
 

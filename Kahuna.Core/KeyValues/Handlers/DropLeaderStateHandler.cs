@@ -110,7 +110,7 @@ internal sealed class DropLeaderStateHandler : BaseHandler
     /// </summary>
     private static bool GrantedBy(RangeMap map, string keySpace, KeyValueRangeLock rangeLock, int partitionId, int hashPoolSize)
     {
-        ArraySegment<RangeDescriptor> ranges = map.FindIntersecting(keySpace, rangeLock.StartKey, rangeLock.EndKey);
+        ArraySegment<RangeDescriptor> ranges = map.FindIntersecting(keySpace, rangeLock.StartKey, rangeLock.EndKey, rangeLock.EndInclusive);
 
         if (ranges.Count == 0)
             return OwnerOfBucket(map, keySpace, hashPoolSize) == partitionId;

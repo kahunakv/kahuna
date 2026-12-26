@@ -202,19 +202,24 @@ internal sealed class RangeMap
 
     /// <summary>
     /// Returns descriptors for <paramref name="keySpace"/> whose half-open interval
-    /// <c>[StartKey, EndKey)</c> intersects <c>[<paramref name="startKey"/>,
-    /// <paramref name="endKey"/>)</c>, in StartKey order.
+    /// <c>[StartKey, EndKey)</c> intersects the query from <paramref name="startKey"/> to
+    /// <paramref name="endKey"/>, in StartKey order.
     /// Null <paramref name="startKey"/> = −∞; null <paramref name="endKey"/> = +∞.
     /// O(log n + k) where k is the number of matching descriptors: a binary search locates
     /// the first candidate (rightmost descriptor with StartKey ≤ startKey), then a forward
-    /// scan stops as soon as D.StartKey ≥ endKey.
+    /// scan stops at the first descriptor that starts past the end of the query.
+    ///
+    /// <para><paramref name="endInclusive"/> says whether <paramref name="endKey"/> itself is a part of the
+    /// query. A range can start at that key, and then it is in the result only when the end is inclusive.
+    /// The start of the query is always taken as inclusive: for an exclusive start, the first descriptor
+    /// can hold no key of the query.</para>
     /// </summary>
     /// <remarks>
     /// The result is a slice over this key space's immutable, StartKey-sorted descriptor array —
     /// no copy. The map is replaced wholesale on mutation, so the backing array never changes under
     /// the returned segment. Consume it synchronously or copy it before crossing an <c>await</c>.
     /// </remarks>
-    public ArraySegment<RangeDescriptor> FindIntersecting(string keySpace, string? startKey, string? endKey)
+    public ArraySegment<RangeDescriptor> FindIntersecting(string keySpace, string? startKey, string? endKey, bool endInclusive)
     {
         if (!bySpace.TryGetValue(keySpace, out RangeDescriptor[]? ranges) || ranges.Length == 0)
             return ArraySegment<RangeDescriptor>.Empty;
@@ -241,19 +246,16 @@ internal sealed class RangeMap
         }
 
         // The intersecting descriptors form a contiguous window [start, end): they run from `first`
-        // forward until one starts at or beyond endKey. Only the leading candidate can fail the
+        // forward until one starts past the end of the query. Only the leading candidate can fail the
         // lower-bound test (D.End > startKey) — every later descriptor satisfies it by the no-gap
         // invariant — so the window drops at most that single descriptor off the front.
         int start = first;
         {
             RangeDescriptor d = ranges[start];
 
-            // D.Start < endKey: if the first candidate already starts beyond the query, nothing
-            // in this key space intersects (later descriptors start even higher).
-            bool startBeforeQueryEnd = d.StartKey is null
-                                    || endKey is null
-                                    || string.CompareOrdinal(d.StartKey, endKey) < 0;
-            if (!startBeforeQueryEnd)
+            // If the first candidate already starts past the query, nothing in this key space
+            // intersects (later descriptors start even higher).
+            if (!StartsWithinEnd(d, endKey, endInclusive))
                 return ArraySegment<RangeDescriptor>.Empty;
 
             // D.End > startKey: the only descriptor that can fail this is the leading one.
@@ -264,18 +266,10 @@ internal sealed class RangeMap
                 start++;
         }
 
-        // Extend while D.Start < endKey; once false, all subsequent descriptors also fail (sorted).
+        // Extend up to the end of the query; past it, all subsequent descriptors also fail (sorted).
         int end = start;
-        while (end < ranges.Length)
-        {
-            RangeDescriptor d = ranges[end];
-            bool startBeforeQueryEnd = d.StartKey is null
-                                    || endKey is null
-                                    || string.CompareOrdinal(d.StartKey, endKey) < 0;
-            if (!startBeforeQueryEnd)
-                break;
+        while (end < ranges.Length && StartsWithinEnd(ranges[end], endKey, endInclusive))
             end++;
-        }
 
         return new ArraySegment<RangeDescriptor>(ranges, start, end - start);
     }
@@ -343,6 +337,16 @@ internal sealed class RangeMap
 
     /// <summary>Convenience: <see cref="Validate(out string?)"/> discarding the message.</summary>
     public bool IsValid => Validate(out _);
+
+    /// <summary>True when the first key of <paramref name="descriptor"/> is not past the end of a query.</summary>
+    private static bool StartsWithinEnd(RangeDescriptor descriptor, string? endKey, bool endInclusive)
+    {
+        if (descriptor.StartKey is null || endKey is null)
+            return true;
+
+        int order = string.CompareOrdinal(descriptor.StartKey, endKey);
+        return endInclusive ? order <= 0 : order < 0;
+    }
 
     private static bool StartLessOrEqual(string? start, string key) =>
         start is null || string.CompareOrdinal(start, key) <= 0;

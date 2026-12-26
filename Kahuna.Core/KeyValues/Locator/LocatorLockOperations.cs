@@ -445,7 +445,7 @@ internal sealed class LocatorLockOperations
             return (KeyValueResponseType.InvalidInput, HLCTimestamp.Zero);
 
         ArraySegment<RangeDescriptor> descriptors =
-            manager.RangeMapStore.Current.FindIntersecting(KeyValueKeySpace.OfPrefix(prefix), startKey, endKey);
+            manager.RangeMapStore.Current.FindIntersecting(KeyValueKeySpace.OfPrefix(prefix), startKey, endKey, endInclusive);
 
         if (afterSnapshot != null)
             await afterSnapshot();
@@ -471,7 +471,7 @@ internal sealed class LocatorLockOperations
             // Generation fence: a split that committed after FindIntersecting but before the
             // sub-lock RPC would leave P' un-locked. Re-check the map; if the descriptor set
             // changed, roll back and signal the caller to re-resolve.
-            if (!DescriptorSetStable(descriptors, manager.RangeMapStore.Current.FindIntersecting(KeyValueKeySpace.OfPrefix(prefix), startKey, endKey)))
+            if (!DescriptorSetStable(descriptors, manager.RangeMapStore.Current.FindIntersecting(KeyValueKeySpace.OfPrefix(prefix), startKey, endKey, endInclusive)))
             {
                 KeyValueResponseType rel = await ReleaseRangeLockOnPartition(transactionId, descriptors[0].PartitionId, prefix,
                     startKey, startInclusive, endKey, endInclusive, durability, cancellationToken);
@@ -518,7 +518,7 @@ internal sealed class LocatorLockOperations
 
         // Generation fence: re-check after all sub-locks are held. If the map changed
         // (split committed in the acquire window), roll everything back and MustRetry.
-        if (!DescriptorSetStable(descriptors, manager.RangeMapStore.Current.FindIntersecting(KeyValueKeySpace.OfPrefix(prefix), startKey, endKey)))
+        if (!DescriptorSetStable(descriptors, manager.RangeMapStore.Current.FindIntersecting(KeyValueKeySpace.OfPrefix(prefix), startKey, endKey, endInclusive)))
         {
             logger.LogAcquireRangeLockDescriptorChanged(prefix);
 
@@ -576,7 +576,7 @@ internal sealed class LocatorLockOperations
             return KeyValueResponseType.InvalidInput;
 
         ArraySegment<RangeDescriptor> descriptors =
-            manager.RangeMapStore.Current.FindIntersecting(KeyValueKeySpace.OfPrefix(prefix), startKey, endKey);
+            manager.RangeMapStore.Current.FindIntersecting(KeyValueKeySpace.OfPrefix(prefix), startKey, endKey, endInclusive);
 
         if (descriptors.Count == 0)
         {

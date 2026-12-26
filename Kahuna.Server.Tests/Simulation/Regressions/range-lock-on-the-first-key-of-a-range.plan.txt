@@ -1,0 +1,30 @@
+seed=55000
+registers=False
+appends=True
+bank=True
+snapshots=False
+locks=False
+sequences=False
+node-faults=False
+call-faults=False
+storage-faults=False
+clock-skew=False
+range-moves=True
+replica-moves=False
+locked-appends=True
+keys=2
+accounts=4
+
+000 Append n0
+001 Steps value=20
+002 Append n0 value=1
+003 Steps value=20
+004 SplitRange value=5
+005 Steps value=60
+006 TransferLeader n1 value=1
+007 Steps value=20
+008 TransferLeader n0 value=3
+009 Steps value=20
+010 LockedAppend n1 value=48
+011 Append n0 value=1
+012 Steps value=40

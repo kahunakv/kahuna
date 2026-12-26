@@ -286,7 +286,8 @@ internal sealed class KeyValueWatchService
             case KeyValueWatchScopeKind.Range:
                 if (keySpaceRegistry.GetMode(scope.Value) == RoutingMode.KeyRange)
                 {
-                    ArraySegment<RangeDescriptor> descriptors = map.FindIntersecting(scope.Value, scope.StartKey, scope.EndKey);
+                    // The end of a range scope is exclusive.
+                    ArraySegment<RangeDescriptor> descriptors = map.FindIntersecting(scope.Value, scope.StartKey, scope.EndKey, endInclusive: false);
                     if (descriptors.Count == 0)
                         return null;
 

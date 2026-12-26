@@ -172,7 +172,7 @@ public class TestRangeMap
         ]);
 
         // Query spanning first two ranges.
-        ArraySegment<RangeDescriptor> r1 = map.FindIntersecting("ks", "a", "e");
+        ArraySegment<RangeDescriptor> r1 = map.FindIntersecting("ks", "a", "e", endInclusive: false);
         Assert.Equal(2, r1.Count);
         Assert.Equal(1, r1[0].PartitionId);
         Assert.Equal(2, r1[1].PartitionId);
@@ -180,26 +180,102 @@ public class TestRangeMap
         // Query touching only the exact boundary "d" should include [d,m) but not (-inf,d). The
         // binary search lands on (-inf,d) as the leading candidate; it must be dropped because its
         // EndKey "d" is not > the query start "d", leaving just [d,m).
-        ArraySegment<RangeDescriptor> r2 = map.FindIntersecting("ks", "d", "e");
+        ArraySegment<RangeDescriptor> r2 = map.FindIntersecting("ks", "d", "e", endInclusive: false);
         Assert.Single(r2);
         Assert.Equal(2, r2[0].PartitionId);
 
         // Null bounds = ±inf: full scan returns all three.
-        ArraySegment<RangeDescriptor> r3 = map.FindIntersecting("ks", null, null);
+        ArraySegment<RangeDescriptor> r3 = map.FindIntersecting("ks", null, null, endInclusive: false);
         Assert.Equal(3, r3.Count);
 
         // Query beyond the last range returns only the last.
-        ArraySegment<RangeDescriptor> r4 = map.FindIntersecting("ks", "z", null);
+        ArraySegment<RangeDescriptor> r4 = map.FindIntersecting("ks", "z", null, endInclusive: false);
         Assert.Single(r4);
         Assert.Equal(3, r4[0].PartitionId);
 
         // A query landing strictly inside the first range keeps it (its EndKey "d" > start "a") and
         // extends across the contiguous window until a descriptor starts at/after the query end.
-        ArraySegment<RangeDescriptor> r5 = map.FindIntersecting("ks", "a", "q");
+        ArraySegment<RangeDescriptor> r5 = map.FindIntersecting("ks", "a", "q", endInclusive: false);
         Assert.Equal(3, r5.Count);
         Assert.Equal(1, r5[0].PartitionId);
         Assert.Equal(3, r5[2].PartitionId);
 
-        Assert.Equal(0, map.FindIntersecting("missing", null, null).Count);
+        Assert.Equal(0, map.FindIntersecting("missing", null, null, endInclusive: false).Count);
+    }
+
+    // ── FindIntersecting_EndOnTheStartOfARange ────────────────────────────────
+
+    [Theory]
+    // The end is the first key of the second range: that range is in the result only with an inclusive end.
+    [InlineData("a", "d", true, new[] { 1, 2 })]
+    [InlineData("a", "d", false, new[] { 1 })]
+    [InlineData(null, "d", true, new[] { 1, 2 })]
+    [InlineData(null, "d", false, new[] { 1 })]
+    // One key, which is the first key of a range.
+    [InlineData("d", "d", true, new[] { 2 })]
+    [InlineData("m", "m", true, new[] { 3 })]
+    [InlineData("d", "d", false, new int[0])]
+    // The query starts at the first key of one range and ends at the first key of the next.
+    [InlineData("d", "m", true, new[] { 2, 3 })]
+    [InlineData("d", "m", false, new[] { 2 })]
+    [InlineData("a", "m", true, new[] { 1, 2, 3 })]
+    // The end is inside a range: the flag changes nothing.
+    [InlineData("a", "c", true, new[] { 1 })]
+    [InlineData("a", "e", true, new[] { 1, 2 })]
+    [InlineData("a", "e", false, new[] { 1, 2 })]
+    [InlineData("e", "e", true, new[] { 2 })]
+    // The comparison is ordinal: "D" is below "d".
+    [InlineData("A", "D", true, new[] { 1 })]
+    // No end.
+    [InlineData("m", null, true, new[] { 3 })]
+    [InlineData(null, null, true, new[] { 1, 2, 3 })]
+    public void FindIntersecting_EndOnTheStartOfARange(string? startKey, string? endKey, bool endInclusive, int[] partitions)
+    {
+        RangeMap map = new([
+            R("ks", null, "d",  1),
+            R("ks", "d",  "m",  2),
+            R("ks", "m",  null, 3),
+        ]);
+
+        Assert.Equal(partitions, map.FindIntersecting("ks", startKey, endKey, endInclusive).Select(static d => d.PartitionId));
+    }
+
+    /// <summary>
+    /// For every pair of bounds, the result has exactly the ranges that own a key of the query. A key space whose
+    /// first range has a start key has keys that no range owns.
+    /// </summary>
+    [Fact]
+    public void FindIntersecting_FindsEachRangeThatOwnsAKeyOfTheQuery()
+    {
+        string[] keys = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+        RangeMap[] maps =
+        [
+            new([R("ks", null, "c", 1), R("ks", "c", "d", 2), R("ks", "d", "g", 3), R("ks", "g", null, 4)]),
+            new([R("ks", "b", "d", 1), R("ks", "d", "f", 2)])
+        ];
+
+        foreach (RangeMap map in maps)
+        {
+            for (int start = 0; start < keys.Length; start++)
+            {
+                for (int end = start; end < keys.Length; end++)
+                {
+                    foreach (bool endInclusive in new[] { true, false })
+                    {
+                        // The half-open query of one key holds nothing.
+                        if (start == end && !endInclusive)
+                            continue;
+
+                        int[] owners = [.. keys[start..(endInclusive ? end + 1 : end)]
+                            .Select(key => map.Find("ks", key)?.PartitionId ?? 0)
+                            .Where(static id => id != 0)
+                            .Distinct()];
+
+                        Assert.Equal(owners, map.FindIntersecting("ks", keys[start], keys[end], endInclusive).Select(static d => d.PartitionId));
+                    }
+                }
+            }
+        }
     }
 }

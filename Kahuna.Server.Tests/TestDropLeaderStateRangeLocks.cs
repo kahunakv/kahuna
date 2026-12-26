@@ -126,22 +126,39 @@ public sealed class TestDropLeaderStateRangeLocks : RaftTrackingTest
     }
 
     /// <summary>
-    /// The half-open lookup of the range map finds no range for a lock whose only key is the first key of a range,
-    /// so the acquire of that lock routes to the partition of the first key of the key space, and the commit-time
-    /// proof reads the term of that partition. The lock leaves with the same partition.
+    /// The partition of the range that starts at a key grants the lock on that key, and the lock leaves with it.
     /// </summary>
     [Fact]
-    public void LockOnTheFirstKeyOfARange_LeavesWithThePartitionThatGrantedIt()
+    public void LockOnTheFirstKeyOfARange_LeavesWithThePartitionOfThatRange()
     {
         KeyValueContext context = CreateContext(TwoRanges());
 
         KeyValueRangeLock onSplitKey = Hold(context, Space, SplitKey, SplitKey);
 
-        Drop(context, UpperPartition);
+        Drop(context, LowerPartition);
         Assert.Contains(onSplitKey, context.LocksByRange[Space]);
 
-        Drop(context, LowerPartition);
+        Drop(context, UpperPartition);
         Assert.False(context.LocksByRange.ContainsKey(Space));
+    }
+
+    /// <summary>
+    /// A lock that ends at the first key of a range covers that key only when its end is inclusive. Each acquire over
+    /// both ranges leaves a part with an exclusive end on the lower partition, and that part leaves with it.
+    /// </summary>
+    [Fact]
+    public void LockThatEndsAtTheFirstKeyOfARange_IsJudgedByItsInclusiveFlag()
+    {
+        KeyValueContext context = CreateContext(TwoRanges());
+
+        KeyValueRangeLock below = Hold(context, Space, Space + "/a", SplitKey, endInclusive: false);
+        KeyValueRangeLock across = Hold(context, Space, Space + "/b", SplitKey);
+
+        Drop(context, LowerPartition);
+
+        List<KeyValueRangeLock> left = context.LocksByRange[Space];
+        Assert.DoesNotContain(below, left);
+        Assert.Contains(across, left);
     }
 
     [Fact]
@@ -169,7 +186,8 @@ public sealed class TestDropLeaderStateRangeLocks : RaftTrackingTest
     ]);
 
     private static KeyValueRangeLock Hold(
-        KeyValueContext context, string keySpace, string? startKey, string? endKey, RangeLockMode mode = RangeLockMode.Shared)
+        KeyValueContext context, string keySpace, string? startKey, string? endKey, RangeLockMode mode = RangeLockMode.Shared,
+        bool endInclusive = true)
     {
         KeyValueRangeLock held = new()
         {
@@ -177,7 +195,7 @@ public sealed class TestDropLeaderStateRangeLocks : RaftTrackingTest
             StartKey = startKey,
             StartInclusive = true,
             EndKey = endKey,
-            EndInclusive = true,
+            EndInclusive = endInclusive,
             Mode = mode
         };
 

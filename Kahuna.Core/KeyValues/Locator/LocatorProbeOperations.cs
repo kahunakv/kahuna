@@ -384,7 +384,7 @@ internal sealed class LocatorProbeOperations
             // An unsplit space routes by its prefix alone; its descriptors are needed only for the lock fence.
             ArraySegment<RangeDescriptor> descriptors = singlePartition && routedOn is null
                 ? default
-                : rangeMap.FindIntersecting(keySpace, seek.StartKey, seek.EndKey);
+                : rangeMap.FindIntersecting(keySpace, seek.StartKey, seek.EndKey, seek.EndInclusive);
 
             if (routedOn is not null)
                 routedOn[i] = descriptors;
@@ -606,7 +606,7 @@ internal sealed class LocatorProbeOperations
 
             KeyValueProbeRange seek = seeks[i];
 
-            if (LocatorLockOperations.DescriptorSetStable(routedOn[i], current.FindIntersecting(keySpace, seek.StartKey, seek.EndKey)))
+            if (LocatorLockOperations.DescriptorSetStable(routedOn[i], current.FindIntersecting(keySpace, seek.StartKey, seek.EndKey, seek.EndInclusive)))
                 continue;
 
             KeyValueResponseType released = await locks.ReleaseRangeLockOnPartition(

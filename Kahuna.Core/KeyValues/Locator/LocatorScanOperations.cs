@@ -279,7 +279,7 @@ internal sealed class LocatorScanOperations
         // The map knows the key space by its bare name; the scan prefix may spell it with a trailing slash.
         string keySpace = KeyValueKeySpace.OfPrefix(prefix);
         RangeMap rangeMap = manager.RangeMapStore.Current;
-        ArraySegment<RangeDescriptor> descriptors = rangeMap.FindIntersecting(keySpace, startKey, endKey);
+        ArraySegment<RangeDescriptor> descriptors = rangeMap.FindIntersecting(keySpace, startKey, endKey, endInclusive);
 
         if (descriptors.Count == 0)
             return new(KeyValueResponseType.Get, [], null, false, default(KeyValueScanObservation));
@@ -390,7 +390,7 @@ internal sealed class LocatorScanOperations
         snapshotAtLeader ? raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()) : readTimestamp;
 
     /// <summary>
-    /// Clips the caller's query range <c>[queryStart, queryEnd)</c> to the descriptor's half-open
+    /// Clips the caller's query range from <c>queryStart</c> to <c>queryEnd</c> to the descriptor's half-open
     /// interval <c>[d.StartKey, d.EndKey)</c>, preserving the caller's inclusive/exclusive flags
     /// where they dominate; the descriptor boundary is always inclusive at start, exclusive at end.
     /// </summary>
@@ -441,9 +441,11 @@ internal sealed class LocatorScanOperations
         }
         else
         {
+            // At an equal end the descriptor's bound applies: the next range owns that key. This partition can still
+            // hold an old copy of it, so a read that includes the key here returns a row that is not current.
             int cmp = string.CompareOrdinal(queryEnd, d.EndKey);
-            if (cmp <= 0) { clEnd = queryEnd;  clEndInc = queryEndInc; }
-            else          { clEnd = d.EndKey;   clEndInc = false; }
+            if (cmp < 0) { clEnd = queryEnd;  clEndInc = queryEndInc; }
+            else         { clEnd = d.EndKey;  clEndInc = false; }
         }
 
         return (clStart, clStartInc, clEnd, clEndInc);

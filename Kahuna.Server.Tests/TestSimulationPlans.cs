@@ -256,6 +256,46 @@ public sealed class TestSimulationPlans
     }
 
     /// <summary>
+    /// The plan splits the ranged key space at the second list, so that list is the first key of the upper range. The
+    /// two ranges then have different leaders. A transaction reads both lists under Shared range locks of one key each
+    /// and waits. A second transaction reads the first list and writes the second one, and must be refused.
+    /// <para>A lock that goes to the partition of the lower range protects nothing. The two transactions then commit,
+    /// and the list-append checker reports a cycle.</para>
+    /// </summary>
+    [Fact]
+    public async Task RangeLockOnTheFirstKeyOfARange_RefusesTheOtherTransaction_AndEveryCheckPasses()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        PlanFile<KahunaActionKind> plan = PlanCorpus.Read<KahunaActionKind>(Path.Combine(CorpusDirectory, "range-lock-on-the-first-key-of-a-range.plan.txt"));
+        KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+        Assert.True(mix.RangeMoves);
+        Assert.True(mix.LockedAppends);
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, null, deadline.Token);
+        Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+        Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error}");
+
+        // The split point is the second list, which both transactions use.
+        Assert.Contains(result.Journal, line => line.Contains("split kv at kv/list1 through node", StringComparison.Ordinal)
+            && line.Contains(": Succeeded, partition 3,", StringComparison.Ordinal));
+
+        // The two ranges have different leaders: one node that leads both keeps the lock in the same memory.
+        Assert.Contains(result.Journal, line => line.Contains("transfer leader of partition 1 ", StringComparison.Ordinal)
+            && (line.EndsWith("to node 1: Success", StringComparison.Ordinal) || line.EndsWith("to node 1: skipped, leader 1", StringComparison.Ordinal)));
+        Assert.Contains(result.Journal, line => line.Contains("transfer leader of partition 3 ", StringComparison.Ordinal)
+            && (line.EndsWith("to node 0: Success", StringComparison.Ordinal) || line.EndsWith("to node 0: skipped, leader 0", StringComparison.Ordinal)));
+
+        // The second transaction is refused, and the first one commits: eight setup and final transactions, and it.
+        Assert.Contains(result.Journal, line => line.Contains("write of kv/list1 in", StringComparison.Ordinal)
+            && line.EndsWith("answered MustRetry", StringComparison.Ordinal));
+        Assert.Contains("appends 10 (ok 9, fail 1, unknown 0)", result.Histories, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Each partition starts with a replica on each node. The plan sets a replication factor of 1 on partition 1 and of
     /// 2 on partition 2 while every workload runs, so the placement pass removes replicas from both, and then clears
     /// both factors, so it adds the replicas back. Each factor must reach the partition map: a run in which no replica

@@ -344,8 +344,8 @@ internal sealed class SimulationInvariants
     /// <summary>
     /// The partition that grants a lock on one key under the range map of <paramref name="node"/>, with the term of
     /// the node for it, when the node leads that partition; else null. The rule is the one of the lock call: the
-    /// partition of the range that holds the key, or the partition of the first key of the key space when the key is
-    /// the first key of a range or the key space has no ranges.
+    /// partition of the range that holds the key, or the partition of the first key of the key space when the key
+    /// space has no ranges.
     /// </summary>
     private static RangeLockSighting? SightingOf(KahunaSimulationNode node, KeyValuesManager keyValues, HeldRangeLock held, int stepNumber)
     {
@@ -354,7 +354,7 @@ internal sealed class SimulationInvariants
         try
         {
             RangeMap map = keyValues.RangeMapStore.Current;
-            ArraySegment<RangeDescriptor> ranges = map.FindIntersecting(held.KeySpace, held.Key, held.Key);
+            ArraySegment<RangeDescriptor> ranges = map.FindIntersecting(held.KeySpace, held.Key, held.Key, endInclusive: true);
             int partitionId;
             long generation;
 
