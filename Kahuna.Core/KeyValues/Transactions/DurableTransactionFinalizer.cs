@@ -45,6 +45,14 @@ internal sealed record DurableFinalizeInput(
     /// anchor partition's prepare group carries this fence among its own.</summary>
     public RangeFence[] AnchorFence => [new RangeFence(RecordAnchorKey, AnchorGeneration)];
 
+    /// <summary>The staged round of this identity, or null when it commits in two rounds. Set once, before the first
+    /// proposal: every attempt of one identity takes the same path, because a staged record and an undecided one
+    /// have different rules for their decision.</summary>
+    public StagedRound? Staged { get; init; }
+
+    /// <summary>Whether the attempts of this identity commit in one staged round.</summary>
+    public bool IsStaged => Staged is { Abandoned: false };
+
     /// <summary>
     /// The first fenced key whose range is not where this input froze it: the anchor, then every key-range key of
     /// every partition group, each compared by partition and range generation against its current route. Null
@@ -364,6 +372,10 @@ internal sealed partial class DurableTransactionFinalizer : IDisposable
     // Tells the one-phase pre-flight which foreign holders the bundle may settle itself; null settles none.
     private readonly IsCommittedHolderDelegate? isCommittedHolder;
 
+    // Ends a transaction whose record is staged from the prepares on its participants. Null when the node never
+    // takes the staged round.
+    private readonly StagedTransactionConcluder? stagedConcluder;
+
     // Null disables the up-front staged-base check (protocol tests that fabricate intents).
     private readonly ValidateStagedBasesDelegate? validateStagedBases;
 
@@ -483,11 +495,13 @@ internal sealed partial class DurableTransactionFinalizer : IDisposable
         Func<string, DurableKeyRoute>? locateRoute = null,
         Func<bool>? isStopping = null,
         ApplyCommitReportingRelease? applyCommitReportingRelease = null,
-        IsCommittedHolderDelegate? isCommittedHolder = null)
+        IsCommittedHolderDelegate? isCommittedHolder = null,
+        StagedTransactionConcluder? stagedConcluder = null)
     {
         this.clock = clock;
         lastUnsettledLogTicks = clock.TickCount64 - UnsettledLogIntervalMs;
         this.isCommittedHolder = isCommittedHolder;
+        this.stagedConcluder = stagedConcluder;
         this.isStopping = isStopping;
         this.applyCommitReportingRelease = applyCommitReportingRelease;
         this.decide = decide;

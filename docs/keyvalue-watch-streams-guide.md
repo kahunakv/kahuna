@@ -121,6 +121,10 @@ KeyValueWatchOpening opening = await kahuna.WatchKeyValues(
   the timestamp of its last event (events between two watermarks can arrive out of order).
 - Events between the cursor and the end of the replay can arrive again; the per-key rule above drops them.
 - The replay reads from the first entry at or after `cursor − 5 s`, which the window makes sufficient.
+- The replay gives the events of one key in the order of the live stream. The log does not tell which prepares the
+  store refused: a staged prepare, or a copy of a prepare that arrived after its settlement. At the first entry where
+  this matters, the replay reads the rest of its range once more and finds which prepares a commit follows. A write
+  waits only behind a prepare that commits or that is still pending.
 - No event and no watermark at or below the cursor is delivered on the partition, from the replay or later live:
   a replica behind the one the cursor came from does not send older events again.
 - A partition whose history the node cannot prove complete ends the watch with `HistoryUnavailable`: the window is
@@ -205,6 +209,10 @@ The node budget ends the watch that buffers the most, not the one whose frame ar
 buffers almost nothing, so slow consumers lose their streams first and a fast one keeps its stream. Each watch
 counts its frames from the moment it accepts them until its reader takes them, frames held back during a replay
 and frames held behind a pending intent included. Keep the node budget above `--max-value-bytes`.
+
+A replay waits for its reader when the buffer of the watch is full. The writes that a replay holds behind a pending
+intent do not fill that buffer. Their limit is the one of the live frames that wait for the end of the replay. A replay
+that passes it ends the watch with `Lagged(Overflow)`.
 
 Two server limits apply to the client listeners:
 

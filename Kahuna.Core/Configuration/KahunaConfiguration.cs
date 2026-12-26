@@ -790,6 +790,24 @@ public sealed class KahunaConfiguration
     public bool DurableOnePhaseBundleEntry { get; set; }
 
     /// <summary>
+    /// When true, a transaction that writes on several partitions commits in one durable round when its reads and locks
+    /// permit it. The record goes to the log as staged beside the prepares, and the transaction is committed when the
+    /// record and every prepare are accepted. The coordinator answers then and writes the decision after the answer.
+    /// When the coordinator stops before the decision, another node asks the participants for their verdicts and
+    /// records what they prove.
+    /// <para>It needs <see cref="OnePhaseApplyTimeValidation"/> and <see cref="DurableDeferredSettlement"/>. A commit
+    /// with a validated predicate, a key that is not persistent, or a read or a lock on a partition that it does not
+    /// write takes two rounds.</para>
+    /// <para><b>Rolling upgrade.</b> Off by default. Turn it on only after every node of the group runs a build that
+    /// applies the staged state: an older node reads a staged record as undecided and does not judge a staged prepare.
+    /// A coordinator also takes one round only while each replica of each participant confirmed that it applies the
+    /// state. That check does not see a node of an older build that joins later. Turning it off is safe at any time: a
+    /// node concludes the staged transactions of earlier commits whatever its own setting. An older build is safe again
+    /// only when no log and no backup segment that it can read holds a staged record.</para>
+    /// </summary>
+    public bool DurableStagedCommit { get; set; }
+
+    /// <summary>
     /// Strict upper bound on the number of prepared intents resident across all partitions on this node. Checked
     /// at durable admission: a transaction whose prepares would push the resident count past this bound is
     /// refused with a retryable <c>MustRetry</c> before it prepares, so slow settlement cannot let resident

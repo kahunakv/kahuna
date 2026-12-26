@@ -5,15 +5,23 @@ using Kommander.Time;
 namespace Kahuna.Server.KeyValues.Transactions.Data;
 
 /// <summary>
-/// The terminal outcome of a transaction under the durable-intent 2PC model. A record starts
-/// <see cref="Undecided"/> at initialization and moves exactly once to a terminal <see cref="Commit"/> or
+/// The outcome of a transaction under the durable-intent 2PC model. A record starts <see cref="Undecided"/> or
+/// <see cref="Staged"/> at initialization and moves exactly once to a terminal <see cref="Commit"/> or
 /// <see cref="Abort"/>; a terminal decision is immutable.
 /// </summary>
 internal enum TransactionDecision
 {
     Undecided = 0,
     Commit = 1,
-    Abort = 2
+    Abort = 2,
+
+    /// <summary>
+    /// The decision is not written, and the prepares tell it: the transaction is committed when every prepare in
+    /// the participant list of the record is durable and accepted. The record is not terminal. A reader treats it
+    /// as undecided. A decision over it must carry the proof of what the prepares told
+    /// (<see cref="CommitTransactionCommand.PreparesAccepted"/>, <see cref="AbortTransactionCommand.PrepareRefused"/>).
+    /// </summary>
+    Staged = 3
 }
 
 /// <summary>
@@ -142,6 +150,13 @@ internal sealed record TransactionRecord(
     public bool IsTerminal => Decision is TransactionDecision.Commit or TransactionDecision.Abort;
 
     /// <summary>
+    /// Whether the record was initialized <see cref="TransactionDecision.Staged"/>. The decision does not clear it. A
+    /// hand-off of the record to another partition replays the initialization and the decision there, and the replay
+    /// needs the proof that a decision over a staged record carries.
+    /// </summary>
+    public bool StagedRound { get; init; }
+
+    /// <summary>
     /// Operation ids of one-phase bundled commits that the bundled commit gate rejected while this record was
     /// Undecided, in the order they were rejected. Written by the store at the rejection's own apply position
     /// and persisted with the record, so a replay of the same bundled commit — WAL restore, or the entries
@@ -165,7 +180,7 @@ internal sealed record TransactionRecord(
 
     // Managed-heap cost of one resident record, for the retention memory budget. The record object: header
     // and method table (16), four references (32), six timestamps of 16 bytes (96), two longs (16), and two
-    // enums and a flag (9, padded to 16). The node of the map that holds it: header (16), a key of 24 bytes,
+    // enums and two flags (10, padded to 16). The node of the map that holds it: header (16), a key of 24 bytes,
     // the value reference, the next reference and the hash (60, padded to 64), with one bucket reference (8).
     // The participants are one array of a 16-byte entry for each key. A string is 2 bytes for each character
     // plus its header and terminator, rounded to 8.

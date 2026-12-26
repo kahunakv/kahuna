@@ -342,6 +342,10 @@ internal sealed class KeyValuesManagerBuilder
         runtime.BundlePeerGuard = new Writes.OnePhaseBundlePeerGuard(
             raft, interNodeCommunication, logger, configuration.Clock, configuration.DurableOnePhaseBundleEntry, configuration.SingleProcessRaftGroup);
 
+        // Asks the replicas of the participants of a commit whether they apply a staged round.
+        runtime.StagedCommitGuard = new Writes.StagedCommitPeerGuard(
+            raft, interNodeCommunication, logger, configuration.Clock, configuration.DurableStagedCommit, configuration.SingleProcessRaftGroup);
+
         // A durable transaction's write is reported to watches when its intent settles on the partition; the
         // store publishes there, so it needs the broker before any delta applies.
         preparedIntentStore.AttachWatchBroker(runtime.WatchBroker);
@@ -636,7 +640,7 @@ internal sealed class KeyValuesManagerBuilder
 
         KeyValueWatchReplayer replayer = new(
             raft, replicationDispatcher.LiveIndex, historyBounds, configuration.CommitAdmissionLagMs > 0, logger,
-            configuration.WatchMaxConcurrentReplays);
+            preparedIntentStore, configuration.WatchMaxConcurrentReplays);
 
         watchService = new(watchBroker, raft, rangeMapStore, keySpaceRegistry, ClientEndpointAdvertiserFactory.Create(raft, configuration), replayer, configuration.WatchMaxCapacity);
         replicationDispatcher.RangeMapApplied = watchService.OnRangeMapApplied;

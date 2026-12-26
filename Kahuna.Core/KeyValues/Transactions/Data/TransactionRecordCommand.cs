@@ -14,6 +14,14 @@ internal abstract record TransactionRecordCommand;
 /// Freezes the immutable identity of a transaction and creates it <see cref="TransactionDecision.Undecided"/>.
 /// The first committed initialization wins; an exact replay is a no-op and a mismatched one for the same
 /// <c>(TransactionId, Epoch)</c> is an invariant violation.
+///
+/// <para><see cref="Staged"/> creates the record <see cref="TransactionDecision.Staged"/> instead. It is for a
+/// transaction that is committed when this record and every prepare in <see cref="Participants"/> are durable
+/// and accepted, with no wait for a decision entry.</para>
+///
+/// <para><see cref="AcceptWindowMs"/>, when above zero, refuses the initialization if the time of the log entry
+/// that carries it is more than this many milliseconds later than the commit timestamp. A copy of the entry that
+/// arrives after the retention removed the abort tombstone is refused by this rule on every replica.</para>
 /// </summary>
 internal sealed record InitializeTransactionCommand(
     HLCTimestamp TransactionId,
@@ -25,7 +33,9 @@ internal sealed record InitializeTransactionCommand(
     long ManifestHash,
     IReadOnlyList<TransactionParticipantRef> Participants,
     HLCTimestamp OpId,
-    HLCTimestamp CreatedAt) : TransactionRecordCommand;
+    HLCTimestamp CreatedAt,
+    bool Staged = false,
+    long AcceptWindowMs = 0) : TransactionRecordCommand;
 
 /// <summary>
 /// Attempts the terminal <see cref="TransactionDecision.Commit"/> transition. Valid only from an existing
@@ -59,6 +69,11 @@ internal sealed record InitializeTransactionCommand(
 /// the verdict is the same everywhere. A bundle that a later leader proposed (the attempt was re-driven after a
 /// leader change dropped the locks) is rejected. Set under the same condition as
 /// <see cref="ApplyTimeValidation"/>, for the same reason.</para>
+///
+/// <para><see cref="PreparesAccepted"/> is the proof that a <see cref="TransactionDecision.Staged"/> record needs:
+/// the sender knows that every prepare in the participant list is durable and accepted. The transaction is then
+/// already committed, so the decision deadline does not apply. A commit without the proof is rejected on a staged
+/// record.</para>
 /// </summary>
 internal sealed record CommitTransactionCommand(
     HLCTimestamp TransactionId,
@@ -69,7 +84,8 @@ internal sealed record CommitTransactionCommand(
     IReadOnlyList<string>? BundledPrepareKeys = null,
     bool ApplyTimeValidation = false,
     IReadOnlyList<BundledReadDependency>? BundledReadDependencies = null,
-    long LockGrantTerm = 0) : TransactionRecordCommand;
+    long LockGrantTerm = 0,
+    bool PreparesAccepted = false) : TransactionRecordCommand;
 
 /// <summary>
 /// One read-only point dependency carried by a one-phase bundled commit: the key and the committed state the
@@ -92,11 +108,20 @@ internal readonly record struct BundledReadDependency(string Key, long ObservedR
 ///
 /// <para><see cref="AbsenceWindowMs"/> bounds how long the absence of a record proves that the transaction
 /// did not commit. Retention removes a commit record at least this long after its decision, and a decision is
-/// later than the transaction id. When the value is above zero, the tombstone is created only if the time of
-/// the log entry that carries the command is less than this many milliseconds after the transaction id. The
-/// removal of a record is an entry of the same log, and entry times do not go down in log order, so an abort
-/// behind the removal of a commit record is refused on every replica. Zero means no bound: records are not
-/// removed by age.</para>
+/// later than the transaction id and the commit timestamp. When the value is above zero, the tombstone is created
+/// only if the time of the log entry that carries the command is less than this many milliseconds after the
+/// transaction id (with <see cref="OnlyIfAbsent"/>, whose sender knows no commit timestamp) or after the commit
+/// timestamp. The removal of a record is an entry of the same log, and entry times do not go down in log order,
+/// so an abort behind the removal of a commit record is refused on every replica. Zero means no bound: records are
+/// not removed by age, or the sender gives none.</para>
+///
+/// <para><see cref="PrepareRefused"/> is the proof that a <see cref="TransactionDecision.Staged"/> record needs:
+/// one prepare in the participant list is refused, and the partition that refused it refuses every later copy.
+/// An abort without the proof is rejected on a staged record, because the transaction can already be
+/// committed.</para>
+///
+/// <para><see cref="RecordSeen"/> is set by a sender that read the record. A record that was there and is absent at
+/// the apply was decided and removed by retention, so the transition is then rejected and creates nothing.</para>
 /// </summary>
 internal sealed record AbortTransactionCommand(
     HLCTimestamp TransactionId,
@@ -110,10 +135,12 @@ internal sealed record AbortTransactionCommand(
     HLCTimestamp DecisionDeadline,
     HLCTimestamp CreatedAt,
     bool OnlyIfAbsent = false,
-    long AbsenceWindowMs = 0) : TransactionRecordCommand;
+    long AbsenceWindowMs = 0,
+    bool PrepareRefused = false,
+    bool RecordSeen = false) : TransactionRecordCommand;
 
 /// <summary>
-/// Moves an <see cref="TransactionDecision.Undecided"/> record's decision deadline forward — a lease renewal by
+/// Moves the decision deadline of an <see cref="TransactionDecision.Undecided"/> or <see cref="TransactionDecision.Staged"/> record forward — a lease renewal by
 /// a coordinator that is alive and inside a productive wait (settlement lag of a predecessor, a long prepare
 /// loop), so that wait is not turned into a presumed abort. Legal only while the lease is still held: the
 /// attempt HLC must not have passed the record's current deadline (a lapsed lease yields to presumed-abort

@@ -391,6 +391,10 @@ segments (the prepare part of a one-phase bundle entry included), expands these 
 HLC. The backup applied
 barrier also includes that HLC, rather than treating a settlement as timestamp-free bookkeeping.
 
+A commit is answered before its settlement. A chain that ends between the two has the prepare of a key and not its
+settlement, and restore then gives the key as it was before that transaction. The next incremental of the chain has the
+settlement and the value.
+
 Two producers can materialize or settle the same commit (the deferred settlement and the recovery sweep
 or a blocked transaction's helper), so a second copy can arrive after the settlement removed the intent.
 A recent duplicate materializing settlement, and a by-reference record that arrives after its intent

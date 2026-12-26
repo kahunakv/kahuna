@@ -134,7 +134,9 @@ internal sealed partial class TransactionCoordinator
         applyCommitReportingRelease: ApplyDurableCommitReportingRelease,
         // A committed predecessor that still holds a written key does not end the one-phase attempt: the bundle
         // carries its settlement, when this node leads both the partition and the predecessor's record.
-        isCommittedHolder: manager.IsCommittedHolderHere);
+        isCommittedHolder: manager.IsCommittedHolderHere,
+        // An abort of a staged record asks the participants first: the transaction can be committed already.
+        stagedConcluder: manager.DurableMaintenance.StagedConcluder);
 
     /// <summary>Runs a durable transaction's post-decision resolution off the commit critical path. Exceptions are
     /// logged and swallowed: the decision is durable and recovery finishes a lost run. The task is tracked so
@@ -428,15 +430,19 @@ internal sealed partial class TransactionCoordinator
         // The probe runs first: it answers at once for an undecided foreign intent, while the revision check
         // waits for it. Two transactions with intents on each other's read keys would otherwise wait on each other
         // until the read deadline; probing first makes both abort at once.
-        //
-        // From here the attempt replicates, and a timed-out proposal can still commit after a partition heals.
-        // Record the frozen input so a finalizer that gives up (reaper, rollback) fences through the record CAS
-        // before it reports an abort. Cleared only on a record-backed terminal outcome.
-        context.UnresolvedDurableFinalize = input;
-
         DurableFinalizeOutcome outcome;
         try
         {
+            // The path of the commit belongs to its identity, so an input that an earlier attempt proposed keeps its
+            // own.
+            if (frozenHere)
+                input = WithStagedRound(context, input, persistentKeys.Count);
+
+            // From here the attempt replicates, and a timed-out proposal can still commit after a partition heals.
+            // Record the frozen input so a finalizer that gives up (reaper, rollback) fences through the record CAS
+            // before it reports an abort. Cleared only on a record-backed terminal outcome.
+            context.UnresolvedDurableFinalize = input;
+
             for (int refreeze = 0; ; refreeze++)
             {
                 OnePhaseEligibility eligibility = ComputeOnePhaseEligibility(context, input);
@@ -470,7 +476,8 @@ internal sealed partial class TransactionCoordinator
                         bundledReadDependencies: eligibility.OnPartitionReadDependencies,
                         bundledExclusionTerm: () => AnchorExclusionTerm(context, input.AnchorPartitionId),
                         claimedCommitFloor: () => context.ClaimedCommitFloor,
-                        timeline: context.CommitTimeline).ConfigureAwait(false);
+                        timeline: context.CommitTimeline,
+                        stagedExclusionTerm: partitionId => AnchorExclusionTerm(context, partitionId)).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -516,7 +523,7 @@ internal sealed partial class TransactionCoordinator
 
                 DurableTransactionMetrics.CommitFloorRefrozen();
 
-                input = refrozen!;
+                input = WithStagedRound(context, refrozen!, persistentKeys.Count);
                 opId = refrozenOpId;
                 context.DurableCommitTimestamp = input.CommitTimestamp;
                 context.UnresolvedDurableFinalize = input;

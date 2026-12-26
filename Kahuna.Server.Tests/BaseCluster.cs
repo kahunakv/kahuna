@@ -292,13 +292,18 @@ public abstract class BaseCluster : IAsyncLifetime
     /// test's own configuration runs, so that one test run takes the durable suites in one shape. Each takes
     /// <c>true</c> or <c>false</c>, and no value keeps the default of the configuration:
     /// <see cref="MaterializeOnResolveVariable"/> (<c>false</c> writes materialization records),
-    /// <see cref="MergeAdjacentSettlesVariable"/> and <see cref="OnePhaseBundleEntryVariable"/>.
+    /// <see cref="MergeAdjacentSettlesVariable"/>, <see cref="OnePhaseBundleEntryVariable"/> and
+    /// <see cref="StagedCommitVariable"/> (<c>true</c> also turns on the apply-time validation that it needs).
     /// </summary>
     internal const string MaterializeOnResolveVariable = "KAHUNA_TEST_MATERIALIZE_ON_RESOLVE";
 
     internal const string MergeAdjacentSettlesVariable = "KAHUNA_TEST_MERGE_ADJACENT_SETTLES";
 
     internal const string OnePhaseBundleEntryVariable = "KAHUNA_TEST_ONE_PHASE_BUNDLE_ENTRY";
+
+    internal const string StagedCommitVariable = "KAHUNA_TEST_STAGED_COMMIT";
+
+    private static readonly bool? TestRunStagedCommit = TestRunFlag(StagedCommitVariable);
 
     private static readonly bool? TestRunMaterializeOnResolve = TestRunFlag(MaterializeOnResolveVariable);
 
@@ -319,6 +324,12 @@ public abstract class BaseCluster : IAsyncLifetime
 
         if (TestRunOnePhaseBundleEntry is { } onePhaseBundleEntry)
             configuration.DurableOnePhaseBundleEntry = onePhaseBundleEntry;
+
+        if (TestRunStagedCommit is { } stagedCommit)
+        {
+            configuration.DurableStagedCommit = stagedCommit;
+            configuration.OnePhaseApplyTimeValidation |= stagedCommit;
+        }
     }
 
     /// <param name="decorateWriteBatchExecutor">Optional per-node decorator over the key/value write aggregator's

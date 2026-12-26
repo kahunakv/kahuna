@@ -266,24 +266,34 @@ internal sealed class DurableMaintenanceService
     /// Participant-side recovery for the durable-intent path: on each partition this node leads, resolves due
     /// unresolved prepared intents to their canonical decision, presuming abort only past the decision deadline
     /// (the abort drive routes to the anchor partition's leader when it is remote), and settles the intents that
-    /// are not due but whose decision is already recorded (see <see cref="SettleDecidedIntentsAsync"/>). No-op
+    /// are not due but whose decision is already recorded (see <see cref="SettleDecidedIntentsAsync"/>). On each
+    /// anchor partition this node leads, it also ends the staged records past their deadline, which can have no
+    /// intent on any partition (see <see cref="StagedRecordSweep"/>). No-op
     /// unless the durable-intent path is enabled. Runs off the request path; idempotent with a concurrent finalize.
     /// </summary>
     internal async Task RecoverPreparedIntents(CancellationToken cancellationToken)
     {
-        if (preparedIntentStore.Count == 0)
+        if (preparedIntentStore.Count == 0 && transactionRecordStore.OpenStagedCount == 0)
             return;
 
         HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
 
+        // A pass that fails does not hold the next one back; its exception still reaches the caller.
         try
         {
             await SweepDueIntentsAsync(now, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            // A sweep that fails does not hold this pass back; its exception still reaches the caller.
-            await SettleDecidedIntentsAsync(now, inheritedOnly: false, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                // Before the settlement: the intents of a transaction that this pass concludes settle in the same tick.
+                await StagedRecords.RunAsync(now, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                await SettleDecidedIntentsAsync(now, inheritedOnly: false, cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -684,12 +694,11 @@ internal sealed class DurableMaintenanceService
         // do not GC their record even if the (generous) retention window has nominally elapsed.
         //
         // This guard is NODE-LOCAL: an unsettled leg on a partition this node does not replicate is invisible
-        // here, and a completion receipt cannot stand in for it (receipts are recorded at materialization, and
-        // an unmaterialized committed leg has none). A record purged past such a leg strands it without its
-        // authority — which is why the recovery sweep refuses to presume abort for a recordless intent older
-        // than the retention horizon and holds it instead (see DurableTransactionRecovery). A cluster-wide
-        // settlement acknowledgment on the record would let the purge wait for proof instead; until then the
-        // hold is the backstop.
+        // here. For such a leg the release of the receipts is the proof: the leader of each participant partition
+        // refuses it while it holds the intent (RangeStateTransferService.ForgetCompletionReceiptsReplicated), and
+        // the record then stays for a later sweep. That refusal is bounded in time, so the recovery sweep still
+        // does not presume abort for a recordless intent older than the retention horizon and holds it instead
+        // (see DurableTransactionRecovery).
         //
         // Both stores are walked with no copy of their maps: this sweep runs on every maintenance tick, and a
         // copy is an array of megabytes at the record count of a loaded node. Neither walk is a point-in-time
@@ -1609,7 +1618,58 @@ internal sealed class DurableMaintenanceService
         // Before a record-less intent is held forever, the partition's other replicas are asked whether they still
         // hold it: a majority that settled it at or past this node's applied id proves this replica missed the
         // settlement, which routes to divergence containment instead of a permanent read-only key.
-        crossCheckRecordlessHold: recordlessIntentPeerCheck.CheckAsync);
+        crossCheckRecordlessHold: recordlessIntentPeerCheck.CheckAsync,
+        // A staged record past its deadline can belong to a committed transaction, so no abort is presumed for it.
+        stagedConcluder: StagedConcluder);
+
+    /// <summary>Ends a transaction whose record is staged and whose coordinator does not write the decision, from the
+    /// prepares on its participants. One for the node: the recovery, the finalizer and the check for a lost session
+    /// use it.</summary>
+    internal StagedTransactionConcluder StagedConcluder => stagedConcluder ??= new(
+        durableReplication.LocateDurablePartition,
+        durableReplication.AskStagedPrepares,
+        DecideStagedAsync,
+        () => raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()),
+        logger);
+
+    private StagedTransactionConcluder? stagedConcluder;
+
+    private StagedRecordSweep StagedRecords => stagedRecordSweep ??= new(
+        transactionRecordStore,
+        async (anchorKey, ct) => locator.TryLocateRange(anchorKey, out int partitionId)
+            && (!raft.Joined || await raft.AmILeaderIfHosted(partitionId, ct).ConfigureAwait(false)),
+        StagedConcluder,
+        configuration.Clock,
+        logger);
+
+    private StagedRecordSweep? stagedRecordSweep;
+
+    /// <summary>Replicates the decision of a staged record at the anchor, fenced at the generation of the anchor key
+    /// now, and reads the record after the ordered apply. Null when the decision was not replicated.</summary>
+    private async Task<TransactionRecord?> DecideStagedAsync(StagedTransaction transaction, TransactionRecordCommand decision, CancellationToken cancellationToken)
+    {
+        string anchorKey = transaction.RecordAnchorKey;
+
+        try
+        {
+            DurableKeyRoute route = durableReplication.LocateDurablePartition(anchorKey);
+
+            Writes.DurableDecisionReply reply = await durableReplication.ReplicateDurableDecisionThroughSchedulerFenced(
+                route.PartitionId, TransactionRecordStore.SerializeDelta([decision]), transaction.TransactionId, transaction.Epoch,
+                [new Writes.RangeFence(anchorKey, route.Generation)], cancellationToken).ConfigureAwait(false);
+
+            return reply.Replicated
+                ? await LookupDurableRecordRouted(transaction.TransactionId, transaction.Epoch, anchorKey, cancellationToken).ConfigureAwait(false)
+                : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // A decision that threw can still be in the log. A later pass gets the same answers from the participants,
+            // and the record takes the first decision.
+            logger.LogWarning(ex, "The decision of staged transaction {TransactionId} at its anchor {Anchor} was not recorded", transaction.TransactionId, anchorKey);
+            return null;
+        }
+    }
 
     private RecordlessIntentPeerCheck recordlessIntentPeerCheck => recordlessIntentPeerCheckInstance ??= new(
         configuration.Clock, raft, interNodeCommunication, manager.ReplicationDispatcher.ApplyFingerprintProbe, manager.ReplicationDispatcher.GetApplyFingerprint);

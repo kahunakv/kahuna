@@ -136,6 +136,14 @@ internal sealed partial class PreparedIntentStore
         return result;
     }
 
+    private static ReadOnlySpan<byte> ReadLengthDelimitedSlice(ReadOnlySpan<byte> data, ref int pos)
+    {
+        int length = ReadLengthPrefix(data, ref pos);
+        ReadOnlySpan<byte> result = data.Slice(pos, length);
+        pos += length;
+        return result;
+    }
+
     /// <summary>Skips one unknown field by its wire type, so a delta written by a newer schema still
     /// decodes (the unknown data is dropped, never re-serialized — decoded commands are applied, not
     /// forwarded). Groups are rejected: proto3 never writes them.</summary>
@@ -234,6 +242,7 @@ internal sealed partial class PreparedIntentStore
         long admissionLagMs = 0;
         string? origin = null;
         bool keepsRevision = false;
+        StagedPrepare? staged = null;
 
         int pos = 0;
         while (pos < data.Length)
@@ -273,6 +282,7 @@ internal sealed partial class PreparedIntentStore
                 case 30 << 3 | Varint: admissionLagMs = (long)ReadVarint(data, ref pos); break;
                 case 31 << 3 | Len: origin = ReadLengthDelimitedString(data, ref pos); break;
                 case 32 << 3 | Varint: keepsRevision = ReadVarint(data, ref pos) != 0; break;
+                case 33 << 3 | Len: staged = StagedOf(StagedPrepareMessage.Parser.ParseFrom(ReadLengthDelimitedSlice(data, ref pos))); break;
                 default: SkipField(data, ref pos, tag); break;
             }
         }
@@ -305,7 +315,8 @@ internal sealed partial class PreparedIntentStore
                     (PreparedIntentResolution)resolution,
                     origin,
                     keepsRevision),
-                    admissionLagMs);
+                    admissionLagMs,
+                    staged);
 
             case PreparedIntentCommandKindMessage.PreparedIntentResolve:
                 // A materializing resolve's commit timestamp is its own, never the header's: the header hoists
@@ -322,6 +333,10 @@ internal sealed partial class PreparedIntentStore
                 // (the header hoists the timestamp only from prepares).
                 return new SeedCommittedHeadCommand(
                     key, revision, (KeyValueState)state, new HLCTimestamp(commitNode, commitPhysical, commitCounter));
+
+            case PreparedIntentCommandKindMessage.PreparedIntentClose:
+                // The commit timestamp is its own, as for a materializing resolve.
+                return new ClosePrepareCommand(txId, effectiveEpoch, key, new HLCTimestamp(commitNode, commitPhysical, commitCounter));
 
             default:
                 throw new ArgumentOutOfRangeException(nameof(kind), kind, "unknown prepared-intent command kind");
@@ -499,6 +514,7 @@ internal sealed partial class PreparedIntentStore
         m.AdmissionLagMs = 0;
         m.ClearOrigin();
         m.KeepsRevision = false;
+        m.Staged = null;
     }
 
     /// <summary>
@@ -595,6 +611,7 @@ internal sealed partial class PreparedIntentStore
             case PrepareIntentCommand prepare:
                 FillPrepareProto(m, prepare.Intent);
                 m.AdmissionLagMs = prepare.AdmissionLagMs;
+                m.Staged = StagedProtoOf(prepare.Staged);
                 return m;
 
             case ResolveIntentCommand resolve:
@@ -625,9 +642,54 @@ internal sealed partial class PreparedIntentStore
                 m.CommitTimestampNode = seed.CommittedAt.N; m.CommitTimestampPhysical = seed.CommittedAt.L; m.CommitTimestampCounter = seed.CommittedAt.C;
                 return m;
 
+            case ClosePrepareCommand close:
+                m.Kind = PreparedIntentCommandKindMessage.PreparedIntentClose;
+                m.TransactionIdNode = close.TransactionId.N; m.TransactionIdPhysical = close.TransactionId.L; m.TransactionIdCounter = close.TransactionId.C;
+                m.Epoch = close.Epoch; m.Key = close.Key;
+                m.CommitTimestampNode = close.CommitTimestamp.N; m.CommitTimestampPhysical = close.CommitTimestamp.L; m.CommitTimestampCounter = close.CommitTimestamp.C;
+                return m;
+
             default:
                 throw new ArgumentOutOfRangeException(nameof(command), command.GetType().Name, "unknown prepared-intent command");
         }
+    }
+
+    private static StagedPrepareMessage? StagedProtoOf(StagedPrepare? staged)
+    {
+        if (staged is null)
+            return null;
+
+        StagedPrepareMessage m = new() { ExclusionTerm = staged.ExclusionTerm, AcceptWindowMs = staged.AcceptWindowMs };
+
+        if (staged.ReadDependencies is not null)
+        {
+            foreach (BundledReadDependency read in staged.ReadDependencies)
+                m.Reads.Add(new StagedReadDependencyMessage
+                {
+                    Key = read.Key,
+                    ObservedRevision = read.ObservedRevision,
+                    ObservedExists = read.ObservedExists
+                });
+        }
+
+        return m;
+    }
+
+    private static StagedPrepare StagedOf(StagedPrepareMessage m)
+    {
+        BundledReadDependency[]? reads = null;
+
+        if (m.Reads.Count > 0)
+        {
+            reads = new BundledReadDependency[m.Reads.Count];
+            for (int i = 0; i < reads.Length; i++)
+            {
+                StagedReadDependencyMessage read = m.Reads[i];
+                reads[i] = new BundledReadDependency(read.Key, read.ObservedRevision, read.ObservedExists);
+            }
+        }
+
+        return new StagedPrepare(m.ExclusionTerm, m.AcceptWindowMs, reads);
     }
 
     /// <summary>Rebuilds one transition, taking the fields the batch shares from <paramref name="header"/> when the
@@ -648,7 +710,7 @@ internal sealed partial class PreparedIntentStore
         switch (m.Kind)
         {
             case PreparedIntentCommandKindMessage.PreparedIntentPrepare:
-                return new PrepareIntentCommand(IntentOf(m, header), m.AdmissionLagMs);
+                return new PrepareIntentCommand(IntentOf(m, header), m.AdmissionLagMs, m.Staged is null ? null : StagedOf(m.Staged));
 
             case PreparedIntentCommandKindMessage.PreparedIntentResolve:
                 return new ResolveIntentCommand(
@@ -664,6 +726,9 @@ internal sealed partial class PreparedIntentStore
                 return new SeedCommittedHeadCommand(
                     m.Key, m.Revision, (KeyValueState)m.State,
                     new HLCTimestamp(m.CommitTimestampNode, m.CommitTimestampPhysical, m.CommitTimestampCounter));
+
+            case PreparedIntentCommandKindMessage.PreparedIntentClose:
+                return new ClosePrepareCommand(txId, epoch, m.Key, new HLCTimestamp(m.CommitTimestampNode, m.CommitTimestampPhysical, m.CommitTimestampCounter));
 
             default:
                 throw new ArgumentOutOfRangeException(nameof(m), m.Kind, "unknown prepared-intent command kind");

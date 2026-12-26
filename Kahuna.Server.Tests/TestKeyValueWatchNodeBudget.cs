@@ -256,7 +256,7 @@ public sealed class TestKeyValueWatchNodeBudget
 
         KeyValueWatchEvent @event = new("b", KeyValueWatchEventKind.Set, value, 1, Expires, Commit, HLCTimestamp.Zero, 2, null);
         using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
-        Assert.True(await replaying.DeliverReplayedAsync(KeyValueWatchFrame.ForEvent(@event), null, timeout.Token));
+        Assert.True(await replaying.DeliverReplayedAsync(KeyValueWatchFrame.ForEvent(@event), timeout.Token));
 
         Assert.True(slow.IsEnded);
         Assert.Equal(frame, broker.BufferedBytes);

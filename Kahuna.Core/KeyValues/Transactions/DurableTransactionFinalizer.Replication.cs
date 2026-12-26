@@ -99,4 +99,17 @@ internal sealed partial class DurableTransactionFinalizer
 
         return PreparedIntentStore.SerializeDelta(commands);
     }
+
+    /// <summary>Encodes one partition's frozen intent set as staged prepares. The reads of the partition go on the
+    /// first prepare only: the prepares of one delta apply together.</summary>
+    private byte[] SerializeStagedPrepare(DurablePartitionPrepare partition, long exclusionTerm, IReadOnlyList<BundledReadDependency>? reads)
+    {
+        StagedPrepare plain = new(exclusionTerm, StagedPrepare.DefaultAcceptWindowMs);
+
+        PreparedIntentCommand[] commands = new PreparedIntentCommand[partition.Intents.Count];
+        for (int i = 0; i < partition.Intents.Count; i++)
+            commands[i] = new PrepareIntentCommand(partition.Intents[i], commitAdmissionLagMs, i == 0 && reads is not null ? plain with { ReadDependencies = reads } : plain);
+
+        return PreparedIntentStore.SerializeDelta(commands);
+    }
 }

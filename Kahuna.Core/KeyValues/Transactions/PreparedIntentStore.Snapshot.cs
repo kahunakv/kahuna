@@ -38,10 +38,13 @@ internal sealed partial class PreparedIntentStore
     /// transaction of the key was then refused here as foreign-held, its by-reference materialization found no
     /// intent, and the key's head froze below its peers'; when the node led next it served the frozen value
     /// (CamusDB fault soak sn1, 2026-09-30: two rows lost ~100 s of commits). Zero means the caller certifies
-    /// nothing, and the file keeps only whatever positions the slice was installed with.</para>
+    /// nothing now, and the file keeps the highest position that a caller certified since the slice was
+    /// installed, or the positions that it was installed with.</para>
     /// </param>
     public bool PersistSnapshot(int partitionId, long appliedThroughIndex = 0)
     {
+        long certifiedThroughIndex = NoteCertifiedPosition(partitionId, Math.Max(0, appliedThroughIndex));
+
         if (snapshotDirectory is null || snapshotPrefix is null || resolvePartition is null)
             return true;
 
@@ -55,7 +58,6 @@ internal sealed partial class PreparedIntentStore
             Interlocked.Read(ref allPartitionsVersion),
             partitionVersion.TryGetValue(partitionId, out long dirtyTick) ? dirtyTick : 0);
         long observedRouting = routingVersion?.Invoke() ?? 0;
-        long certifiedThroughIndex = Math.Max(0, appliedThroughIndex);
 
         if (persistedVersion.TryGetValue(partitionId, out PersistedStamp last)
             && last.Version == observedVersion && last.RoutingVersion == observedRouting
@@ -82,6 +84,13 @@ internal sealed partial class PreparedIntentStore
             {
                 string tmp = path + ".tmp";
 
+                // The position the file certifies as fully reflected: what the caller certified, never below what the
+                // slice was installed with. Read BEFORE the walk (the caller's ceiling is raised only after an apply
+                // returns, so every intent an entry at or below it prepared is in the map when the walk starts) — the
+                // same cut a whole-partition export takes (see WritePartitionSection).
+                using StagedCapture capture = OpenCheckpointCapture(partitionId, certifiedThroughIndex);
+                long fullyReflected = capture.FullyReflected;
+
                 ChunkedList<PreparedIntent> pendingBeforeCapture = OwnedIntentsBeforeCapture(key => resolvePartition(key) == partitionId);
 
                 using (FileStream file = new(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024))
@@ -90,12 +99,6 @@ internal sealed partial class PreparedIntentStore
                     // The capture writes the slice's settled identities to the file as it reads them, so they
                     // are the first field of the file and the capture holds one chunk of them at a time.
                     LedgerCapture? ledger = CaptureLedger(partitionId, SettledIdentityWriter(output));
-
-                    // The position the file certifies as fully reflected: what the caller certified, never below
-                    // what the slice was installed with. Read BEFORE the walk (the caller's ceiling is raised only
-                    // after an apply returns, so every intent an entry at or below it prepared is in the map when
-                    // the walk starts) — the same cut a whole-partition export takes (see WritePartitionSection).
-                    long fullyReflected = Math.Max(certifiedThroughIndex, ledger?.FullyReflectedThroughIndex ?? 0);
 
                     // Settled intents whose materialized row is still queued for the flush ride in the same file, in
                     // their own field: a reader must never install them as live intents.
@@ -159,6 +162,7 @@ internal sealed partial class PreparedIntentStore
                     AddHeadsSettledDuringCapture(partitionId, ledger, pendingBeforeCapture);
                     long reflected = Math.Max(fullyReflected, Math.Max(AppliedLogIndexOf(partitionId), ledger?.ReflectedThroughIndex ?? 0));
                     WriteLedgerSection(output, partitionId, ledger, reflected, fullyReflected);
+                    WriteStagedRefusals(output, CaptureStagedRefusals(partitionId, fullyReflected));
                 }
 
                 File.Move(tmp, path, overwrite: true);
@@ -221,7 +225,8 @@ internal sealed partial class PreparedIntentStore
                                 AddSettledAwaitingFlushLocked(retained);
                         },
                         onHead: (key, head) => AddInstalledHead(ledger, key, head),
-                        onSettled: entry => AddInstalledSettled(ledger, entry));
+                        onSettled: entry => AddInstalledSettled(ledger, entry),
+                        onStagedRefusal: refusal => AddInstalledStagedRefusal(ledger, refusal));
 
                     if (header.LedgerPresent)
                     {
@@ -270,7 +275,7 @@ internal sealed partial class PreparedIntentStore
         Stream payload, bool verify,
         Action<PreparedIntent>? onIntent, Action<PreparedIntent>? onSettledAwaitingFlush,
         Action<string, CommittedHead>? onHead, Action<SettledIdentityEntry>? onSettled,
-        Action<PreparedIntent, int>? onForeignIntent = null)
+        Action<PreparedIntent, int>? onForeignIntent = null, Action<StagedPrepareRefusal>? onStagedRefusal = null)
     {
         CodedInputStream input = new(payload, leaveOpen: true);
 
@@ -360,6 +365,12 @@ internal sealed partial class PreparedIntentStore
                         identity.Epoch,
                         identity.Key,
                         new HLCTimestamp(identity.SettledAtNode, identity.SettledAtPhysical, identity.SettledAtCounter)));
+                    break;
+
+                case PreparedIntentSnapshotMessage.StagedRefusalsFieldNumber:
+                    StagedPrepareRefusalMessage refusal = new();
+                    input.ReadMessage(refusal);
+                    onStagedRefusal?.Invoke(StagedRefusalOf(refusal));
                     break;
 
                 default:
@@ -713,7 +724,8 @@ internal sealed partial class PreparedIntentStore
         // on a key the capture had already passed: the section would hold neither its head nor its intent, and its replay
         // would restore neither. The entries between this position and the one read after the walk are the tear window,
         // where a missed intent must still install on replay.
-        long fullyReflected = Math.Max(AppliedLogIndexOf(partitionId), GetLedgerReflectedThroughIndex(partitionId));
+        using StagedCapture capture = OpenExportCapture(partitionId);
+        long fullyReflected = capture.FullyReflected;
 
         ChunkedList<PreparedIntent> pendingBeforeCapture = OwnedIntentsBeforeCapture(isOwnedKey);
 
@@ -773,6 +785,7 @@ internal sealed partial class PreparedIntentStore
         // from it on the receiver is an advisory verdict on a decision that predates the transfer.
         AddHeadsSettledDuringCapture(partitionId, ledger, pendingBeforeCapture);
         WriteLedgerSection(coded, partitionId, ledger, ReflectedPositionForExport(partitionId, ledger), fullyReflected);
+        WriteStagedRefusals(coded, CaptureStagedRefusals(partitionId, fullyReflected));
 
         return written;
     }
@@ -1088,7 +1101,8 @@ internal sealed partial class PreparedIntentStore
         long ReflectedThroughIndex = 0,
         IReadOnlyList<SettledIdentityEntry>? Settled = null,
         long FullyReflectedThroughIndex = 0,
-        long LedgerSizeFloor = 0);
+        long LedgerSizeFloor = 0,
+        IReadOnlyList<StagedPrepareRefusal>? StagedRefusals = null);
 
     /// <summary>Serializes one partition's intents together with its committed-head ledger slice, for
     /// whole-partition state transfer. The ledger is captured first so its position is no later than the
@@ -1139,6 +1153,12 @@ internal sealed partial class PreparedIntentStore
         message.LedgerReflectedThroughIndex = ReflectedPositionForExport(partitionId, ledger);
         message.LedgerFullyReflectedThroughIndex = Math.Clamp(fullyReflectedThroughIndex, 0, message.LedgerReflectedThroughIndex);
 
+        if (CaptureStagedRefusals(partitionId, message.LedgerFullyReflectedThroughIndex) is { } refusals)
+        {
+            foreach (StagedPrepareRefusal refusal in refusals)
+                message.StagedRefusals.Add(StagedRefusalProtoOf(refusal));
+        }
+
         return ReplicationSerializer.Serialize(message);
     }
 
@@ -1166,7 +1186,8 @@ internal sealed partial class PreparedIntentStore
             message.LedgerPresent ? message.LedgerReflectedThroughIndex : 0,
             message.LedgerPresent ? SettledEntriesOf(message) : null,
             message.LedgerPresent ? message.LedgerFullyReflectedThroughIndex : 0,
-            message.LedgerPresent ? message.LedgerSizeFloorPhysical : 0);
+            message.LedgerPresent ? message.LedgerSizeFloorPhysical : 0,
+            message.LedgerPresent && message.StagedRefusals.Count > 0 ? [.. message.StagedRefusals.Select(StagedRefusalOf)] : null);
     }
 
     /// <summary>
@@ -1189,7 +1210,7 @@ internal sealed partial class PreparedIntentStore
             PurgePartitionLedger(partitionId);
         }
         else
-            InstallLedger(partitionId, section.Ledger, section.LedgerWatermark, section.ReflectedThroughIndex, section.Settled, section.FullyReflectedThroughIndex, section.LedgerSizeFloor);
+            InstallLedger(partitionId, section.Ledger, section.LedgerWatermark, section.ReflectedThroughIndex, section.Settled, section.FullyReflectedThroughIndex, section.LedgerSizeFloor, section.StagedRefusals);
 
         ImportIntents(section.Intents, partitionId);
     }
@@ -1227,7 +1248,7 @@ internal sealed partial class PreparedIntentStore
 
         PartitionLedger? ledger = section.Ledger is null
             ? null
-            : BuildLedger(section.Ledger, section.LedgerWatermark, section.ReflectedThroughIndex, section.Settled, section.FullyReflectedThroughIndex, section.LedgerSizeFloor);
+            : BuildLedger(section.Ledger, section.LedgerWatermark, section.ReflectedThroughIndex, section.Settled, section.FullyReflectedThroughIndex, section.LedgerSizeFloor, section.StagedRefusals);
 
         CompleteInstall(partitionId, ledger, previousLedger, section.Intents, purged, section.Intents.Count, section.ReflectedThroughIndex);
         PublishReleasedKeys(releasedKeys);
@@ -1272,7 +1293,8 @@ internal sealed partial class PreparedIntentStore
             onIntent: installed.Add,
             onSettledAwaitingFlush: null,
             onHead: ledger is null ? null : (key, head) => AddInstalledHead(ledger, key, head),
-            onSettled: ledger is null ? null : entry => AddInstalledSettled(ledger, entry));
+            onSettled: ledger is null ? null : entry => AddInstalledSettled(ledger, entry),
+            onStagedRefusal: ledger is null ? null : refusal => AddInstalledStagedRefusal(ledger, refusal));
 
         CompleteInstall(partitionId, ledger, previousLedger, installed, purged, installed.Count, header.ReflectedThroughIndex);
         PublishReleasedKeys(releasedKeys);
@@ -1374,12 +1396,7 @@ internal sealed partial class PreparedIntentStore
                 // The previous slice was taken out above so its memory could go before the build; its reflected
                 // positions still fence the swap, as they did when the slice was replaced in place.
                 if (previousLedger is not null)
-                {
-                    if (previousLedger.ReflectedThroughIndex > ledger.ReflectedThroughIndex)
-                        ledger.ReflectedThroughIndex = previousLedger.ReflectedThroughIndex;
-                    if (previousLedger.FullyReflectedThroughIndex > ledger.FullyReflectedThroughIndex)
-                        ledger.FullyReflectedThroughIndex = previousLedger.FullyReflectedThroughIndex;
-                }
+                    CarryHistoryLocked(previousLedger, ledger);
 
                 InstallLedgerLocked(partitionId, ledger);
             }

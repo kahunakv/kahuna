@@ -131,7 +131,7 @@ public sealed class TestRetiredPartitionIntents : IDisposable
         Prepare(store, Retired, late);
         Assert.Null(store.Get(late.Key));
 
-        Assert.False(store.ApplyCommandsAckPrepares(Retired, 10, HLCTimestamp.Zero, [new PrepareIntentCommand(late)], out bool carriedPrepare));
+        Assert.False(store.ApplyCommandsAckPrepares(Retired, 10, 0, HLCTimestamp.Zero, [new PrepareIntentCommand(late)], out bool carriedPrepare));
         Assert.True(carriedPrepare);
         Assert.Null(store.Get(late.Key));
 

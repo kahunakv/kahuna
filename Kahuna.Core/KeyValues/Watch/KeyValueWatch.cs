@@ -105,6 +105,15 @@ public sealed class KeyValueWatch : IAsyncDisposable
 
     private readonly object keyLock = new();
 
+    // Frames that a running replay holds behind a pending intent, per key, in log order. They do not count against the
+    // capacity: the replay waits while the reader is behind, and what it holds itself is no reason to wait. They have
+    // the limits of the held-back live items instead. Guarded by keyLock, with the two totals.
+    private readonly Dictionary<string, Queue<KeyValueWatchFrame>> heldByReplay = new(StringComparer.Ordinal);
+
+    private long replayHeldFrames;
+
+    private long replayHeldBytes;
+
     // The (partition, transaction) pairs this watch delivered an event of whose transaction end it has not delivered.
     private readonly ConcurrentDictionary<(int PartitionId, HLCTimestamp TransactionId), byte> openTransactions = new();
 
@@ -258,13 +267,24 @@ public sealed class KeyValueWatch : IAsyncDisposable
     /// nothing left to take, the frame goes to the node budget, which ends the watch that holds the most. Returns
     /// false once the watch ended.
     /// </summary>
-    internal async ValueTask<bool> DeliverReplayedAsync(KeyValueWatchFrame frame, string? holdKey, CancellationToken cancellationToken)
+    internal async ValueTask<bool> DeliverReplayedAsync(KeyValueWatchFrame frame, CancellationToken cancellationToken)
     {
         long size = SizeOf(frame);
 
+        if (!await WaitForReaderAsync(size, size, cancellationToken).ConfigureAwait(false) || !broker.TryCharge(this, size))
+            return false;
+
+        Route(frame, null, size);
+        return true;
+    }
+
+    /// <summary>Waits until the reader has room for a frame of <paramref name="size"/> bytes that adds
+    /// <paramref name="charge"/> bytes to the node's buffers. False once the watch ended.</summary>
+    private async ValueTask<bool> WaitForReaderAsync(long size, long charge, CancellationToken cancellationToken)
+    {
         while (Volatile.Read(ref queued) >= capacity
                || (Volatile.Read(ref queued) > 0
-                   && (Interlocked.Read(ref queuedBytes) + size > maxBufferedBytes || broker.WouldPassBudget(size))))
+                   && (Interlocked.Read(ref queuedBytes) + size > maxBufferedBytes || broker.WouldPassBudget(charge))))
         {
             if (Volatile.Read(ref terminal) is not null)
                 return false;
@@ -272,15 +292,75 @@ public sealed class KeyValueWatch : IAsyncDisposable
             await broker.Clock.Delay(2, cancellationToken).ConfigureAwait(false);
         }
 
-        if (Volatile.Read(ref terminal) is not null || !broker.TryCharge(this, size))
-            return false;
-
-        Route(frame, holdKey, size);
-        return true;
+        return Volatile.Read(ref terminal) is null;
     }
 
-    /// <summary>The replay's counterpart of <see cref="Release"/>.</summary>
-    internal void ReleaseReplayed(string key) => ReleaseKey(key);
+    /// <summary>
+    /// Holds one replayed frame behind the pending intent of its key, until <see cref="ReleaseReplayedAsync"/> or, for
+    /// an intent that is still pending at the end of the replay, until the live release of the key. A replay that holds
+    /// more than its limit ends the watch with an overflow. Returns false once the watch ended.
+    /// </summary>
+    internal bool HoldReplayed(KeyValueWatchFrame frame, string key)
+    {
+        long size = SizeOf(frame);
+
+        if (!broker.TryCharge(this, size))
+            return false;
+
+        lock (keyLock)
+        {
+            if (Volatile.Read(ref terminal) is not null)
+                return false;
+
+            replayHeldFrames++;
+            replayHeldBytes += size;
+
+            if (replayHeldFrames <= HoldbackLimit && (replayHeldFrames == 1 || replayHeldBytes <= maxBufferedBytes))
+            {
+                if (!heldByReplay.TryGetValue(key, out Queue<KeyValueWatchFrame>? waiting))
+                    heldByReplay[key] = waiting = new Queue<KeyValueWatchFrame>(2);
+
+                waiting.Enqueue(frame);
+                return true;
+            }
+        }
+
+        End(KeyValueWatchFrame.ForLagged(frame.PartitionId, KeyValueWatchLagReason.Overflow, HLCTimestamp.Zero));
+        return false;
+    }
+
+    /// <summary>The replay's counterpart of <see cref="Release"/>: delivers what the replay held behind
+    /// <paramref name="key"/>, and waits for the reader as <see cref="DeliverReplayedAsync"/> does. Returns false once
+    /// the watch ended.</summary>
+    internal async ValueTask<bool> ReleaseReplayedAsync(string key, CancellationToken cancellationToken)
+    {
+        Queue<KeyValueWatchFrame>? waiting;
+
+        lock (keyLock)
+        {
+            if (!heldByReplay.Remove(key, out waiting))
+                return true;
+        }
+
+        while (waiting.TryDequeue(out KeyValueWatchFrame? frame))
+        {
+            long size = SizeOf(frame);
+
+            // The frame was charged against the node budget when it was held.
+            if (!await WaitForReaderAsync(size, 0, cancellationToken).ConfigureAwait(false))
+                return false;
+
+            lock (keyLock)
+            {
+                replayHeldFrames--;
+                replayHeldBytes -= size;
+            }
+
+            Route(frame, null, size);
+        }
+
+        return true;
+    }
 
     /// <summary>
     /// Ends the replay of <paramref name="partitionId"/>: the replay covered every entry at or below
@@ -294,6 +374,8 @@ public sealed class KeyValueWatch : IAsyncDisposable
         {
             if (replaying is not { } held || !held.Remove(partitionId, out List<HeldBack>? holdback))
                 return;
+
+            HandOverReplayHolds(partitionId);
 
             foreach (HeldBack item in holdback)
             {
@@ -313,6 +395,33 @@ public sealed class KeyValueWatch : IAsyncDisposable
 
             if (held.Count == 0)
                 replaying = null;
+        }
+    }
+
+    /// <summary>Puts the frames that the replay of <paramref name="partitionId"/> still holds behind their keys, where
+    /// the live release of each key finds them. A key belongs to one partition. handoverLock held.</summary>
+    private void HandOverReplayHolds(int partitionId)
+    {
+        lock (keyLock)
+        {
+            if (heldByReplay.Count == 0)
+                return;
+
+            foreach ((string key, Queue<KeyValueWatchFrame> waiting) in heldByReplay)
+            {
+                if (waiting.Peek().PartitionId != partitionId)
+                    continue;
+
+                heldByReplay.Remove(key);
+
+                foreach (KeyValueWatchFrame frame in waiting)
+                {
+                    long size = SizeOf(frame);
+                    replayHeldFrames--;
+                    replayHeldBytes -= size;
+                    Route(frame, key, size);
+                }
+            }
         }
     }
 
@@ -561,7 +670,11 @@ public sealed class KeyValueWatch : IAsyncDisposable
             foreach (Queue<KeyValueWatchFrame> waiting in heldByKey.Values)
                 dropped += waiting.Count;
 
+            foreach (Queue<KeyValueWatchFrame> waiting in heldByReplay.Values)
+                dropped += waiting.Count;
+
             heldByKey.Clear();
+            heldByReplay.Clear();
             heldKeys = 0;
         }
 

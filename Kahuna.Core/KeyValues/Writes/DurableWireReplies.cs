@@ -35,14 +35,23 @@ internal enum PrepareRejectionKind
     /// appending it after the move's catch-up copy). No helping pass or backoff can end the quiesce, so the
     /// attempt ends at once, and the coordinator aborts the transaction because the move waits for its
     /// intents.</summary>
-    RangeQuiesced = 6
+    RangeQuiesced = 6,
+
+    /// <summary>The staged prepare was proposed in another Raft term than the one in which the transaction held its
+    /// write intents and locks on the partition. Final: the exclusion is gone, and every replica refuses each later
+    /// copy of the prepare.</summary>
+    ExclusionLost = 7,
+
+    /// <summary>No prepare of the transaction is on the partition, and every replica refuses each later copy (see
+    /// <see cref="ClosePrepareCommand"/>). Final.</summary>
+    PrepareClosed = 8
 }
 
 internal static class PrepareRejectionKindExtensions
 {
     /// <summary>Whether <paramref name="kind"/> takes precedence over <paramref name="other"/> when several prepares
-    /// of one attempt were refused for different reasons. The order is None, KeyHeld, AdmissionRefused, StaleBase,
-    /// RangeQuiesced, RangeMoved, Settled: a settled identity means the transaction already decided, so it outranks
+    /// of one attempt were refused for different reasons. The order is None, KeyHeld, AdmissionRefused, ExclusionLost,
+    /// StaleBase, RangeQuiesced, RangeMoved, PrepareClosed, Settled: a settled identity means the transaction already decided, so it outranks
     /// every refusal that would drive an abort.</summary>
     public static bool Outranks(this PrepareRejectionKind kind, PrepareRejectionKind other) => Rank(kind) > Rank(other);
 
@@ -50,9 +59,11 @@ internal static class PrepareRejectionKindExtensions
     {
         PrepareRejectionKind.KeyHeld => 10,
         PrepareRejectionKind.AdmissionRefused => 15,
+        PrepareRejectionKind.ExclusionLost => 17,
         PrepareRejectionKind.StaleBase => 20,
         PrepareRejectionKind.RangeQuiesced => 25,
         PrepareRejectionKind.RangeMoved => 30,
+        PrepareRejectionKind.PrepareClosed => 35,
         PrepareRejectionKind.Settled => 40,
         _ => 0
     };

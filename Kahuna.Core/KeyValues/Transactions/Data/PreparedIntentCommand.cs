@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
@@ -15,7 +16,48 @@ internal abstract record PreparedIntentCommand;
 /// when the window was off or when the prepare copies an existing intent (a range move's handoff). A positive bound
 /// makes every replica admit the prepare only if the intent's commit timestamp falls inside the window around the
 /// time of the log entry that carries it (see <see cref="CommitAdmission"/>); a refused prepare installs nothing.</param>
-internal sealed record PrepareIntentCommand(PreparedIntent Intent, long AdmissionLagMs = 0) : PreparedIntentCommand;
+/// <param name="Staged">Set when the transaction commits with its staged record and its prepares, with no wait for
+/// a decision. Every replica then judges the prepare at its log position (see <see cref="StagedPrepare"/>). Null for
+/// the prepare of a two-phase or one-phase commit.</param>
+internal sealed record PrepareIntentCommand(PreparedIntent Intent, long AdmissionLagMs = 0, StagedPrepare? Staged = null) : PreparedIntentCommand;
+
+/// <summary>
+/// What a staged prepare carries for the judgement at its apply. The transaction is committed when its staged
+/// record and every staged prepare are durable and accepted, so no check can come after the prepare. Each replica
+/// judges it from the log prefix of the partition alone, and a refused one installs nothing on any of them.
+/// </summary>
+/// <param name="ExclusionTerm">The Raft term in which the leader of the partition held the write intents and the
+/// locks of the transaction. The prepare is refused when its log entry has another term: the exclusion under which
+/// the transaction validated its reads ended with that leadership. Zero when no term is claimed.</param>
+/// <param name="AcceptWindowMs">The prepare is refused when the time of its log entry is more than this many
+/// milliseconds later than the commit timestamp. The memory of a refusal lives longer than the window, so a copy
+/// that arrives late is never accepted after its refusal was forgotten. Zero for no bound.</param>
+/// <param name="ReadDependencies">The read-only keys of the transaction on this partition. Carried by one prepare
+/// of the partition; null on the others.</param>
+internal sealed record StagedPrepare(
+    long ExclusionTerm,
+    long AcceptWindowMs,
+    IReadOnlyList<BundledReadDependency>? ReadDependencies = null)
+{
+    /// <summary>The accept window of the staged records and prepares that this build writes. It must stay below the
+    /// retention of a settled identity (60 s, the memory of a refused prepare) with a margin for the clock lead that
+    /// the commit admission window permits.</summary>
+    public const long DefaultAcceptWindowMs = 30_000;
+}
+
+/// <summary>
+/// Asks in log order whether the prepare of one transaction attempt on one key was accepted, and refuses that
+/// prepare from now on when it was not. The prepare is there: nothing changes, and the prepare is accepted for
+/// good, because only a decision removes a pending intent. The prepare is not there: the identity is remembered as
+/// a settled one, which refuses every copy of the prepare that arrives later.
+/// </summary>
+/// <param name="CommitTimestamp">The commit timestamp of the transaction. The refusal is remembered from the later
+/// of this and the time of the log entry.</param>
+internal sealed record ClosePrepareCommand(
+    HLCTimestamp TransactionId,
+    long Epoch,
+    string Key,
+    HLCTimestamp CommitTimestamp) : PreparedIntentCommand;
 
 /// <summary>Records the transaction's terminal decision on its intent: commit (value will materialize) or abort
 /// (value is discarded). Idempotent; never flips an already-resolved intent to the other outcome.</summary>

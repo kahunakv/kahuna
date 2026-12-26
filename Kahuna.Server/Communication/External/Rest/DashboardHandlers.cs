@@ -83,6 +83,14 @@ public static class DashboardHandlers
         "kahuna.durable_tx.one_phase_carried_settles",
         "kahuna.durable_tx.one_phase_bundle_guard_fallbacks",
 
+        // The commits over several partitions while the staged commit is on: the ones that took one round and why the
+        // others did not, the decisions written after the answer, the refused prepares, and the records that were
+        // concluded from the answers of their participants.
+        "kahuna.durable_tx.staged_gate",
+        "kahuna.durable_tx.staged_decisions",
+        "kahuna.durable_tx.staged_prepare_refusals",
+        "kahuna.durable_tx.staged_conclusions",
+
         // The point-read path per step, and the coordinator registration hops a transaction-scoped read takes.
         "kahuna.kv.read.stage",
         "kahuna.kv.read.fallback",

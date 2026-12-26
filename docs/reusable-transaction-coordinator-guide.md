@@ -619,6 +619,10 @@ recovery deadline it looks up the transaction's canonical record and:
 - record says `Abort` → discard, then settle the intent;
 - record `Undecided` but still within its decision deadline → leave it; the coordinator may still be
   finalizing;
+- record `Staged` (see the staged commit in the
+  [lifecycle guide](transaction-lifecycle-guide.md#632-the-staged-commit-over-several-partitions)) past its deadline →
+  ask the participants, and record the commit when each of them accepted its prepare, or the abort when a prepare is
+  not there;
 - record `Undecided` past its deadline, or **no record within the outcome-retention horizon** → drive an
   idempotent presumed-abort at the anchor, then resolve to the canonical winner;
 - **no record past the retention horizon** → use a matching completion receipt as commit proof. Without
@@ -645,6 +649,8 @@ commits only through that record, so the record is the outcome.
 | Abort record of another class | `Aborted`, with the class of the record | `Aborted` |
 | Undecided record inside its decision deadline | `MustRetry`, class `Unresolved` | `MustRetry` |
 | Undecided record past its decision deadline | The node aborts the record with class `PresumedAbort`, then answers from the record | The same |
+| Staged record inside its decision deadline | `MustRetry`, class `Unresolved` | `MustRetry` |
+| Staged record past its decision deadline | The node asks each participant for its prepare, records the commit or the abort that the answers prove, then answers from the record | The same |
 | No record | The presumed abort below | The same |
 | The leader of the anchor partition is not known | `MustRetry`, class `Unresolved` | `MustRetry` |
 | The handle has no anchor | `Errored`, class `UnknownTransaction` | `Errored` |
@@ -914,6 +920,7 @@ takes ownership of the lock set, so the transition into finalization does not it
 | `DurableRecordRetentionFloor` | 90 seconds | Age below which no terminal record is reclaimed early, whatever the budgets say. It is the retention horizon prepared-intent recovery reasons with whenever a budget is enabled, so it is raised (with a warning) to at least `DurableDecisionDeadlineCeilingMs` + 2 × `DurableMaintenanceInterval`. At a steady commit rate a node retains at least rate × floor records, so size the floor for the heap. |
 | `AbandonedFinalizeGraceMs` | 15 seconds | Time after a `MustRetry` commit or rollback with an unresolved durable finalize, with no new commit or rollback, after which the 5-second reaper pass reaps the session (`--abandoned-finalize-grace-ms`). 0 turns the reap off, and a negative value is refused. |
 | `LostSessionPresumedAbort` | on | Lets a commit or a rollback with no session end the transaction through its record: an abort record when the anchor holds no record and no node holds the session, and an abort of an undecided record past its decision deadline. See *Presumed abort of a lost session*. Keep it off during a rolling upgrade from a build that does not have the setting. |
+| `DurableStagedCommit` | off | Answers a commit over several partitions after one durable round, and writes its decision after the answer (`--durable-staged-commit`). It needs `OnePhaseApplyTimeValidation`. Turn it on only after every node runs a build that applies the staged state. See the staged commit in the [lifecycle guide](transaction-lifecycle-guide.md#632-the-staged-commit-over-several-partitions). |
 | `DurableMaintenanceInterval` | 5 seconds | Tick interval of prepared-intent recovery and the record retention sweep. Clamped to `CollectionInterval`; a non-positive value uses it. |
 | `CollectionInterval` | 60 seconds | Tick interval for the transaction reaper and the completion-receipt age backstop; the ceiling of `DurableMaintenanceInterval`. |
 | Pending operations per session | 4,096 | Fixed safety bound on *in-flight* operations; additional registrations receive `RejectedCapacity` (transient — a completion frees a pending slot, so the caller retries in place). |

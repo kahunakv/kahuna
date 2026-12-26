@@ -40,5 +40,13 @@ public enum WriteSubmissionStage
     Materialize = 6,
 
     /// <summary>A post-decision intent settlement (resolve + remove).</summary>
-    Settle = 7
+    Settle = 7,
+
+    /// <summary>The question whether a partition accepted the staged prepares of a transaction, which also closes the
+    /// ones that are not there. It passes a quiesce as a decision does: the move waits for the transaction.</summary>
+    ClosePrepare = 8,
+
+    /// <summary>The transaction records that a range move hands to the destination partition. The leader answers
+    /// whether it holds the outcome of each one after the apply.</summary>
+    RecordHandOff = 9
 }

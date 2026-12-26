@@ -259,6 +259,8 @@ public sealed class TestDurableStateTransfer : BaseCluster
     [InlineData(WriteSubmissionStage.Decision, false)]
     [InlineData(WriteSubmissionStage.Materialize, false)]
     [InlineData(WriteSubmissionStage.Settle, false)]
+    [InlineData(WriteSubmissionStage.ClosePrepare, false)]
+    [InlineData(WriteSubmissionStage.RecordHandOff, false)]
     [InlineData(WriteSubmissionStage.Other, false)]
     public void DurableSubmission_IsQuiescedOnlyWhenItAddsStateToAQuiescedRange(WriteSubmissionStage stage, bool expectQuiesced)
     {

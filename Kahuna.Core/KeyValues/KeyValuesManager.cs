@@ -398,6 +398,9 @@ internal sealed partial class KeyValuesManager : IDisposable
     /// <summary>Whether a one-phase commit of a partition that this node leads goes to the log as one entry. Test access.</summary>
     internal Writes.OnePhaseBundlePeerGuard? BundlePeerGuard => runtime.BundlePeerGuard;
 
+    /// <summary>Whether the replicas of the participants of a commit apply a staged round.</summary>
+    internal Writes.StagedCommitPeerGuard? StagedCommitGuard => runtime.StagedCommitGuard;
+
     /// <summary>The ephemeral and persistent actor rings with their published-head tables. Diagnostic/test access.</summary>
     internal KeyValueActorRouters Routers => routers;
 
@@ -859,6 +862,7 @@ internal sealed partial class KeyValuesManager : IDisposable
         applyGaugeMeter.Dispose();
         replicationDispatcher.ApplyTotals.Dispose();
         runtime.BundlePeerGuard?.Dispose();
+        runtime.StagedCommitGuard?.Dispose();
         functionGaugeMeter.Dispose();
 
         // Fail anything still waiting for a slot rather than leaving callers awaiting an admission that a

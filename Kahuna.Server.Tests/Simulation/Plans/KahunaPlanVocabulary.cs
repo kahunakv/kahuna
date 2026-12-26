@@ -171,6 +171,15 @@ internal enum KahunaActionKind
     /// and sends nothing.
     /// </summary>
     LockedAppend,
+
+    /// <summary>
+    /// Cuts the target from one node when it starts the durable round of the next transaction over several partitions
+    /// that it finalizes, and crashes it soon after. A participant that the other node leads then never gets its part
+    /// of the round. <c>value</c> holds the node and the steps to the crash (see
+    /// <see cref="KahunaPlanVocabulary.RoundCutPeer"/>). <see cref="Restart"/> repairs it. Only a mix with staged commits
+    /// draws it.
+    /// </summary>
+    CrashInsideRound,
 }
 
 /// <summary>How the plan machinery reads <see cref="KahunaActionKind"/>: which actions open a fault and which repair one.</summary>
@@ -206,6 +215,16 @@ internal sealed class KahunaPlanVocabulary : ScenarioVocabulary<KahunaActionKind
     public static int LockedAppendHoldMilliseconds(long value) =>
         (int)Math.Min(LockedAppendMaxHoldUnits, Math.Max(0, value) / 16) * LockedAppendHoldUnitMilliseconds;
 
+    /// <summary>The largest value of a <see cref="KahunaActionKind.CrashInsideRound"/> action. The smallest is 1.</summary>
+    public const int MaxRoundCut = 6;
+
+    /// <summary>The node that a <see cref="KahunaActionKind.CrashInsideRound"/> value cuts from <paramref name="target"/>:
+    /// one of the next two nodes, by the lowest bit of the value.</summary>
+    public static int RoundCutPeer(int target, long value, int nodeCount) => (target + 1 + (int)(value & 1)) % nodeCount;
+
+    /// <summary>The steps from the cut to the crash of a <see cref="KahunaActionKind.CrashInsideRound"/> value.</summary>
+    public static int RoundCutSteps(long value) => (int)(Math.Clamp(value, 1, MaxRoundCut) / 2);
+
     public static string NodeName(int index) => "n" + index.ToString(CultureInfo.InvariantCulture);
 
     public static int NodeIndex(string? name)
@@ -219,7 +238,7 @@ internal sealed class KahunaPlanVocabulary : ScenarioVocabulary<KahunaActionKind
 
     public override string? FaultKeyOf(ScenarioAction<KahunaActionKind> action) => action.Kind switch
     {
-        KahunaActionKind.Crash or KahunaActionKind.CrashCoordinator or KahunaActionKind.CrashAfterClaim => "down:" + action.Target,
+        KahunaActionKind.Crash or KahunaActionKind.CrashCoordinator or KahunaActionKind.CrashAfterClaim or KahunaActionKind.CrashInsideRound => "down:" + action.Target,
         KahunaActionKind.Pause => "pause:" + action.Target,
         KahunaActionKind.Isolate => "isolate:" + action.Target,
         KahunaActionKind.BlockLink => $"link:{action.Target}>{action.Secondary}",
@@ -250,7 +269,7 @@ internal sealed class KahunaPlanVocabulary : ScenarioVocabulary<KahunaActionKind
     public override long? MinimumValueOf(ScenarioAction<KahunaActionKind> action) => action.Kind switch
     {
         KahunaActionKind.Steps or KahunaActionKind.LoseReplies or KahunaActionKind.DuplicateRequests or KahunaActionKind.FailDiskWrites => 1,
-        KahunaActionKind.SlowDisk or KahunaActionKind.SlowWal => 1,
+        KahunaActionKind.SlowDisk or KahunaActionKind.SlowWal or KahunaActionKind.CrashInsideRound => 1,
         _ => null,
     };
 }

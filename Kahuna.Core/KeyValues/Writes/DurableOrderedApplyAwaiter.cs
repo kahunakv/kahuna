@@ -151,6 +151,10 @@ internal sealed class DurableOrderedApplyAwaiter
             if (command is PrepareIntentCommand prepare
                 && preparedIntentStore.GetByIdentity(prepare.Intent.TransactionId, prepare.Intent.Epoch, prepare.Intent.Key) is null)
                 return false;
+
+            if (command is ClosePrepareCommand close
+                && preparedIntentStore.GetByIdentity(close.TransactionId, close.Epoch, close.Key) is null)
+                return false;
         }
 
         return true;

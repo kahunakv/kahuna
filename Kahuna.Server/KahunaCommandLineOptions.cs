@@ -1025,6 +1025,10 @@ public sealed class KahunaCommandLineOptions
     [Option("durable-one-phase-bundle-entry", Required = false, HelpText = "Propose the record init, the prepare and the decision of a one-phase commit as one log entry in place of three: true or false (default false). Turn it on only after every node of the group runs a build that applies the entry: an older node skips it with no error. A leader also proposes three entries while a replica of the partition did not confirm that it applies the entry. Turning it off is safe at any time.")]
     public bool? DurableOnePhaseBundleEntry { get; set; }
 
+    // Nullable for the same reason as --durable-materialize-on-resolve.
+    [Option("durable-staged-commit", Required = false, HelpText = "Commit a durable transaction that writes on several partitions in one durable round when its reads and locks permit it, and write the decision after the answer: true or false (default false). It needs --one-phase-apply-time-validation. Turn it on only after every node of the group runs a build that applies a staged commit. A commit also takes two rounds while a replica of a participant did not confirm that it applies it. Turning it off is safe at any time.")]
+    public bool? DurableStagedCommit { get; set; }
+
     // Nullable so it takes an explicit value: a bare switch cannot turn a true default off.
     [Option("fail-fast-on-oom", Required = false, HelpText = "Terminate the process on any OutOfMemoryException so the orchestrator restarts the node with an empty heap, instead of leaving a reachable replica whose WAL/apply pipeline is dead. When false the node still never swallows the fault in its own apply paths and reports itself not ready on /v1/cluster/health from the first fatal fault on: true or false (default true)")]
     public bool? FailFastOnOutOfMemory { get; set; }

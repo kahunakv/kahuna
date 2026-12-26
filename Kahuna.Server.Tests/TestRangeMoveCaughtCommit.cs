@@ -102,11 +102,19 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
     /// Assembles the cluster and seeds two adjacent ranges on partitions that different nodes host. The node that
     /// leads the meta partition, and therefore runs the moves, does not host the upper range.
     /// </summary>
-    private async Task<(IRaft[] Rafts, KahunaManager[] Kahunas, KahunaManager Driver, KahunaManager UpperLeader)> Setup(CancellationToken ct)
+    /// <param name="staged">A commit over two partitions takes one durable round, and its decision follows the answer.</param>
+    private async Task<(IRaft[] Rafts, KahunaManager[] Kahunas, KahunaManager Driver, KahunaManager UpperLeader)> Setup(CancellationToken ct, bool staged = false)
     {
         (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(
             3, "memory", Partitions, raftLogger, kahunaLogger, replicationFactor: 1,
-            configureKahuna: configuration => configuration.DurableDecisionDeadlineFloorMs = DecisionDeadlineMs);
+            configureKahuna: configuration =>
+            {
+                configuration.DurableDecisionDeadlineFloorMs = DecisionDeadlineMs;
+
+                // The validation at apply also makes a one-partition commit one phase, and these tests hold a commit
+                // between its claim and its prepare. So it is off unless the test commits in one staged round.
+                configuration.DurableStagedCommit = configuration.OnePhaseApplyTimeValidation = staged;
+            });
 
         KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
 
@@ -139,6 +147,11 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
 
             Assert.Equal(KeyValueResponseType.Set, type);
         }
+
+        // The first commits ask the replicas and take two rounds until the answers are there.
+        if (staged)
+            await WaitUntilAsync(() => managers.All(k => k.KeyValues.StagedCommitGuard!.ConfirmedFor(
+                [new DurablePartitionPrepare(lower, [], []), new DurablePartitionPrepare(upper, [], [])])), timeoutMs: 30_000);
 
         return (rafts, managers, driver, managers[Array.IndexOf(rafts, upperHost)]);
     }
@@ -216,7 +229,7 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
 
         private int held;
 
-        public HeldCommit(KahunaManager[] kahunas, CommitShape shape, Func<bool> until, bool prepared = false, bool fails = false)
+        public HeldCommit(KahunaManager[] kahunas, CommitShape shape, Func<bool> until, bool prepared = false, bool fails = false, bool staged = false)
         {
             this.kahunas = kahunas;
             this.fails = fails;
@@ -225,8 +238,12 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
             {
                 DurableTransactionFinalizer finalizer = kahuna.KeyValues.Coordinator.DurableFinalizerForTests;
 
+                // A staged commit writes its decision after the answer.
+                if (staged && prepared)
+                    finalizer.TestBeforeCommitDecisionHook = (_, ct) => Hold(until, ct);
+
                 // A one-proposal commit runs this hook before its only proposal, and any other commit after its prepares.
-                if (shape == CommitShape.OneProposal || prepared)
+                else if (shape == CommitShape.OneProposal || prepared)
                     finalizer.TestAfterReadSetValidationHook = ct => Hold(until, ct);
                 else
                     finalizer.TestAfterStagedIntentClaimHook = (_, ct) => Hold(until, ct);
@@ -256,6 +273,7 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
             {
                 kahuna.KeyValues.Coordinator.DurableFinalizerForTests.TestAfterReadSetValidationHook = null;
                 kahuna.KeyValues.Coordinator.DurableFinalizerForTests.TestAfterStagedIntentClaimHook = null;
+                kahuna.KeyValues.Coordinator.DurableFinalizerForTests.TestBeforeCommitDecisionHook = null;
             }
         }
     }
@@ -325,16 +343,19 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
     }
 
     [Theory]
-    [InlineData(CommitShape.OneProposal)]
-    [InlineData(CommitShape.AnchorStays)]
-    [InlineData(CommitShape.AnchorMoves)]
-    public async Task Split_CatchesACommitBetweenItsClaimAndItsProposal_BothEnd(CommitShape shape)
+    [InlineData(CommitShape.OneProposal, false)]
+    [InlineData(CommitShape.AnchorStays, false)]
+    [InlineData(CommitShape.AnchorMoves, false)]
+    [InlineData(CommitShape.AnchorStays, true)]
+    [InlineData(CommitShape.AnchorMoves, true)]
+    public async Task Split_CatchesACommitBetweenItsClaimAndItsProposal_BothEnd(CommitShape shape, bool staged)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
         using MetricCapture releases = new("reason", "kahuna.kv.write.rejections");
+        using MetricCapture gates = MetricCapture.OfThisFlow("verdict", "kahuna.durable_tx.staged_gate");
 
-        (_, KahunaManager[] kahunas, KahunaManager driver, _) = await Setup(ct);
+        (_, KahunaManager[] kahunas, KahunaManager driver, _) = await Setup(ct, staged);
 
         string[] keys = KeysOf(shape);
         TransactionHandle handle = await Stage(driver, keys, "caught", ct);
@@ -367,6 +388,8 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
         Assert.True(releases.Total("kahuna.kv.write.rejections", "range_quiesced") >= 1,
             "the leader of the moving range did not release the proposal, so the commit was not caught");
 
+        Assert.Equal(staged ? 1 : 0, gates.Total("kahuna.durable_tx.staged_gate", "entered"));
+
         Assert.True(outcome.IsSuccess, $"Split failed: {outcome.Status} {outcome.Detail}; the commit answered {string.Join(", ", answers.Select(a => $"{a.Type}/{a.Refusal}").Distinct())} in {answers.Count} calls");
 
         AssertEndedInItsFirstCall(answers);
@@ -375,16 +398,19 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
     }
 
     [Theory]
-    [InlineData(CommitShape.OneProposal)]
-    [InlineData(CommitShape.AnchorStays)]
-    [InlineData(CommitShape.AnchorMoves)]
-    public async Task Merge_CatchesACommitBetweenItsClaimAndItsProposal_BothEnd(CommitShape shape)
+    [InlineData(CommitShape.OneProposal, false)]
+    [InlineData(CommitShape.AnchorStays, false)]
+    [InlineData(CommitShape.AnchorMoves, false)]
+    [InlineData(CommitShape.AnchorStays, true)]
+    [InlineData(CommitShape.AnchorMoves, true)]
+    public async Task Merge_CatchesACommitBetweenItsClaimAndItsProposal_BothEnd(CommitShape shape, bool staged)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
         using MetricCapture releases = new("reason", "kahuna.kv.write.rejections");
+        using MetricCapture gates = MetricCapture.OfThisFlow("verdict", "kahuna.durable_tx.staged_gate");
 
-        (_, KahunaManager[] kahunas, KahunaManager driver, _) = await Setup(ct);
+        (_, KahunaManager[] kahunas, KahunaManager driver, _) = await Setup(ct, staged);
 
         string[] keys = KeysOf(shape);
         TransactionHandle handle = await Stage(driver, keys, "caught", ct);
@@ -402,6 +428,8 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
         Assert.True(releases.Total("kahuna.kv.write.rejections", "range_quiesced") >= 1,
             "the leader of the moving range did not release the proposal, so the commit was not caught");
 
+        Assert.Equal(staged ? 1 : 0, gates.Total("kahuna.durable_tx.staged_gate", "entered"));
+
         Assert.True(outcome.IsSuccess, $"Merge failed: {outcome.Status}; the commit answered {string.Join(", ", answers.Select(a => $"{a.Type}/{a.Refusal}").Distinct())} in {answers.Count} calls");
 
         AssertEndedInItsFirstCall(answers);
@@ -413,23 +441,26 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
     /// The move finds every prepare of the commit durable and no decision. A decision passes the dispatch fence of a
     /// quiesced range, so a commit that goes on commits inside the window, and its values are in the range after the
     /// cutover. A commit that fails before its decision is unresolved, and its prepared intents hold the move, so its
-    /// first call ends it.
+    /// first call ends it. A staged commit is answered before the move finds it, and its decision follows inside the
+    /// window.
     /// </summary>
     [Theory]
-    [InlineData(CommitShape.AnchorStays, false)]
-    [InlineData(CommitShape.AnchorMoves, false)]
-    [InlineData(CommitShape.AnchorStays, true)]
-    [InlineData(CommitShape.AnchorMoves, true)]
-    public async Task Split_FindsAPreparedCommitWithoutDecision_BothEnd(CommitShape shape, bool fails)
+    [InlineData(CommitShape.AnchorStays, false, false)]
+    [InlineData(CommitShape.AnchorMoves, false, false)]
+    [InlineData(CommitShape.AnchorStays, true, false)]
+    [InlineData(CommitShape.AnchorMoves, true, false)]
+    [InlineData(CommitShape.AnchorStays, false, true)]
+    [InlineData(CommitShape.AnchorMoves, false, true)]
+    public async Task Split_FindsAPreparedCommitWithoutDecision_BothEnd(CommitShape shape, bool fails, bool staged)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        (_, KahunaManager[] kahunas, KahunaManager driver, _) = await Setup(ct);
+        (_, KahunaManager[] kahunas, KahunaManager driver, _) = await Setup(ct, staged);
 
         string[] keys = KeysOf(shape);
         TransactionHandle handle = await Stage(driver, keys, "prepared", ct);
 
-        using HeldCommit held = new(kahunas, shape, until: () => kahunas.All(ShowsQuiesce), prepared: true, fails);
+        using HeldCommit held = new(kahunas, shape, until: () => kahunas.All(ShowsQuiesce), prepared: true, fails, staged);
 
         Task<List<TransactionCommitAnswer>>? commit = null;
 
@@ -466,6 +497,49 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
 
         foreach (string key in keys)
             await AssertValueEverywhere(kahunas, key, "prepared", ct);
+    }
+
+    /// <summary>
+    /// A merge finds a staged commit that is answered and has no decision. The decision passes the dispatch fence of the
+    /// quiesced range, so it is written inside the window, and the values are in the merged range after the cutover.
+    /// </summary>
+    [Theory]
+    [InlineData(CommitShape.AnchorStays)]
+    [InlineData(CommitShape.AnchorMoves)]
+    public async Task Merge_FindsAStagedCommitWithoutDecision_BothEnd(CommitShape shape)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        using MetricCapture gates = MetricCapture.OfThisFlow("verdict", "kahuna.durable_tx.staged_gate");
+
+        (_, KahunaManager[] kahunas, KahunaManager driver, _) = await Setup(ct, staged: true);
+
+        string[] keys = KeysOf(shape);
+        TransactionHandle handle = await Stage(driver, keys, "prepared", ct);
+
+        bool decided = false;
+        using HeldCommit held = new(kahunas, shape, until: () => decided = kahunas.All(ShowsQuiesce), prepared: true, staged: true);
+
+        Task<List<TransactionCommitAnswer>> commit = Task.Run(() => CommitAsClient(driver, handle, ct), ct);
+        await held.Claimed.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        // The client has its answer before the merge starts, and nobody wrote a decision.
+        Assert.Equal(KeyValueResponseType.Committed, Assert.Single(await commit).Type);
+        Assert.False(decided);
+        Assert.Equal(TransactionDecision.Staged,
+            Assert.Single(kahunas.Select(k => k.DurableTransactionRecordStore.Get(handle.TransactionId, 1)).OfType<TransactionRecord>()).Decision);
+
+        IReadOnlyList<RangeDescriptor> pair = driver.RangeMapStore.Current.FindAll(Space);
+        MergeOutcome outcome = await driver.RangeMerger.MergeAsync(Space, pair[0], pair[1], ct);
+
+        Assert.True(outcome.IsSuccess, $"Merge failed: {outcome.Status}");
+        Assert.True(decided, "the merge did not quiesce the range before the decision");
+        Assert.Equal(1, gates.Total("kahuna.durable_tx.staged_gate", "entered"));
+
+        foreach (string key in keys)
+            await AssertValueEverywhere(kahunas, key, "prepared", ct);
+
+        await WaitUntilAsync(() => kahunas.All(k => keys.All(key => k.DurablePreparedIntentStore.Get(key) is null)), timeoutMs: 30_000);
     }
 
     /// <summary>

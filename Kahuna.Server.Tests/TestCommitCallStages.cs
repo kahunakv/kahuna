@@ -33,14 +33,16 @@ public sealed class TestCommitCallStages : BaseCluster
         loggerFactory = TestLogFactory.Create(outputHelper, quietKommander: true);
     }
 
-    private async Task<EmbeddedKahunaNode> StartNode(CancellationToken ct, int partitions = 1)
+    private async Task<EmbeddedKahunaNode> StartNode(CancellationToken ct, int partitions = 1, bool staged = false)
     {
         EmbeddedKahunaNode node = new(new EmbeddedKahunaOptions
         {
             TimerInitialDelay = TimeSpan.FromMilliseconds(50),
             Storage = "memory",
             WalStorage = "memory",
-            InitialPartitions = partitions
+            InitialPartitions = partitions,
+            OnePhaseApplyTimeValidation = staged,
+            DurableStagedCommit = staged
         }, loggerFactory);
 
         await node.StartAsync(ct);
@@ -192,6 +194,56 @@ public sealed class TestCommitCallStages : BaseCluster
         Assert.True(recordedMs <= callerMs, $"recorded {recordedMs} ms, the caller saw {callerMs} ms");
     }
 
+    /// <summary>Two buckets on two partitions.</summary>
+    private static (string First, string Second) TwoPartitionBuckets(KahunaManager manager, string tag)
+    {
+        string first = Bucket(tag);
+        int firstPartition = manager.KeyValues.LocateDurablePartition(first + "/k").PartitionId;
+
+        for (int i = 0; i < 4_096; i++)
+        {
+            string candidate = $"{first}-{i}";
+            if (manager.KeyValues.LocateDurablePartition(candidate + "/k").PartitionId != firstPartition)
+                return (first, candidate);
+        }
+
+        throw new InvalidOperationException("no bucket found on a second partition");
+    }
+
+    /// <summary>A staged commit runs its checks before its one round, and its call has no decision stage.</summary>
+    [Fact]
+    public async Task AStagedCommit_HasNoDecisionStage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using EmbeddedKahunaNode node = await StartNode(ct, partitions: 2, staged: true);
+        KahunaManager manager = (KahunaManager)node.Kahuna;
+        CommitCallTelemetry calls = CallsOf(manager);
+        using MetricCapture capture = new("path", CallMetric);
+
+        (string first, string second) = TwoPartitionBuckets(manager, "staged");
+
+        TransactionHandle tx = await Start(manager, first + "/tx", ct);
+        await Write(manager, tx, first + "/k", ct);
+        await Write(manager, tx, second + "/k", ct);
+
+        List<CommitCallStage> walk = WalkOf(calls);
+        Assert.Equal(KeyValueResponseType.Committed, (await manager.LocateAndCommitTransaction(tx, ct)).Type);
+        Assert.Equal(
+            [
+                CommitCallStage.Session, CommitCallStage.Drain, CommitCallStage.Freeze, CommitCallStage.Preflight,
+                CommitCallStage.Validate, CommitCallStage.Encode, CommitCallStage.Prepare,
+                CommitCallStage.Resolution, CommitCallStage.Answer, CommitCallStage.Release, CommitCallStage.Answer
+            ], walk);
+
+        Assert.Equal(1, calls.Calls(CommitCallPath.Staged));
+        Assert.Equal(1, CallCount(calls));
+        Assert.NotEmpty(capture.Samples(CallMetric, "staged"));
+
+        AssertUsed(calls, CommitCallPath.Staged, CommitCallStage.Freeze, CommitCallStage.Validate, CommitCallStage.Prepare, CommitCallStage.Release);
+        AssertUnused(calls, CommitCallPath.Staged,
+            CommitCallStage.Attempt, CommitCallStage.Apply, CommitCallStage.Decision, CommitCallStage.Ephemeral);
+    }
+
     /// <summary>A transaction over two partitions has no one-phase attempt, and its prepare, validation and decision
     /// are stages of their own.</summary>
     [Fact]
@@ -203,18 +255,7 @@ public sealed class TestCommitCallStages : BaseCluster
         CommitCallTelemetry calls = CallsOf(manager);
         using MetricCapture capture = new("path", CallMetric);
 
-        string first = Bucket("two");
-        int firstPartition = manager.KeyValues.LocateDurablePartition(first + "/k").PartitionId;
-
-        string second = first;
-        for (int i = 0; i < 4_096 && second == first; i++)
-        {
-            string candidate = $"{first}-{i}";
-            if (manager.KeyValues.LocateDurablePartition(candidate + "/k").PartitionId != firstPartition)
-                second = candidate;
-        }
-
-        Assert.NotEqual(first, second);
+        (string first, string second) = TwoPartitionBuckets(manager, "two");
 
         TransactionHandle tx = await Start(manager, first + "/tx", ct);
         await Write(manager, tx, first + "/k", ct);

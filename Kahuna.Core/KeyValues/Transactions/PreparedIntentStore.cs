@@ -723,6 +723,14 @@ internal sealed partial class PreparedIntentStore
         // first.
         public readonly SettledIdentityMemory Settled = new();
 
+        // The staged prepares that this partition's log refused, in log order, for the snapshots (see
+        // PreparedIntentStore.Staged.cs). Null while none was refused. Guarded by applyGate.
+        public StagedRefusalLog? StagedRefusals;
+
+        // The highest position that a checkpoint of this slice certified as applied through this store. A later
+        // checkpoint certifies at least the same, so no refusal up to it is needed again. Guarded by applyGate.
+        public long CertifiedThroughIndex;
+
         // The settled-memory prune bucket (Watermark.L / SettledIdentityPruneBucketMs) the last sweep started in.
         public long SettledPrunedBucket;
 
@@ -1569,7 +1577,7 @@ internal sealed partial class PreparedIntentStore
     /// commit gate later judges bundles of that partition against — so it must be the log's partition, never a
     /// routing guess: routing changes with the range map while the log's partition is fixed.</summary>
     public PreparedIntentApplyResult Apply(PreparedIntentCommand command, int partitionId) =>
-        Apply(command, partitionId, HistoryWindow.Live, replay: false, HLCTimestamp.Zero, logIndex: 0);
+        Apply(command, partitionId, HistoryWindow.Live, replay: false, HLCTimestamp.Zero, logIndex: 0, logTerm: 0);
 
     /// <param name="window">Where the entry sits relative to the partition's installed snapshot. The advisory
     /// staged-base fence judges a validated-base prepare only for a <see cref="HistoryWindow.Live"/> entry; for
@@ -1583,7 +1591,8 @@ internal sealed partial class PreparedIntentStore
     /// admission window; <see cref="HLCTimestamp.Zero"/> for an apply with no log entry behind it, which the window
     /// cannot judge and admits.</param>
     /// <param name="logIndex">The log entry that carries the command; zero for an apply with no entry behind it.</param>
-    private PreparedIntentApplyResult Apply(PreparedIntentCommand command, int partitionId, HistoryWindow window, bool replay, HLCTimestamp entryTime, long logIndex)
+    /// <param name="logTerm">The Raft term of that log entry; zero when it is not known.</param>
+    private PreparedIntentApplyResult Apply(PreparedIntentCommand command, int partitionId, HistoryWindow window, bool replay, HLCTimestamp entryTime, long logIndex, long logTerm)
     {
         // A range move's hand-off of a committed head touches no intent: it only feeds this partition's ledger
         // slice. Applied identically on every path (live, replay, history an installed slice already reflects):
@@ -1591,7 +1600,11 @@ internal sealed partial class PreparedIntentStore
         if (command is SeedCommittedHeadCommand seed)
             return ApplySeededHead(seed, partitionId);
 
+        if (command is ClosePrepareCommand close)
+            return ApplyClosePrepare(close, partitionId, entryTime);
+
         string key = KeyOf(command);
+        StagedPrepare? staged = (command as PrepareIntentCommand)?.Staged;
         bool judgeFence = window == HistoryWindow.Live;
 
         PreparedIntent? settledCommit = null;
@@ -1681,9 +1694,34 @@ internal sealed partial class PreparedIntentStore
                         logger.LogInformation(
                             "Prepare of transaction {TransactionId} (epoch {Epoch}) on key {Key} arrived on partition {PartitionId} after its settlement applied on partition {SettledOnPartition}; rejected as a re-driven duplicate instead of re-installing a settled intent",
                             replayCandidate.Intent.TransactionId, replayCandidate.Intent.Epoch, key, partitionId, settledOnPartition);
+
+                    if (staged is not null)
+                        RememberStagedRefusalLocked(partitionId, logIndex, replayCandidate.Intent, entryTime, closed: true);
                 }
 
                 return result;
+            }
+
+            // ── Staged prepare, judged before it can install ──
+            // Its transaction is committed when this prepare and the others are accepted, so the verdict must be
+            // given here and be the same on every replica. A repeat of a prepare that is already here keeps the
+            // verdict it had: the intent. In the tear window of a snapshot the slice can be ahead of the entry, so
+            // the verdict of the first apply is read from the snapshot instead (see PreparedIntentStore.Staged.cs).
+            bool judgeStaged = staged is not null
+                && !(existing is not null
+                     && existing.TransactionId == ((PrepareIntentCommand)command).Intent.TransactionId
+                     && existing.Epoch == ((PrepareIntentCommand)command).Intent.Epoch);
+
+            if (judgeStaged)
+            {
+                PrepareIntentCommand stagedPrepare = (PrepareIntentCommand)command;
+
+                PreparedIntentApplyResult? refused = window == HistoryWindow.Live
+                    ? JudgeStagedPrepareLocked(stagedPrepare, staged!, existing, partitionId, logIndex, logTerm, entryTime)
+                    : ReplayStagedVerdictLocked(stagedPrepare, existing, partitionId, logIndex, entryTime);
+
+                if (refused is not null)
+                    return refused.Value;
             }
 
             // ── Commit admission window, judged before the state machine ──
@@ -1704,16 +1742,29 @@ internal sealed partial class PreparedIntentStore
                     if (judgeFence && !replay)
                         CommitAdmission.CountRefusal(verdict, "prepare");
 
-                    return new PreparedIntentApplyResult(
-                        TransactionApplyOutcome.Rejected, existing,
-                        verdict == CommitAdmissionVerdict.BelowFloor
-                            ? "commit timestamp at or below the commit admission floor of its log entry"
-                            : "commit timestamp too far ahead of the time of its log entry",
-                        AdmissionRefused: true);
+                    string refusal = verdict == CommitAdmissionVerdict.BelowFloor
+                        ? "commit timestamp at or below the commit admission floor of its log entry"
+                        : "commit timestamp too far ahead of the time of its log entry";
+
+                    if (judgeStaged)
+                        return RefuseStagedPrepareLocked(
+                            admissionCandidate, existing, partitionId, logIndex, entryTime, Writes.PrepareRejectionKind.AdmissionRefused, refusal);
+
+                    return new PreparedIntentApplyResult(TransactionApplyOutcome.Rejected, existing, refusal, AdmissionRefused: true);
                 }
             }
 
             result = PreparedIntentStateMachine.Apply(existing, command);
+
+            // Another transaction holds the key. The refusal is not final: the same attempt can prepare the key again
+            // after the holder settled, and a ClosePrepareCommand ends that.
+            if (judgeStaged && result.Outcome == TransactionApplyOutcome.Rejected)
+            {
+                if (window == HistoryWindow.Live)
+                    RememberStagedRefusalLocked(partitionId, logIndex, ((PrepareIntentCommand)command).Intent, entryTime, closed: false);
+
+                return result with { StagedRefusal = Writes.PrepareRejectionKind.KeyHeld };
+            }
 
             if (result.Outcome == TransactionApplyOutcome.Applied)
             {
@@ -1905,7 +1956,7 @@ internal sealed partial class PreparedIntentStore
             bool pendingSameIdentityReprepare = existing is { IsPending: true } && result.Outcome == TransactionApplyOutcome.IdempotentNoop;
 
             if ((freshInstall || pendingSameIdentityReprepare)
-                && command is PrepareIntentCommand fencedPrepare
+                && command is PrepareIntentCommand { Staged: null } fencedPrepare
                 && IsFenceJudged(fencedPrepare.Intent))
             {
                 if (!judgeFence)
@@ -2178,6 +2229,7 @@ internal sealed partial class PreparedIntentStore
         ResolveIntentCommand resolve => resolve.Key,
         RemoveIntentCommand remove => remove.Key,
         SeedCommittedHeadCommand seed => seed.Key,
+        ClosePrepareCommand close => close.Key,
         _ => throw new ArgumentOutOfRangeException(nameof(command), command.GetType().Name, "unknown prepared-intent command")
     };
 

@@ -223,6 +223,7 @@ public sealed class TestPreparedIntentDeltaEncoding
                 Google.Protobuf.Reflection.FieldType.Bool => true,
                 Google.Protobuf.Reflection.FieldType.String => negative ? $"fïeld-µ{field.FieldNumber}" : $"field-{field.FieldNumber}",
                 Google.Protobuf.Reflection.FieldType.Bytes => Google.Protobuf.ByteString.CopyFrom((byte)field.FieldNumber, 2, 3),
+                Google.Protobuf.Reflection.FieldType.Message when field.FieldNumber == PreparedIntentCommandMessage.StagedFieldNumber => StagedMessage(),
                 _ => throw new InvalidOperationException(
                     $"field '{field.Name}' has unhandled type {field.FieldType}; extend this sweep and both decoders together")
             };
@@ -263,6 +264,36 @@ public sealed class TestPreparedIntentDeltaEncoding
             new ResolveIntentCommand(txId, epoch, "row/1", Commit: true)]));
     }
 
+    private static StagedPrepareMessage StagedMessage() => new()
+    {
+        ExclusionTerm = 7, AcceptWindowMs = 30_000,
+        Reads = { new StagedReadDependencyMessage { Key = "row/read", ObservedRevision = 4, ObservedExists = true } }
+    };
+
+    /// <summary>A staged prepare and the question about one keep their own fields when the header takes the shared
+    /// ones.</summary>
+    [Fact]
+    public void StagedPrepareAndCloseCommands_KeepTheirFieldsBesideTheSharedHeader()
+    {
+        HLCTimestamp txId = Ts(1000);
+        const long epoch = 3;
+
+        byte[] prepares = PreparedIntentStore.SerializeDelta([
+            new PrepareIntentCommand(Intent(txId, epoch, "row/1"), 0, new StagedPrepare(7, 30_000, [new BundledReadDependency("row/read", -1, false)])),
+            new PrepareIntentCommand(Intent(txId, epoch, "row/2"), 0, new StagedPrepare(7, 30_000))]);
+
+        AssertDecodersAgree(prepares);
+        PreparedIntentCommand[] decoded = PreparedIntentStore.DecodeDelta(prepares);
+        Assert.Equal(new BundledReadDependency("row/read", -1, false), Assert.Single(((PrepareIntentCommand)decoded[0]).Staged!.ReadDependencies!));
+        Assert.Null(((PrepareIntentCommand)decoded[1]).Staged!.ReadDependencies);
+
+        ClosePrepareCommand[] closes = [new(txId, epoch, "row/1", Ts(1100)), new(txId, epoch, "row/2", Ts(1100))];
+        byte[] questions = PreparedIntentStore.SerializeDelta(closes);
+
+        AssertDecodersAgree(questions);
+        Assert.Equal(closes, PreparedIntentStore.DecodeDelta(questions));
+    }
+
     private static void AssertDecodersAgree(byte[] bytes)
     {
         PreparedIntentCommand[] direct = PreparedIntentStore.DecodeDelta(bytes);
@@ -280,6 +311,10 @@ public sealed class TestPreparedIntentDeltaEncoding
                 // the rest of the record with the array reference neutralized.
                 Assert.Equal(expectedPrepare.Intent.Value, directPrepare.Intent.Value);
                 Assert.Equal(expectedPrepare.Intent, directPrepare.Intent with { Value = expectedPrepare.Intent.Value });
+                Assert.Equal(expectedPrepare.AdmissionLagMs, directPrepare.AdmissionLagMs);
+                Assert.Equal(expectedPrepare.Staged?.ExclusionTerm, directPrepare.Staged?.ExclusionTerm);
+                Assert.Equal(expectedPrepare.Staged?.AcceptWindowMs, directPrepare.Staged?.AcceptWindowMs);
+                Assert.Equal(expectedPrepare.Staged?.ReadDependencies, directPrepare.Staged?.ReadDependencies);
             }
             else
                 Assert.Equal(expected, direct[i]);
@@ -353,6 +388,7 @@ public sealed class TestPreparedIntentDeltaEncoding
                 Google.Protobuf.Reflection.FieldType.Bool => true,
                 Google.Protobuf.Reflection.FieldType.String => "leak",
                 Google.Protobuf.Reflection.FieldType.Bytes => Google.Protobuf.ByteString.CopyFrom(1, 2, 3),
+                Google.Protobuf.Reflection.FieldType.Message when field.FieldNumber == PreparedIntentCommandMessage.StagedFieldNumber => StagedMessage(),
                 _ => throw new InvalidOperationException(
                     $"field '{field.Name}' has unhandled type {field.FieldType}; extend this sweep and ResetCommandMessage together")
             };

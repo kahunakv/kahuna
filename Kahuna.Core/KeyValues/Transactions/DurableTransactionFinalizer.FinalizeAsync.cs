@@ -13,15 +13,17 @@ namespace Kahuna.Server.KeyValues.Transactions;
 
 internal sealed partial class DurableTransactionFinalizer
 {
-    /// <param name="validateReadSet">Runs the commit-time checks after every prepare is durable: the lock proof,
-    /// the conflict probe and the optimistic read-set validation. <see cref="TransactionAbortClass.None"/> means
+    /// <param name="validateReadSet">Runs the commit-time checks: the lock proof, the conflict probe and the
+    /// optimistic read-set validation. In two rounds they run after every prepare committed. A staged round and a
+    /// one-phase bundle run them before their first proposal, because nothing runs between their prepares and the
+    /// commit point, and each replica judges the bases and the reads again at the apply. <see cref="TransactionAbortClass.None"/> means
     /// the transaction may commit; any other class is the abort the check calls for, recorded on the decision —
     /// <see cref="TransactionAbortClass.Conflict"/> for an observed conflict,
     /// <see cref="TransactionAbortClass.LostExclusion"/> for a lock or staging dropped by a leader change.
     /// <see cref="TransactionAbortClass.RetryableFailure"/> means the checks proved nothing (a probed leader could
     /// not confirm its leadership): no conflict was found and nothing is decided, the attempt answers
-    /// <see cref="DurableFinalizeResult.MustRetry"/> and leaves its prepares for a retry under the same identity.
-    /// Only invoked when every prepare committed.</param>
+    /// <see cref="DurableFinalizeResult.MustRetry"/> and leaves its prepares, if there are any, for a retry under
+    /// the same identity.</param>
     /// <param name="opId">This attempt's unique operation id, also used as the transition's attempt HLC (for the
     /// deadline check and the recorded winner). Must be less than or equal to the frozen decision deadline for a
     /// commit to be authorized.</param>
@@ -47,6 +49,9 @@ internal sealed partial class DurableTransactionFinalizer
     /// ran on the one-phase path. A floor at or above the frozen commit timestamp refuses the attempt before the
     /// bundle is proposed, with <see cref="DurableFinalizeOutcome.CommitFloor"/> set, so the coordinator freezes
     /// the commit again above it.</param>
+    /// <param name="stagedExclusionTerm">Reports the Raft term in which the leader of a partition confirmed the
+    /// transaction's staged intents there; 0 when it reported none. Read after <paramref name="validateReadSet"/> ran,
+    /// by an attempt that takes the staged round (<see cref="DurableFinalizeInput.IsStaged"/>).</param>
     /// <param name="timeline">The stage clock of the commit call this attempt runs for, or null when the call is
     /// not timed or the attempt is not a commit call's.</param>
     public async Task<DurableFinalizeOutcome> FinalizeAsync(
@@ -59,7 +64,8 @@ internal sealed partial class DurableTransactionFinalizer
         IReadOnlyList<BundledReadDependency>? bundledReadDependencies = null,
         Func<long>? bundledExclusionTerm = null,
         Func<HLCTimestamp>? claimedCommitFloor = null,
-        CommitCallTimeline? timeline = null)
+        CommitCallTimeline? timeline = null,
+        Func<int, long>? stagedExclusionTerm = null)
     {
         // The node clock times the finalize up to its decision, which sizes the decision deadline of later
         // finalizes. The stage metrics and the commit call timeline read the process stopwatch.
@@ -123,12 +129,35 @@ internal sealed partial class DurableTransactionFinalizer
         if (afterPreValidationHook is not null)
             await afterPreValidationHook(cancellationToken).ConfigureAwait(false);
 
+        // ── Staged round: the commit-time checks come before the first proposal ──
+        long[]? stagedTerms = null;
+        if (input.IsStaged)
+        {
+            if (timeline is not null)
+                timeline.Path = CommitCallPath.Staged;
+
+            timeline?.Enter(CommitCallStage.Validate);
+
+            StagedPreparation staged = await PrepareStagedRoundAsync(
+                input, validateReadSet, claimedCommitFloor, stagedExclusionTerm, opId, cancellationToken).ConfigureAwait(false);
+
+            if (staged.Outcome is { } ended)
+            {
+                timeline?.Enter(CommitCallStage.Resolution);
+                await FinishResolutionAsync(input, ended, cancellationToken).ConfigureAwait(false);
+                return ended;
+            }
+
+            stagedTerms = staged.ExclusionTerms;
+        }
+
         timeline?.Enter(CommitCallStage.Encode);
 
-        // ── Initialize the canonical record (Undecided) on the anchor partition ──
+        // ── Initialize the canonical record (undecided, or staged) on the anchor partition ──
         byte[] initDelta = TransactionRecordStore.SerializeDelta([new InitializeTransactionCommand(
             input.TransactionId, input.Epoch, input.CoordinatorKey, input.RecordAnchorKey,
-            input.CommitTimestamp, input.DecisionDeadline, input.ManifestHash, input.Manifest, opId, input.CreatedAt)]);
+            input.CommitTimestamp, input.DecisionDeadline, input.ManifestHash, input.Manifest, opId, input.CreatedAt,
+            Staged: stagedTerms is not null, AcceptWindowMs: stagedTerms is not null ? StagedPrepare.DefaultAcceptWindowMs : 0)]);
 
         // When the anchor key routes to a participant partition (the common case), the record init and that
         // partition's prepare are one atomic proposal — one fewer pre-decision barrier. Every other partition's
@@ -138,7 +167,9 @@ internal sealed partial class DurableTransactionFinalizer
         // whole payload again for no gain.
         byte[][] prepareDeltas = new byte[input.Partitions.Count][];
         for (int i = 0; i < input.Partitions.Count; i++)
-            prepareDeltas[i] = SerializePrepare(input.Partitions[i]);
+            prepareDeltas[i] = stagedTerms is not null
+                ? SerializeStagedPrepare(input.Partitions[i], stagedTerms[i], FirstGroupOfPartition(input, i) ? input.Staged!.ReadsOf(input.Partitions[i].PartitionId) : null)
+                : SerializePrepare(input.Partitions[i]);
 
         // ── One-phase commit fast path ──
         // When the participant set collapses to the anchor partition, the whole transaction can decide in ONE
@@ -224,7 +255,7 @@ internal sealed partial class DurableTransactionFinalizer
 
         if (timeline is not null)
         {
-            timeline.Path = CommitCallPath.TwoPhase;
+            timeline.Path = stagedTerms is not null ? CommitCallPath.Staged : CommitCallPath.TwoPhase;
             timeline.Enter(CommitCallStage.Prepare);
         }
 
@@ -239,7 +270,9 @@ internal sealed partial class DurableTransactionFinalizer
         // staging it took with it, and a replica's staged-base verdict over both — exactly as before the claim
         // existed. The prepares that validation needs are spent on a transaction that will not commit, as they
         // were before; a lost intent that pushed no floor commits nothing either way.
-        if (claimStagedIntents is not null)
+        //
+        // The checks of a staged round claimed the intents and read the floor already.
+        if (claimStagedIntents is not null && stagedTerms is null)
         {
             StagedIntentClaim claim = await claimStagedIntents(input, cancellationToken).ConfigureAwait(false);
 
@@ -264,7 +297,7 @@ internal sealed partial class DurableTransactionFinalizer
         DecisionDeadlineLease lease = new(input);
 
         int anchorIndex = -1;
-        if (replicateAnchorBundle is not null)
+        if (replicateAnchorBundle is not null || stagedTerms is not null)
         {
             for (int i = 0; i < input.Partitions.Count; i++)
             {
@@ -282,10 +315,31 @@ internal sealed partial class DurableTransactionFinalizer
         // append and a replication round; only the participants still unacknowledged are re-proposed.
         bool[] acknowledged = new bool[input.Partitions.Count];
         bool allPrepared;
+
+        // The state of the record after the staged round's first batch. Only a staged record commits the transaction
+        // with its prepares: an attempt that finds another state never answers a commit from the prepares.
+        TransactionDecision? stagedRecord = null;
+
         if (anchorIndex >= 0)
         {
-            Task<(bool BatchCommitted, bool PrepareAcknowledged)> anchorBundleTask = replicateAnchorBundle!(
-                input.AnchorPartitionId, initDelta, prepareDeltas[anchorIndex], input.Partitions[anchorIndex].Fences, cancellationToken);
+            Task<(bool BatchCommitted, bool PrepareAcknowledged)> anchorBundleTask;
+            if (stagedTerms is not null)
+            {
+                input.Staged!.MarkProposed();
+                anchorBundleTask = StageAnchorAsync();
+            }
+            else
+            {
+                anchorBundleTask = replicateAnchorBundle!(
+                    input.AnchorPartitionId, initDelta, prepareDeltas[anchorIndex], input.Partitions[anchorIndex].Fences, cancellationToken);
+            }
+
+            async Task<(bool, bool)> StageAnchorAsync()
+            {
+                (bool committed, bool prepared, stagedRecord) = await ReplicateStagedAnchorAsync(
+                    input, initDelta, prepareDeltas[anchorIndex], input.Partitions[anchorIndex], opId, cancellationToken).ConfigureAwait(false);
+                return (committed, prepared);
+            }
 
             // Every non-anchor partition prepares concurrently. Never abandon a submission on the first failure —
             // its outcome is needed to drive a truthful abort; a prepared-then-aborted intent is cleaned up by
@@ -390,12 +444,23 @@ internal sealed partial class DurableTransactionFinalizer
         bool admissionRefused = false;
         bool deadlineLapsed = false;
         bool recordDecided = false;
+        bool exclusionLost = false;
+
+        // An abort that won before the staged record reached the log, or a decision of an earlier attempt.
+        if (stagedRecord is TransactionDecision.Commit or TransactionDecision.Abort)
+            recordDecided = true;
+
+        // The apply left no staged record: the entry was past its accept window. Nothing can commit the transaction.
+        bool stagedRecordMissing = stagedTerms is not null && !recordDecided && stagedRecord != TransactionDecision.Staged;
+        if (recordDecided || stagedRecordMissing)
+            allPrepared = false;
+
         int boundedRounds = 0;
         bool lastRoundWasLag = false;
         BlockerHelpResult lastHelp = BlockerHelpResult.NotInspected;
         List<int> unacknowledged = new(input.Partitions.Count);
 
-        while (!allPrepared && !cancellationToken.IsCancellationRequested)
+        while (!allPrepared && !recordDecided && !stagedRecordMissing && !cancellationToken.IsCancellationRequested)
         {
             unacknowledged.Clear();
             for (int i = 0; i < input.Partitions.Count; i++)
@@ -417,8 +482,15 @@ internal sealed partial class DurableTransactionFinalizer
                         rangeQuiesced = true;
                         break;
 
+                    // A closed prepare of a staged attempt: the record tells whether the transaction was decided, and
+                    // the participants tell when it was not.
                     case Writes.PrepareRejectionKind.Settled:
+                    case Writes.PrepareRejectionKind.PrepareClosed:
                         identitySettled = true;
+                        break;
+
+                    case Writes.PrepareRejectionKind.ExclusionLost:
+                        exclusionLost = true;
                         break;
 
                     case Writes.PrepareRejectionKind.AdmissionRefused:
@@ -429,7 +501,7 @@ internal sealed partial class DurableTransactionFinalizer
                 unacknowledged.Add(i);
             }
 
-            if (staleBase || rangeMoved || rangeQuiesced || identitySettled || admissionRefused)
+            if (staleBase || rangeMoved || rangeQuiesced || identitySettled || admissionRefused || exclusionLost)
                 break;
 
             // The round budget of a live or unclassified conflict is spent: give up before another helping pass.
@@ -556,7 +628,8 @@ internal sealed partial class DurableTransactionFinalizer
                 : identitySettled ? PrepareRetryLoopOutcome.Settled
                 : recordDecided ? PrepareRetryLoopOutcome.RecordDecided
                 : staleBase ? PrepareRetryLoopOutcome.StaleBase
-                : admissionRefused ? PrepareRetryLoopOutcome.AdmissionRefused
+                : exclusionLost ? PrepareRetryLoopOutcome.ExclusionLost
+                : admissionRefused || stagedRecordMissing ? PrepareRetryLoopOutcome.AdmissionRefused
                 : rangeMoved ? PrepareRetryLoopOutcome.RangeMoved
                 : rangeQuiesced ? PrepareRetryLoopOutcome.RangeQuiesced
                 : deadlineLapsed ? PrepareRetryLoopOutcome.DeadlineLapsed
@@ -568,7 +641,7 @@ internal sealed partial class DurableTransactionFinalizer
         // The range a refused participant was frozen against moved: this input can never prepare there. Nothing
         // decided is durable (the record is Undecided and the acknowledged intents stay recoverable), so a clean
         // retry from a fresh freeze is truthful; the abandoned-attempt fence covers a client that gives up instead.
-        if (!allPrepared && rangeMoved && !staleBase && !identitySettled)
+        if (!allPrepared && rangeMoved && !staleBase && !identitySettled && !exclusionLost)
             return Retry() with { DecisionDeadline = lease.Deadline };
 
         // A refused participant's key lies in a range quiesced for a data move: its leader released the prepare
@@ -576,7 +649,7 @@ internal sealed partial class DurableTransactionFinalizer
         // helping pass can end the quiesce, so the attempt answers at once instead of spending backoff on it. The
         // move waits for the claimed and prepared intents of this attempt, so the coordinator concludes the attempt
         // through the record rather than let the caller retry it (see ConcludeCaughtByRangeMove).
-        if (!allPrepared && rangeQuiesced && !staleBase && !identitySettled)
+        if (!allPrepared && rangeQuiesced && !staleBase && !identitySettled && !exclusionLost)
             return Retry(CommitRefusalClass.RangeQuiesced, "A written key lies in a key range whose data is being moved to another partition; retry after the move")
                 with { DecisionDeadline = lease.Deadline };
 
@@ -594,6 +667,22 @@ internal sealed partial class DurableTransactionFinalizer
             return Retry(CommitRefusalClass.SettlementLag,
                 $"Decided-but-unsettled predecessors still held {unacknowledged.Count} of {input.Partitions.Count} partitions at the decision deadline after {retryRounds} rounds")
                 with { DecisionDeadline = lease.Deadline };
+        }
+
+        // ── Staged round complete: the transaction is committed ──
+        // The staged record and every prepare are durable and accepted, and no abort can be recorded any more. The
+        // answer goes out now. The decision is written behind it, for the readers and the settlement.
+        if (stagedTerms is not null && allPrepared)
+        {
+            timeline?.Enter(CommitCallStage.Resolution);
+            recordDecisionLatencyMs?.Invoke(clock.GetElapsedTime(startTicks).TotalMilliseconds, input.Manifest.Count);
+
+            if (scheduleResolution is not null)
+                scheduleResolution(ct => RecordStagedCommitAsync(input, opId, ct));
+            else
+                await RecordStagedCommitAsync(input, opId, cancellationToken).ConfigureAwait(false);
+
+            return new DurableFinalizeOutcome(DurableFinalizeResult.Committed, TransactionAbortClass.None) with { DecisionDeadline = lease.Deadline };
         }
 
         // ── Post-prepare validation, only meaningful when everything is durable ──
@@ -668,7 +757,7 @@ internal sealed partial class DurableTransactionFinalizer
             // round it surfaced in; any other unacknowledged participant is a retryable failure. With every
             // prepare durable, the abort is the one the validation named.
             TransactionAbortClass abortClass = !allPrepared
-                ? staleBase ? TransactionAbortClass.Conflict : TransactionAbortClass.RetryableFailure
+                ? staleBase ? TransactionAbortClass.Conflict : exclusionLost ? TransactionAbortClass.LostExclusion : TransactionAbortClass.RetryableFailure
                 : validation;
 
             CommitRefusalClass refusal;
@@ -678,7 +767,12 @@ internal sealed partial class DurableTransactionFinalizer
                 refusal = CommitRefusalClass.StagedBaseMoved;
                 reason = "A validated base moved before the prepare was durable";
             }
-            else if (!allPrepared && admissionRefused)
+            else if (!allPrepared && exclusionLost)
+            {
+                refusal = CommitRefusalClass.LostLock;
+                reason = "A participant changed leader after the commit-time checks, and the write intents and locks there were lost with it";
+            }
+            else if (!allPrepared && (admissionRefused || stagedRecordMissing))
             {
                 // Every replica applied the prepare as a no-op, and a re-drive carries the same frozen commit
                 // timestamp, so this attempt can never prepare. The abort is retryable: the client's retry mints a
@@ -720,7 +814,10 @@ internal sealed partial class DurableTransactionFinalizer
             else
                 refusal = validation == TransactionAbortClass.LostExclusion ? CommitRefusalClass.LostLock : CommitRefusalClass.Conflict;
 
-            outcome = await DecideAsync(input, commit: false, abortClass, opId, cancellationToken, refusal, reason).ConfigureAwait(false);
+            // These refusals of a staged prepare are final on every replica, so the abort carries the proof. Any other
+            // end of a staged attempt asks the participants.
+            outcome = await DecideAsync(input, commit: false, abortClass, opId, cancellationToken, refusal, reason,
+                prepareRefused: stagedTerms is not null && !allPrepared && (staleBase || exclusionLost || admissionRefused)).ConfigureAwait(false);
         }
         DurableTransactionMetrics.FinalizeDecisionMs.Record(MetricElapsedMs(decisionStart));
         timeline?.Enter(CommitCallStage.Resolution);

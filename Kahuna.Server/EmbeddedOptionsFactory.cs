@@ -225,6 +225,7 @@ public static class EmbeddedOptionsFactory
         AbandonedFinalizeGraceMs = opts.AbandonedFinalizeGraceMs,
         DurableMergeAdjacentSettles = opts.DurableMergeAdjacentSettles ?? false,
         DurableOnePhaseBundleEntry = opts.DurableOnePhaseBundleEntry ?? false,
+        DurableStagedCommit = opts.DurableStagedCommit ?? false,
         FailFastOnOutOfMemory = opts.FailFastOnOutOfMemory ?? true,
         OutOfMemoryRestartBreakerThreshold = opts.OutOfMemoryRestartBreakerThreshold,
         RangeSplitLoadWindow = TimeSpan.FromSeconds(opts.RangeSplitLoadWindowSeconds),

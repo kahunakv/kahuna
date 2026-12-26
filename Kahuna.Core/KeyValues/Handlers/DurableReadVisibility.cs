@@ -67,6 +67,6 @@ internal static class DurableReadVisibility
         if (intent.Resolution != PreparedIntentResolution.Pending)
             return false;
 
-        return DecisionFor(context, intent, hint) == TransactionDecision.Undecided;
+        return DecisionFor(context, intent, hint) is TransactionDecision.Undecided or TransactionDecision.Staged;
     }
 }

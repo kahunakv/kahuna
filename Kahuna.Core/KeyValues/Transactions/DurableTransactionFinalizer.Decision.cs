@@ -86,9 +86,12 @@ internal sealed partial class DurableTransactionFinalizer
     /// <param name="reason">The reason that travels with <paramref name="refusal"/>.</param>
     /// <param name="effectiveDeadline">For a commit, the deadline the attempt holds (the frozen one, or its last
     /// renewal), named in the warning when the record's deadline gate withholds the commit.</param>
+    /// <param name="prepareRefused">For an abort of a staged attempt, that a participant refused a prepare for good,
+    /// so the transaction cannot be committed and the abort needs no question to the participants.</param>
     private async Task<DurableFinalizeOutcome> DecideAsync(
         DurableFinalizeInput input, bool commit, TransactionAbortClass abortClass, HLCTimestamp opId, CancellationToken cancellationToken,
-        CommitRefusalClass refusal = CommitRefusalClass.None, string? reason = null, HLCTimestamp? effectiveDeadline = null)
+        CommitRefusalClass refusal = CommitRefusalClass.None, string? reason = null, HLCTimestamp? effectiveDeadline = null,
+        bool prepareRefused = false)
     {
         // Mint a fresh attempt HLC immediately before the transition so a slow prepare/validate can push the
         // attempt past the frozen decision deadline (the gate that yields a late commit to presumed-abort
@@ -96,9 +99,10 @@ internal sealed partial class DurableTransactionFinalizer
         HLCTimestamp attemptHlc = attemptClock?.Invoke() ?? opId;
 
         TransactionRecordCommand decision = commit
-            ? new CommitTransactionCommand(input.TransactionId, input.Epoch, input.ManifestHash, opId, attemptHlc)
+            ? new CommitTransactionCommand(input.TransactionId, input.Epoch, input.ManifestHash, opId, attemptHlc, PreparesAccepted: input.IsStaged)
             : new AbortTransactionCommand(input.TransactionId, input.Epoch, input.ManifestHash, abortClass, opId, attemptHlc,
-                input.RecordAnchorKey, input.CommitTimestamp, input.DecisionDeadline, input.CreatedAt);
+                input.RecordAnchorKey, input.CommitTimestamp, input.DecisionDeadline, input.CreatedAt,
+                AbsenceWindowMs: input.IsStaged ? input.Staged!.AbsenceWindowMs : 0, PrepareRefused: prepareRefused);
 
         byte[] delta = TransactionRecordStore.SerializeDelta([decision]);
 
@@ -163,6 +167,10 @@ internal sealed partial class DurableTransactionFinalizer
             DurableTransactionMetrics.LateCommitRejections.Add(1);
             return await ConcludeLateCommitAsync(input, opId, attemptHlc, effectiveDeadline ?? input.DecisionDeadline, cancellationToken).ConfigureAwait(false);
         }
+
+        // The record refused an abort because the transaction can be committed already: the participants tell.
+        if (!commit && decisionRead == TransactionDecision.Staged)
+            return await ConcludeStagedAsync(input, abortClass, refusal, reason, cancellationToken).ConfigureAwait(false);
 
         // A durable abort is terminal whatever drove it: the record decides once and a later commit against it is
         // rejected, so every abort class reports Aborted. Only a record that is still undecided is retryable. Both

@@ -67,7 +67,7 @@ internal static class PartitionWriteAggregatorMetrics
     /// <summary>Per-submission time from admission to dispatch, tagged by admission class, by the log type of
     /// the submission's first entry (<c>kv</c>, <c>record</c>, <c>intent</c>, <c>bundle</c>, <c>other</c>), and by the stage
     /// that produced the submission (<c>one_phase</c>, <c>record_init</c>, <c>prepare</c>, <c>re_prepare</c>,
-    /// <c>decision</c>, <c>materialize</c>, <c>settle</c>, <c>other</c>). One sample per submission, so a
+    /// <c>decision</c>, <c>materialize</c>, <c>settle</c>, <c>close_prepare</c>, <c>record_hand_off</c>, <c>other</c>). One sample per submission, so a
     /// decision that waited behind a materialization window shows up on its own series even when it was not the
     /// oldest item of its batch. The stage tag stays off <see cref="RaftDurationMs"/> and
     /// <see cref="CompletionDelayMs"/> deliberately: those record once per batch, and a batch mixes stages.</summary>
@@ -94,6 +94,8 @@ internal static class PartitionWriteAggregatorMetrics
     private static readonly KeyValuePair<string, object?> StageDecision = new("stage", "decision");
     private static readonly KeyValuePair<string, object?> StageMaterialize = new("stage", "materialize");
     private static readonly KeyValuePair<string, object?> StageSettle = new("stage", "settle");
+    private static readonly KeyValuePair<string, object?> StageClosePrepare = new("stage", "close_prepare");
+    private static readonly KeyValuePair<string, object?> StageRecordHandOff = new("stage", "record_hand_off");
     private static readonly KeyValuePair<string, object?> StageOther = new("stage", "other");
 
     private static KeyValuePair<string, object?> StageTag(WriteSubmissionStage stage) => stage switch
@@ -105,6 +107,8 @@ internal static class PartitionWriteAggregatorMetrics
         WriteSubmissionStage.Decision => StageDecision,
         WriteSubmissionStage.Materialize => StageMaterialize,
         WriteSubmissionStage.Settle => StageSettle,
+        WriteSubmissionStage.ClosePrepare => StageClosePrepare,
+        WriteSubmissionStage.RecordHandOff => StageRecordHandOff,
         _ => StageOther
     };
 

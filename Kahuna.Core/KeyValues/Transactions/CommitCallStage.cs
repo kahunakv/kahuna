@@ -92,5 +92,9 @@ internal enum CommitCallPath
     Replayed,
 
     /// <summary>Another node served the call. That node records it too, under the path it took there.</summary>
-    Forwarded
+    Forwarded,
+
+    /// <summary>One durable round over several prepare groups: the answer goes out when the staged record and every
+    /// prepare are accepted, and the decision is written after it.</summary>
+    Staged
 }

@@ -95,11 +95,32 @@ message TransactionRecordCommandMessage {
   // reaches the same state.
   bool onlyIfAbsent = 30;
 
-  // abort only, with onlyIfAbsent: when above zero, the tombstone is created only if the time of the log entry
-  // that carries the command is less than this many milliseconds after the transaction id. An applier that
+  // abort only: when above zero, the tombstone is created only if the time of the log entry that carries the command
+  // is less than this many milliseconds after the transaction id (with onlyIfAbsent) or after the commit timestamp
+  // (the abort of a transaction with a staged round). An applier that
   // predates this field creates the tombstone at any age, so a producer must not send it into a mixed-version
   // group (see LostSessionPresumedAbort).
   int64 absenceWindowMs = 31;
+
+  // initialize only: create the record as staged. A staged record together with every accepted prepare in its
+  // participant list is a commit, so its decision needs the proof that the two flags below carry. An applier that
+  // predates this field creates an undecided record, so a producer sends it only when every replica confirmed it.
+  bool staged = 32;
+
+  // initialize only, with staged: when above zero, the initialization is refused if the time of the log entry that
+  // carries it is more than this many milliseconds later than the commit timestamp. A record that a range move
+  // hands over carries zero.
+  int64 acceptWindowMs = 33;
+
+  // commit only: every prepare in the participant list of the staged record is accepted.
+  bool preparesAccepted = 34;
+
+  // abort only: one prepare in the participant list of the staged record is refused, now and for every later copy.
+  bool prepareRefused = 35;
+
+  // abort only: the sender saw the record. The transition changes nothing when no record is there: retention removed
+  // it after its decision.
+  bool recordSeen = 36;
 }
 
 // One read-only dependency carried by a one-phase bundled commit (see bundledReadDependencies).
@@ -119,6 +140,7 @@ enum TransactionDecisionMessage {
   TRANSACTION_DECISION_UNDECIDED = 0;
   TRANSACTION_DECISION_COMMIT    = 1;
   TRANSACTION_DECISION_ABORT     = 2;
+  TRANSACTION_DECISION_STAGED    = 3; // not decided; committed when every prepare in its list is accepted
 }
 
 // The full materialized state of one transaction record, for the durable on-disk snapshot and whole-partition
@@ -157,6 +179,10 @@ message TransactionRecordSnapshotEntry {
   // snapshot boundary) is rejected again by this memo without re-judging it: the ledger it was judged
   // against may since have moved, and a replay that re-judged could admit what the live apply refused.
   repeated TransactionRecordRejectedBundledCommitMessage rejectedBundledCommits = 27;
+
+  // The record was initialized as staged. Kept after the decision: a range hand-off initializes the record on its
+  // destination in the same way, and a decision there needs the same proof.
+  bool stagedRound = 28;
 }
 
 message TransactionRecordRejectedBundledCommitMessage {

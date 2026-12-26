@@ -188,6 +188,89 @@ public sealed class TestPitrIntentFrontier : IDisposable
         Assert.Null(ValueOf(restored, "acct/1"));
     }
 
+    /// <summary>
+    /// The full backup lies between the round of a staged transaction and its decision. The prepare that a participant
+    /// accepted is in the frontier, and its settle in the incremental installs the value. The prepare that was refused
+    /// is in the log too, and the restore must not give its value: no settle of a commit names it.
+    /// </summary>
+    [Fact]
+    public async Task StagedPreparesInTheFullRange_OnlyTheAcceptedOneIsRestored()
+    {
+        PreparedIntent accepted = Intent("acct/1");
+        PreparedIntent refused = Intent("acct/2") with { TransactionId = Ts(1_001) };
+        StagedPrepare staged = new(ExclusionTerm: 0, AcceptWindowMs: StagedPrepare.DefaultAcceptWindowMs);
+
+        RaftLog[] inFull =
+        [
+            KeyValueLog(1, 100, "seed"),
+            IntentLog(2, 200, new PrepareIntentCommand(accepted, Staged: staged)),
+            IntentLog(3, 201, new ClosePrepareCommand(refused.TransactionId, 1, refused.Key, refused.CommitTimestamp)),
+            IntentLog(4, 202, new PrepareIntentCommand(refused, Staged: staged))
+        ];
+
+        InMemoryWAL wal = Wal(inFull);
+        PreparedIntentStore store = StoreThatApplied(inFull);
+        Assert.NotNull(store.Get("acct/1"));
+        Assert.Null(store.Get("acct/2"));
+
+        Backups backups = NewBackups("staged");
+        BackupManifest full = await FullAsync(backups, wal, store: store);
+        Assert.Contains(IntentFrontier.ArtifactName, full.Checksums.Keys);
+
+        wal.Write([(PartitionId,
+        [
+            IntentLog(5, 310, new ClosePrepareCommand(accepted.TransactionId, 1, accepted.Key, accepted.CommitTimestamp)),
+            IntentLog(6, 311, Settle(materialize: true, accepted)),
+            IntentLog(7, 312, DurableTransactionFinalizer.BuildSettleCommands([refused], commit: false, materializeOnResolve: true))
+        ])]);
+
+        MemoryPersistenceBackend restored = await IncrementalAndRestoreAsync(backups, wal, full, Ts(400));
+        Assert.Equal("committed:acct/1", ValueOf(restored, "acct/1"));
+        Assert.Null(ValueOf(restored, "acct/2"));
+    }
+
+    /// <summary>
+    /// The chain ends after the round of a staged transaction and before its settle. The log of the participant does
+    /// not tell the decision, so the restore gives the key as it was before, on both sides of the full backup, and it
+    /// does not fail. The next incremental of the chain has the settle, and a restore from it gives the value.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ChainThatEndsBeforeTheSettleOfAStagedPrepare_LeavesTheKeyAsItWas(bool preparedInTheFull)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        PreparedIntent intent = Intent("acct/1");
+        RaftLog prepare = IntentLog(
+            2, 200, new PrepareIntentCommand(intent, Staged: new StagedPrepare(ExclusionTerm: 0, AcceptWindowMs: StagedPrepare.DefaultAcceptWindowMs)));
+
+        InMemoryWAL wal = preparedInTheFull ? Wal(KeyValueLog(1, 100, "seed"), prepare) : Wal(KeyValueLog(1, 100, "seed"));
+        Backups backups = NewBackups("staged_end_" + preparedInTheFull);
+        BackupManifest full = await FullAsync(backups, wal);
+
+        if (!preparedInTheFull)
+            wal.Write([(PartitionId, [prepare])]);
+
+        wal.Write([(PartitionId, [KeyValueLog(3, 310, "after")])]);
+        BackupManifest unsettled = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, Partitions(), full.BackupId, backups.Store, backups.Catalog, ct: ct);
+
+        wal.Write([(PartitionId, [IntentLog(4, 320, Settle(materialize: true, intent))])]);
+        BackupManifest settled = await BackupDriver.RunIncrementalAsync(NodeClock.System, wal, Partitions(), unsettled.BackupId, backups.Store, backups.Catalog, ct: ct);
+
+        async Task<MemoryPersistenceBackend> RestoreFrom(BackupManifest last)
+        {
+            MemoryPersistenceBackend restored = MemoryPersistenceBackend.OpenCheckpoint(Path.Combine(backups.Artifacts, full.BackupId.ToString("N"), "checkpoint"));
+            await RestoreEngine.RestoreAsync(await backups.Catalog.ResolveAndValidateAsync(last.BackupId, ct), backups.Store, Ts(400), restored, ct: ct);
+            return restored;
+        }
+
+        MemoryPersistenceBackend before = await RestoreFrom(unsettled);
+        Assert.Null(ValueOf(before, "acct/1"));
+        Assert.NotNull(ValueOf(before, "after"));
+
+        Assert.Equal("committed:acct/1", ValueOf(await RestoreFrom(settled), "acct/1"));
+    }
+
     [Fact]
     public async Task ByReferenceRecordAfterTheFullRange_ExpandsFromTheFrontier()
     {

@@ -684,6 +684,7 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
             DurableMaterializeOnResolve = options.DurableMaterializeOnResolve,
             DurableMergeAdjacentSettles = options.DurableMergeAdjacentSettles,
             DurableOnePhaseBundleEntry = options.DurableOnePhaseBundleEntry,
+            DurableStagedCommit = options.DurableStagedCommit,
             DurableDecisionOutstandingMax = options.DurableDecisionOutstandingMax, DurablePreparedIntentMaxCount = options.DurablePreparedIntentMaxCount, DurablePreparedIntentMaxBytes = options.DurablePreparedIntentMaxBytes,
             DurableDecisionDeadlineFloorMs = options.DurableDecisionDeadlineFloorMs,
             DurableDecisionDeadlineCeilingMs = options.DurableDecisionDeadlineCeilingMs,

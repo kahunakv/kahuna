@@ -267,7 +267,8 @@ cluster, one step at a time.
   sequences.
 - **Faults:** node crashes, restarts and pauses, network isolation, blocked links, lost replies,
   duplicate requests, slow disks, failed disk writes, full disks, slow Raft logs, clock skew,
-  leader transfers, and crashes of a transaction coordinator.
+  leader transfers, and crashes of a transaction coordinator before, inside and after the durable
+  round of its commit.
 - **Topology changes:** range splits, range merges, and trims and restores of replica sets.
 
 After the last action, the runner repairs every fault and waits until the cluster converges. Then it
@@ -310,6 +311,10 @@ KAHUNA_DST_PLAN=/absolute/path/to/random-seed-1003.plan.txt KAHUNA_DST_LOG=Warni
   dotnet test Kahuna.Server.Tests/Kahuna.Server.Tests.csproj \
   --filter "FullyQualifiedName~ReplayPlanFile_Passes"
 ```
+
+An even seed runs with the staged commit on (`--durable-staged-commit`), and an odd seed runs with it
+off. `KAHUNA_DST_STAGED=1` or `0` sets it for every seed. The end of the test output tells how many
+commits took the staged round and how they ended.
 
 A seed search writes its plans, journals and shrunk plans to `Kahuna.Server.Tests/TestResults/dst`.
 

@@ -994,9 +994,9 @@ internal sealed partial class PreparedIntentStore
     private void InstallLedger(
         int partitionId, IReadOnlyList<(string Key, long Revision, KeyValueState State, HLCTimestamp CommittedAt)> heads,
         HLCTimestamp watermark, long reflectedThroughIndex, IReadOnlyList<SettledIdentityEntry>? settled, long fullyReflectedThroughIndex,
-        long sizeFloor)
+        long sizeFloor, IReadOnlyList<StagedPrepareRefusal>? stagedRefusals = null)
     {
-        PartitionLedger ledger = BuildLedger(heads, watermark, reflectedThroughIndex, settled, fullyReflectedThroughIndex, sizeFloor);
+        PartitionLedger ledger = BuildLedger(heads, watermark, reflectedThroughIndex, settled, fullyReflectedThroughIndex, sizeFloor, stagedRefusals);
 
         lock (applyGate)
             InstallLedgerLocked(partitionId, ledger);
@@ -1007,7 +1007,7 @@ internal sealed partial class PreparedIntentStore
     private PartitionLedger BuildLedger(
         IReadOnlyList<(string Key, long Revision, KeyValueState State, HLCTimestamp CommittedAt)> heads,
         HLCTimestamp watermark, long reflectedThroughIndex, IReadOnlyList<SettledIdentityEntry>? settled, long fullyReflectedThroughIndex,
-        long sizeFloor)
+        long sizeFloor, IReadOnlyList<StagedPrepareRefusal>? stagedRefusals = null)
     {
         PartitionLedger ledger = NewInstalledLedger(watermark, reflectedThroughIndex, fullyReflectedThroughIndex, sizeFloor);
 
@@ -1018,6 +1018,12 @@ internal sealed partial class PreparedIntentStore
         {
             foreach (SettledIdentityEntry entry in settled)
                 AddInstalledSettled(ledger, entry);
+        }
+
+        if (stagedRefusals is not null)
+        {
+            foreach (StagedPrepareRefusal refusal in stagedRefusals)
+                AddInstalledStagedRefusal(ledger, refusal);
         }
 
         return ledger;
@@ -1081,12 +1087,7 @@ internal sealed partial class PreparedIntentStore
     private void InstallLedgerLocked(int partitionId, PartitionLedger ledger)
     {
         if (ledgers.TryGetValue(partitionId, out PartitionLedger? previous))
-        {
-            if (previous.ReflectedThroughIndex > ledger.ReflectedThroughIndex)
-                ledger.ReflectedThroughIndex = previous.ReflectedThroughIndex;
-            if (previous.FullyReflectedThroughIndex > ledger.FullyReflectedThroughIndex)
-                ledger.FullyReflectedThroughIndex = previous.FullyReflectedThroughIndex;
-        }
+            CarryHistoryLocked(previous, ledger);
 
         ledgers[partitionId] = ledger;
 

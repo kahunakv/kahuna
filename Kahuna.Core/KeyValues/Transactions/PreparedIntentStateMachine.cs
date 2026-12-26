@@ -24,6 +24,9 @@ namespace Kahuna.Server.KeyValues.Transactions;
 /// intent with a commit timestamp outside the commit admission window of its log entry (see
 /// <see cref="CommitAdmission"/>). A replicated verdict: it reads only the entry, so every replica rejects it.
 /// The frozen commit timestamp cannot change, so the producer aborts the attempt retryably.</param>
+/// <param name="StagedRefusal">Set by the store on a REJECTED staged prepare, or on a <see cref="ClosePrepareCommand"/>
+/// that found no prepare: why it was refused. A replicated verdict, as every replica gives it from the log prefix of
+/// the partition.</param>
 internal readonly record struct PreparedIntentApplyResult(
     TransactionApplyOutcome Outcome,
     PreparedIntent? Intent,
@@ -31,7 +34,8 @@ internal readonly record struct PreparedIntentApplyResult(
     bool StaleBase = false,
     bool SettledReplay = false,
     bool AdmissionRefused = false,
-    long FenceHeadRevision = -1);
+    long FenceHeadRevision = -1,
+    Writes.PrepareRejectionKind StagedRefusal = Writes.PrepareRejectionKind.None);
 
 /// <summary>
 /// The pure, deterministic state machine for a single key's durable prepared intent. Enforces exactly one live

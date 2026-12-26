@@ -53,6 +53,14 @@ internal sealed record KahunaPlanMix
     /// </summary>
     public bool LockedAppends { get; init; } = true;
 
+    /// <summary>
+    /// Each node commits a transaction over several partitions in one staged round. Each list append then also appends
+    /// to a third list, so more of these transactions read and write on several partitions, and the plan can crash a
+    /// coordinator inside its round. Off by default, as the option of the server: a seed search turns it on for every
+    /// second seed (<see cref="ForSeed"/>), so it also covers the two rounds.
+    /// </summary>
+    public bool StagedCommits { get; init; }
+
     /// <summary>Register keys, list keys and lock owners.</summary>
     public int Keys { get; init; } = 3;
 
@@ -60,6 +68,12 @@ internal sealed record KahunaPlanMix
     public int Accounts { get; init; } = 4;
 
     public static KahunaPlanMix Default { get; } = new();
+
+    /// <summary>
+    /// The default mix of a seed: every workload and every fault, with staged commits for an even seed. Such a run has
+    /// five lists, because two of its appends can then read what the other one writes and write no list in common.
+    /// </summary>
+    public static KahunaPlanMix ForSeed(int seed) => seed % 2 == 0 ? Default with { StagedCommits = true, Keys = 5 } : Default;
 
     /// <summary>
     /// A mix drawn from a seed. Each workload and each fault family is on with even odds, at least one workload is on,
@@ -96,6 +110,7 @@ internal sealed record KahunaPlanMix
         mix = mix with { RangeMoves = On("swarm-range-moves") };
         mix = mix with { ReplicaMoves = On("swarm-replica-moves") };
         mix = mix with { LockedAppends = On("swarm-locked-appends") };
+        mix = mix with { StagedCommits = On("swarm-staged-commits") };
 
         if (!mix.Registers && !mix.Appends && !mix.Bank && !mix.Snapshots && !mix.Locks && !mix.Sequences)
             mix = mix with { Registers = true };
@@ -135,13 +150,15 @@ internal sealed record KahunaPlanMix
         yield return new("range-moves", RangeMoves.ToString());
         yield return new("replica-moves", ReplicaMoves.ToString());
         yield return new("locked-appends", LockedAppends.ToString());
+        yield return new("staged-commits", StagedCommits.ToString());
         yield return new("keys", Keys.ToString(System.Globalization.CultureInfo.InvariantCulture));
         yield return new("accounts", Accounts.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 
     /// <summary>
     /// Reads the mix back from plan header lines. A missing line keeps its default, apart from range moves, replica
-    /// moves and locked appends: a plan written before they were features has no line for them and ran without them.
+    /// moves, locked appends and staged commits: a plan written before they were features has no line for them and ran
+    /// without them.
     /// </summary>
     public static KahunaPlanMix FromHeader(IReadOnlyDictionary<string, string> header)
     {
@@ -165,6 +182,7 @@ internal sealed record KahunaPlanMix
             RangeMoves = Flag("range-moves", false),
             ReplicaMoves = Flag("replica-moves", false),
             LockedAppends = Flag("locked-appends", false),
+            StagedCommits = Flag("staged-commits", false),
             Keys = Number("keys", mix.Keys),
             Accounts = Number("accounts", mix.Accounts),
         };
@@ -308,6 +326,7 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
             (mix.ClockSkew ? 2 : 0, (int)KahunaActionKind.SkewClock),
             (mix.Snapshots ? 1 : 0, (int)KahunaActionKind.HoldSnapshot),
             (mix.ReplicaMoves ? 2 : 0, (int)KahunaActionKind.TrimReplicas),
+            (mix.StagedCommits && mix.NodeFaults && HasBudget ? 3 : 0, (int)KahunaActionKind.CrashInsideRound),
         ];
 
     private ScenarioAction<KahunaActionKind> DrawFault(int index)
@@ -325,14 +344,16 @@ internal sealed class KahunaScenarioGenerator : ScenarioGenerator<KahunaActionKi
             case KahunaActionKind.Crash:
             case KahunaActionKind.CrashCoordinator:
             case KahunaActionKind.CrashAfterClaim:
+            case KahunaActionKind.CrashInsideRound:
             case KahunaActionKind.Pause:
             case KahunaActionKind.Isolate:
             case KahunaActionKind.DiskFull:
                 {
-                    ScenarioAction<KahunaActionKind> action = new(index, kind, target);
+                    long value = kind == KahunaActionKind.CrashInsideRound ? 1 + Random.NextInt("round-cut", 0, KahunaPlanVocabulary.MaxRoundCut) : 0;
+                    ScenarioAction<KahunaActionKind> action = new(index, kind, target, Value: value);
                     KahunaActionKind repair = kind switch
                     {
-                        KahunaActionKind.Crash or KahunaActionKind.CrashCoordinator or KahunaActionKind.CrashAfterClaim => KahunaActionKind.Restart,
+                        KahunaActionKind.Crash or KahunaActionKind.CrashCoordinator or KahunaActionKind.CrashAfterClaim or KahunaActionKind.CrashInsideRound => KahunaActionKind.Restart,
                         KahunaActionKind.Pause => KahunaActionKind.Resume,
                         KahunaActionKind.Isolate => KahunaActionKind.Heal,
                         _ => KahunaActionKind.DiskFree,

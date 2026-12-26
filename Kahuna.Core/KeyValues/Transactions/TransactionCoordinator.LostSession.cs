@@ -153,7 +153,7 @@ internal sealed partial class TransactionCoordinator
                     : LostSessionAnswer.Unresolved(LostSessionReasons.NoRecord);
             }
 
-            if (mayConclude && record.Decision == TransactionDecision.Undecided)
+            if (mayConclude && !record.IsTerminal)
             {
                 HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
 
@@ -276,13 +276,14 @@ internal sealed partial class TransactionCoordinator
 
     /// <summary>
     /// Aborts an undecided record whose decision deadline passed, with the identity of the record, and answers
-    /// from the record that the log holds after the proposal. A commit that was first in the log wins.
+    /// from the record that the log holds after the proposal. A commit that was first in the log wins. A staged
+    /// record gets the decision that its participants prove, which can be a commit.
     /// </summary>
     private async Task<LostSessionAnswer> AbortPastDeadline(TransactionRecord record, string anchorKey, HLCTimestamp now)
     {
         TransactionRecord? after = await ProposeAbortPastDeadline(record, anchorKey, now).ConfigureAwait(false);
 
-        if (after is null or { Decision: TransactionDecision.Undecided })
+        if (after is not { IsTerminal: true })
             return LostSessionAnswer.Unresolved(LostSessionReasons.UndecidedPastDeadline);
 
         return AnswerFromRecord(after);
@@ -291,9 +292,16 @@ internal sealed partial class TransactionCoordinator
     /// <summary>
     /// Proposes the abort of an undecided record whose decision deadline passed, with the identity of the record,
     /// and returns the record that the anchor leader holds after it. Null when the proposal was not accepted.
+    ///
+    /// <para>The transaction of a staged record can be committed already, with an answer that its client got before
+    /// the session was lost. So its participants are asked, and null then also means that one did not answer.</para>
     /// </summary>
     private async Task<TransactionRecord?> ProposeAbortPastDeadline(TransactionRecord record, string anchorKey, HLCTimestamp now)
     {
+        if (record.Decision == TransactionDecision.Staged)
+            return await manager.DurableMaintenance.StagedConcluder.ConcludeAsync(
+                StagedTransaction.Of(record), TransactionAbortClass.PresumedAbort, StagedConclusionSource.LostSession, CancellationToken.None).ConfigureAwait(false);
+
         AbortTransactionCommand abort = new(
             record.TransactionId, record.Epoch, record.ManifestHash, TransactionAbortClass.PresumedAbort,
             OpId: now, AttemptHlc: now,
@@ -316,7 +324,8 @@ internal sealed partial class TransactionCoordinator
     /// have no record-backed outcome, as <see cref="ResolveLostSession"/> does:
     /// <list type="bullet">
     /// <item>No record inside the absence window. It proposes the abort that applies only on absence.</item>
-    /// <item>An undecided record past its decision deadline. It proposes the abort that recovery proposes.</item>
+    /// <item>An undecided record past its decision deadline. It proposes the abort that recovery proposes. For a
+    /// staged record it asks the participants and records what they prove.</item>
     /// </list>
     /// A finalize that reached the log first wins over either abort, and the answer is the record after it.
     ///
@@ -355,7 +364,7 @@ internal sealed partial class TransactionCoordinator
                 if (record is null)
                     return new(LostSessionRecordState.Unknown);
             }
-            else if (mayConclude && record.Decision == TransactionDecision.Undecided)
+            else if (mayConclude && !record.IsTerminal)
             {
                 HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
 

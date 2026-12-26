@@ -236,6 +236,15 @@ internal static class DurableFinalizeInputBuilder
         return bytes;
     }
 
+    /// <summary>The estimated bytes that one read dependency adds to the prepare that carries it: the key, the observed
+    /// state, the field tags and the length prefixes.</summary>
+    internal static long EstimateReadDependencyBytes(string key) => 32 + Encoding.UTF8.GetByteCount(key);
+
+    /// <summary>The estimated bytes that the question about the staged prepare of <paramref name="key"/> adds to its
+    /// request: the command, and the dispatch fence of the key.</summary>
+    internal static long EstimateQuestionBytes(string key) =>
+        PrepareCommandOverheadBytes + FenceOverheadBytes + 2L * Encoding.UTF8.GetByteCount(key);
+
     /// <summary>
     /// The prepare groups of one partition while the input is built: the groups already closed, and the open group
     /// that takes the next intent. <see cref="Ordinal"/> is the index of the open group, so fences dedupe within a

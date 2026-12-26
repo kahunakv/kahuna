@@ -150,9 +150,9 @@ internal static class OnePhaseBundleEntry
 
         bool acknowledged = true;
         if (replay)
-            intents.ApplyCommands(partitionId, log.Id, log.Time, prepare, replay: true);
+            intents.ApplyCommands(partitionId, log.Id, log.Term, log.Time, prepare, replay: true);
         else
-            acknowledged = intents.ApplyCommandsAckPrepares(partitionId, log.Id, log.Time, prepare, out _);
+            acknowledged = intents.ApplyCommandsAckPrepares(partitionId, log.Id, log.Term, log.Time, prepare, out _);
 
         records.ApplyDelta(partitionId, log.Term, log.Time, commands?.Decision, data.AsSpan(parts.Decision));
 

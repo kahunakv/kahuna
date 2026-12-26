@@ -460,7 +460,7 @@ internal sealed partial class TransactionCoordinator
                         DurableTransactionMetrics.StagedBaseSupersededHolders.Add(1);
                     }
 
-                    if (holderDecision == TransactionDecision.Undecided)
+                    if (holderDecision is TransactionDecision.Undecided or TransactionDecision.Staged)
                         return StagedBaseValidation.Unknown;
 
                     // An aborted holder never materializes, and a committed holder below the base is history: the

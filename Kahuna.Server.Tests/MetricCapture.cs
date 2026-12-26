@@ -77,6 +77,20 @@ internal sealed class MetricCapture : IDisposable
         }
     }
 
+    /// <summary>The sum of the samples of <paramref name="instrument"/> for each tag value, as one line of text.</summary>
+    public string Describe(string instrument)
+    {
+        lock (gate)
+        {
+            string line = string.Join(", ", samples
+                .Where(pair => pair.Key.Instrument == instrument)
+                .OrderBy(pair => pair.Key.Tag, StringComparer.Ordinal)
+                .Select(pair => $"{pair.Key.Tag} {pair.Value.Sum()}"));
+
+            return line.Length == 0 ? "none" : line;
+        }
+    }
+
     /// <summary>Every sample recorded for <paramref name="instrument"/> under <paramref name="tag"/>, in order.</summary>
     public IReadOnlyList<double> Samples(string instrument, string tag = "")
     {

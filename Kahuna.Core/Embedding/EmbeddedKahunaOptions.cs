@@ -467,6 +467,15 @@ public sealed class EmbeddedKahunaOptions
     /// </summary>
     public bool DurableOnePhaseBundleEntry { get; set; }
 
+    /// <summary>
+    /// When true, a transaction that writes on several partitions commits in one durable round when its reads and
+    /// locks permit it, and the decision is written after the answer (see
+    /// <c>KahunaConfiguration.DurableStagedCommit</c>). Needs <see cref="OnePhaseApplyTimeValidation"/> and deferred
+    /// settlement. Off by default. Turn it on only after every node of the group runs a build that applies the staged
+    /// state. Turning it off is safe at any time.
+    /// </summary>
+    public bool DurableStagedCommit { get; set; }
+
     public int DurablePreparedIntentMaxCount { get; set; } = 500_000;
 
     public long DurablePreparedIntentMaxBytes { get; set; } = 1L * 1024 * 1024 * 1024;

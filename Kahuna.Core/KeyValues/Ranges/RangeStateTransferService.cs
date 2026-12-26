@@ -102,6 +102,9 @@ internal sealed class RangeStateTransferService
 
     private KvStateMachineTransfer kvStateMachineTransfer => manager.KvStateMachineTransfer;
 
+    private Task<bool> HandOverTransactionRecords(int partitionId, byte[] recordDelta, CancellationToken cancellationToken) =>
+        runtime.DurableReplication.HandOverTransactionRecords(partitionId, recordDelta, cancellationToken);
+
     // Topology-transfer imports belong to no transaction stage.
     private Task<bool> ReplicateDurableThroughScheduler(int partitionId, string logType, byte[] data, Writes.WriteAdmissionClass admissionClass, CancellationToken cancellationToken) =>
         runtime.DurableReplication.ReplicateDurableThroughScheduler(partitionId, logType, data, admissionClass, Writes.WriteSubmissionStage.Other, cancellationToken);
@@ -501,9 +504,8 @@ internal sealed class RangeStateTransferService
             if (DurableHandoffEntryFault is not null && DurableHandoffEntryFault(partitionId, ReplicationTypes.TransactionRecord, recordDelta.Length))
                 return false;
 
-            // Topology-transfer imports must land during cutover regardless of local write pressure — admit as
-            // Terminal so an ordinary-write burst on the destination cannot reject the handoff.
-            if (!await ReplicateDurableThroughScheduler(partitionId, ReplicationTypes.TransactionRecord, recordDelta, Writes.WriteAdmissionClass.Terminal, cancellationToken).ConfigureAwait(false))
+            // False also when the destination holds another outcome than the source for one of the records.
+            if (!await HandOverTransactionRecords(partitionId, recordDelta, cancellationToken).ConfigureAwait(false))
                 return false;
         }
 
@@ -529,6 +531,8 @@ internal sealed class RangeStateTransferService
             if (DurableHandoffEntryFault is not null && DurableHandoffEntryFault(partitionId, ReplicationTypes.PreparedIntent, intentDelta.Length))
                 return false;
 
+            // Topology-transfer imports must land during cutover regardless of local write pressure — admit as
+            // Terminal so an ordinary-write burst on the destination cannot reject the handoff.
             if (!await ReplicateDurableThroughScheduler(partitionId, ReplicationTypes.PreparedIntent, intentDelta, Writes.WriteAdmissionClass.Terminal, cancellationToken).ConfigureAwait(false))
                 return false;
 
@@ -1629,7 +1633,11 @@ internal sealed class RangeStateTransferService
     /// <summary>
     /// Replicates a receipt <b>forget</b> onto a participant partition's Raft log, so every replica of that
     /// partition drops the proof — not just the node that ran the coordinator drive. Forgets locally on success.
-    /// Returns whether the forget was durable; only then may the decision record persist <c>ReceiptReleased</c>.
+    /// Returns whether the forget was durable; only then may the sender remove the transaction records.
+    ///
+    /// <para>False also when a prepared intent of one of these transactions waits for its settlement here. The record
+    /// is what tells its outcome, and the anchor cannot see an intent on a partition that it does not host. The next
+    /// recovery pass settles the intent from the record, and a later sweep releases the receipts.</para>
     /// </summary>
     internal async Task<bool> ForgetCompletionReceiptsReplicated(
         int partitionId,
@@ -1641,6 +1649,15 @@ internal sealed class RangeStateTransferService
 
         if (ReplicateReceiptForgetFault is not null && ReplicateReceiptForgetFault(partitionId))
             return false;
+
+        if (FindUnsettledIntentOf(receiptsToForget) is { } unsettled)
+        {
+            if (logger.IsEnabled(LogLevel.Debug))
+                logger.LogDebug(
+                    "The release of {Count} completion receipts on partition {Partition} waits: the prepared intent of transaction {TransactionId} on key {Key} is not settled",
+                    receiptsToForget.Count, partitionId, unsettled.TransactionId, unsettled.Key);
+            return false;
+        }
 
         byte[] data = CompletionReceiptStore.SerializeImport(receiptsToForget, partitionId, forget: true);
 
@@ -1659,6 +1676,30 @@ internal sealed class RangeStateTransferService
             completionReceiptStore.Forget(receipt.TransactionId, receipt.Key);
 
         return true;
+    }
+
+    /// <summary>
+    /// The first prepared intent of a transaction of <paramref name="receipts"/> that is not settled on this node, or
+    /// null. An intent whose commit timestamp is more than two retention windows old does not count: recovery had the
+    /// record for that long and did not settle it, and one such intent must not keep every record of its partition.
+    /// </summary>
+    private Transactions.Data.PreparedIntent? FindUnsettledIntentOf(IReadOnlyCollection<CompletionReceiptRecord> receipts)
+    {
+        if (preparedIntentStore.Count == 0)
+            return null;
+
+        long retentionMs = (long)runtime.Configuration.TransactionOutcomeRetentionTtl.TotalMilliseconds;
+        long now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()).L;
+
+        foreach (CompletionReceiptRecord receipt in receipts)
+        {
+            if (preparedIntentStore.Get(receipt.Key) is { IsPending: true } intent
+                && intent.TransactionId == receipt.TransactionId
+                && (retentionMs <= 0 || now - intent.CommitTimestamp.L <= 2 * retentionMs))
+                return intent;
+        }
+
+        return null;
     }
 
     /// <summary>

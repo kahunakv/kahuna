@@ -112,6 +112,10 @@ internal sealed class KeyValuesRuntime
     /// Assigned once the runtime exists; null in direct-construction tests, which then propose three entries.</summary>
     internal Writes.OnePhaseBundlePeerGuard? BundlePeerGuard { get; set; }
 
+    /// <summary>Whether every replica of the participants of a commit applies a staged round. Assigned once the runtime
+    /// exists; null in direct-construction tests, whose commits then take two rounds.</summary>
+    internal Writes.StagedCommitPeerGuard? StagedCommitGuard { get; set; }
+
     /// <summary>The node's open key-value watches. Published to by the replicator and the prepared-intent store
     /// on the apply path, and ended by the dispatcher and the state transfers when a partition loses
     /// continuity.</summary>

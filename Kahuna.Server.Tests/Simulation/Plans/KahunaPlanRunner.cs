@@ -213,9 +213,15 @@ internal static class KahunaPlanRunner
             NodeCount = nodeCount,
             LoggerFactory = loggerFactory,
             PlacementPassIntervalMilliseconds = mix.ReplicaMoves ? PlacementPassIntervalMilliseconds : 0,
-            ConfigureNode = mix.RangeMoves || mix.ReplicaMoves
+            ConfigureNode = mix.RangeMoves || mix.ReplicaMoves || mix.StagedCommits
                 ? node =>
                 {
+                    if (mix.StagedCommits)
+                    {
+                        node.DurableStagedCommit = true;
+                        node.OnePhaseApplyTimeValidation = true;
+                    }
+
                     if (mix.RangeMoves)
                     {
                         node.RangeSplitThreshold = 0;
@@ -270,6 +276,10 @@ internal static class KahunaPlanRunner
             cluster.AddStepCheck((running, stepNumber) =>
             {
                 progress?.OnStep(stepNumber);
+
+                if (mix.StagedCommits)
+                    state.ConfirmStagedCommits(running);
+
                 return state.CrashParkedCoordinatorsAsync(running);
             });
 
@@ -289,6 +299,9 @@ internal static class KahunaPlanRunner
 
             if (mix.Bank)
                 await client.SetUpBankAsync(mix.Accounts, 100, cancellationToken).ConfigureAwait(false);
+
+            if (mix is { RangeMoves: true, StagedCommits: true })
+                await SpreadRangedKeySpaceAsync(cluster, client, mix, cancellationToken).ConfigureAwait(false);
 
             if (mix.Sequences)
                 await client.CreateSequenceAsync(SequenceName, cancellationToken).ConfigureAwait(false);
@@ -632,6 +645,42 @@ internal static class KahunaPlanRunner
         throw new InvalidOperationException($"Not every node routes key space '{keySpace}' by key range after 20 attempts. {cluster.DescribeState()}");
     }
 
+    /// <summary>
+    /// Splits the one range of the new key space in three, and steps until every node routes by them. A key space starts
+    /// in one range, so a transaction has one participant until a split takes effect, and a plan has few splits. The
+    /// bounds are in the accounts and in the lists, so transfers and list appends have several participants from the
+    /// first one. A split needs keys on both sides, so the lists are written first, empty. A key space without the keys
+    /// of a workload keeps fewer ranges.
+    /// </summary>
+    private static async Task SpreadRangedKeySpaceAsync(KahunaSimulationCluster cluster, SimulationClient client, KahunaPlanMix mix, CancellationToken cancellationToken)
+    {
+        List<string> bounds = [];
+
+        // Each bound is between two keys of the workload.
+        if (mix.Bank && mix.Accounts > 3)
+            bounds.Add(client.Keys.Account(mix.Accounts / 2 - 1) + "~");
+
+        if ((mix.Appends || mix.LockedAppends) && mix.Keys > 2)
+        {
+            await client.SetUpListsAsync(mix.Keys, cancellationToken).ConfigureAwait(false);
+            bounds.Add(client.Keys.List(mix.Keys / 2 - 1) + "~");
+        }
+
+        for (int i = 0; i < bounds.Count; i++)
+        {
+            int ranges = i + 2;
+
+            for (int attempt = 0; !cluster.Nodes.All(node => ((KahunaManager)node.Node!.Kahuna).KeyValues.RangeMapStore.Current.FindAll(RangedKeySpace).Count == ranges); attempt++)
+            {
+                if (attempt == 20)
+                    throw new InvalidOperationException($"Not every node has {ranges} ranges of key space '{RangedKeySpace}' after {attempt} attempts. {cluster.DescribeState()}");
+
+                await cluster.DriveAsync(client.SplitRangeAsync(RangedKeySpace, bounds[i]), cancellationToken).ConfigureAwait(false);
+                await cluster.RunStepsAsync(4, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
     private static bool EveryNodeRoutesByRange(KahunaSimulationCluster cluster, string keySpace)
     {
         foreach (KahunaSimulationNode node in cluster.Nodes)
@@ -683,7 +732,12 @@ internal static class KahunaPlanRunner
                 break;
 
             case KahunaActionKind.Append:
-                client.Start(() => client.AppendAsync(target, client.Keys.List((value + 1) % Math.Max(1, mix.Keys)), client.Keys.List(value)));
+                {
+                    // With staged commits the transaction also appends to a third list. It reads the list after its first
+                    // one, so two appends can each read what the other one writes and write no list in common.
+                    string? third = mix.StagedCommits && mix.Keys > 2 ? client.Keys.List((value + 2) % mix.Keys) : null;
+                    client.Start(() => client.AppendAsync(target, client.Keys.List((value + 1) % Math.Max(1, mix.Keys)), client.Keys.List(value), third));
+                }
                 break;
 
             case KahunaActionKind.LockedAppend:
@@ -843,6 +897,11 @@ internal static class KahunaPlanRunner
                     state.ArmCoordinatorCrash(cluster, target, CoordinatorCrashStage.AfterClaim);
                 break;
 
+            case KahunaActionKind.CrashInsideRound:
+                if (node.IsRunning)
+                    state.ArmCoordinatorCrash(cluster, target, CoordinatorCrashStage.InsideRound, value);
+                break;
+
             case KahunaActionKind.SplitRange:
                 if (client.Keys.KeySpace is { } splitSpace && state.SplitPoints.Length > 0)
                 {
@@ -928,10 +987,41 @@ internal static class KahunaPlanRunner
         /// <summary>The crash stage of each armed node. Guarded by <see cref="gate"/>.</summary>
         private readonly Dictionary<int, CoordinatorCrashStage> stages = [];
 
-        /// <summary>The transactions whose coordinator crashed at their barrier. Used by the plan thread and the step check, one at a time.</summary>
-        private readonly List<DurableFinalizeInput> crashed = [];
-        /// <summary>A transaction that an armed node stopped at its crash stage.</summary>
-        private sealed record ParkedFinalize(DurableFinalizeInput Input, TaskCompletionSource Release);
+        /// <summary>The incarnation of each node whose peers all confirmed the staged commit. Used by the step check only.</summary>
+        private readonly Dictionary<int, int> stagedCommitsConfirmed = [];
+
+        /// <summary>
+        /// Lets each node ask its peers whether they apply a staged commit, before its first commit needs the answer. A
+        /// node asks at its first commit, which then takes two rounds. A run has few commits for each start of a node,
+        /// so most of them would.
+        /// </summary>
+        public void ConfirmStagedCommits(KahunaSimulationCluster cluster)
+        {
+            foreach (KahunaSimulationNode node in cluster.Nodes)
+            {
+                if (!node.IsRunning || (stagedCommitsConfirmed.TryGetValue(node.Index, out int incarnation) && incarnation == node.Incarnation))
+                    continue;
+
+                if (((KahunaManager)node.Node!.Kahuna).KeyValues.StagedCommitGuard is { } guard
+                    && guard.ConfirmedFor([.. Enumerable.Range(1, cluster.PartitionCount - 1).Select(partition => new DurablePartitionPrepare(partition, [], []))]))
+                    stagedCommitsConfirmed[node.Index] = node.Incarnation;
+            }
+        }
+
+        /// <summary>The value of the open <see cref="KahunaActionKind.CrashInsideRound"/> of each node. Guarded by <see cref="gate"/>.</summary>
+        private readonly Dictionary<int, long> roundCuts = [];
+
+        /// <summary>
+        /// The transactions whose coordinator crashed at their crash stage, and whether their client was told that they
+        /// are committed. Used by the plan thread and the step check, one at a time.
+        /// </summary>
+        private readonly List<(DurableFinalizeInput Input, bool Answered)> crashed = [];
+
+        /// <summary>
+        /// A transaction that an armed node brought to its crash stage, the source that lets it go on (null when it did
+        /// not stop there), and the step from which the node crashes.
+        /// </summary>
+        private sealed record ParkedFinalize(DurableFinalizeInput Input, TaskCompletionSource? Release, int CrashStep);
 
         /// <summary>The snapshot hold that each node took, by node index. Used by the plan thread only.</summary>
         public Dictionary<int, Task<string?>> Holds { get; } = [];
@@ -948,9 +1038,11 @@ internal static class KahunaPlanRunner
         /// <summary>
         /// Arms the node: the first transaction that its finalizer brings to <paramref name="stage"/> stops there, and
         /// the next step crashes the node. At the decision barrier every prepare is durable and nothing is decided.
-        /// After the claim the written keys carry claimed intents and nothing durable exists.
+        /// After the claim the written keys carry claimed intents and nothing durable exists. Inside the round the
+        /// transaction does not stop: the calls of the node to one other node fail from the start of the round, and the
+        /// node crashes some steps later, as <paramref name="roundCut"/> says.
         /// </summary>
-        public void ArmCoordinatorCrash(KahunaSimulationCluster cluster, int index, CoordinatorCrashStage stage)
+        public void ArmCoordinatorCrash(KahunaSimulationCluster cluster, int index, CoordinatorCrashStage stage, long roundCut = 0)
         {
             lock (gate)
             {
@@ -958,29 +1050,62 @@ internal static class KahunaPlanRunner
                     return;
 
                 stages[index] = stage;
+
+                if (stage == CoordinatorCrashStage.InsideRound)
+                    roundCuts[index] = roundCut;
             }
 
             DurableTransactionFinalizer finalizer = Finalizer(cluster.GetNode(index));
 
             if (stage == CoordinatorCrashStage.DecisionBarrier)
                 finalizer.TestBeforeCommitDecisionHook = (input, cancellationToken) => Park(index, input, cancellationToken);
-            else
+            else if (stage == CoordinatorCrashStage.AfterClaim)
                 finalizer.TestAfterStagedIntentClaimHook = (input, cancellationToken) => Park(index, input, cancellationToken);
+            else
+                finalizer.TestAfterStagedIntentClaimHook = (input, _) =>
+                {
+                    if (TryClaimCrash(index, new ParkedFinalize(input, null, cluster.StepNumber + KahunaPlanVocabulary.RoundCutSteps(roundCut))))
+                        cluster.InterNode.BlockLink(cluster.GetNode(index).Endpoint, RoundCutPeer(cluster, index, roundCut));
+
+                    return Task.CompletedTask;
+                };
+        }
+
+        private static string RoundCutPeer(KahunaSimulationCluster cluster, int index, long roundCut) =>
+            cluster.GetNode(KahunaPlanVocabulary.RoundCutPeer(index, roundCut, cluster.NodeCount)).Endpoint;
+
+        /// <summary>Repairs the link that a crash inside a round cut.</summary>
+        private void EndRoundCut(KahunaSimulationCluster cluster, int index)
+        {
+            long roundCut;
+
+            lock (gate)
+            {
+                if (!roundCuts.Remove(index, out roundCut))
+                    return;
+            }
+
+            cluster.InterNode.UnblockLink(cluster.GetNode(index).Endpoint, RoundCutPeer(cluster, index, roundCut));
         }
 
         private Task Park(int index, DurableFinalizeInput input, CancellationToken cancellationToken)
         {
             TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+            return TryClaimCrash(index, new ParkedFinalize(input, release, 0)) ? release.Task.WaitAsync(cancellationToken) : Task.CompletedTask;
+        }
+
+        /// <summary>Makes a transaction the one that the armed node crashes with. False when the node has one, or is not armed.</summary>
+        private bool TryClaimCrash(int index, ParkedFinalize candidate)
+        {
             lock (gate)
             {
                 if (!armed.TryGetValue(index, out ParkedFinalize? parked) || parked is not null)
-                    return Task.CompletedTask;
+                    return false;
 
-                armed[index] = new ParkedFinalize(input, release);
+                armed[index] = candidate;
+                return true;
             }
-
-            return release.Task.WaitAsync(cancellationToken);
         }
 
         /// <summary>
@@ -1001,7 +1126,7 @@ internal static class KahunaPlanRunner
 
                 foreach ((int index, ParkedFinalize? parked) in armed)
                 {
-                    if (parked is not null || !cluster.GetNode(index).IsRunning)
+                    if ((parked is not null && cluster.StepNumber >= parked.CrashStep) || !cluster.GetNode(index).IsRunning)
                         due.Add((index, parked, stages[index]));
                 }
 
@@ -1015,6 +1140,7 @@ internal static class KahunaPlanRunner
             foreach ((int index, ParkedFinalize? parked, CoordinatorCrashStage stage) in due)
             {
                 KahunaSimulationNode node = cluster.GetNode(index);
+                EndRoundCut(cluster, index);
 
                 if (parked is null)
                     continue;
@@ -1025,8 +1151,17 @@ internal static class KahunaPlanRunner
 
                     DurableFinalizeInput input = parked.Input;
                     int anchorLeader = await cluster.GetLeaderIndexAsync(input.AnchorPartitionId).ConfigureAwait(false);
-                    (int intents, string record) = DescribeTransaction(cluster, input);
-                    string state = stage == CoordinatorCrashStage.DecisionBarrier ? "prepared and undecided" : "claimed and not prepared";
+                    (int intents, string record, bool staged) = DescribeTransaction(cluster, input);
+
+                    // A staged commit reaches the decision barrier after its client got the answer.
+                    bool answered = stage == CoordinatorCrashStage.DecisionBarrier && staged;
+
+                    string state = stage switch
+                    {
+                        CoordinatorCrashStage.DecisionBarrier => answered ? "answered as committed and undecided" : "prepared and undecided",
+                        CoordinatorCrashStage.AfterClaim => "claimed and not prepared",
+                        _ => "inside its round",
+                    };
 
                     cluster.Record(
                         $"crash coordinator node {index} with transaction {input.TransactionId} {state}: " +
@@ -1034,20 +1169,21 @@ internal static class KahunaPlanRunner
                         $"{intents} prepared intents, record {record}");
 
                     cluster.Crash(index);
-                    crashed.Add(input);
+                    crashed.Add((input, answered));
                 }
 
-                parked.Release.TrySetException(new OperationCanceledException("The coordinator crashed at its crash stage."));
+                parked.Release?.TrySetException(new OperationCanceledException("The coordinator crashed at its crash stage."));
             }
         }
 
         /// <summary>
         /// Checks each transaction whose coordinator crashed at its crash stage, after the cluster converged: no node holds
-        /// one of its prepared intents or an undecided record, and every node that keeps its record has one decision.
+        /// one of its prepared intents or an undecided record, and every node that keeps its record has one decision,
+        /// which is a commit when the client was told so.
         /// </summary>
         public void CheckCrashedTransactions(KahunaSimulationCluster cluster)
         {
-            foreach (DurableFinalizeInput input in crashed)
+            foreach ((DurableFinalizeInput input, bool answered) in crashed)
             {
                 TransactionDecision? decided = null;
                 List<string> seen = [];
@@ -1062,7 +1198,7 @@ internal static class KahunaPlanRunner
                     int intents = CountIntents(keyValues, input.TransactionId);
                     seen.Add($"node {node.Index}: {(record is null ? "no record" : record.Decision.ToString())}, {intents} intents");
 
-                    if (intents > 0 || record is { Decision: TransactionDecision.Undecided })
+                    if (intents > 0 || record is { Decision: TransactionDecision.Undecided or TransactionDecision.Staged })
                         throw Violation(cluster, input, seen);
 
                     if (record is null)
@@ -1070,7 +1206,7 @@ internal static class KahunaPlanRunner
 
                     decided ??= record.Decision;
 
-                    if (decided != record.Decision)
+                    if (decided != record.Decision || (answered && record.Decision != TransactionDecision.Commit))
                         throw Violation(cluster, input, seen);
                 }
 
@@ -1083,9 +1219,10 @@ internal static class KahunaPlanRunner
                 $"Transaction {input.TransactionId}, whose coordinator crashed while it finalized the transaction, has no single outcome after convergence: {string.Join("; ", seen)}",
                 cluster.StepNumber, null, null, null);
 
-        private static (int Intents, string Record) DescribeTransaction(KahunaSimulationCluster cluster, DurableFinalizeInput input)
+        private static (int Intents, string Record, bool Staged) DescribeTransaction(KahunaSimulationCluster cluster, DurableFinalizeInput input)
         {
             int intents = 0;
+            bool staged = false;
             List<string> records = [];
 
             foreach (KahunaSimulationNode node in cluster.Nodes)
@@ -1097,10 +1234,13 @@ internal static class KahunaPlanRunner
                 intents += CountIntents(keyValues, input.TransactionId);
 
                 if (keyValues.DurableTransactionRecordStore.Get(input.TransactionId, input.Epoch) is { } record)
+                {
                     records.Add($"{record.Decision} on node {node.Index}");
+                    staged |= record.Decision == TransactionDecision.Staged;
+                }
             }
 
-            return (intents, records.Count == 0 ? "absent" : string.Join(", ", records));
+            return (intents, records.Count == 0 ? "absent" : string.Join(", ", records), staged);
         }
 
         private static int CountIntents(KeyValuesManager keyValues, HLCTimestamp transactionId)
@@ -1151,14 +1291,16 @@ internal static class KahunaPlanRunner
                 Release(cluster, index, parked);
         }
 
-        private static void Release(KahunaSimulationCluster cluster, int index, ParkedFinalize? parked)
+        private void Release(KahunaSimulationCluster cluster, int index, ParkedFinalize? parked)
         {
+            EndRoundCut(cluster, index);
+
             KahunaSimulationNode node = cluster.GetNode(index);
 
             if (node.IsRunning)
                 ClearHooks(node);
 
-            parked?.Release.TrySetResult();
+            parked?.Release?.TrySetResult();
         }
 
         private static void ClearHooks(KahunaSimulationNode node)
@@ -1178,4 +1320,8 @@ internal enum CoordinatorCrashStage
 
     /// <summary>After the participants answered the claim of the staged intents, before the first prepare.</summary>
     AfterClaim,
+
+    /// <summary>Some steps after the durable round starts without its link to one node, so the prepares of some participants
+    /// are durable and those of others never arrive.</summary>
+    InsideRound,
 }

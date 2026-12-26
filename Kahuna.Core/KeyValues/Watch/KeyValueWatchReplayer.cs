@@ -40,6 +40,14 @@ namespace Kahuna.Server.KeyValues.Watch;
 /// intent on the partition. The replay can report a repeat the live path's ledger would have suppressed; delivery is
 /// at-least-once and the consumer drops a mutation it already holds.</para>
 ///
+/// <para><b>Refused prepares.</b> The live store refuses a prepare on grounds that the replayed entries do not tell. For
+/// a staged prepare these are the committed-head ledger and the term. For any prepare it is a settlement of the same
+/// transaction before the replayed range. So the replay cannot judge a staged prepare where it stands, nor which of two
+/// transactions holds a key. At the first such case it reads ahead once and finds which prepares of the rest of the
+/// range hold their key until a commit, or hold it now in the live store (<see cref="ReadPreparesAhead"/>). The
+/// other ones produce no event and hold nothing back, whether they were refused or aborted. A range with no such case is
+/// read once, and the live store then tells at the end which intents are still pending.</para>
+///
 /// <para><b>Never a silent gap.</b> The watch ends with <c>HistoryUnavailable</c> when the replay cannot prove it has
 /// every entry it needs: the window is off, the cursor is below the unbounded commit ceiling, a snapshot install
 /// covers the start, the entry before the start was compacted (entries the start needed may have gone with it), or an
@@ -69,9 +77,12 @@ internal sealed class KeyValueWatchReplayer
 
     private readonly int maxConcurrentReplays;
 
+    // The node's live intents: they tell which prepares of the replayed range are still pending.
+    private readonly PreparedIntentStore liveIntents;
+
     private int runningReplays;
 
-    public KeyValueWatchReplayer(IRaft raft, Func<int, long> liveIndex, PartitionHistoryBounds historyBounds, bool windowOn, ILogger<IKahuna> logger, int maxConcurrentReplays = 0)
+    public KeyValueWatchReplayer(IRaft raft, Func<int, long> liveIndex, PartitionHistoryBounds historyBounds, bool windowOn, ILogger<IKahuna> logger, PreparedIntentStore liveIntents, int maxConcurrentReplays = 0)
     {
         this.raft = raft;
         this.liveIndex = liveIndex;
@@ -79,6 +90,7 @@ internal sealed class KeyValueWatchReplayer
         this.windowOn = windowOn;
         this.logger = logger;
         this.maxConcurrentReplays = maxConcurrentReplays;
+        this.liveIntents = liveIntents;
     }
 
     /// <summary>Replays running on the node now.</summary>
@@ -186,7 +198,10 @@ internal sealed class KeyValueWatchReplayer
                 return;
             }
 
-            ReplayClassifier classifier = new(watch, partitionId, from, lifetime);
+            ReplayClassifier classifier = new(
+                watch, partitionId, from,
+                (start, pending) => ReadPreparesAhead(watch, wal, partitionId, start, live, pending, lifetime),
+                lifetime);
 
             long next = first;
             while (next <= live)
@@ -226,6 +241,9 @@ internal sealed class KeyValueWatchReplayer
                 }
             }
 
+            if (!await classifier.ReleaseSettledAsync(live).ConfigureAwait(false))
+                return;
+
             Replays.Add(1, new KeyValuePair<string, object?>("outcome", "replayed"));
             watch.CompleteReplay(partitionId, live);
         }
@@ -242,6 +260,115 @@ internal sealed class KeyValueWatchReplayer
         {
             Interlocked.Decrement(ref runningReplays);
         }
+    }
+
+    /// <summary>What a replay knows of the prepares of its range from the entries ahead of it.</summary>
+    /// <param name="WithoutCommit">The prepares that no commit follows and that are not pending in the live store:
+    /// refused ones and aborted ones. Each has the index of its first such entry. A copy of a committed prepare that
+    /// arrived after its settlement is one of them, and the prepare before the settlement is not.</param>
+    /// <param name="LastCopy">The index of the last copy of each prepare that arrived more than once before its
+    /// settlement.</param>
+    private sealed record PreparesAhead(Dictionary<PreparedIntentIdentity, long> WithoutCommit, Dictionary<PreparedIntentIdentity, long> LastCopy);
+
+    /// <summary>Reads the entries from <paramref name="start"/> on for <see cref="PreparesAhead"/>. Null when the watch
+    /// ended because an entry is missing.</summary>
+    /// <param name="through">The last entry of the replay.</param>
+    /// <param name="pending">The intents that the replay holds as pending at <paramref name="start"/>.</param>
+    private PreparesAhead? ReadPreparesAhead(
+        KeyValueWatch watch, IWAL wal, int partitionId, long start, long through, IEnumerable<PreparedIntent> pending, CancellationToken lifetime)
+    {
+        Dictionary<PreparedIntentIdentity, long> open = [], lastCopy = [];
+
+        foreach (PreparedIntent intent in pending)
+            open[new PreparedIntentIdentity(intent.TransactionId, intent.Epoch, intent.Key)] = 0;
+
+        void Follow(RaftLog log, bool inRange)
+        {
+            if (log.Type is RaftLogType.RolledBack or RaftLogType.ProposedCheckpoint or RaftLogType.CommittedCheckpoint
+                || !OnePhaseBundleEntry.TryGetIntentCommands(log.LogType, log.LogData, out PreparedIntentCommand[]? commands))
+                return;
+
+            foreach (PreparedIntentCommand command in commands)
+            {
+                if (command is ResolveIntentCommand { Commit: true } commit)
+                {
+                    open.Remove(new PreparedIntentIdentity(commit.TransactionId, commit.Epoch, commit.Key));
+                    continue;
+                }
+
+                if (command is not PrepareIntentCommand { Intent: { IsPending: true } intent })
+                    continue;
+
+                PreparedIntentIdentity identity = new(intent.TransactionId, intent.Epoch, intent.Key);
+
+                if (open.ContainsKey(identity))
+                    lastCopy[identity] = log.Id;
+                else if (inRange)
+                    open[identity] = log.Id;
+            }
+        }
+
+        if (!Read(watch, wal, partitionId, start, through, log => Follow(log, inRange: true), lifetime))
+            return null;
+
+        List<PreparedIntentIdentity> live = [];
+
+        foreach (PreparedIntentIdentity identity in open.Keys)
+        {
+            if (liveIntents.GetByIdentity(identity.TransactionId, identity.Epoch, identity.Key) is { IsPending: true })
+                live.Add(identity);
+        }
+
+        // An intent that settled after the last entry of the replay is not pending in the live store any more. Its
+        // settlement reaches the watch live. The live store can also hold an intent whose accepted copy came after that
+        // entry. The apply of each of these started before the store was read, so its entry is at or below the position
+        // read now.
+        long appliedThrough = open.Count == 0 ? through : liveIndex(partitionId);
+
+        if (!Read(watch, wal, partitionId, through + 1, appliedThrough, log => Follow(log, inRange: false), lifetime))
+            return null;
+
+        foreach (PreparedIntentIdentity identity in live)
+            open.Remove(identity);
+
+        return new PreparesAhead(open, lastCopy);
+    }
+
+    /// <summary>Gives each entry from <paramref name="first"/> through <paramref name="last"/> to
+    /// <paramref name="each"/>. Ends the watch and returns false when one is missing.</summary>
+    private bool Read(KeyValueWatch watch, IWAL wal, int partitionId, long first, long last, Action<RaftLog> each, CancellationToken lifetime)
+    {
+        long next = first;
+
+        while (next <= last)
+        {
+            lifetime.ThrowIfCancellationRequested();
+
+            List<RaftLog> page = wal.ReadLogsRange(partitionId, next, PageSize);
+
+            if (page.Count == 0)
+            {
+                Unavailable(watch, partitionId, $"entry {next} is missing from the retained log");
+                return false;
+            }
+
+            foreach (RaftLog log in page)
+            {
+                if (log.Id > last)
+                    return true;
+
+                if (log.Id != next)
+                {
+                    Unavailable(watch, partitionId, $"entry {next} is missing from the retained log (found {log.Id})");
+                    return false;
+                }
+
+                next++;
+                each(log);
+            }
+        }
+
+        return true;
     }
 
     private static RaftLog? ReadOne(IWAL wal, int partitionId, long index)
@@ -275,6 +402,12 @@ internal sealed class KeyValueWatchReplayer
 
         private readonly CancellationToken lifetime;
 
+        private readonly Func<long, IEnumerable<PreparedIntent>, PreparesAhead?> readPreparesAhead;
+
+        // What the entries ahead tell, once the replay met a prepare that it cannot judge. Null before that: until then
+        // the state machine of the live store gives the verdict of each prepare.
+        private PreparesAhead? ahead;
+
         // The intents of the replayed range, by key, as the live store would hold them.
         private readonly Dictionary<string, PreparedIntent> intents = new(StringComparer.Ordinal);
 
@@ -285,11 +418,24 @@ internal sealed class KeyValueWatchReplayer
         // Pending intents per transaction attempt, kept as the live store's index keeps them.
         private readonly Dictionary<(HLCTimestamp TransactionId, long Epoch), int> pending = [];
 
-        public ReplayClassifier(KeyValueWatch watch, int partitionId, HLCTimestamp from, CancellationToken lifetime)
+        // The intents by key from the read ahead on. Each pending one here commits, in the replayed range or
+        // live. It can be here before it held the key, because a refused copy of a prepare looks like an accepted one,
+        // so two can be here at once and none refuses another. The commit of an intent proves that it held the key and
+        // that the others at the key did not. A key moves here from the map above with its next command.
+        private readonly Dictionary<string, List<PreparedIntent>> candidates = new(StringComparer.Ordinal);
+
+        // The keys with a write that the watch holds for this replay.
+        private readonly HashSet<string> holding = new(StringComparer.Ordinal);
+
+        public ReplayClassifier(
+            KeyValueWatch watch, int partitionId, HLCTimestamp from,
+            Func<long, IEnumerable<PreparedIntent>, PreparesAhead?> readPreparesAhead,
+            CancellationToken lifetime)
         {
             this.watch = watch;
             this.partitionId = partitionId;
             this.from = from;
+            this.readPreparesAhead = readPreparesAhead;
             this.lifetime = lifetime;
         }
 
@@ -352,10 +498,16 @@ internal sealed class KeyValueWatchReplayer
                 partitionId);
 
             // Held behind the key's pending intent, as the replicator holds it live.
-            string? holdKey = intents.TryGetValue(message.Key, out PreparedIntent? intent) && intent.IsPending ? message.Key : null;
+            if (!holding.Contains(@event.Key) && !IsHeld(@event))
+                return await watch.DeliverReplayedAsync(KeyValueWatchFrame.ForEvent(@event), lifetime).ConfigureAwait(false);
 
-            return await watch.DeliverReplayedAsync(KeyValueWatchFrame.ForEvent(@event), holdKey, lifetime).ConfigureAwait(false);
+            holding.Add(@event.Key);
+            return watch.HoldReplayed(KeyValueWatchFrame.ForEvent(@event), @event.Key);
         }
+
+        /// <summary>Delivers what waits behind <paramref name="key"/>. False once the watch ended.</summary>
+        private async ValueTask<bool> ReleaseAsync(string key) =>
+            !holding.Remove(key) || await watch.ReleaseReplayedAsync(key, lifetime).ConfigureAwait(false);
 
         private async ValueTask<bool> ReplayDeltaAsync(RaftLog log, PreparedIntentCommand[] commands)
         {
@@ -371,6 +523,10 @@ internal sealed class KeyValueWatchReplayer
         // The live store's apply, minus what only the live path needs (the ledger, the fence, persistence).
         private async ValueTask<bool> ApplyAsync(RaftLog log, PreparedIntentCommand command)
         {
+            // The question about a staged prepare settles nothing, and the log does not tell its answer.
+            if (command is ClosePrepareCommand)
+                return true;
+
             string key = command switch
             {
                 PrepareIntentCommand prepare => prepare.Intent.Key,
@@ -396,6 +552,17 @@ internal sealed class KeyValueWatchReplayer
                     return true;
             }
 
+            if (ahead is null && command is PrepareIntentCommand arriving && (arriving.Staged is not null || IsOther(existing, arriving.Intent)))
+            {
+                if (!await ReadAheadAsync(log.Id).ConfigureAwait(false))
+                    return false;
+
+                intents.TryGetValue(key, out existing);
+            }
+
+            if (ahead is not null)
+                return await ApplyKnownAsync(log.Id, key, existing, command).ConfigureAwait(false);
+
             PreparedIntentApplyResult result = PreparedIntentStateMachine.Apply(existing, command);
             if (result.Outcome != TransactionApplyOutcome.Applied)
                 return true;
@@ -406,28 +573,10 @@ internal sealed class KeyValueWatchReplayer
                 intents[key] = result.Intent;
 
             // The pending count of each attempt, moved as the live index moves it.
-            bool drained = false;
-
-            if (existing is { IsPending: true })
-            {
-                (HLCTimestamp, long) attempt = (existing.TransactionId, existing.Epoch);
-                int left = pending.GetValueOrDefault(attempt) - 1;
-                if (left <= 0)
-                {
-                    pending.Remove(attempt);
-                    drained = true;
-                }
-                else
-                {
-                    pending[attempt] = left;
-                }
-            }
+            bool drained = existing is { IsPending: true } && LeavePending(existing);
 
             if (result.Intent is { IsPending: true } installed)
-            {
-                (HLCTimestamp, long) attempt = (installed.TransactionId, installed.Epoch);
-                pending[attempt] = pending.GetValueOrDefault(attempt) + 1;
-            }
+                EnterPending(installed);
 
             if (command is RemoveIntentCommand && existing is { IsResolved: true })
                 settled.Add((existing.TransactionId, existing.Epoch, key));
@@ -435,9 +584,245 @@ internal sealed class KeyValueWatchReplayer
             if (existing is not { IsPending: true })
                 return true;
 
-            bool committedNow = command is ResolveIntentCommand { Commit: true };
+            if (command is ResolveIntentCommand { Commit: true } && !await DeliverCommitAsync(key, existing, drained).ConfigureAwait(false))
+                return false;
 
-            if (committedNow && existing.CommitTimestamp > from && watch.Scope.Matches(key))
+            // The intent left pending: what the replay held behind its key follows.
+            return await ReleaseAsync(key).ConfigureAwait(false);
+        }
+
+        private static bool IsOther(PreparedIntent? existing, PreparedIntent intent) =>
+            existing is not null && (existing.TransactionId != intent.TransactionId || existing.Epoch != intent.Epoch);
+
+        /// <summary>
+        /// Whether a write outside a transaction was applied over the value of an intent whose event did not come yet.
+        /// The live store admits such a write only when the transaction is decided, and the write then has a later
+        /// revision than the intent.
+        /// </summary>
+        private bool IsHeld(KeyValueWatchEvent write)
+        {
+            if (intents.TryGetValue(write.Key, out PreparedIntent? intent))
+                return intent.IsPending;
+
+            if (!candidates.TryGetValue(write.Key, out List<PreparedIntent>? atKey))
+                return false;
+
+            foreach (PreparedIntent candidate in atKey)
+            {
+                // With an earlier revision the write came before the copy of the prepare that the store accepted. An
+                // extend keeps the revision of the value that it extends.
+                if (candidate.IsPending
+                    && (write.Revision > candidate.Revision || (write.Revision == candidate.Revision && write.Kind == KeyValueWatchEventKind.Extended)))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool AnyPending(List<PreparedIntent> atKey)
+        {
+            foreach (PreparedIntent candidate in atKey)
+            {
+                if (candidate.IsPending)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Releases, at the end of the replayed range, what waits behind an intent that the live store does not hold as
+        /// pending. The settlement of such an intent does not come to the watch: a copy of its prepare arrived after it.
+        /// After a read ahead there is none. False once the watch ended.
+        /// </summary>
+        public async ValueTask<bool> ReleaseSettledAsync(long through) =>
+            holding.Count == 0 || ahead is not null || await ReadAheadAsync(through + 1).ConfigureAwait(false);
+
+        /// <summary>Finds the prepares that no commit follows, and forgets the pending intents that are among them.
+        /// False once the watch ended.</summary>
+        private async ValueTask<bool> ReadAheadAsync(long index)
+        {
+            List<PreparedIntent> held = [];
+            foreach (PreparedIntent intent in intents.Values)
+            {
+                if (intent.IsPending)
+                    held.Add(intent);
+            }
+
+            ahead = readPreparesAhead(index, held);
+            if (ahead is null)
+                return false;
+
+            foreach (PreparedIntent intent in held)
+            {
+                if (!NoCommitFollows(intent, 0))
+                    continue;
+
+                intents.Remove(intent.Key);
+                LeavePending(intent);
+
+                if (!await ReleaseAsync(intent.Key).ConfigureAwait(false))
+                    return false;
+            }
+
+            return true;
+        }
+
+        private bool NoCommitFollows(PreparedIntent intent, long index) =>
+            ahead!.WithoutCommit.TryGetValue(new PreparedIntentIdentity(intent.TransactionId, intent.Epoch, intent.Key), out long since) && index >= since;
+
+        /// <summary>
+        /// Whether another transaction than the one at <paramref name="own"/> holds the key at the entry
+        /// <paramref name="index"/>. One that settles after the entry and has no copy of its prepare after it holds the
+        /// key now. An intent with a commit at or below the cursor can have settled before the replayed range, so it
+        /// proves nothing, and its event is not due.
+        /// </summary>
+        private bool IsHeldByAnother(List<PreparedIntent> atKey, int own, long index)
+        {
+            for (int i = 0; i < atKey.Count; i++)
+            {
+                PreparedIntent other = atKey[i];
+
+                if (i != own && other.IsPending && other.CommitTimestamp > from
+                    && (!ahead!.LastCopy.TryGetValue(new PreparedIntentIdentity(other.TransactionId, other.Epoch, other.Key), out long last) || last < index))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private void EnterPending(PreparedIntent intent)
+        {
+            (HLCTimestamp, long) attempt = (intent.TransactionId, intent.Epoch);
+            pending[attempt] = pending.GetValueOrDefault(attempt) + 1;
+        }
+
+        /// <summary>Takes one intent off the pending count of its attempt. True when it was the last one.</summary>
+        private bool LeavePending(PreparedIntent intent)
+        {
+            (HLCTimestamp, long) attempt = (intent.TransactionId, intent.Epoch);
+            int left = pending.GetValueOrDefault(attempt) - 1;
+
+            if (left <= 0)
+            {
+                pending.Remove(attempt);
+                return true;
+            }
+
+            pending[attempt] = left;
+            return false;
+        }
+
+        /// <summary>Applies one command after the read ahead (see <see cref="candidates"/>).</summary>
+        private async ValueTask<bool> ApplyKnownAsync(long index, string key, PreparedIntent? existing, PreparedIntentCommand command)
+        {
+            if (!candidates.TryGetValue(key, out List<PreparedIntent>? atKey))
+            {
+                if (existing is null && command is not PrepareIntentCommand)
+                    return true;
+
+                atKey = [];
+
+                if (existing is not null)
+                {
+                    atKey.Add(existing);
+                    intents.Remove(key);
+                }
+
+                candidates[key] = atKey;
+            }
+
+            switch (command)
+            {
+                case PrepareIntentCommand prepare:
+                    if (IndexOf(atKey, prepare.Intent.TransactionId, prepare.Intent.Epoch) < 0 && !NoCommitFollows(prepare.Intent, index))
+                    {
+                        atKey.Add(prepare.Intent);
+                        if (prepare.Intent.IsPending)
+                            EnterPending(prepare.Intent);
+                    }
+
+                    if (atKey.Count == 0)
+                        candidates.Remove(key);
+
+                    return true;
+
+                case ResolveIntentCommand resolve:
+                {
+                    int own = IndexOf(atKey, resolve.TransactionId, resolve.Epoch);
+                    if (own < 0 || !atKey[own].IsPending)
+                        return true;
+
+                    PreparedIntent settledIntent = atKey[own];
+
+                    if (resolve.Commit && IsHeldByAnother(atKey, own, index))
+                    {
+                        // The live store has no intent of this transaction to settle.
+                        LeavePending(settledIntent);
+                        atKey.RemoveAt(own);
+                        return true;
+                    }
+
+                    atKey[own] = settledIntent with { Resolution = resolve.Commit ? PreparedIntentResolution.Committed : PreparedIntentResolution.Aborted };
+                    bool drained = LeavePending(settledIntent);
+
+                    if (resolve.Commit)
+                    {
+                        // The committed intent held the key, so no other one here did. The accepted copy of each other
+                        // one is still ahead.
+                        for (int i = atKey.Count - 1; i >= 0; i--)
+                        {
+                            if (!atKey[i].IsPending)
+                                continue;
+
+                            LeavePending(atKey[i]);
+                            atKey.RemoveAt(i);
+                        }
+
+                        if (!await DeliverCommitAsync(key, settledIntent, drained).ConfigureAwait(false))
+                            return false;
+                    }
+
+                    return AnyPending(atKey) || await ReleaseAsync(key).ConfigureAwait(false);
+                }
+
+                case RemoveIntentCommand remove:
+                {
+                    int own = IndexOf(atKey, remove.TransactionId, remove.Epoch);
+                    if (own < 0 || !atKey[own].IsResolved)
+                        return true;
+
+                    atKey.RemoveAt(own);
+                    settled.Add((remove.TransactionId, remove.Epoch, key));
+
+                    if (atKey.Count == 0)
+                        candidates.Remove(key);
+
+                    return true;
+                }
+
+                default:
+                    return true;
+            }
+        }
+
+        private static int IndexOf(List<PreparedIntent> atKey, HLCTimestamp transactionId, long epoch)
+        {
+            for (int i = 0; i < atKey.Count; i++)
+            {
+                if (atKey[i].TransactionId == transactionId && atKey[i].Epoch == epoch)
+                    return i;
+            }
+
+            return -1;
+        }
+
+        /// <summary>Delivers the event of a pending intent that committed, what waited behind it, and the end of its
+        /// transaction when it was the last one. A live watch gets them in this order too. False once the watch
+        /// ended.</summary>
+        private async ValueTask<bool> DeliverCommitAsync(string key, PreparedIntent existing, bool drained)
+        {
+            if (existing.CommitTimestamp > from && watch.Scope.Matches(key))
             {
                 KeyValueWatchEventKind kind = PreparedIntentStore.WatchEventKindOf(existing);
 
@@ -452,18 +837,16 @@ internal sealed class KeyValueWatchReplayer
                     partitionId,
                     existing.Origin);
 
-                if (!await watch.DeliverReplayedAsync(KeyValueWatchFrame.ForEvent(@event), null, lifetime).ConfigureAwait(false))
+                if (!await watch.DeliverReplayedAsync(KeyValueWatchFrame.ForEvent(@event), lifetime).ConfigureAwait(false))
                     return false;
             }
 
-            // The watch delivers an end only for a transaction it delivered an event of.
-            if (committedNow && drained
-                && !await watch.DeliverReplayedAsync(KeyValueWatchFrame.ForTransactionEnd(partitionId, existing.TransactionId), null, lifetime).ConfigureAwait(false))
+            if (!await ReleaseAsync(key).ConfigureAwait(false))
                 return false;
 
-            // The intent left pending: what the replay held behind its key follows.
-            watch.ReleaseReplayed(key);
-            return true;
+            // The watch delivers an end only for a transaction it delivered an event of.
+            return !drained
+                || await watch.DeliverReplayedAsync(KeyValueWatchFrame.ForTransactionEnd(partitionId, existing.TransactionId), lifetime).ConfigureAwait(false);
         }
     }
 }

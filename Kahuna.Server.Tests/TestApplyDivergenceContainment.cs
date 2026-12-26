@@ -1304,7 +1304,9 @@ public sealed class TestApplyDivergenceContainment : BaseCluster
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger,
+            // The refused prepares are those of the two-phase path. With the validation at apply each write is one phase.
+            configureKahuna: static configuration => configuration.OnePhaseApplyTimeValidation = false);
         KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
 
         try

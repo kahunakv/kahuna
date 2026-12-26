@@ -240,6 +240,11 @@ So the lock itself is proven, by the Raft term:
   (`lockGrantTerm`), and every replica rejects it at apply unless the log entry itself was proposed in
   that term. Without apply-time validation a multi-process group sends a transaction that holds a lock
   through the two-phase flow (gate outcome `held_lock`).
+- **A staged prepare carries the term.** The staged commit also validates before it proposes. Each of its
+  prepares names the term in which the leader of the partition confirmed the write intents of the
+  transaction (`ExclusionTerm`), and every replica refuses the prepare in another term. A transaction that
+  holds a lock on a partition with no written key uses the two-phase flow (transaction lifecycle guide,
+  §6.3.2).
 
 A failed proof refuses the commit with the reason `Lost lock: …`. Nothing the transaction staged was
 committed, and no conflict was observed: the durable record classes the abort as `LostExclusion`, not
@@ -577,6 +582,7 @@ Completion of committed durable entry #4917 on partition 2 (PreparedIntent) did 
 | `kahuna.transactions.lock_grant_term_changes` | counter | Transactions whose lock grants on one partition reported two leadership terms |
 | `kahuna.transactions.lost_lock_aborts{detected}` | counter | Commits refused because a lock could not be proven held: `regrant`, `commit_probe`, `range_moved`, `unconfirmed`, `bundle_apply`, `lease_lapsed` |
 | `kahuna.durable_tx.one_phase_gated_commit_leader_change_rejections` | counter | One-phase bundled commits rejected at apply because another term than the lock grants' proposed them |
+| `kahuna.durable_tx.staged_prepare_refusals{reason=exclusion_lost}` | counter | Staged prepares refused at apply on this node because another term than the one that confirmed the write intents proposed them |
 | `kahuna.range.split.incomplete_source_refusals` | counter | Splits refused because the source leader's state was incomplete |
 | `kahuna.durable_tx.ordered_apply_waits_released_on_leadership_loss` | counter | Durable completions released because the node stopped leading the partition |
 | `kahuna.durable_tx.ordered_apply_wait_timeouts` | counter | Durable completions that never saw the ordered apply of their committed entry |

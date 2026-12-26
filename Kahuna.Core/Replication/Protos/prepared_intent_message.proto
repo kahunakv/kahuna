@@ -16,6 +16,31 @@ enum PreparedIntentCommandKindMessage {
   // re-driven hand-off folds idempotently. An older reader rejects the whole delta as an unknown kind, so no
   // node may write it until every node reads it.
   PREPARED_INTENT_SEED_HEAD = 3;
+  // Ask, in log order, whether the prepare of one transaction attempt on one key is here, and refuse it from now on
+  // when it is not. It carries the identity (2-6) and the commit timestamp (10-12), which bounds how long the refusal
+  // must be remembered. An older reader rejects the whole delta as an unknown kind, so no node may write it until
+  // every node reads it.
+  PREPARED_INTENT_CLOSE = 4;
+}
+
+// What a staged prepare adds to a prepare. A staged prepare is judged by every replica at its log position, because
+// the transaction is committed when the staged record and every staged prepare are accepted: no check comes later.
+message StagedPrepareMessage {
+  // The Raft term in which the partition's leader held the write intents and locks of the transaction. The prepare is
+  // refused when the log entry that carries it was proposed in another term. Zero when no term is claimed.
+  int64 exclusionTerm = 1;
+  // The prepare is refused when the time of its log entry is more than this many milliseconds later than the commit
+  // timestamp. Zero for no bound.
+  int64 acceptWindowMs = 2;
+  // The read-only keys of the transaction on this partition, each with the committed state that it observed. Carried
+  // by one prepare of the partition.
+  repeated StagedReadDependencyMessage reads = 3;
+}
+
+message StagedReadDependencyMessage {
+  string key = 1;
+  int64  observedRevision = 2;
+  bool   observedExists = 3;
 }
 
 message PreparedIntentCommandMessage {
@@ -76,6 +101,10 @@ message PreparedIntentCommandMessage {
   // key already has. The staged-revision checks then admit a committed head at that revision. Not part of the
   // intent's digest. An older reader skips it and refuses such a prepare over a head at its revision.
   bool   keepsRevision = 32;
+  // Prepare only: present on a staged prepare. Never hoisted into the delta header, and never part of an intent: a
+  // snapshot entry and the hand-off of a range move carry an accepted prepare without it. An older reader skips it
+  // and installs a prepare that a current one refuses, so no node may write it until every node reads it.
+  StagedPrepareMessage staged = 33;
 }
 
 // The fields every transition in a delta has in common. A delta almost always carries one transaction attempt's
@@ -199,6 +228,23 @@ message PreparedIntentSnapshotMessage {
   // restart. Written by a checkpoint only, never by a whole-partition export. A reader that does not know the
   // field does not load these intents.
   repeated ForeignCarriedIntentMessage foreignCarriedIntents = 13;
+  // The staged prepares that the partition's log carried above ledgerFullyReflectedThroughIndex and that were
+  // refused. A replay of such an entry on top of this section refuses it by this list. The section is not a cut, so
+  // a judgement there could accept what every replica refused.
+  repeated StagedPrepareRefusalMessage stagedRefusals = 14;
+}
+
+// One staged prepare that its log entry did not install.
+message StagedPrepareRefusalMessage {
+  int64  logIndex = 1;
+  int32  transactionIdNode     = 2;
+  int64  transactionIdPhysical = 3;
+  uint32 transactionIdCounter  = 4;
+  int64  epoch = 5;
+  string key = 6;
+  int64  entryTimePhysical = 7;
+  // The refusal is final: the identity was remembered as a settled one.
+  bool   closed = 8;
 }
 
 // A live intent together with the partition whose log carried its prepare, for an intent that the snapshot's

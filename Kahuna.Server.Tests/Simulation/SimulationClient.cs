@@ -356,9 +356,10 @@ internal sealed class SimulationClient
 
     /// <summary>
     /// One list-append transaction: reads <paramref name="readKey"/>, then appends a new value to
-    /// <paramref name="appendKey"/> by a read and a write of its list.
+    /// <paramref name="appendKey"/> by a read and a write of its list, and the same value to
+    /// <paramref name="secondAppendKey"/> when it is given.
     /// </summary>
-    public async Task AppendAsync(int nodeIndex, string readKey, string appendKey)
+    public async Task AppendAsync(int nodeIndex, string readKey, string appendKey, string? secondAppendKey = null)
     {
         int id = NextId();
         int value = NextValue();
@@ -386,7 +387,23 @@ internal sealed class SimulationClient
             list.Add(value);
             mops.Add(AppendMop.Append(appendKey, value));
 
-            return await TransactionalWriteAsync(connection, handle, appendKey, string.Join(',', list), ct).ConfigureAwait(false);
+            if (!await TransactionalWriteAsync(connection, handle, appendKey, string.Join(',', list), ct).ConfigureAwait(false))
+                return false;
+
+            if (secondAppendKey is null)
+                return true;
+
+            (bool secondOk, string? second) = await TransactionalReadAsync(connection, handle, secondAppendKey, ct).ConfigureAwait(false);
+            if (!secondOk)
+                return false;
+
+            List<int> secondList = ParseList(second);
+            mops.Add(new AppendMop(false, secondAppendKey, Read: secondList.ToArray()));
+
+            secondList.Add(value);
+            mops.Add(AppendMop.Append(secondAppendKey, value));
+
+            return await TransactionalWriteAsync(connection, handle, secondAppendKey, string.Join(',', secondList), ct).ConfigureAwait(false);
         }).ConfigureAwait(false);
 
         long complete = outcome == OpOutcome.Unknown ? long.MaxValue : Tick();
@@ -533,6 +550,29 @@ internal sealed class SimulationClient
             list.Add(int.Parse(part, NumberStyles.Integer, CultureInfo.InvariantCulture));
 
         return list;
+    }
+
+    /// <summary>Writes every list as an empty one in one transaction, and drives the run until it commits. A read answers
+    /// an empty list and an absent one in the same way.</summary>
+    public async Task SetUpListsAsync(int lists, CancellationToken cancellationToken)
+    {
+        List<(string, string)> writes = new(lists);
+
+        for (int i = 0; i < lists; i++)
+            writes.Add((Keys.List(i), ""));
+
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            OpOutcome outcome = await cluster.DriveAsync(
+                CommitWritesAsync(0, writes, KeyValueTransactionLocking.Pessimistic), cancellationToken).ConfigureAwait(false);
+
+            if (outcome == OpOutcome.Ok)
+                return;
+
+            await cluster.StepAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        throw new InvalidOperationException("The empty lists did not commit in 20 attempts.");
     }
 
     /// <summary>Writes the starting balance of every account in one transaction, and drives the run until it commits.</summary>

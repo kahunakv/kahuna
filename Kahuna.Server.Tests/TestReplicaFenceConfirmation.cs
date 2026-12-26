@@ -531,7 +531,9 @@ public sealed class TestReplicaFenceConfirmation : BaseCluster
         MemoryInterNodeCommmunication interNode = new();
 
         (IRaft raft1, IRaft raft2, IRaft raft3, IKahuna kahuna1, IKahuna kahuna2, IKahuna kahuna3) =
-            await AssembleThreNodeCluster("memory", 4, raftLogger, kahunaLogger, interNode: interNode);
+            await AssembleThreNodeCluster("memory", 4, raftLogger, kahunaLogger, interNode: interNode,
+                // The fence is part of the two-phase path. With the validation at apply this commit is one phase.
+                configure: static configuration => configuration.OnePhaseApplyTimeValidation = false);
 
         IRaft[] rafts = [raft1, raft2, raft3];
         KahunaManager[] managers = [(KahunaManager)kahuna1, (KahunaManager)kahuna2, (KahunaManager)kahuna3];

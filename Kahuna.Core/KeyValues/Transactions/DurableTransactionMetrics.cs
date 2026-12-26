@@ -40,7 +40,11 @@ internal enum PrepareRetryLoopOutcome
 
     /// <summary>A prepare was refused by the commit admission window: the frozen commit timestamp can never be
     /// admitted, so the finalize aborted the attempt retryably.</summary>
-    AdmissionRefused
+    AdmissionRefused,
+
+    /// <summary>A staged prepare reached the log in another term than the one in which its leader confirmed the
+    /// write intents of the transaction: they were lost with that leader, and the finalize aborted.</summary>
+    ExclusionLost
 }
 
 /// <summary>What a decision-deadline renewal attempt did; the tag of <see cref="DurableTransactionMetrics.DeadlineExtensions"/>.</summary>
@@ -1857,6 +1861,87 @@ internal static class DurableTransactionMetrics
             description: "One-phase bundled commits rejected at apply because a leader of another term than the one that granted the transaction's locks proposed them.");
 
     /// <summary>
+    /// Staged prepares that a replica refused for good at apply, by reason: <c>stale_base</c> (a written or read
+    /// key moved), <c>exclusion_lost</c> (another leader proposed the entry) or <c>admission</c> (the commit
+    /// timestamp is outside the window of the entry). Counted on every node that applies the refusal. A refusal
+    /// because another transaction holds the key is not final and is not counted here.
+    /// </summary>
+    private static readonly Counter<long> StagedPrepareRefusals =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.staged_prepare_refusals",
+            description: "Staged prepares refused for good at apply on this node, by reason.");
+
+    internal static void StagedPrepareRefused(Writes.PrepareRejectionKind kind) =>
+        StagedPrepareRefusals.Add(1, new KeyValuePair<string, object?>("reason", kind switch
+        {
+            Writes.PrepareRejectionKind.StaleBase => "stale_base",
+            Writes.PrepareRejectionKind.ExclusionLost => "exclusion_lost",
+            _ => "admission"
+        }));
+
+    /// <summary>
+    /// Records that a participant question concluded, by who asked (<c>finalize</c>, <c>recovery</c>,
+    /// <c>lost_session</c>) and by the outcome: <c>committed</c>, <c>aborted</c>, or <c>unknown</c> when a
+    /// participant did not answer and a later pass asks again.
+    /// </summary>
+    private static readonly Counter<long> StagedConclusions =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.staged_conclusions",
+            description: "Staged transaction records concluded from the answers of their participants, by source and outcome.");
+
+    internal static void StagedConcluded(StagedConclusionSource source, TransactionDecision? after) =>
+        StagedConclusions.Add(1,
+            new KeyValuePair<string, object?>("source", source switch
+            {
+                StagedConclusionSource.Finalize => "finalize",
+                StagedConclusionSource.Recovery => "recovery",
+                _ => "lost_session"
+            }),
+            new KeyValuePair<string, object?>("outcome", after switch
+            {
+                TransactionDecision.Commit => "committed",
+                TransactionDecision.Abort => "aborted",
+                _ => "unknown"
+            }));
+
+    /// <summary>
+    /// The path verdict of each commit over several prepare groups while the staged commit is on, tagged by
+    /// <c>verdict</c>: <c>entered</c>, or why the commit keeps two rounds (see <see cref="StagedGateOutcome"/>).
+    /// </summary>
+    private static readonly Counter<long> StagedGate =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.staged_gate",
+            description: "Commits over several prepare groups while the staged commit is on, by whether they took one round and why not.");
+
+    internal static void StagedGateDecided(StagedGateOutcome verdict) =>
+        StagedGate.Add(1, new KeyValuePair<string, object?>("verdict", verdict switch
+        {
+            StagedGateOutcome.Entered => "entered",
+            StagedGateOutcome.ApplyTimeValidationOff => "apply_time_validation_off",
+            StagedGateOutcome.SettlementInline => "settlement_inline",
+            StagedGateOutcome.RetentionTooShort => "retention_too_short",
+            StagedGateOutcome.NonPersistentWrite => "non_persistent_write",
+            StagedGateOutcome.AnchorOffPartition => "anchor_off_partition",
+            StagedGateOutcome.PredicateRead => "predicate_read",
+            StagedGateOutcome.LockOffPartition => "lock_off_partition",
+            StagedGateOutcome.NonPersistentRead => "non_persistent_read",
+            StagedGateOutcome.ReadOffPartition => "read_off_partition",
+            StagedGateOutcome.ReadsTooLarge => "reads_too_large",
+            StagedGateOutcome.ReplicasNotConfirmed => "replicas_not_confirmed",
+            _ => "exclusion_term_unknown"
+        }));
+
+    /// <summary>Staged commits that were answered and whose decision the coordinator then recorded, or left to the
+    /// recovery, tagged by <c>outcome</c> (<c>recorded</c>, <c>left_to_recovery</c>).</summary>
+    private static readonly Counter<long> StagedDecisions =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.staged_decisions",
+            description: "Decisions written after the answer of a staged commit, by whether the coordinator recorded them.");
+
+    internal static void StagedDecisionWritten(bool recorded) =>
+        StagedDecisions.Add(1, new KeyValuePair<string, object?>("outcome", recorded ? "recorded" : "left_to_recovery"));
+
+    /// <summary>
     /// One-phase bundles refused by the anchor leader before anything was appended, because the partition's
     /// term differed from the one the transaction's staged intents (and locks) were confirmed under at the
     /// commit probe: the partition changed leader between the probe and the propose, so the intents the probe
@@ -2083,6 +2168,7 @@ internal static class DurableTransactionMetrics
     private static readonly KeyValuePair<string, object?> LoopOutcomeDeadlineLapsed = new("outcome", "deadline_lapsed");
     private static readonly KeyValuePair<string, object?> LoopOutcomeRecordDecided = new("outcome", "record_decided");
     private static readonly KeyValuePair<string, object?> LoopOutcomeAdmissionRefused = new("outcome", "admission_refused");
+    private static readonly KeyValuePair<string, object?> LoopOutcomeExclusionLost = new("outcome", "exclusion_lost");
     private static readonly KeyValuePair<string, object?> LoopOutcomeRangeQuiesced = new("outcome", "range_quiesced");
 
     internal static void PrepareRetryLoopEnded(PrepareRetryLoopOutcome outcome) =>
@@ -2096,6 +2182,7 @@ internal static class DurableTransactionMetrics
             PrepareRetryLoopOutcome.DeadlineLapsed => LoopOutcomeDeadlineLapsed,
             PrepareRetryLoopOutcome.RecordDecided => LoopOutcomeRecordDecided,
             PrepareRetryLoopOutcome.AdmissionRefused => LoopOutcomeAdmissionRefused,
+            PrepareRetryLoopOutcome.ExclusionLost => LoopOutcomeExclusionLost,
             PrepareRetryLoopOutcome.RangeQuiesced => LoopOutcomeRangeQuiesced,
             _ => LoopOutcomeExhausted
         });
@@ -2163,7 +2250,7 @@ internal static class DurableTransactionMetrics
             {
                 TransactionDecision.Abort => OutcomeAborted,
                 TransactionDecision.Commit => OutcomeCommitted,
-                TransactionDecision.Undecided => LostSessionOutcomeUndecided,
+                TransactionDecision.Undecided or TransactionDecision.Staged => LostSessionOutcomeUndecided,
                 _ => LostSessionOutcomeNotRecorded
             });
     }

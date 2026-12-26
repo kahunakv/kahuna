@@ -110,6 +110,18 @@ internal sealed partial class DurableTransactionFinalizer
         return true;
     }
 
+    /// <summary>Whether the prepare group at <paramref name="index"/> is the first one of its partition.</summary>
+    private static bool FirstGroupOfPartition(DurableFinalizeInput input, int index)
+    {
+        for (int i = 0; i < index; i++)
+        {
+            if (input.Partitions[i].PartitionId == input.Partitions[index].PartitionId)
+                return false;
+        }
+
+        return true;
+    }
+
     /// <summary>
     /// Why <paramref name="partition"/>'s prepare was refused, as far as this node can tell: the leader's memo
     /// for this transaction's keys (recorded at the prepare's apply, locally or mirrored from a remote leader's

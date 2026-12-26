@@ -105,6 +105,9 @@ internal sealed class DurableTransactionRecovery
     // proposing a materialization record per key first — the same shape the finalizer produces (see its field).
     private readonly bool materializeOnResolve;
 
+    // Ends a transaction whose record is staged from the prepares on its participants. Null leaves its intents.
+    private readonly StagedTransactionConcluder? stagedConcluder;
+
     // Materialization window caps, the same the finalizer's resolution uses: one window coalesces into one capped
     // scheduler proposal, and a large group advances window by window instead of admitting everything at once.
     private readonly int maxMaterializationBatchItems;
@@ -139,8 +142,10 @@ internal sealed class DurableTransactionRecovery
         Func<PreparedIntent, bool>? legMaterialized = null,
         DurableTransactionFinalizer.ApplyRollbackLocally? applyRollbackLocally = null,
         CrossCheckRecordlessHoldDelegate? crossCheckRecordlessHold = null,
-        bool materializeOnResolve = false)
+        bool materializeOnResolve = false,
+        StagedTransactionConcluder? stagedConcluder = null)
     {
+        this.stagedConcluder = stagedConcluder;
         this.materializeOnResolve = materializeOnResolve;
         this.crossCheckRecordlessHold = crossCheckRecordlessHold;
         this.applyRollbackLocally = applyRollbackLocally;
@@ -472,9 +477,22 @@ internal sealed class DurableTransactionRecovery
             case TransactionDecision.Abort:
                 return false;
 
-            case TransactionDecision.Undecided when now <= record.DecisionDeadline:
+            case TransactionDecision.Undecided or TransactionDecision.Staged when now <= record.DecisionDeadline:
                 // The coordinator may still be finalizing; do not presume-abort inside the window.
                 return null;
+
+            case TransactionDecision.Staged:
+            {
+                // The coordinator is gone or stuck, and the transaction can be committed already: every participant
+                // that accepted its prepare counts, and the client can have the answer. The participants decide it.
+                if (stagedConcluder is null)
+                    return null;
+
+                TransactionRecord? concluded = await stagedConcluder.ConcludeAsync(
+                    StagedTransaction.Of(record), TransactionAbortClass.PresumedAbort, StagedConclusionSource.Recovery, cancellationToken).ConfigureAwait(false);
+
+                return concluded is null ? null : concluded.Decision == TransactionDecision.Commit;
+            }
         }
 
         // No record at all, and the intent is old enough that the retention GC could already have reclaimed a

@@ -144,17 +144,19 @@ public sealed class TestServerConfigurationSurface
     /// off, so each flag takes "true" or "false".
     /// </summary>
     [Theory]
-    [InlineData(null, null, null, null)]
-    [InlineData("true", null, null, null)]
-    [InlineData("false", null, null, null)]
-    [InlineData(null, "true", null, null)]
-    [InlineData(null, "false", null, null)]
-    [InlineData(null, null, "true", null)]
-    [InlineData(null, null, "false", null)]
-    [InlineData(null, null, null, "true")]
-    [InlineData(null, null, null, "false")]
-    [InlineData("true", "true", "true", "true")]
-    public void CommitShapeFlags_TakeTheValueGiven_AndKeepTheEmbeddedDefaults(string? materializeOnResolve, string? applyTimeValidation, string? mergeSettles, string? bundleEntry)
+    [InlineData(null, null, null, null, null)]
+    [InlineData("true", null, null, null, null)]
+    [InlineData("false", null, null, null, null)]
+    [InlineData(null, "true", null, null, null)]
+    [InlineData(null, "false", null, null, null)]
+    [InlineData(null, null, "true", null, null)]
+    [InlineData(null, null, "false", null, null)]
+    [InlineData(null, null, null, "true", null)]
+    [InlineData(null, null, null, "false", null)]
+    [InlineData(null, null, null, null, "true")]
+    [InlineData(null, null, null, null, "false")]
+    [InlineData("true", "true", "true", "true", "true")]
+    public void CommitShapeFlags_TakeTheValueGiven_AndKeepTheEmbeddedDefaults(string? materializeOnResolve, string? applyTimeValidation, string? mergeSettles, string? bundleEntry, string? stagedCommit)
     {
         List<string> args = ["--storage-revision", "v1"];
         if (materializeOnResolve is not null)
@@ -165,6 +167,8 @@ public sealed class TestServerConfigurationSurface
             args.AddRange(["--durable-merge-adjacent-settles", mergeSettles]);
         if (bundleEntry is not null)
             args.AddRange(["--durable-one-phase-bundle-entry", bundleEntry]);
+        if (stagedCommit is not null)
+            args.AddRange(["--durable-staged-commit", stagedCommit]);
 
         CommandLine.ParserResult<KahunaCommandLineOptions> result = CommandLine.Parser.Default.ParseArguments<KahunaCommandLineOptions>(args);
         Assert.Equal(CommandLine.ParserResultType.Parsed, result.Tag);
@@ -174,6 +178,7 @@ public sealed class TestServerConfigurationSurface
         bool expectedValidation = applyTimeValidation is null ? defaults.OnePhaseApplyTimeValidation : bool.Parse(applyTimeValidation);
         bool expectedMerge = mergeSettles is null ? defaults.DurableMergeAdjacentSettles : bool.Parse(mergeSettles);
         bool expectedBundle = bundleEntry is null ? defaults.DurableOnePhaseBundleEntry : bool.Parse(bundleEntry);
+        bool expectedStaged = stagedCommit is null ? defaults.DurableStagedCommit : bool.Parse(stagedCommit);
 
         KahunaConfiguration server = ServerConfigurationFactory.Create(result.Value);
         KahunaConfiguration embedded = EmbeddedKahunaNode.CreateKahunaConfiguration(
@@ -187,6 +192,8 @@ public sealed class TestServerConfigurationSurface
         Assert.Equal(expectedMerge, embedded.DurableMergeAdjacentSettles);
         Assert.Equal(expectedBundle, server.DurableOnePhaseBundleEntry);
         Assert.Equal(expectedBundle, embedded.DurableOnePhaseBundleEntry);
+        Assert.Equal(expectedStaged, server.DurableStagedCommit);
+        Assert.Equal(expectedStaged, embedded.DurableStagedCommit);
 
         // The configuration of an embedding host that sets nothing has the same defaults.
         KahunaConfiguration plain = new();
@@ -194,6 +201,10 @@ public sealed class TestServerConfigurationSurface
         Assert.Equal(plain.OnePhaseApplyTimeValidation, defaults.OnePhaseApplyTimeValidation);
         Assert.Equal(plain.DurableMergeAdjacentSettles, defaults.DurableMergeAdjacentSettles);
         Assert.Equal(plain.DurableOnePhaseBundleEntry, defaults.DurableOnePhaseBundleEntry);
+        Assert.Equal(plain.DurableStagedCommit, defaults.DurableStagedCommit);
+
+        // The staged commit needs every node on a build that applies it, so a node takes it only when it is asked to.
+        Assert.False(defaults.DurableStagedCommit);
 
         // The settle installs the committed values unless a node states otherwise.
         Assert.True(defaults.DurableMaterializeOnResolve);

@@ -483,7 +483,7 @@ internal sealed class DurableReplicationGateway
 
         // The origin chose the stage where it built the delta; an older sender (or an out-of-range value from a
         // newer one) yields Other rather than a guess reconstructed from the entries' log types.
-        WriteSubmissionStage submissionStage = (uint)stage <= (uint)WriteSubmissionStage.Settle
+        WriteSubmissionStage submissionStage = (uint)stage <= (uint)WriteSubmissionStage.RecordHandOff
             ? (WriteSubmissionStage)stage
             : WriteSubmissionStage.Other;
 
@@ -540,6 +540,16 @@ internal sealed class DurableReplicationGateway
         // against the current leader instead of aborting a transaction the log may well have admitted.
         bool batchCommitted = submission.BatchObserved;
 
+        // "No prepare here" is an answer about the partition that owns the key. This node drops the intents of a range
+        // that moved away by its own range map, so a map that still routes every key here after the apply proves that
+        // the prepare was not dropped. Any other map gives no answer.
+        if (submissionStage == WriteSubmissionStage.ClosePrepare && batchCommitted && !acknowledged && !RoutesStillHere(partitionId, fences))
+            return new DurableBundleWireReply(false, false, 0);
+
+        // A record transition that the state machine refused leaves its entry applied, so the entry proves nothing.
+        if (submissionStage == WriteSubmissionStage.RecordHandOff && batchCommitted && !HandedOverRecordsHold(partitionId, entries))
+            return new DurableBundleWireReply(true, false, 0);
+
         // A committed batch whose prepare was refused: name the refusal from this leader's memo so the origin
         // classifies it exactly as a local refusal.
         PrepareRejectionKind rejection = PrepareRejectionKind.None;
@@ -557,6 +567,105 @@ internal sealed class DurableReplicationGateway
         }
 
         return new DurableBundleReply(batchCommitted, acknowledged, rejection).ToWire();
+    }
+
+    /// <summary>
+    /// Hands transaction records of a moving range to <paramref name="partitionId"/>. True when the entry applied on the
+    /// leader and the leader holds the outcome of each record of <paramref name="recordDelta"/> that was decided. An
+    /// older leader answers for the entry only.
+    /// </summary>
+    internal async Task<bool> HandOverTransactionRecords(int partitionId, byte[] recordDelta, CancellationToken cancellationToken)
+    {
+        string? leader = await ResolveDurableLeader(partitionId, cancellationToken).ConfigureAwait(false);
+
+        // Admitted as Terminal: a burst of ordinary writes on the destination must not hold the move back.
+        if (leader is null)
+        {
+            DurableBundleWireReply? local = await DurableBundleLocal(
+                partitionId, [(ReplicationTypes.TransactionRecord, recordDelta)],
+                terminal: true, (int)WriteSubmissionStage.RecordHandOff, fences: [], cancellationToken).ConfigureAwait(false);
+
+            return local is { } answered && DurableBundleReply.FromWire(answered) is { BatchCommitted: true, PrepareAcknowledged: true };
+        }
+
+        bool handedOver = await ForwardDurableDeltaAsync(
+            leader, partitionId, ReplicationTypes.TransactionRecord, recordDelta,
+            WriteAdmissionClass.Terminal, WriteSubmissionStage.RecordHandOff, fences: [], cancellationToken).ConfigureAwait(false);
+
+        // The projection of ReplicateDurableThroughScheduler: the records come from the partition that decided them.
+        if (handedOver)
+            transactionRecordStore.Project(partitionId, recordDelta);
+
+        return handedOver;
+    }
+
+    /// <summary>Whether this node holds, for each decision in <paramref name="entries"/>, a record with that decision. A
+    /// record that is not there does not count against it: this node can host the source too, whose retention removes
+    /// a decided record.</summary>
+    private bool HandedOverRecordsHold(int partitionId, IReadOnlyList<(string LogType, byte[] Payload)> entries)
+    {
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if (entries[i].LogType != ReplicationTypes.TransactionRecord)
+                continue;
+
+            if (transactionRecordStore.FindConflictingOutcome(entries[i].Payload) is not { } conflict)
+                continue;
+
+            logger.LogError(
+                "Partition {PartitionId} holds transaction {TransactionId} as {Held} after the hand-off of its record as {HandedOver}; the range move does not go on",
+                partitionId, conflict.Held.TransactionId, conflict.Held.Decision, conflict.HandedOver);
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool RoutesStillHere(int partitionId, IReadOnlyList<RangeFence> fences)
+    {
+        for (int i = 0; i < fences.Count; i++)
+        {
+            Transactions.DurableKeyRoute route = LocateDurablePartition(fences[i].Key);
+            if (route.PartitionId != partitionId || route.Generation != fences[i].Generation)
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Asks the leader of <paramref name="partitionId"/> whether it accepted the staged prepares that
+    /// <paramref name="questions"/> name, through the partition's log. A prepare that is not there is closed by the
+    /// same entry: every replica refuses each later copy of it. So the answer is final whatever is still on its way.
+    /// </summary>
+    /// <param name="questions">Every key of the transaction that routes to the partition now.</param>
+    /// <param name="fences">One fence for each of these keys, at the generation it routes through now.</param>
+    internal async Task<Transactions.StagedPrepareAnswer> AskStagedPrepares(
+        int partitionId, IReadOnlyList<PreparedIntentCommand> questions, IReadOnlyList<RangeFence> fences, CancellationToken cancellationToken)
+    {
+        byte[] delta = PreparedIntentStore.SerializeDelta(questions);
+
+        string? leader = await ResolveDurableLeader(partitionId, cancellationToken).ConfigureAwait(false);
+
+        DurableBundleReply? reply;
+        if (leader is not null)
+        {
+            reply = await ForwardDurableBundleAsync(
+                leader, partitionId, [(ReplicationTypes.PreparedIntent, delta)],
+                WriteAdmissionClass.Terminal, WriteSubmissionStage.ClosePrepare, fences, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            DurableBundleWireReply? wire = await DurableBundleLocal(
+                partitionId, [(ReplicationTypes.PreparedIntent, delta)],
+                terminal: true, (int)WriteSubmissionStage.ClosePrepare, fences, cancellationToken).ConfigureAwait(false);
+            reply = wire is { } answered ? DurableBundleReply.FromWire(answered) : null;
+        }
+
+        if (reply is not { BatchCommitted: true } applied)
+            return Transactions.StagedPrepareAnswer.Unknown;
+
+        return applied.PrepareAcknowledged ? Transactions.StagedPrepareAnswer.Accepted : Transactions.StagedPrepareAnswer.Closed;
     }
 
     /// <summary>
@@ -617,6 +726,8 @@ internal sealed class DurableReplicationGateway
     /// all-persistent transaction, which skips PrepareMutations — exclude new conflicting prepares from being
     /// proposed behind it; the record store's apply-time gates re-check both on every replica.
     /// </summary>
+    /// <param name="decisionDelta">Empty for the anchor's part of a staged round: the batch then carries the staged
+    /// record and the prepare only, and the reply tells the state of the record after the ordered apply.</param>
     internal async Task<DurableOnePhaseReply?> ReplicateDurableOnePhaseBundleThroughSchedulerFenced(
         int partitionId, byte[]? predecessorSettleDelta, byte[] recordInitDelta, byte[] anchorPrepareDelta, byte[] decisionDelta,
         HLCTimestamp transactionId, long epoch, HLCTimestamp opId,
@@ -764,9 +875,17 @@ internal sealed class DurableReplicationGateway
 
         RaftProposalEntry[] commit;
 
+        if (decisionDelta.Length == 0)
+        {
+            commit =
+            [
+                new RaftProposalEntry(ReplicationTypes.TransactionRecord, recordInitDelta, AutoCommit: true, ExpectedGeneration: 0, ExpectedTerm: expectedTerm),
+                new RaftProposalEntry(ReplicationTypes.PreparedIntent, anchorPrepareDelta, AutoCommit: true, ExpectedGeneration: 0, ExpectedTerm: expectedTerm)
+            ];
+        }
         // One entry for the three parts while every replica of the partition confirmed that it applies the type in this
         // term; the three entries of the same parts otherwise. Every replica applies both shapes to the same stores.
-        if (runtime.BundlePeerGuard?.ShouldProposeBundle(partitionId, expectedTerm) == true)
+        else if (runtime.BundlePeerGuard?.ShouldProposeBundle(partitionId, expectedTerm) == true)
         {
             byte[] bundle = Transactions.OnePhaseBundleEntry.Serialize(recordInitDelta, anchorPrepareDelta, decisionDelta);
             commit = [new RaftProposalEntry(ReplicationTypes.OnePhaseBundle, bundle, AutoCommit: true, ExpectedGeneration: 0, ExpectedTerm: expectedTerm)];
@@ -794,7 +913,7 @@ internal sealed class DurableReplicationGateway
             // capacity rejection here is a clean retry — the Terminal reserve stays dedicated to finishing
             // transactions that already hold durable intents.
             Writes.WriteAdmissionClass.Ordinary,
-            WriteSubmissionStage.OnePhase,
+            decisionDelta.Length == 0 ? WriteSubmissionStage.Prepare : WriteSubmissionStage.OnePhase,
             (batchPartitionId, batchEntries, entryLogIndices) => AwaitDurableEntriesAppliedAsync(batchPartitionId, batchEntries, entryLogIndices, cancellationToken),
             fences);
 

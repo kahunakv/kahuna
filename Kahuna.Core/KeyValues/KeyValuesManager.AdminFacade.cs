@@ -291,7 +291,9 @@ internal sealed partial class KeyValuesManager
     internal IReadOnlyList<string>? GetAppliedLogTypes()
     {
         Func<IReadOnlyList<string>?>? overrideForTesting = AppliedLogTypesOverrideForTesting;
-        return overrideForTesting is null ? Writes.OnePhaseBundlePeerGuard.AppliedLogTypes : overrideForTesting();
+        return overrideForTesting is null
+            ? Writes.StagedCommitPeerGuard.AnswerOf(runtime.Configuration.OnePhaseApplyTimeValidation)
+            : overrideForTesting();
     }
 
     /// <summary>Test-only: what this node answers when a leader asks which log types it applies, in place of the real

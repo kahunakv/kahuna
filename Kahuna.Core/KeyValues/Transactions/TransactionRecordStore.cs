@@ -65,6 +65,12 @@ internal sealed class TransactionRecordStore
     // Number of entries of projectedOnly, so an apply reads one field when there are none.
     private int projectedOnlyCount;
 
+    // The staged records that have no decision yet. No prepared intent leads to such a record when none of its
+    // prepares was accepted, so the pass that ends them reads this index. Maintained where each record goes in or out.
+    private readonly ConcurrentDictionary<RecordKey, byte> openStaged = new();
+
+    private int openStagedCount;
+
     // Running estimate of the heap the resident records retain (see TransactionRecord.EstimateBytes), maintained
     // at every insert/replace/remove so the retention memory budget reads a counter instead of scanning.
     private long estimatedBytes;
@@ -445,14 +451,46 @@ internal sealed class TransactionRecordStore
     /// A running counter, so the retention budget can read it every tick without a scan.</summary>
     public long EstimatedBytes => Math.Max(0, Interlocked.Read(ref estimatedBytes));
 
-    // Adjusts the running estimate for one dictionary slot going from <paramref name="before"/> to
-    // <paramref name="after"/> (either may be null: insert, replace, remove).
+    /// <summary>The number of staged records with no decision yet.</summary>
+    internal int OpenStagedCount => Volatile.Read(ref openStagedCount);
+
+    /// <summary>The staged records with no decision whose decision deadline is before <paramref name="now"/>, in no
+    /// order. A walk with no lock: a record that is staged or decided during the walk is returned or not.</summary>
+    internal List<TransactionRecord> OpenStagedPastDeadline(HLCTimestamp now)
+    {
+        List<TransactionRecord> due = [];
+
+        foreach (KeyValuePair<RecordKey, byte> open in openStaged)
+        {
+            if (records.TryGetValue(open.Key, out TransactionRecord? record) && record.Decision == TransactionDecision.Staged && record.DecisionDeadline < now)
+                due.Add(record);
+        }
+
+        return due;
+    }
+
+    // Adjusts the running estimate and the index of the open staged records for one dictionary slot going from
+    // <paramref name="before"/> to <paramref name="after"/> (either may be null: insert, replace, remove).
     private void AccountReplaced(TransactionRecord? before, TransactionRecord? after)
     {
         if (before is null && after is not null)
             Interlocked.Increment(ref recordCount);
         else if (before is not null && after is null)
             Interlocked.Decrement(ref recordCount);
+
+        bool wasOpen = before is { Decision: TransactionDecision.Staged };
+        bool isOpen = after is { Decision: TransactionDecision.Staged };
+
+        if (isOpen && !wasOpen)
+        {
+            if (openStaged.TryAdd(new RecordKey(after!.TransactionId, after.Epoch), 0))
+                Interlocked.Increment(ref openStagedCount);
+        }
+        else if (wasOpen && !isOpen)
+        {
+            if (openStaged.TryRemove(new RecordKey(before!.TransactionId, before.Epoch), out _))
+                Interlocked.Decrement(ref openStagedCount);
+        }
 
         long delta = (after?.EstimateBytes() ?? 0) - (before?.EstimateBytes() ?? 0);
         if (delta != 0)
@@ -533,6 +571,9 @@ internal sealed class TransactionRecordStore
     /// destination of a split/merge without a bespoke import log type. A manifestless abort tombstone replays its
     /// abort alone (so it stays manifestless); every other record replays its initialization, then its terminal
     /// decision (if any) reusing the winning op id and decided-at HLC so the deadline gate re-accepts the commit.
+    /// A record that was initialized staged is initialized staged again, and its decision carries the proof that the
+    /// decision over a staged record needs. So the replay gives the same record on a destination that never held it
+    /// and on one that holds it as staged from an earlier hand-off.
     /// </summary>
     public static byte[] SerializeReconstructionDelta(IEnumerable<TransactionRecord> records)
     {
@@ -546,22 +587,58 @@ internal sealed class TransactionRecordStore
                 commands.Add(new InitializeTransactionCommand(
                     r.TransactionId, r.Epoch, r.CoordinatorKey, r.RecordAnchorKey,
                     r.CommitTimestamp, r.DecisionDeadline, r.ManifestHash, r.Participants,
-                    HLCTimestamp.Zero, r.CreatedAt));
+                    HLCTimestamp.Zero, r.CreatedAt,
+                    // No accept window: the record was accepted on its own log, and the hand-off can be later.
+                    Staged: r.StagedRound));
 
             switch (r.Decision)
             {
                 case TransactionDecision.Commit:
-                    commands.Add(new CommitTransactionCommand(r.TransactionId, r.Epoch, r.ManifestHash, r.WinningOpId, r.DecidedAt));
+                    commands.Add(new CommitTransactionCommand(r.TransactionId, r.Epoch, r.ManifestHash, r.WinningOpId, r.DecidedAt,
+                        PreparesAccepted: r.StagedRound));
                     break;
 
                 case TransactionDecision.Abort:
                     commands.Add(new AbortTransactionCommand(r.TransactionId, r.Epoch, r.ManifestHash, r.AbortClass, r.WinningOpId, r.DecidedAt,
-                        r.RecordAnchorKey, r.CommitTimestamp, r.DecisionDeadline, r.CreatedAt));
+                        r.RecordAnchorKey, r.CommitTimestamp, r.DecisionDeadline, r.CreatedAt, PrepareRefused: r.StagedRound));
                     break;
             }
         }
 
         return SerializeDelta(commands);
+    }
+
+    /// <summary>The first decision in <paramref name="delta"/> that differs from the state of the record it names here,
+    /// or null when there is none. A record that is not here gives no difference.</summary>
+    internal (TransactionRecord Held, TransactionDecision HandedOver)? FindConflictingOutcome(byte[] delta)
+    {
+        TransactionRecordDeltaMessage message = ReplicationSerializer.UnserializeTransactionRecordDeltaMessage(delta);
+
+        foreach (TransactionRecordCommandMessage command in message.Commands)
+        {
+            TransactionDecision decision;
+
+            switch (command.Kind)
+            {
+                case TransactionRecordCommandKindMessage.TransactionRecordCommit:
+                    decision = TransactionDecision.Commit;
+                    break;
+
+                case TransactionRecordCommandKindMessage.TransactionRecordAbort:
+                    decision = TransactionDecision.Abort;
+                    break;
+
+                default:
+                    continue;
+            }
+
+            HLCTimestamp transactionId = new(command.TransactionIdNode, command.TransactionIdPhysical, command.TransactionIdCounter);
+
+            if (Get(transactionId, command.Epoch) is { } held && held.Decision != decision)
+                return (held, decision);
+        }
+
+        return null;
     }
 
     private static RecordKey KeyOf(TransactionRecordCommand command) => command switch
@@ -591,7 +668,8 @@ internal sealed class TransactionRecordStore
                     CoordinatorKey = i.CoordinatorKey, RecordAnchorKey = i.RecordAnchorKey,
                     CommitTimestampNode = i.CommitTimestamp.N, CommitTimestampPhysical = i.CommitTimestamp.L, CommitTimestampCounter = i.CommitTimestamp.C,
                     DecisionDeadlineNode = i.DecisionDeadline.N, DecisionDeadlinePhysical = i.DecisionDeadline.L, DecisionDeadlineCounter = i.DecisionDeadline.C,
-                    CreatedAtNode = i.CreatedAt.N, CreatedAtPhysical = i.CreatedAt.L, CreatedAtCounter = i.CreatedAt.C
+                    CreatedAtNode = i.CreatedAt.N, CreatedAtPhysical = i.CreatedAt.L, CreatedAtCounter = i.CreatedAt.C,
+                    Staged = i.Staged, AcceptWindowMs = i.AcceptWindowMs
                 };
 
                 foreach (TransactionParticipantRef p in i.Participants)
@@ -617,6 +695,7 @@ internal sealed class TransactionRecordStore
 
                 m.ApplyTimeValidation = c.ApplyTimeValidation;
                 m.LockGrantTerm = c.LockGrantTerm;
+                m.PreparesAccepted = c.PreparesAccepted;
 
                 if (c.BundledReadDependencies is not null)
                     foreach (BundledReadDependency read in c.BundledReadDependencies)
@@ -642,7 +721,8 @@ internal sealed class TransactionRecordStore
                     CommitTimestampNode = a.CommitTimestamp.N, CommitTimestampPhysical = a.CommitTimestamp.L, CommitTimestampCounter = a.CommitTimestamp.C,
                     DecisionDeadlineNode = a.DecisionDeadline.N, DecisionDeadlinePhysical = a.DecisionDeadline.L, DecisionDeadlineCounter = a.DecisionDeadline.C,
                     CreatedAtNode = a.CreatedAt.N, CreatedAtPhysical = a.CreatedAt.L, CreatedAtCounter = a.CreatedAt.C,
-                    OnlyIfAbsent = a.OnlyIfAbsent, AbsenceWindowMs = a.AbsenceWindowMs
+                    OnlyIfAbsent = a.OnlyIfAbsent, AbsenceWindowMs = a.AbsenceWindowMs, PrepareRefused = a.PrepareRefused,
+                    RecordSeen = a.RecordSeen
                 };
 
             case PurgeTransactionCommand p:
@@ -683,7 +763,8 @@ internal sealed class TransactionRecordStore
                     new HLCTimestamp(m.CommitTimestampNode, m.CommitTimestampPhysical, m.CommitTimestampCounter),
                     new HLCTimestamp(m.DecisionDeadlineNode, m.DecisionDeadlinePhysical, m.DecisionDeadlineCounter),
                     m.ManifestHash, DecodeParticipants(m.Participants, keyStrings), opId,
-                    new HLCTimestamp(m.CreatedAtNode, m.CreatedAtPhysical, m.CreatedAtCounter));
+                    new HLCTimestamp(m.CreatedAtNode, m.CreatedAtPhysical, m.CreatedAtCounter),
+                    m.Staged, m.AcceptWindowMs);
             }
 
             case TransactionRecordCommandKindMessage.TransactionRecordCommit:
@@ -704,7 +785,8 @@ internal sealed class TransactionRecordStore
                     m.BundledPrepareKeys.Count > 0 ? m.BundledPrepareKeys.ToArray() : null,
                     m.ApplyTimeValidation,
                     reads,
-                    m.LockGrantTerm);
+                    m.LockGrantTerm,
+                    m.PreparesAccepted);
             }
 
             case TransactionRecordCommandKindMessage.TransactionRecordAbort:
@@ -714,7 +796,7 @@ internal sealed class TransactionRecordStore
                     new HLCTimestamp(m.CommitTimestampNode, m.CommitTimestampPhysical, m.CommitTimestampCounter),
                     new HLCTimestamp(m.DecisionDeadlineNode, m.DecisionDeadlinePhysical, m.DecisionDeadlineCounter),
                     new HLCTimestamp(m.CreatedAtNode, m.CreatedAtPhysical, m.CreatedAtCounter),
-                    m.OnlyIfAbsent, m.AbsenceWindowMs);
+                    m.OnlyIfAbsent, m.AbsenceWindowMs, m.PrepareRefused, m.RecordSeen);
 
             case TransactionRecordCommandKindMessage.TransactionRecordPurge:
                 return new PurgeTransactionCommand(txId, m.Epoch);
@@ -1152,9 +1234,11 @@ internal sealed class TransactionRecordStore
         {
             TransactionDecision.Commit => TransactionDecisionMessage.TransactionDecisionCommit,
             TransactionDecision.Abort => TransactionDecisionMessage.TransactionDecisionAbort,
+            TransactionDecision.Staged => TransactionDecisionMessage.TransactionDecisionStaged,
             _ => TransactionDecisionMessage.TransactionDecisionUndecided
         };
         entry.AbortClass = (int)r.AbortClass;
+        entry.StagedRound = r.StagedRound;
         entry.WinningOpIdNode = r.WinningOpId.N; entry.WinningOpIdPhysical = r.WinningOpId.L; entry.WinningOpIdCounter = r.WinningOpId.C;
         entry.CreatedAtNode = r.CreatedAt.N; entry.CreatedAtPhysical = r.CreatedAt.L; entry.CreatedAtCounter = r.CreatedAt.C;
         entry.DecidedAtNode = r.DecidedAt.N; entry.DecidedAtPhysical = r.DecidedAt.L; entry.DecidedAtCounter = r.DecidedAt.C;
@@ -1197,6 +1281,7 @@ internal sealed class TransactionRecordStore
         {
             TransactionDecisionMessage.TransactionDecisionCommit => TransactionDecision.Commit,
             TransactionDecisionMessage.TransactionDecisionAbort => TransactionDecision.Abort,
+            TransactionDecisionMessage.TransactionDecisionStaged => TransactionDecision.Staged,
             _ => TransactionDecision.Undecided
         };
 
@@ -1213,7 +1298,7 @@ internal sealed class TransactionRecordStore
             e.Epoch,
             // A decided record keeps no coordinator key (see TransactionRecordStateMachine). A snapshot that a
             // version before that rule wrote still carries one.
-            decision == TransactionDecision.Undecided ? e.CoordinatorKey : string.Empty,
+            decision is TransactionDecision.Undecided or TransactionDecision.Staged ? e.CoordinatorKey : string.Empty,
             Shared(keyStrings, e.RecordAnchorKey),
             new HLCTimestamp(e.CommitTimestampNode, e.CommitTimestampPhysical, e.CommitTimestampCounter),
             new HLCTimestamp(e.DecisionDeadlineNode, e.DecisionDeadlinePhysical, e.DecisionDeadlineCounter),
@@ -1224,7 +1309,8 @@ internal sealed class TransactionRecordStore
             new HLCTimestamp(e.CreatedAtNode, e.CreatedAtPhysical, e.CreatedAtCounter),
             new HLCTimestamp(e.DecidedAtNode, e.DecidedAtPhysical, e.DecidedAtCounter))
         {
-            RejectedBundledCommitOpIds = rejected
+            RejectedBundledCommitOpIds = rejected,
+            StagedRound = e.StagedRound
         };
     }
 }

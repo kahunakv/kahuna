@@ -391,67 +391,21 @@ internal sealed partial class PreparedIntentStore
                     if (intent is null)
                         return new(BundledCommitVerdict.PrepareMissing, $"bundled prepare for key {bundledKey} is not held by transaction {commit.TransactionId}");
 
-                    if (!commit.ApplyTimeValidation || !IsFenceJudged(intent))
+                    if (!commit.ApplyTimeValidation)
                         continue;
 
-                    if (intent.HasValidatedBase && IsOlderThanSliceHorizon(commit.TransactionId, ledger))
-                        return new(BundledCommitVerdict.StaleBase, $"transaction began before the ledger retention horizon; its validated base for key {bundledKey} cannot be verified");
-
-                    if (ledger is null
-                        || !ledger.Heads.TryGetValue(bundledKey, out CommittedHead head)
-                        || !IsWithinSliceHorizon(head, ledger))
-                        continue;
-
-                    if (intent.HasValidatedBase)
-                    {
-                        string? conflict = JudgeBaseAgainstHead(bundledKey, intent.BaseRevision, intent.BaseState, head);
-                        if (conflict is not null)
-                            return new(BundledCommitVerdict.StaleBase, conflict);
-                    }
-
-                    // A blind write has no base, but its staged revision must still be new: a head already at it
-                    // is another transaction's commit of that revision, and committing this bundle would put a
-                    // second record at it that silently replaces the first. Final like a moved base — heads only
-                    // advance — so it is reported as one and drives the same truthful conflict abort.
-                    string? revisionConflict = JudgeRevisionAgainstHead(intent, head);
-                    if (revisionConflict is not null)
-                    {
-                        DurableTransactionMetrics.StagedRevisionCollisions.Add(1);
-                        return new(BundledCommitVerdict.StaleBase, revisionConflict);
-                    }
+                    string? conflict = JudgeWriteAgainstSlice(intent, commit.TransactionId, ledger);
+                    if (conflict is not null)
+                        return new(BundledCommitVerdict.StaleBase, conflict);
                 }
             }
 
             if (!commit.ApplyTimeValidation || commit.BundledReadDependencies is not { Count: > 0 } reads)
                 return BundledCommitJudgement.Admitted;
 
-            if (IsOlderThanSliceHorizon(commit.TransactionId, ledger))
-                return new(BundledCommitVerdict.StaleRead, "transaction began before the ledger retention horizon; its read-set cannot be verified");
-
-            foreach (BundledReadDependency read in reads)
-            {
-                // A foreign intent on a read key is a competitor's write that this transaction's validation
-                // never saw: undecided, it may still commit over the read; committed, it already did. An
-                // aborted holder never materializes and is no objection. Only an intent that holds the key
-                // against this partition's log counts, as for a prepare: an intent that another log carried
-                // is history of a key that moved, and no replica that applies the logs in step holds it here.
-                PreparedIntent? holder = FindCompetitorAgainst(read.Key, partitionId, commit.TransactionId, commit.Epoch);
-                if (holder is not null)
-                    return new(BundledCommitVerdict.StaleRead, $"read key {read.Key} is held by a live prepared intent of transaction {holder.TransactionId}");
-
-                if (ledger is null
-                    || !ledger.Heads.TryGetValue(read.Key, out CommittedHead head)
-                    || !IsWithinSliceHorizon(head, ledger))
-                    continue;
-
-                // The same rule as a validated base: an observed value is stale once a head moved past its
-                // revision; an observed absence is stale once a head above the revision of the absence made the
-                // key a value.
-                string? conflict = JudgeBaseAgainstHead(
-                    read.Key, read.ObservedRevision, read.ObservedExists ? KeyValueState.Set : KeyValueState.Undefined, head);
-                if (conflict is not null)
-                    return new(BundledCommitVerdict.StaleRead, conflict.Replace("committed base", "read dependency"));
-            }
+            string? staleRead = JudgeReadsAgainstSlice(reads, commit.TransactionId, commit.Epoch, partitionId, ledger, admitObservedHolder: false);
+            if (staleRead is not null)
+                return new(BundledCommitVerdict.StaleRead, staleRead);
 
             return BundledCommitJudgement.Admitted;
         }

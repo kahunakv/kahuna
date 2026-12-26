@@ -26,12 +26,12 @@ internal sealed class CommitCallTelemetry : IDisposable
     internal const int StageCount = (int)CommitCallStage.Answer + 1;
 
     /// <summary>The number of <see cref="CommitCallPath"/> values.</summary>
-    internal const int PathCount = (int)CommitCallPath.Forwarded + 1;
+    internal const int PathCount = (int)CommitCallPath.Staged + 1;
 
     /// <summary>
     /// Wall time of one commit call of an interactive transaction, tagged by <c>path</c> (<c>one_phase</c>,
     /// <c>two_phase</c>, <c>ephemeral</c>, <c>read_only</c>, <c>mirrored</c>, <c>replayed</c>, <c>forwarded</c>,
-    /// <c>none</c>) and by <c>outcome</c> (<c>committed</c>, <c>aborted</c>, <c>rolled_back</c>, <c>must_retry</c>,
+    /// <c>staged</c>, <c>none</c>) and by <c>outcome</c> (<c>committed</c>, <c>aborted</c>, <c>rolled_back</c>, <c>must_retry</c>,
     /// <c>errored</c>). One sample for each call that enters the node. A call that another node serves is recorded
     /// on both nodes, under <c>path=forwarded</c> on the node that forwarded it. The tag set is fixed. A script
     /// commits inside its own execution and records nothing here.
@@ -138,6 +138,7 @@ internal sealed class CommitCallTelemetry : IDisposable
         CommitCallPath.Mirrored => "mirrored",
         CommitCallPath.Replayed => "replayed",
         CommitCallPath.Forwarded => "forwarded",
+        CommitCallPath.Staged => "staged",
         _ => "none"
     };
 

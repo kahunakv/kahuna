@@ -60,6 +60,14 @@ internal readonly record struct TransactionRecordApplyResult(
 /// any record        --Abort(onlyIfAbsent)------> unchanged        (idempotent: the record decides)
 /// Abort(SessionLost)--Initialize---------------> unchanged        (idempotent: never back to Undecided)
 /// Abort(SessionLost)--Commit|ExtendDeadline----> rejected         (after abort; the hash is not compared)
+/// absent            --Initialize(staged)-------> Staged
+/// absent            --Initialize(staged, entry time past the accept window)-> rejected
+/// Staged            --Commit(preparesAccepted)-> Commit           (no deadline: the transaction is committed already)
+/// Staged            --Abort(prepareRefused)----> Abort
+/// absent            --Abort(recordSeen)--------> rejected        (retention removed the decided record)
+/// absent            --Abort(entry time past the absence window)-> rejected
+/// Staged            --Commit|Abort without the proof-> rejected   (the prepares tell the outcome)
+/// Staged            --ExtendDeadline-----------> as for Undecided
 /// </code>
 ///
 /// <para>The transition to Commit or Abort also clears <see cref="TransactionRecord.CoordinatorKey"/>. The key
@@ -79,7 +87,7 @@ internal static class TransactionRecordStateMachine
     public static TransactionRecordApplyResult Apply(TransactionRecord? existing, TransactionRecordCommand command, HLCTimestamp entryTime) =>
         command switch
         {
-            InitializeTransactionCommand init => ApplyInitialize(existing, init),
+            InitializeTransactionCommand init => ApplyInitialize(existing, init, entryTime),
             CommitTransactionCommand commit => ApplyCommit(existing, commit),
             AbortTransactionCommand abort => ApplyAbort(existing, abort, entryTime),
             ExtendDecisionDeadlineCommand extend => ApplyExtendDeadline(existing, extend),
@@ -96,18 +104,24 @@ internal static class TransactionRecordStateMachine
         if (existing.TransactionId != purge.TransactionId || existing.Epoch != purge.Epoch)
             return Rejected(existing, "purge targets a different (TransactionId, Epoch) than the record");
 
-        // Never drop an in-flight transaction's record — only a terminal decision is safe to GC. An Undecided
-        // record must be driven to a decision (or presume-aborted) by recovery, not removed.
+        // Never drop an in-flight transaction's record — only a terminal decision is safe to GC. An Undecided or
+        // Staged record must be driven to a decision by recovery, not removed.
         if (!existing.IsTerminal)
             return Rejected(existing, "purge of an undecided record");
 
         return Removed();
     }
 
-    private static TransactionRecordApplyResult ApplyInitialize(TransactionRecord? existing, InitializeTransactionCommand init)
+    private static TransactionRecordApplyResult ApplyInitialize(TransactionRecord? existing, InitializeTransactionCommand init, HLCTimestamp entryTime)
     {
         if (existing is null)
         {
+            // The abort tombstone that made this initialization a no-op can be gone after its retention. An entry
+            // this late is refused on its own time, the same on every replica.
+            if (init.AcceptWindowMs > 0 && entryTime != HLCTimestamp.Zero &&
+                entryTime.L - init.CommitTimestamp.L > init.AcceptWindowMs)
+                return Rejected(null, "initialization past the accept window");
+
             TransactionRecord created = new(
                 init.TransactionId,
                 init.Epoch,
@@ -118,11 +132,14 @@ internal static class TransactionRecordStateMachine
                 init.ManifestHash,
                 init.Participants,
                 ManifestPresent: true,
-                TransactionDecision.Undecided,
+                init.Staged ? TransactionDecision.Staged : TransactionDecision.Undecided,
                 TransactionAbortClass.None,
                 WinningOpId: HLCTimestamp.Zero,
                 init.CreatedAt,
-                DecidedAt: HLCTimestamp.Zero);
+                DecidedAt: HLCTimestamp.Zero)
+            {
+                StagedRound = init.Staged
+            };
 
             return Applied(created);
         }
@@ -139,8 +156,8 @@ internal static class TransactionRecordStateMachine
             return Rejected(existing, reason);
 
         // An exact re-initialization is a no-op regardless of the current decision: a terminal record (including an
-        // absence-created abort tombstone) is never resurrected to Undecided; an already-Undecided record is
-        // unchanged. Initialization only ever creates the record; it never advances or rewinds the decision.
+        // absence-created abort tombstone) is never resurrected to Undecided; an Undecided or Staged record is
+        // unchanged, whichever of the two the command asks for. Initialization only ever creates the record; it never advances or rewinds the decision.
         return IdempotentNoop(existing);
     }
 
@@ -163,11 +180,16 @@ internal static class TransactionRecordStateMachine
             case TransactionDecision.Abort:
                 return Rejected(existing, "commit after abort");
 
+            case TransactionDecision.Staged when !commit.PreparesAccepted:
+                return Rejected(existing, "commit of a staged record without the proof that every prepare is accepted");
+
+            case TransactionDecision.Staged:
             case TransactionDecision.Undecided:
             default:
                 // A commit whose attempt is not authorized by the frozen deadline loses to presumed-abort recovery.
-                // Compared by HLC (encoded on both sides), never a local clock.
-                if (commit.AttemptHlc > existing.DecisionDeadline)
+                // Compared by HLC (encoded on both sides), never a local clock. The commit of a staged record has no
+                // deadline: the transaction was committed when its last prepare was accepted.
+                if (existing.Decision != TransactionDecision.Staged && commit.AttemptHlc > existing.DecisionDeadline)
                     return Rejected(existing, "commit past decision deadline");
 
                 // A decided record does not keep the coordinator key: nothing reads it after the decision, and
@@ -196,15 +218,19 @@ internal static class TransactionRecordStateMachine
                 : Rejected(existing, "transition targets a different (TransactionId, Epoch) than the record");
         }
 
-        // Retention removes a commit record no sooner than the window after its decision, and the removal is an
-        // earlier entry of this log. An entry this late can follow such a removal, so the absence proves nothing.
-        // Compared on the entry time and the transaction id, both the same on every replica.
-        if (abort.OnlyIfAbsent && abort.AbsenceWindowMs > 0 && entryTime != HLCTimestamp.Zero &&
-            entryTime.L - abort.TransactionId.L >= abort.AbsenceWindowMs)
-            return Rejected(null, "abort from absence past the absence window");
-
         if (existing is null)
         {
+            // The sender read the record, so it was in this log. Only retention removes a record, after its decision.
+            if (abort.RecordSeen)
+                return Rejected(null, "abort of a record that was removed after its decision");
+
+            // Retention removes a commit record no sooner than the window after its decision, and the removal is an
+            // earlier entry of this log. An entry this late can follow such a removal, so the absence proves nothing.
+            // Compared on the entry time and a time of the command, both the same on every replica.
+            long since = abort.OnlyIfAbsent ? abort.TransactionId.L : abort.CommitTimestamp.L;
+            if (abort.AbsenceWindowMs > 0 && entryTime != HLCTimestamp.Zero && entryTime.L - since >= abort.AbsenceWindowMs)
+                return Rejected(null, "abort from absence past the absence window");
+
             // Tombstone from absence: enough identity to reject every late commit and let each orphan intent
             // resolve itself, but no full participant manifest.
             TransactionRecord tombstone = new(
@@ -242,6 +268,11 @@ internal static class TransactionRecordStateMachine
             case TransactionDecision.Commit:
                 return Rejected(existing, "abort after commit");
 
+            // The transaction can already be committed, whatever the deadline says.
+            case TransactionDecision.Staged when !abort.PrepareRefused:
+                return Rejected(existing, "abort of a staged record without the proof that a prepare is refused");
+
+            case TransactionDecision.Staged:
             case TransactionDecision.Undecided:
             default:
                 TransactionRecord aborted = existing with
@@ -276,6 +307,7 @@ internal static class TransactionRecordStateMachine
             case TransactionDecision.Abort:
                 return Rejected(existing, "deadline extension after abort");
 
+            case TransactionDecision.Staged:
             case TransactionDecision.Undecided:
             default:
                 // A lease can only be renewed while it is held: an attempt that already passed the current

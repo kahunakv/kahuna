@@ -187,15 +187,15 @@ internal sealed partial class PreparedIntentStore
         if (!locallyProposedDeltas.TryTake(log.LogData, out PreparedIntentCommand[]? commands))
             commands = DecodeDelta(log.LogData);
 
-        return ApplyCommandsAckPrepares(partitionId, log.Id, log.Time, commands, out carriedPrepare);
+        return ApplyCommandsAckPrepares(partitionId, log.Id, log.Term, log.Time, commands, out carriedPrepare);
     }
 
     /// <summary>
     /// The live apply of the commands of one delta, which a log entry of <paramref name="partitionId"/> at
-    /// <paramref name="logIndex"/> and <paramref name="logTime"/> carries; see <see cref="ApplyDeltaAckPrepares(RaftLog)"/>
+    /// <paramref name="logIndex"/>, <paramref name="logTerm"/> and <paramref name="logTime"/> carries; see <see cref="ApplyDeltaAckPrepares(RaftLog)"/>
     /// for the answer. The prepare part of a one-phase bundle entry applies through here.
     /// </summary>
-    internal bool ApplyCommandsAckPrepares(int partitionId, long logIndex, HLCTimestamp logTime, PreparedIntentCommand[] commands, out bool carriedPrepare)
+    internal bool ApplyCommandsAckPrepares(int partitionId, long logIndex, long logTerm, HLCTimestamp logTime, PreparedIntentCommand[] commands, out bool carriedPrepare)
     {
         carriedPrepare = false;
 
@@ -213,7 +213,17 @@ internal sealed partial class PreparedIntentStore
             if (command is ResolveIntentCommand resolve && TryInstallOnResolve(partitionId, logIndex, resolve, replay: false))
                 installed = true;
 
-            PreparedIntentApplyResult result = Apply(command, partitionId, window, replay: false, logTime, logIndex);
+            PreparedIntentApplyResult result = Apply(command, partitionId, window, replay: false, logTime, logIndex, logTerm);
+
+            // The answer to the question: acknowledged when every prepare that the delta asks about is here.
+            if (command is ClosePrepareCommand)
+            {
+                if (result.Outcome == TransactionApplyOutcome.Rejected)
+                    allPreparesAccepted = false;
+
+                continue;
+            }
+
             if (command is not PrepareIntentCommand prepare)
                 continue;
 
@@ -232,6 +242,7 @@ internal sealed partial class PreparedIntentStore
                 RecordPrepareRejection(
                     prepare.Intent.TransactionId, prepare.Intent.Epoch, prepare.Intent.Key,
                     result.SettledReplay ? Writes.PrepareRejectionKind.Settled
+                    : result.StagedRefusal != Writes.PrepareRejectionKind.None ? result.StagedRefusal
                     : result.AdmissionRefused ? Writes.PrepareRejectionKind.AdmissionRefused
                     : result.StaleBase ? Writes.PrepareRejectionKind.StaleBase
                     : Writes.PrepareRejectionKind.KeyHeld);
@@ -276,17 +287,17 @@ internal sealed partial class PreparedIntentStore
         if (!locallyProposedDeltas.TryTake(log.LogData, out PreparedIntentCommand[]? commands))
             commands = DecodeDelta(log.LogData);
 
-        ApplyCommands(partitionId, log.Id, log.Time, commands, replay);
+        ApplyCommands(partitionId, log.Id, log.Term, log.Time, commands, replay);
         return true;
     }
 
     /// <summary>
     /// Applies the commands of one delta, which a log entry of <paramref name="partitionId"/> at
-    /// <paramref name="logIndex"/> and <paramref name="logTime"/> carries, as a restart replay
+    /// <paramref name="logIndex"/>, <paramref name="logTerm"/> and <paramref name="logTime"/> carries, as a restart replay
     /// (<paramref name="replay"/> true) or as a live apply that answers nothing. The prepare part of a one-phase
     /// bundle entry replays through here.
     /// </summary>
-    internal void ApplyCommands(int partitionId, long logIndex, HLCTimestamp logTime, PreparedIntentCommand[] commands, bool replay)
+    internal void ApplyCommands(int partitionId, long logIndex, long logTerm, HLCTimestamp logTime, PreparedIntentCommand[] commands, bool replay)
     {
         HistoryWindow window = WindowOf(partitionId, logIndex);
         bool installed = false;
@@ -296,7 +307,7 @@ internal sealed partial class PreparedIntentStore
             if (command is ResolveIntentCommand resolve && TryInstallOnResolve(partitionId, logIndex, resolve, replay))
                 installed = true;
 
-            PreparedIntentApplyResult result = Apply(command, partitionId, window, replay, logTime, logIndex);
+            PreparedIntentApplyResult result = Apply(command, partitionId, window, replay, logTime, logIndex, logTerm);
 
             if (!replay)
                 continue;

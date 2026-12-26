@@ -178,7 +178,7 @@ kahuna-bench -c http://localhost:8087 --workload txn-get --keys-per-txn 2 --read
 ### 3.3 The log cost of a durable commit
 
 The `bank` and `txn` workloads commit durable transactions. The server splits the cost of each commit
-into log entries and apply time. Two server options select the record shape of a commit:
+into log entries and apply time. These server options select the record shape of a commit:
 
 | Server option | Effect |
 |---|---|
@@ -186,6 +186,7 @@ into log entries and apply time. Two server options select the record shape of a
 | `--one-phase-apply-time-validation true` | A transaction that reads keys can take the one-phase commit in a group of several nodes. |
 | `--durable-merge-adjacent-settles true` | The settles that are adjacent in one batch of the write scheduler go into one log entry. |
 | `--durable-one-phase-bundle-entry true` | The record init, the prepare and the decision of a one-phase commit go into one log entry. |
+| `--durable-staged-commit true` | A commit over several partitions answers after one durable round. The decision keeps its log entry, and the client does not wait for it. The option needs `--one-phase-apply-time-validation true`. |
 
 Set each option to the same value on every node. The durable settlement guide gives the upgrade
 order of the first option, and the transaction lifecycle guide gives the rules of the second.

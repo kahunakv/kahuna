@@ -130,9 +130,14 @@ Every replica must understand an encoding **before any producer enables it**:
   has no record and no intent of the transaction. The leader also proposes three entries while a
   replica did not confirm the type (see the
   [transaction lifecycle guide](transaction-lifecycle-guide.md), section 6.3.1).
+- For the staged commit: keep `DurableStagedCommit = false` until every node runs a build that applies the
+  staged record and the staged prepare. An older node reads a staged record as undecided, so it can abort a
+  transaction whose client has the answer `Committed`. The coordinator also keeps two rounds while a
+  replica of a participant did not confirm (see the
+  [transaction lifecycle guide](transaction-lifecycle-guide.md), section 6.3.2).
 - Merged settlement entries (`DurableMergeAdjacentSettles`) need no upgrade order.
 
-Turning either producer option off is safe for nodes that support both encodings; existing records
+Turning a producer option off is safe for nodes that support both encodings; existing records
 remain readable. Once new records have been written, turning the option off does not make a downgrade
 to an older reader safe.
 

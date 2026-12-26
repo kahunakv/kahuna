@@ -93,6 +93,52 @@ public sealed class TestSimulationPlans
     }
 
     /// <summary>
+    /// Every node commits in one staged round. A coordinator crashes after its client got the answer and before the
+    /// decision, and later one crashes while its round is on its way. The run checks that the answered transaction is
+    /// committed on every node, that the other one has one outcome, and that the balances add up.
+    /// </summary>
+    [Fact]
+    public async Task StagedCommitPlan_CrashesTheCoordinatorAfterItsAnswerAndInsideItsRound_AndEveryCheckPasses()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        PlanFile<KahunaActionKind> plan = PlanCorpus.Read<KahunaActionKind>(Path.Combine(CorpusDirectory, "coordinator-crashes-around-a-staged-round.plan.txt"));
+        KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+        Assert.True(mix.StagedCommits);
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, null, deadline.Token);
+        Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+        foreach (string line in result.Journal.Where(line => line.Contains("crash", StringComparison.Ordinal)))
+            output.WriteLine(line);
+
+        Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error}");
+        Assert.Contains(result.Journal, line => line.Contains("answered as committed and undecided", StringComparison.Ordinal));
+        Assert.Contains(result.Journal, line => line.Contains("inside its round", StringComparison.Ordinal));
+        Assert.Contains(result.Journal, line => line.Contains("after its coordinator crash", StringComparison.Ordinal) && line.Contains("Commit, 0 intents", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task GeneratedPlan_WithStagedCommits_PassesEveryCheck()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        const int seed = 102;
+        KahunaPlanMix mix = KahunaPlanMix.ForSeed(seed);
+        Assert.True(mix.StagedCommits);
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunGeneratedAsync(seed, 40, mix, null, deadline.Token);
+        Report(output, seed, mix, result, real.Elapsed);
+
+        if (!result.Passed)
+            Assert.Fail($"Seed {seed} failed with {result.Signature}: {result.Error}\nPlan: {WritePlan(seed, mix, result, "smoke-staged")}");
+    }
+
+    /// <summary>
     /// Nodes 1 and 2 lead the two data partitions. Node 1 is armed to crash after the claim of the next two-phase
     /// transaction that it finalizes. The crashed transaction leaves claimed intents, which ignore their lease, on the
     /// keys of node 2, and no node holds its session. Without a release the claims last to the session ceiling (330 s),

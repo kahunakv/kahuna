@@ -242,14 +242,15 @@ coordinator lost the session.
 
 | Store | Scope | Role |
 |---|---|---|
-| `TransactionRecordStore` | anchor key's partition | The **canonical record** keyed `(TransactionId, Epoch)`. Single source of truth for the outcome. Moves `Undecided → Commit`/`Abort` exactly once by compare-and-set. |
+| `TransactionRecordStore` | anchor key's partition | The **canonical record** keyed `(TransactionId, Epoch)`. Single source of truth for the outcome. Moves `Undecided → Commit`/`Abort` exactly once by compare-and-set. With the staged commit (§6.3.2) it starts as `Staged` in place of `Undecided`. |
 | `PreparedIntentStore` | each modified key's partition | One **live intent per key** holding the staged committed value. |
 
 Both are pure, deterministic state machines (`TransactionRecordStateMachine`,
 `PreparedIntentStateMachine`) applied identically on leader, follower, WAL replay and state transfer.
 
 Notable transitions: `Abort` may create a tombstone **from absence** (so a never-initialized transaction can
-still be durably aborted), while `Commit` **cannot** — a commit requires an `Undecided` init as proof.
+still be durably aborted), while `Commit` **cannot** — a commit requires an `Undecided` or `Staged` init as proof.
+A `Staged` record takes a commit or an abort only from a node that knows the state of every prepare (§6.3.2).
 
 ### 6.3 The finalize sequence
 
@@ -437,6 +438,100 @@ lane: one at a time per stream, in arrival order, each holding its turn until it
 records the wait of each on `kahuna.internode.ordered_lane_wait_ms{request}`: one sample per lane
 request, from the moment the read loop gives the request its turn to the moment its predecessor
 completes. Durable requests take no turn and record no sample there.
+
+#### 6.3.2 The staged commit over several partitions
+
+The sequence of §6.3 waits for two durable rounds: the prepares, then the decision. With `DurableStagedCommit` on
+(server option `--durable-staged-commit true`), a commit over several partitions waits for one. The first round
+writes the record as `Staged`, with its list of participants, beside the prepares. The coordinator answers the
+client when that round is complete, and writes the decision after the answer.
+
+**Commit rule.** The transaction is committed when the staged record and every prepare in its list are durable and
+accepted. The coordinator answers `Committed` only then. The decision that follows records this fact. It lets a
+reader, the settlement and the retention use the record alone, without a question to the participants.
+
+**Checks before the round.** No step runs between the prepares and the answer, so the checks of steps 0 and 3 run
+before the first proposal. Three rules keep their result true up to the apply of each prepare:
+
+- The validation probe claims the staged write intents. They stay until the attempt ends, and each conflicting
+  transaction finds them in its own probe.
+- Each prepare names the term in which the leader of its partition confirmed these intents. Every replica refuses
+  the prepare in another term, because a new leader does not have the intents. The commit then answers `Aborted`
+  with the class `LostLock`.
+- Each participant judges the bases and the reads of its own keys again at the apply of the prepare, in log order,
+  against its committed-head ledger. A key that moved refuses the prepare, and the commit answers `Aborted`.
+
+**Verdict of a prepare.** The verdict of a staged prepare is replicated state. A refusal is final, apart from one
+case: a key that another transaction still holds. That prepare is proposed again, as in step 2. A final refusal
+closes the identity of the transaction on that key, and every replica refuses each later copy of the prepare. The
+closed identities are part of the snapshots and of the partition transfers. A replica keeps them for 60 seconds,
+and it refuses a staged prepare whose entry is more than 30 seconds later than the commit timestamp. So a late copy
+of a prepare is never accepted after the replica forgets the refusal.
+
+**Conclusion by another node.** A staged record cannot be aborted from its deadline alone, because its client can
+have the answer. The recovery, the check of a lost session, a retry after the deadline, a rollback and the session
+reaper all use `StagedTransactionConcluder`. It writes one question entry on each participant partition
+(`ClosePrepareCommand`). The apply of the entry finds the accepted prepare, or it closes the identity on the key.
+
+| Answers of the participants | Decision |
+|---|---|
+| Every prepare is accepted | The commit is recorded |
+| One prepare is not there | The abort is recorded. The question closed the identity, so a delayed copy is refused |
+| A participant gave no answer, and none is without its prepare | Nothing is recorded. A later pass asks again |
+
+Two nodes that ask at the same time get the same answers, and the record takes the first decision. The split or the
+merge of a range that caught a commit in this state uses the same conclusion.
+
+The recovery finds these transactions in two ways. An intent that is past its deadline leads to its record. When no
+participant accepted a prepare, there is no intent, so each leader of a partition also looks for the staged records of
+its own partition that are past their deadline (`StagedRecordSweep`).
+
+An abort that comes late must not create a record after the record of a commit was removed. The abort of a staged
+record says that its writer saw the record, so it applies only to a record that is still there. An abort for a record
+that nobody saw applies only while the age of the commit timestamp is below the minimum retention of a record.
+
+**Reads.** A read that meets a staged intent waits, or answers `MustRetry`, as for an undecided transaction. So a
+read of a written key right after the answer can wait until the decision is recorded. The wait is normally one
+durable round. When the coordinator is lost, it lasts until the recovery concludes the record after its deadline.
+
+**Transactions that keep two rounds.** The path is fixed before the first proposal of the transaction, and each
+retry uses the same one. `kahuna.durable_tx.staged_gate{verdict}` counts each commit over several partitions while
+the option is on. A written key that another transaction holds does not change the path: its prepare is refused, the
+coordinator helps to settle the holder, and it proposes the prepare again.
+
+| verdict | meaning |
+|---|---|
+| `entered` | One round |
+| `apply_time_validation_off` | `OnePhaseApplyTimeValidation` is off, so no replica judges a base or a read at apply |
+| `settlement_inline` | `DurableDeferredSettlement` is off. The settlement then runs before the answer and needs the decision |
+| `retention_too_short` | The minimum retention of a decided record is 35 seconds or less, so a late copy of the round could be accepted after the record is removed |
+| `non_persistent_write` | The transaction also writes a key that is not persistent |
+| `anchor_off_partition` | The record is on a partition with no written key |
+| `predicate_read` | A prefix lock or a range lock that must be validated |
+| `lock_off_partition` | A lock on a partition with no written key. No prepare can report its loss |
+| `non_persistent_read` | A read of a key that is not persistent |
+| `read_off_partition` | A read of a key on a partition with no written key, or of a key that no range covers. No participant judges it |
+| `reads_too_large` | The keys that the transaction read on one partition take more than 1 MiB. The prepare that carries them would be too large |
+| `replicas_not_confirmed` | A replica of a participant did not confirm that it applies the staged state |
+| `exclusion_term_unknown` | The leader of a participant did not report the term of the write intents |
+
+**Upgrade order.** An older build reads a staged record as undecided and a staged prepare as an ordinary prepare. It
+can then abort a transaction whose client has the answer. Turn the option on only after every node runs a build that
+applies the staged state, with `OnePhaseApplyTimeValidation` on. A coordinator also asks the replicas of the
+participants whether they apply it, and keeps two rounds until each of them confirms. A change of the cluster
+members makes the earlier confirmations void. The coordinator asks each replica again at an interval, and a
+confirmation ends when ten intervals pass without a new one (5 minutes by default). The check does not see a node
+that starts again on an older build between two asks, so the upgrade order stays the rule. Turning the option off is safe at any time. An
+older build is safe again only when no staged record is open, and no log and no backup segment that it can read
+holds a staged entry.
+
+**Other metrics.**
+
+| Instrument | Content |
+|---|---|
+| `kahuna.durable_tx.staged_decisions{outcome}` | Decisions after the answer: `recorded` by the coordinator, or `left_to_recovery` after its last try |
+| `kahuna.durable_tx.staged_conclusions{source, outcome}` | Records that were concluded from the answers of the participants. `source` is `finalize`, `recovery` or `lost_session`. `outcome` is `committed`, `aborted` or `unknown` |
+| `kahuna.durable_tx.staged_prepare_refusals{reason}` | Final refusals at apply on this node: `stale_base`, `exclusion_lost` or `admission` |
 
 ### 6.4 The decision deadline
 
@@ -670,7 +765,8 @@ record a commit after the tombstone is removed.
 
 An undecided record past its decision deadline gets the abort that recovery proposes for such a record
 (`AbortPastDeadline`, class `PresumedAbort`, with the identity of the record). A commit that is first in the
-log wins, and the answer comes from the record after the proposal.
+log wins, and the answer comes from the record after the proposal. A staged record past its deadline gets the
+decision that its participants prove (§6.3.2), which can be a commit.
 
 **Claimed intents of a lost session.** The commit claims the write intents of its staged writes before it
 proposes anything: the two-phase finalize in a claim probe before its first proposal
@@ -729,7 +825,10 @@ stays read-only until the outcome can be proven. Holds are counted in
 warning
 per recovery pass naming a few of the keys; a non-zero gauge is an operator signal, not a counter. The record
 GC on the anchor leader never reclaims a terminal record while a prepared intent of that transaction is still
-resident on the same node, so the hold can only arise for a leg resident elsewhere.
+resident on the same node. For a leg resident elsewhere, the record waits for the release of the completion receipts:
+the leader of the participant refuses the release while its intent of the transaction is not settled. An intent that is
+not settled two retention windows after its commit timestamp does not count, so one stuck intent does not keep every
+record. The hold can arise for such an intent only.
 
 Before holding, the sweep asks the partition's other replicas whether they still hold the intent
 (inter-node read `GetPreparedIntentPresence`, 2 s per peer, at most eight intents per partition per pass).
@@ -775,8 +874,8 @@ A call is in exactly one stage at any moment, so its stages add up to it. For on
 | `encode` | The serialization of the record init and of the prepares, and the one-phase gate |
 | `attempt` | The one-phase attempt: `one_phase_pre_bundle_ms` plus `one_phase_bundle_ms` |
 | `apply` | After the reply of the bundle: the verdict, and the apply of the committed values on the leader |
-| `prepare` | Two-phase: the claim of the staged intents, the prepare barrier and its retries |
-| `validate` | The commit-time checks of the two-phase, read-only and ephemeral paths. The one-phase path runs its checks inside `attempt` |
+| `prepare` | Two-phase: the claim of the staged intents, the prepare barrier and its retries. Staged: the one durable round and its retries |
+| `validate` | The commit-time checks of the two-phase, read-only and ephemeral paths. On the staged path they come before `encode` and contain the claim. The one-phase path runs its checks inside `attempt` |
 | `decision` | A terminal transition of the record on its own round: the two-phase decision, an abort driven through the record, or the fence of an earlier attempt |
 | `resolution` | The hand-off of the resolution to the background, or the whole resolution when deferred settlement is off |
 | `ephemeral` | The in-memory prepare, probe, commit and rollback of ephemeral keys |
@@ -787,6 +886,7 @@ A call is in exactly one stage at any moment, so its stages add up to it. For on
 |---|---|
 | `one_phase` | The one-phase attempt gave the outcome |
 | `two_phase` | The two-phase flow gave the outcome. Its `attempt` stage has time when a one-phase attempt fell back |
+| `staged` | The staged commit gave the outcome (§6.3.2). A commit has no `decision` stage, because the decision is written after the answer |
 | `ephemeral` | Every written key is ephemeral |
 | `read_only` | The transaction wrote nothing |
 | `mirrored` | Another call owned the finalize and this one answered its outcome |
@@ -1071,7 +1171,9 @@ The **deadline sweep** takes the intents whose recovery deadline has passed:
 - **Undecided past deadline**, or an **orphan prepare with no record within the outcome-retention horizon**
   → drive a presumed abort (the abort tombstone-from-absence transition), then resolve to the canonical
   winner. An absent record past the retention horizon instead follows the receipt/hold rules in §6.7.
-- **Undecided within deadline** → skip; the live coordinator may still decide.
+- **Staged past deadline** → ask the participants and record what their prepares prove (§6.3.2), then resolve to the
+  canonical winner. When a participant does not answer, the intent stays for the next sweep.
+- **Undecided or staged within deadline** → skip; the live coordinator may still decide.
 
 Recovery always takes the winner the record became — a concurrent commit is honoured even while
 recovery is trying to abort.
@@ -1246,6 +1348,7 @@ The time of a commit call and its stages are in §6.8.
 | Per-key state | `KeyValues/KeyValueActor.cs`, `KeyValues/Handlers/` |
 | Script execution | `KeyValues/Transactions/ScriptTransactionExecutor.cs`, `ScriptParser/` |
 | Coordination / 2PC | `KeyValues/Transactions/TransactionCoordinator.cs`, `DurableTransactionFinalizer.cs`, `DurableFinalizeInputBuilder.cs` |
+| Staged commit | `KeyValues/Transactions/DurableTransactionFinalizer.Staged.cs`, `TransactionCoordinator.Staged.cs`, `StagedTransactionConcluder.cs`, `PreparedIntentStore.Staged.cs`, `KeyValues/Writes/StagedCommitPeerGuard.cs` |
 | Commit call timing | `KeyValues/Transactions/CommitCallTelemetry.cs`, `CommitCallTimeline.cs`, `CommitCallStage.cs` |
 | Working-set release | `KeyValues/Transactions/TransactionCoordinator.WorkingSetRelease.cs`, `Handlers/TryReleaseExclusiveLockHandler.cs`, `Handlers/InvalidateOrApplyHandler.cs` |
 | Durable stores | `Transactions/TransactionRecordStore.cs`, `PreparedIntentStore.cs` (+ their state machines) |
