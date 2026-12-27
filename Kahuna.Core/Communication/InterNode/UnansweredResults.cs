@@ -312,4 +312,7 @@ internal static class UnansweredResults
     public static KeyValueResponseType ConfirmRangeQuiesce => KeyValueResponseType.MustRetry;
 
     public static (KeyValueResponseType Type, int Settled, int Decided, int Undecided) SettleDecidedBlockers => (KeyValueResponseType.MustRetry, 0, 0, 0);
+
+    /// <summary>The call changes nothing, so the scan that asked is retried and asks again.</summary>
+    public static (KeyValueResponseType Type, HLCTimestamp Timestamp) GetScanSnapshot => (KeyValueResponseType.MustRetry, HLCTimestamp.Zero);
 }

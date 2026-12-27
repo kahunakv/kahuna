@@ -92,6 +92,8 @@ internal static class KeyValueMustRetry
 
     public static GrpcSettleDecidedBlockersResponse SettleDecidedBlockers() => new() { Type = Type };
 
+    public static GrpcGetScanSnapshotResponse GetScanSnapshot() => new() { Type = Type };
+
     public static GrpcTrySetManyKeyValueResponse TrySetManyKeyValue(GrpcTrySetManyKeyValueRequest request)
     {
         GrpcTrySetManyKeyValueResponse response = new();

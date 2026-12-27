@@ -260,7 +260,8 @@ internal sealed class TryGetByRangeHandler : BaseHandler
             isSnapshotRead: !message.ReadTimestamp.IsNull(),
             memItems, memEnd, memEndIncl, memBatch, memMaybeMore, diskCursor,
             promise, message.ForeignScanDecisions,
-            stagedWritesOnly: KeyValueReadModeChecks.IsStatementRead(message.ReadMode, message.TransactionId, message.ReadTimestamp));
+            stagedWritesOnly: KeyValueReadModeChecks.IsStatementRead(message.ReadMode, message.TransactionId, message.ReadTimestamp),
+            pinsRowsAtSnapshot: KeyValueReadModeChecks.PinsScannedRows(message.ReadMode, message.TransactionId, message.ReadTimestamp));
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

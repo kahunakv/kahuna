@@ -64,6 +64,13 @@ internal sealed class RangeScanContinuation : ReadContinuation
     /// </summary>
     private readonly bool stagedWritesOnly;
 
+    /// <summary>
+    /// True for a snapshot page that pins, for the transaction, each row whose current state is the state at the
+    /// snapshot, as a page without a timestamp does: the first page of a latest scan that covers several ranges. A row
+    /// that changed after the snapshot is served as of it and gets no pin.
+    /// </summary>
+    private readonly bool pinsRowsAtSnapshot;
+
     // Heads of rows this scan evaluated and left out of its page, kept across disk pages for the intent merge.
     // Allocated only while prepared intents linger (see DurableSnapshotSource.RecordExcludedHead).
     private Dictionary<string, ExcludedHead>? excludedHeads;
@@ -215,7 +222,8 @@ internal sealed class RangeScanContinuation : ReadContinuation
         string diskCursor,
         KeyValueReplyRef promise,
         IReadOnlyDictionary<(HLCTimestamp TransactionId, long Epoch), TransactionDecision>? routedDecisions = null,
-        bool stagedWritesOnly = false) : base(promise)
+        bool stagedWritesOnly = false,
+        bool pinsRowsAtSnapshot = false) : base(promise)
     {
         this.prefix = prefix;
         this.limit = limit;
@@ -237,6 +245,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
         this.diskCursor = diskCursor;
         this.routedDecisions = routedDecisions;
         this.stagedWritesOnly = stagedWritesOnly;
+        this.pinsRowsAtSnapshot = pinsRowsAtSnapshot;
         this.accumulated = [];
 
         // The first page seeks at the request's start key; when that start is exclusive, the row at the
@@ -1223,7 +1232,9 @@ internal sealed class RangeScanContinuation : ReadContinuation
             // No existing MVCC entry for this key and transaction.
             // For AS-OF snapshot scans: fall through — the snapshot-visibility path below
             // serves the committed revision at-or-before the snapshot, matching the read-only
-            // contract (no OCC tracking for snapshot scans).
+            // contract (no OCC tracking for snapshot scans). The first page of a latest scan over
+            // several ranges is the exception: it pins a row whose current state is the state at the
+            // snapshot (see pinsRowsAtSnapshot).
             //
             // OCC snapshot + byte accounting mutate actor-owned state, so they may run only on an
             // entry that is genuinely resident *now*. `entry` was captured from the stage-1 memory
@@ -1233,17 +1244,23 @@ internal sealed class RangeScanContinuation : ReadContinuation
             // different object). Re-look up the key and proceed only when the captured object is the
             // one still in the store; otherwise (evicted, replaced, or disk-only) treat it as
             // non-resident — fall through to the committed-state read with no OCC tracking.
-            if (!isSnapshotRead
-                && entry is not null
+            if (entry is not null
+                && (!isSnapshotRead || (pinsRowsAtSnapshot && entry.LastModified <= snapshotTs))
                 && context.Store.TryGetValue(key, out KeyValueEntry? liveEntry)
                 && ReferenceEquals(liveEntry, entry))
             {
                 // Snapshot the current committed state for OCC conflict detection. A committed-but-unsettled foreign
                 // intent supersedes the resident base, so snapshot its committed value instead — otherwise this
                 // transaction binds a stale base and its later reads of the key return DoesNotExist or OCC-Aborted.
-                KeyValueMvccEntry newMvcc;
+                KeyValueMvccEntry? newMvcc;
                 switch (DurableSnapshotSource.Resolve(context, key, transactionId, entry, currentTime, out KeyValueMvccEntry intentSnapshot))
                 {
+                    // The current state is not the state at the snapshot, or it is not decided yet. The row gets no pin,
+                    // and the intent merge of the page judges the intent at the snapshot.
+                    case SnapshotDecision.Retry when isSnapshotRead:
+                    case SnapshotDecision.UseIntent when isSnapshotRead && intentSnapshot.LastModified > snapshotTs:
+                        newMvcc = null;
+                        break;
                     case SnapshotDecision.Retry:
                         return Block(KeyValueResponseType.WaitingForReplication, KeyValueScanBlockRule.UndecidedIntent, key,
                             context.PreparedIntentStore?.Get(key)?.TransactionId ?? HLCTimestamp.Zero);
@@ -1263,21 +1280,24 @@ internal sealed class RangeScanContinuation : ReadContinuation
                         break;
                 }
 
-                entry.MvccEntries!.Add(transactionId, newMvcc);
-                context.AdjustEstimatedEntryBytes(
-                    entry, KeyValueStoreAccounting.MvccEntryAddedBytes(entry.MvccEntries.Count == 1, newMvcc.Value));
+                if (newMvcc is not null)
+                {
+                    entry.MvccEntries!.Add(transactionId, newMvcc);
+                    context.AdjustEstimatedEntryBytes(
+                        entry, KeyValueStoreAccounting.MvccEntryAddedBytes(entry.MvccEntries.Count == 1, newMvcc.Value));
 
-                if (entry.Revision > newMvcc.Revision)
-                    return KeyValueResponseType.Aborted;
+                    if (entry.Revision > newMvcc.Revision)
+                        return KeyValueResponseType.Aborted;
 
-                if (newMvcc.State is KeyValueState.Undefined or KeyValueState.Deleted ||
-                    (newMvcc.Expires != HLCTimestamp.Zero && newMvcc.Expires - currentTime < TimeSpan.Zero))
-                    return KeyValueResponseType.DoesNotExist;
+                    if (newMvcc.State is KeyValueState.Undefined or KeyValueState.Deleted ||
+                        (newMvcc.Expires != HLCTimestamp.Zero && newMvcc.Expires - currentTime < TimeSpan.Zero))
+                        return KeyValueResponseType.DoesNotExist;
 
-                served = new ReadOnlyKeyValueEntry(
-                    newMvcc.Value, newMvcc.Revision, newMvcc.Expires,
-                    newMvcc.LastUsed, newMvcc.LastModified, newMvcc.State);
-                return KeyValueResponseType.Get;
+                    served = new ReadOnlyKeyValueEntry(
+                        newMvcc.Value, newMvcc.Revision, newMvcc.Expires,
+                        newMvcc.LastUsed, newMvcc.LastModified, newMvcc.State);
+                    return KeyValueResponseType.Get;
+                }
             }
         }
 

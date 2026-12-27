@@ -629,6 +629,11 @@ public sealed partial class KahunaManager
         keyValues.ConfirmRangeQuiesce(partitionId, keySpace, startKey, endKey, owner, ct);
 
     /// <inheritdoc/>
+    public Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)>
+        GetScanSnapshot(IReadOnlyList<int> partitionIds, CancellationToken ct) =>
+        keyValues.GetScanSnapshot(partitionIds, ct);
+
+    /// <inheritdoc/>
     public Task<(KeyValueResponseType Type, int Settled, int Decided, int Undecided)>
         SettleDecidedBlockers(int partitionId, IReadOnlyList<string> keys, HLCTimestamp transactionId, long epoch, CancellationToken ct) =>
         keyValues.SettleDecidedBlockers(partitionId, keys, transactionId, epoch, ct);

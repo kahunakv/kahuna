@@ -204,6 +204,7 @@ public sealed class TestInterNodeUnreachableParity
             t.CaptureBackupPart(n, new BackupPartRequest(BackupPartKind.Full, [1], 1, []), new DiscardingSink(), ct)),
         [nameof(IInterNodeCommunication.GetPreparedIntentPresence)] = Call((t, n, ct) => t.GetPreparedIntentPresence(n, 1, TransactionId, 1, "kv/a", ct)),
         [nameof(IInterNodeCommunication.ConfirmRangeQuiesce)] = Call((t, n, ct) => t.ConfirmRangeQuiesce(n, 1, "space", null, null, TransactionId, ct)),
+        [nameof(IInterNodeCommunication.GetScanSnapshot)] = Call((t, n, ct) => t.GetScanSnapshot(n, [1, 2], ct)),
         [nameof(IInterNodeCommunication.SettleDecidedBlockers)] = Call((t, n, ct) => t.SettleDecidedBlockers(n, 1, ["kv/a"], TransactionId, 1, ct)),
     };
 

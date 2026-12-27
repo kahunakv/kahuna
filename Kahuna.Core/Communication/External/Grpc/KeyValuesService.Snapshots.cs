@@ -75,6 +75,9 @@ public sealed partial class KeyValuesService
     public override Task<GrpcSettleDecidedBlockersResponse> SettleDecidedBlockers(GrpcSettleDecidedBlockersRequest request, ServerCallContext context)
         => Guard(request, context, static (s, r, c) => s.snapshots.SettleDecidedBlockersCore(r, c), static _ => KeyValueMustRetry.SettleDecidedBlockers());
 
+    public override Task<GrpcGetScanSnapshotResponse> GetScanSnapshot(GrpcGetScanSnapshotRequest request, ServerCallContext context)
+        => Guard(request, context, static (s, r, c) => s.snapshots.GetScanSnapshotCore(r, c), static _ => KeyValueMustRetry.GetScanSnapshot());
+
     internal Task<GrpcAcquireSnapshotHoldResponse> AcquireSnapshotHoldInternal(GrpcAcquireSnapshotHoldRequest request, ServerCallContext context)
         => Guard(request, context, static (s, r, c) => s.snapshots.AcquireSnapshotHoldCore(r, c), static _ => KeyValueMustRetry.AcquireSnapshotHold());
 

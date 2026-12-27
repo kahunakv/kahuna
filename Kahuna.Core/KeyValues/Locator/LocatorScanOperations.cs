@@ -232,6 +232,12 @@ internal sealed class LocatorScanOperations
     /// <para><paramref name="snapshotAtLeader"/> replaces <paramref name="readTimestamp"/> with a snapshot
     /// minted on each serving leader, after its leadership check; see <see cref="IKahuna.LocateAndGetByRange"/>.</para>
     ///
+    /// <para>A persistent page with no read timestamp that covers several ranges is read at one timestamp in every range
+    /// (see <see cref="LocateScanSnapshot"/>), and its cursor carries that timestamp for the pages after it. Such a page of
+    /// ephemeral keys has no common timestamp: each range answers its current state. An ephemeral key keeps few old
+    /// revisions, so a read at a past time can miss a key that is written often, and an ephemeral transaction has no
+    /// single commit timestamp.</para>
+    ///
     /// <para>A <paramref name="limit"/> of zero asks for the page size of the server, <see cref="int.MaxValue"/> for a
     /// page with no limit, and a negative one is refused with <c>InvalidInput</c>.</para>
     /// </summary>
@@ -290,6 +296,35 @@ internal sealed class LocatorScanOperations
         if (descriptors.Count == 0)
             return new(KeyValueResponseType.Get, [], null, false, default(KeyValueScanObservation));
 
+        HLCTimestamp partTimestamp = readTimestamp;
+        KeyValueReadMode partMode  = readMode;
+
+        if (readTimestamp.IsNull() && !snapshotAtLeader && durability == KeyValueDurability.Persistent)
+        {
+            // One range serves the whole request, so its page is the answer. The cursor of that page has the time of
+            // the page on the leader, as in a key space that is not split.
+            if (descriptors.Count == 1)
+            {
+                (string? start, bool startInc, string? end, bool endInc) =
+                    ClipRange(startKey, startInclusive, endKey, endInclusive, descriptors[0]);
+
+                return await QueryDescriptorRange(
+                    descriptors[0].PartitionId, transactionId, prefix,
+                    start, startInc, end, endInc,
+                    limit, readTimestamp, durability, cancellationToken, readMode: readMode);
+            }
+
+            (KeyValueResponseType located, HLCTimestamp snapshot) = await LocateScanSnapshot(descriptors, cancellationToken);
+
+            if (located == KeyValueResponseType.Get)
+            {
+                partTimestamp = snapshot;
+                partMode      = KeyValueReadMode.ScanSnapshot;
+            }
+            else if (located != KeyValueResponseType.DoesNotExist)
+                return new(KeyValueResponseType.MustRetry, [], null, false);
+        }
+
         var accumulated = new List<(string, ReadOnlyKeyValueEntry)>();
         int remaining   = limit;
         // The key the next page starts strictly after. Null while the scan has not stopped before the end.
@@ -311,7 +346,7 @@ internal sealed class LocatorScanOperations
             KeyValueGetByRangeResult part = await QueryDescriptorRange(
                 descriptor.PartitionId, transactionId, prefix,
                 clStart, clStartInc, clEnd, clEndInc,
-                remaining, readTimestamp, durability, cancellationToken, snapshotAtLeader, readMode);
+                remaining, partTimestamp, durability, cancellationToken, snapshotAtLeader, partMode);
 
             observation = KeyValueScanObservation.Combine(observation, part.Observation);
 
@@ -351,13 +386,145 @@ internal sealed class LocatorScanOperations
         if (resumeKey is null)
             return new(KeyValueResponseType.Get, accumulated, null, false, observation);
 
-        HLCTimestamp ts = readTimestamp.IsNull() ? HLCTimestamp.Zero : readTimestamp;
+        HLCTimestamp ts = partTimestamp.IsNull() ? HLCTimestamp.Zero : partTimestamp;
         // Intentionally generation-free: each page re-resolves FindIntersecting from the resume key
         // against the live map, so a split between pages is handled unconditionally — no
         // generation miss-detection needed. Do not add rangeGeneration here.
         string cursor = KeyValueRangeCursor.Encode(resumeKey, durability, prefix, ts);
 
         return new(KeyValueResponseType.Get, accumulated, cursor, true, observation);
+    }
+
+    /// <summary>
+    /// The timestamp at which a latest scan reads every range of <paramref name="descriptors"/>: the highest answer of
+    /// their leaders (see <see cref="GetScanSnapshot"/>). It is at or above each commit that was acknowledged before
+    /// the call in any of the ranges, so the scan shows all of them. The clock of one leader does not give this: a
+    /// write that another leader acknowledged can have a later timestamp, and a read at the lower time hides it.
+    ///
+    /// <para>Every range must have a leader that confirms, also a range that the page does not reach, because the next
+    /// page reads it at the same timestamp. <c>MustRetry</c> when one has none. <c>DoesNotExist</c> when a leader is a
+    /// node of an older version that does not know the call: the scan then reads each range at its own time.</para>
+    /// </summary>
+    private async Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> LocateScanSnapshot(
+        ArraySegment<RangeDescriptor> descriptors, CancellationToken cancellationToken)
+    {
+        List<int> partitionIds = new(descriptors.Count);
+        HashSet<int> seen = new(descriptors.Count);
+
+        foreach (RangeDescriptor descriptor in descriptors)
+        {
+            if (seen.Add(descriptor.PartitionId))
+                partitionIds.Add(descriptor.PartitionId);
+        }
+
+        if (!raft.Joined)
+            return (KeyValueResponseType.Get, MintScanSnapshot(partitionIds));
+
+        bool[] confirmed = await ConfirmLeaderships(partitionIds, cancellationToken);
+        List<int>? ledHere = null;
+        Dictionary<string, List<int>>? byLeader = null;
+
+        for (int i = 0; i < confirmed.Length; i++)
+        {
+            if (confirmed[i])
+            {
+                (ledHere ??= []).Add(partitionIds[i]);
+                continue;
+            }
+
+            string? leader = await routing.TryWaitForLeader(partitionIds[i], cancellationToken);
+            if (leader is null || leader == raft.GetLocalEndpoint())
+                return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero);
+
+            byLeader ??= [];
+            if (!byLeader.TryGetValue(leader, out List<int>? led))
+                byLeader[leader] = led = [];
+
+            led.Add(partitionIds[i]);
+        }
+
+        HLCTimestamp highest = ledHere is null ? HLCTimestamp.Zero : MintScanSnapshot(ledHere);
+
+        if (byLeader is null)
+            return (KeyValueResponseType.Get, highest);
+
+        List<Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)>> asked = new(byLeader.Count);
+        foreach ((string leader, List<int> led) in byLeader)
+            asked.Add(interNodeCommunication.GetScanSnapshot(leader, led, cancellationToken));
+
+        KeyValueResponseType outcome = KeyValueResponseType.Get;
+
+        foreach ((KeyValueResponseType type, HLCTimestamp timestamp) in await Task.WhenAll(asked))
+        {
+            if (type == KeyValueResponseType.DoesNotExist)
+            {
+                logger.LogDebug("A leader of a range of the scan does not know the scan snapshot call (an older version); each range is read at its own time");
+                return (KeyValueResponseType.DoesNotExist, HLCTimestamp.Zero);
+            }
+
+            if (type != KeyValueResponseType.Get)
+                outcome = KeyValueResponseType.MustRetry;
+            else if (timestamp > highest)
+                highest = timestamp;
+        }
+
+        return outcome == KeyValueResponseType.Get ? (outcome, highest) : (outcome, HLCTimestamp.Zero);
+    }
+
+    /// <summary>
+    /// The answer of this node for the ranges it leads; see <see cref="IKahuna.GetScanSnapshot"/>. The timestamp is
+    /// taken after every leadership is confirmed, because the confirmation also waits until this node applied each
+    /// commit that was acknowledged before it.
+    /// </summary>
+    internal async Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> GetScanSnapshot(
+        IReadOnlyList<int> partitionIds, CancellationToken cancellationToken)
+    {
+        if (raft.Joined)
+        {
+            foreach (bool confirmed in await ConfirmLeaderships(partitionIds, cancellationToken))
+            {
+                if (!confirmed)
+                    return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero);
+            }
+        }
+
+        return (KeyValueResponseType.Get, MintScanSnapshot(partitionIds));
+    }
+
+    /// <summary>Confirms the leadership of this node for each partition, all at the same time: a partition whose lease
+    /// is not current costs a round trip to its replicas.</summary>
+    private Task<bool[]> ConfirmLeaderships(IReadOnlyList<int> partitionIds, CancellationToken cancellationToken)
+    {
+        Task<bool>[] confirmations = new Task<bool>[partitionIds.Count];
+
+        for (int i = 0; i < confirmations.Length; i++)
+            confirmations[i] = routing.ConfirmLeadershipForRead(partitionIds[i], cancellationToken).AsTask();
+
+        return Task.WhenAll(confirmations);
+    }
+
+    /// <summary>
+    /// A timestamp at or above every commit that is applied on <paramref name="partitionIds"/>. A new event of the clock
+    /// is above the time of every applied log entry. A commit timestamp comes from the clock of the coordinator, and when
+    /// that clock is ahead it is above the time of its entry and can be above the clock of this node, so the highest of
+    /// those counts too.
+    ///
+    /// <para>A leader refuses a read too far ahead of its clock (<see cref="CommitAdmission.MaxClockLeadMs"/>). After a
+    /// commit with a larger lead, the scans of its range answer <c>MustRetry</c> until the clock is near the commit. A
+    /// lower timestamp would hide an acknowledged write.</para>
+    /// </summary>
+    private HLCTimestamp MintScanSnapshot(IReadOnlyList<int> partitionIds)
+    {
+        HLCTimestamp highest = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+        for (int i = 0; i < partitionIds.Count; i++)
+        {
+            HLCTimestamp leading = manager.HighestLeadingCommit(partitionIds[i]);
+            if (leading > highest)
+                highest = leading;
+        }
+
+        return highest;
     }
 
     /// <summary>

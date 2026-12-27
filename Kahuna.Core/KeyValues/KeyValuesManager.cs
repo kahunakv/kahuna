@@ -789,6 +789,11 @@ internal sealed partial class KeyValuesManager : IDisposable
     /// partitions this node hosts changed. Never blocks.</summary>
     internal void SignalHistoryHoldPinner() => runtime.HistoryHoldPinnerActor?.Send(new HistoryHoldPinnerRequest());
 
+    /// <summary>The highest commit applied on a partition that leads its log entry; see
+    /// <see cref="Watch.PartitionHistoryBounds.HighestLeadingCommit"/>.</summary>
+    internal HLCTimestamp HighestLeadingCommit(int partitionId) =>
+        runtime.HistoryBounds?.HighestLeadingCommit(partitionId) ?? HLCTimestamp.Zero;
+
     /// <summary>The install boundaries a watch resume must start above. Test access.</summary>
     internal Watch.PartitionHistoryBounds HistoryBoundsForTests => runtime.HistoryBounds!;
 

@@ -5,9 +5,9 @@ using Kommander.Time;
 namespace Kahuna.Server.KeyValues;
 
 /// <summary>
-/// The one shape rule of <see cref="KeyValueReadMode"/>: a statement read must carry a read timestamp. Without one
-/// the read would silently become a latest read that pins, which is the shape the mode exists to avoid, so the
-/// request is refused as malformed instead. Applied where a request enters (the routed read operations) and again
+/// The one shape rule of <see cref="KeyValueReadMode"/>: a read in a mode other than the default must carry a read
+/// timestamp. Without one a statement read would silently become a latest read that pins, which is the shape the mode
+/// exists to avoid, so the request is refused as malformed instead. Applied where a request enters (the routed read operations) and again
 /// by the handler that serves it, so a request that reaches an actor by any other path is refused the same way.
 /// </summary>
 internal static class KeyValueReadModeChecks
@@ -22,4 +22,11 @@ internal static class KeyValueReadModeChecks
     /// </summary>
     public static bool IsStatementRead(KeyValueReadMode readMode, HLCTimestamp transactionId, HLCTimestamp readTimestamp) =>
         readMode == KeyValueReadMode.StatementSnapshot && transactionId != HLCTimestamp.Zero && !readTimestamp.IsNull();
+
+    /// <summary>
+    /// True when a range page at a timestamp pins the rows it serves for the transaction, as a page without a timestamp
+    /// does: the first page of a latest scan that covers several ranges.
+    /// </summary>
+    public static bool PinsScannedRows(KeyValueReadMode readMode, HLCTimestamp transactionId, HLCTimestamp readTimestamp) =>
+        readMode == KeyValueReadMode.ScanSnapshot && transactionId != HLCTimestamp.Zero && !readTimestamp.IsNull();
 }

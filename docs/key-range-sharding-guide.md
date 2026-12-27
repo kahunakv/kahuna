@@ -724,6 +724,43 @@ A page can therefore have no items and `HasMore` true. Code that reads a whole r
 as the end condition and `KeyValueGetByRangeResult.GetResumeKey()` as the next start. A page with no
 items is not the end of the range.
 
+#### Snapshot of a scan
+
+A scan of persistent keys with no `readTimestamp` shows one snapshot over all its pages. The cursor of the
+first page carries the timestamp of the snapshot, and each later page reads at it. How the first page gets
+the timestamp depends on the number of ranges that the request covers:
+
+| Ranges | First page |
+|---|---|
+| One | The leader reads the current state and writes its clock into the cursor |
+| Several | The locator asks the leader of each range for a timestamp (`GetScanSnapshot`), takes the highest one, and reads every range at it |
+
+Each leader confirms its leadership with a quorum, and answers a timestamp at or above every commit that
+is applied on its ranges. The highest answer is therefore at or above every write that was acknowledged
+before the scan. A commit timestamp comes from the clock of its coordinator, which can be ahead of the
+clock of the leader. Each node keeps the highest such commit for each partition
+(`PartitionHistoryBounds.HighestLeadingCommit`), and the answer is not below it.
+
+A first page over several ranges has these properties:
+
+- It costs one more round trip. The locator asks all the leaders at the same time.
+- It answers `MustRetry` when one of the ranges has no leader that confirms, also when the page ends
+  before that range.
+- It waits for each transaction in its commit whose commit timestamp can be at or below the snapshot. The
+  first page over one range waits only when the transaction is already prepared on the range.
+- In a transaction, it shows the staged writes of the transaction and pins the rows that it serves. A row
+  that changed after the snapshot gets no pin.
+- A leader refuses a read more than 5 seconds ahead of its clock (`CommitAdmission.MaxClockLeadMs`). After
+  a commit with a larger lead, the scans of its range answer `MustRetry` until the clock is near the commit.
+
+A long scan can answer `SnapshotTooOld` when the history at its timestamp is no longer kept. Use a snapshot
+hold for such a scan.
+
+A scan of ephemeral keys over several ranges has no common timestamp. Each page reads the current state of
+each range. The same applies while a leader runs a version that does not know `GetScanSnapshot`.
+
+#### Page limits
+
 The limit of a page has the same meaning for one range and for several ranges:
 
 | Limit | Meaning |

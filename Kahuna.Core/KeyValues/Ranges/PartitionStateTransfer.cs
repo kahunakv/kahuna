@@ -144,6 +144,12 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     // The exporter's unbounded commit ceiling of a partition, written into the snapshot header.
     private Func<int, HLCTimestamp>? unboundedCeilingOf;
 
+    // The highest commit applied on a partition that leads its log entry: read by the exporter for the snapshot header,
+    // and raised by the importer from it.
+    private Func<int, HLCTimestamp>? leadingCommitOf;
+
+    private Action<int, HLCTimestamp>? raiseLeadingCommit;
+
     /// <summary>Wires the watch-resume history of the partitions (manager construction): the importer records each
     /// install with <paramref name="recorder"/> before it reports success, and the exporter writes
     /// <paramref name="ceilingOf"/> into the header.</summary>
@@ -151,6 +157,14 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     {
         installRecorder = recorder;
         unboundedCeilingOf = ceilingOf;
+    }
+
+    /// <summary>Wires the highest commit of each partition that leads its log entry (manager construction): the
+    /// exporter writes it into the header, and the importer raises its own to the value of the header.</summary>
+    internal void AttachLeadingCommit(Func<int, HLCTimestamp> highestOf, Action<int, HLCTimestamp> raise)
+    {
+        leadingCommitOf = highestOf;
+        raiseLeadingCommit = raise;
     }
 
     /// <summary>
@@ -354,6 +368,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             await drainPersistence().ConfigureAwait(false);
 
             HLCTimestamp ceiling = unboundedCeilingOf?.Invoke(partitionId) ?? HLCTimestamp.Zero;
+            HLCTimestamp leading = leadingCommitOf?.Invoke(partitionId) ?? HLCTimestamp.Zero;
 
             PartitionStateHeader header = new()
             {
@@ -361,7 +376,10 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
                 UpToIndex = upToIndex,
                 UnboundedCeilingNode = ceiling.N,
                 UnboundedCeilingPhysical = ceiling.L,
-                UnboundedCeilingCounter = ceiling.C
+                UnboundedCeilingCounter = ceiling.C,
+                HighestLeadingCommitNode = leading.N,
+                HighestLeadingCommitPhysical = leading.L,
+                HighestLeadingCommitCounter = leading.C
             };
 
             if (history is { } plan)
@@ -906,6 +924,10 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             // node must not serve the partition.
             foreach (Func<int, Task> hook in residentStateInvalidationHooks)
                 await hook(partitionId).ConfigureAwait(false);
+
+            raiseLeadingCommit?.Invoke(
+                partitionId,
+                new HLCTimestamp(header.HighestLeadingCommitNode, header.HighestLeadingCommitPhysical, header.HighestLeadingCommitCounter));
 
             // Durable before the marker clears: a watch resume must never treat the replaced history as complete.
             installRecorder?.Invoke(

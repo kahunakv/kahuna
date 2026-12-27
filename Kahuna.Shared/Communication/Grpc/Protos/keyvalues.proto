@@ -50,6 +50,7 @@ service KeyValuer {
   rpc GetPreparedIntentPresence (GrpcGetPreparedIntentPresenceRequest) returns (GrpcGetPreparedIntentPresenceResponse);
   rpc ConfirmRangeQuiesce (GrpcConfirmRangeQuiesceRequest) returns (GrpcConfirmRangeQuiesceResponse);
   rpc SettleDecidedBlockers (GrpcSettleDecidedBlockersRequest) returns (GrpcSettleDecidedBlockersResponse);
+  rpc GetScanSnapshot (GrpcGetScanSnapshotRequest) returns (GrpcGetScanSnapshotResponse);
   rpc Watch (stream GrpcWatchRequest) returns (stream GrpcWatchResponse);
   rpc HistoryHold (GrpcHistoryHoldRequest) returns (GrpcHistoryHoldResponse);
 }
@@ -402,6 +403,9 @@ enum GrpcKeyValueReadMode {
   // One timestamp per statement: own staged writes visible, every other key at the timestamp, earlier read
   // observations neither served, checked nor created. Requires a read timestamp.
   GRPC_READ_MODE_STATEMENT_SNAPSHOT = 1;
+  // First page of a latest scan over several ranges, read at the timestamp of the scan: own staged writes are
+  // visible, and the rows are pinned as a latest read pins them. Requires a read timestamp.
+  GRPC_READ_MODE_SCAN_SNAPSHOT = 2;
 }
 
 message GrpcTryProbeManyResponse {
@@ -2382,6 +2386,21 @@ message GrpcSettleDecidedBlockersResponse {
   int32 Settled = 2;
   int32 Decided = 3;
   int32 Undecided = 4;
+}
+
+// Asked by a node that starts a latest scan over several ranges, of the leader of some of them: a timestamp
+// at or above every commit that is applied on PartitionIds.
+message GrpcGetScanSnapshotRequest {
+  repeated int32 PartitionIds = 1;
+}
+
+message GrpcGetScanSnapshotResponse {
+  // TYPE_GOT when a quorum confirms that the node leads every partition of the request; TYPE_MUST_RETRY in
+  // every other state, and the timestamp is then zero.
+  GrpcKeyValueResponseType Type = 1;
+  int32 TimestampNode = 2;
+  int64 TimestampPhysical = 3;
+  uint32 TimestampCounter = 4;
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -135,6 +135,12 @@ internal sealed partial class KeyValuesManager
         int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken) =>
         rangeStateTransfer.ConfirmRangeQuiesceLocalAsync(partitionId, keySpace, startKey, endKey, owner, cancellationToken);
 
+    /// <summary>The leader's half of the snapshot of a latest scan over several ranges; see
+    /// <see cref="IKahuna.GetScanSnapshot"/>.</summary>
+    public Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> GetScanSnapshot(
+        IReadOnlyList<int> partitionIds, CancellationToken cancellationToken) =>
+        locator.GetScanSnapshot(partitionIds, cancellationToken);
+
     internal IReadOnlyCollection<CompletionReceiptRecord> GetLocalCompletionReceiptsForRange(string? startKey, string? endKey) =>
         rangeStateTransfer.GetLocalCompletionReceiptsForRange(startKey, endKey);
 

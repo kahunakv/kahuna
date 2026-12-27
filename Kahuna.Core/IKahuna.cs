@@ -125,6 +125,13 @@ public interface IKahuna
     /// limit. A negative limit is refused with <see cref="KeyValueResponseType.InvalidInput"/>. The meaning is the same
     /// for a key space with one range and for a split one.</para>
     ///
+    /// <para>With a zero <paramref name="readTimestamp"/> the page shows the current state, and its cursor carries the
+    /// timestamp at which the next pages must read to show the same snapshot. When the request covers several ranges
+    /// with persistent keys, the leaders of all of them give that timestamp first (see <see cref="GetScanSnapshot"/>)
+    /// and the page is read at it: the page answers <see cref="KeyValueResponseType.MustRetry"/> when one of the ranges
+    /// has no leader that confirms. A page of ephemeral keys over several ranges has a zero timestamp in its cursor,
+    /// and each page then reads the current state.</para>
+    ///
     /// <para>A page can have no items and more rows after it, because a scan stops after a number of keys that are not
     /// live. The end of the range is a page with <see cref="KeyValueGetByRangeResult.HasMore"/> false. Every other page
     /// has a <see cref="KeyValueGetByRangeResult.NextCursor"/>, and the next page starts strictly after the key in
@@ -151,7 +158,9 @@ public interface IKahuna
     /// <see cref="IAsyncEnumerable{T}"/>, fetching results in cursor-paged batches of
     /// <paramref name="pageSize"/> items. When <paramref name="readTimestamp"/> is non-Zero the whole
     /// scan is pinned to that snapshot; when Zero the snapshot is captured on the first page. Either
-    /// way it is held fixed across all subsequent pages for a consistent read.
+    /// way it is held fixed across all subsequent pages for a consistent read. The exception is a scan of
+    /// ephemeral keys over several ranges with a zero timestamp: each page reads the current state (see
+    /// <see cref="LocateAndGetByRange"/>).
     ///
     /// <para>A <paramref name="pageSize"/> of zero or of <see cref="int.MaxValue"/> means what the limit of
     /// <see cref="LocateAndGetByRange"/> means. A negative one fails the scan with
@@ -892,6 +901,16 @@ public interface IKahuna
     /// </summary>
     public Task<KeyValueResponseType>
         ConfirmRangeQuiesce(int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken ct);
+
+    /// <summary>
+    /// Asked by a node that starts a latest scan over several ranges, of the node that leads
+    /// <paramref name="partitionIds"/>: a timestamp at or above every commit that is applied on those partitions, so a
+    /// read at it shows each write that was acknowledged before the call. Type is <see cref="KeyValueResponseType.Get"/>
+    /// when a quorum confirms that this node leads all of them, and <see cref="KeyValueResponseType.MustRetry"/> with a
+    /// zero timestamp otherwise.
+    /// </summary>
+    public Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)>
+        GetScanSnapshot(IReadOnlyList<int> partitionIds, CancellationToken ct);
 
     /// <summary>
     /// Asked by the finalizer of <paramref name="transactionId"/>, whose prepare of <paramref name="keys"/> was

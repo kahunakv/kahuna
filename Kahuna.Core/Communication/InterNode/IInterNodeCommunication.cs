@@ -329,4 +329,14 @@ public interface IInterNodeCommunication
     /// </summary>
     public Task<(KeyValueResponseType Type, int Settled, int Decided, int Undecided)> SettleDecidedBlockers(
         string node, int partitionId, IReadOnlyList<string> keys, HLCTimestamp transactionId, long epoch, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Asks <paramref name="node"/>, which leads <paramref name="partitionIds"/>, for a timestamp at or above every
+    /// commit that is applied on them (see <see cref="IKahuna.GetScanSnapshot"/>).
+    /// <see cref="KeyValueResponseType.MustRetry"/> when that node does not lead all of them and on a transport failure;
+    /// <see cref="KeyValueResponseType.DoesNotExist"/> when the node does not know the call, which is a node of an older
+    /// version.
+    /// </summary>
+    public Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> GetScanSnapshot(
+        string node, IReadOnlyList<int> partitionIds, CancellationToken cancellationToken);
 }

@@ -2492,4 +2492,27 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
         return UnansweredResults.SettleDecidedBlockers;
     }
+
+    /// <summary>
+    /// Test seam: when set, invoked with the target node and the partitions of each <see cref="GetScanSnapshot"/> call
+    /// before it is sent. A type that is not null is the answer, with a zero timestamp, so a test can play a node of an
+    /// older version (<c>DoesNotExist</c>) or a node that does not lead (<c>MustRetry</c>).
+    /// </summary>
+    public Func<string, IReadOnlyList<int>, KeyValueResponseType?>? ScanSnapshotAnswer { get; set; }
+
+    public async Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> GetScanSnapshot(
+        string node, IReadOnlyList<int> partitionIds, CancellationToken cancellationToken)
+    {
+        if (ScanSnapshotAnswer?.Invoke(node, partitionIds) is { } answer)
+            return (answer, HLCTimestamp.Zero);
+
+        if (TryGetNode(node, out IKahuna? kahunaNode))
+        {
+            using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
+
+            return await DispatchAsync(node, nameof(GetScanSnapshot), kahunaNode, target => target.GetScanSnapshot(partitionIds, cancellationToken), static () => UnansweredResults.GetScanSnapshot, cancellationToken);
+        }
+
+        return UnansweredResults.GetScanSnapshot;
+    }
 }

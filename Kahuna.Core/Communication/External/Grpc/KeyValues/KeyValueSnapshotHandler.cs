@@ -168,6 +168,21 @@ internal sealed class KeyValueSnapshotHandler
         return new() { Type = (GrpcKeyValueResponseType)type };
     }
 
+    internal async Task<GrpcGetScanSnapshotResponse> GetScanSnapshotCore(
+        GrpcGetScanSnapshotRequest request, ServerCallContext context)
+    {
+        (KeyValueResponseType type, HLCTimestamp timestamp) =
+            await keyValues.GetScanSnapshot(request.PartitionIds, context.CancellationToken).ConfigureAwait(false);
+
+        return new()
+        {
+            Type              = (GrpcKeyValueResponseType)type,
+            TimestampNode     = timestamp.N,
+            TimestampPhysical = timestamp.L,
+            TimestampCounter  = timestamp.C
+        };
+    }
+
     internal async Task<GrpcSettleDecidedBlockersResponse> SettleDecidedBlockersCore(
         GrpcSettleDecidedBlockersRequest request, ServerCallContext context)
     {

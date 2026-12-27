@@ -27,6 +27,12 @@ namespace Kahuna.Server.KeyValues.Watch;
 /// prepare, carried by a partition snapshot, and persisted at most every <see cref="PersistIntervalMs"/> (a restart
 /// also rebuilds it from the retained log).</para>
 ///
+/// <para><b>Highest leading commit.</b> The highest commit timestamp applied on the partition that is above the time of
+/// the log entry that carried it. The clock of this node is at or above the time of every entry it applied, so only
+/// such a commit can be above the clock. A scan that needs a timestamp at or above every applied commit takes the
+/// higher of the two. Kept in memory: a restart rebuilds it from the retained log, and a partition snapshot carries
+/// it.</para>
+///
 /// <para><b>Fails closed.</b> An existing file that cannot be read or parsed fences the node: no line of it is
 /// trusted, and each partition takes at least its current log end as its boundary the first time a replay asks, so
 /// no resume can lean on history from before the failure. The file keeps the fence and the partitions it already
@@ -46,6 +52,11 @@ internal sealed class PartitionHistoryBounds
 
     // Guards bounds, fenced, dirty and every file write: the file is always serialized from the state it writes.
     private readonly object stateLock = new();
+
+    // Guards leadingCommits alone, so a reader never waits for a file write.
+    private readonly object leadingCommitLock = new();
+
+    private readonly Dictionary<int, HLCTimestamp> leadingCommits = new();
 
     private readonly string? path;
 
@@ -116,6 +127,25 @@ internal sealed class PartitionHistoryBounds
             return bounds.TryGetValue(partitionId, out Bounds known) ? known.UnboundedCeiling : HLCTimestamp.Zero;
     }
 
+    /// <summary>The highest commit applied on <paramref name="partitionId"/> that leads its log entry, or zero when none
+    /// was applied.</summary>
+    public HLCTimestamp HighestLeadingCommit(int partitionId)
+    {
+        lock (leadingCommitLock)
+            return leadingCommits.GetValueOrDefault(partitionId, HLCTimestamp.Zero);
+    }
+
+    /// <summary>Raises <see cref="HighestLeadingCommit"/> of <paramref name="partitionId"/> to
+    /// <paramref name="commitTimestamp"/>.</summary>
+    public void RaiseLeadingCommit(int partitionId, HLCTimestamp commitTimestamp)
+    {
+        lock (leadingCommitLock)
+        {
+            if (commitTimestamp > leadingCommits.GetValueOrDefault(partitionId, HLCTimestamp.Zero))
+                leadingCommits[partitionId] = commitTimestamp;
+        }
+    }
+
     /// <summary>
     /// Records that a snapshot installed <paramref name="partitionId"/> through <paramref name="upToIndex"/>, with the
     /// exporter's unbounded commit ceiling. Durable when it returns; throws when the record cannot be persisted, so
@@ -138,12 +168,17 @@ internal sealed class PartitionHistoryBounds
     public void Record(int partitionId, long upToIndex) => RecordInstall(partitionId, upToIndex, HLCTimestamp.Zero);
 
     /// <summary>
-    /// Feeds one applied (or restored) entry that creates a commit: raises the partition's ceiling when the entry was
-    /// admitted with no bound and its commit leads its time by the bound or more. Called from the apply paths; costs
-    /// one comparison for every other entry.
+    /// Feeds one applied (or restored) entry that creates a commit: raises the partition's highest leading commit when
+    /// the commit is above the time of the entry, and its ceiling when the entry was admitted with no bound and the commit
+    /// leads the time by the bound or more. Called from the apply paths; costs one comparison for every other entry.
     /// </summary>
     public void ObserveCommit(int partitionId, HLCTimestamp entryTime, HLCTimestamp commitTimestamp, long admissionLagMs)
     {
+        if (commitTimestamp <= entryTime)
+            return;
+
+        RaiseLeadingCommit(partitionId, commitTimestamp);
+
         if (!CommitAdmission.IsUnboundedLead(entryTime, commitTimestamp, admissionLagMs))
             return;
 

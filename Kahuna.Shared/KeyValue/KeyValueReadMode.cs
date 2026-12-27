@@ -23,5 +23,14 @@ public enum KeyValueReadMode
     /// records the revision it served for commit-time validation. Requires a read timestamp; with a zero
     /// transaction id it behaves as <see cref="Default"/>.
     /// </summary>
-    StatementSnapshot = 1
+    StatementSnapshot = 1,
+
+    /// <summary>
+    /// A range page at the timestamp of a latest scan that covers several ranges. The node that starts the scan sets
+    /// it on the parts of the first page. The rows are the committed state at the timestamp, and the transaction's own
+    /// staged writes are visible. As on a page without a timestamp, a row that is the current state of its key is
+    /// pinned for the transaction. Requires a read timestamp; with a zero transaction id, and on every request that is
+    /// not a range page, it behaves as <see cref="Default"/>.
+    /// </summary>
+    ScanSnapshot = 2
 }

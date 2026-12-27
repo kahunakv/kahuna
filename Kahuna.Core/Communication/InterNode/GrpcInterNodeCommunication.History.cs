@@ -363,6 +363,39 @@ public partial class GrpcInterNodeCommunication
     }
 
     /// <summary>
+    /// Asks the leader of some ranges of a latest scan for the timestamp to read them at. A plain unary call, sent once
+    /// per leader for the first page of the scan. A node of an older version answers Unimplemented, reported as
+    /// <see cref="KeyValueResponseType.DoesNotExist"/>.
+    /// </summary>
+    public async Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> GetScanSnapshot(
+        string node, IReadOnlyList<int> partitionIds, CancellationToken cancellationToken)
+    {
+        GrpcGetScanSnapshotRequest request = new();
+        request.PartitionIds.AddRange(partitionIds);
+
+        try
+        {
+            global::KeyValuer.KeyValuerClient client = new(SharedChannels.GetChannel(ResolveNodeUrl(node), transportSecurity));
+
+            GrpcGetScanSnapshotResponse response = await client
+                .GetScanSnapshotAsync(request, headers: InterNodeHeaders.ForwardedCall, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            return ((KeyValueResponseType)response.Type, new(response.TimestampNode, response.TimestampPhysical, response.TimestampCounter));
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Unimplemented)
+        {
+            return (KeyValueResponseType.DoesNotExist, HLCTimestamp.Zero);
+        }
+        catch (RpcException ex) when (IsRetryableTransportFailure(ex))
+        {
+            LogForwardingTransportFailure("GetScanSnapshot", node, ex.StatusCode);
+
+            return UnansweredResults.GetScanSnapshot;
+        }
+    }
+
+    /// <summary>
     /// Asks the leader of a refused partition to settle the decided blockers of a prepare. A plain unary call: it
     /// is sent only when a prepare was refused, and its handling waits for a Raft round of its own, which must not
     /// hold a place in the ordered stream that carries the durable operations. A node of an older version answers
