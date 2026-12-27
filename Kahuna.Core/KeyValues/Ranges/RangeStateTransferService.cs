@@ -858,11 +858,18 @@ internal sealed class RangeStateTransferService
                     return false;
             }
 
-            if (!page.HasMore || page.Items.Count == 0)
+            if (!page.HasMore)
                 return true;
 
-            cursorKey = page.Items[^1].Item1;   // resume strictly after the last key
+            // A page with no rows can have more rows after it, so the page names the key to resume at.
+            cursorKey = page.GetResumeKey();
             cursorInclusive = false;
+
+            if (cursorKey is null)
+            {
+                logger.LogWarning("Range copy page has more rows and no key to resume at KeySpace={KeySpace}", keySpace);
+                return false;
+            }
         }
     }
 

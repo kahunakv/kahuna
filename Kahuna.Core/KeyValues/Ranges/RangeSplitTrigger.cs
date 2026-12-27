@@ -1352,9 +1352,7 @@ internal sealed class RangeSplitTrigger : IDisposable
             if (!page.HasMore)
                 break;
 
-            string? next = page.NextCursor is not null && KeyValueRangeCursor.TryDecode(page.NextCursor, out string cursorKey, out _, out _, out _)
-                ? cursorKey
-                : page.Items.Count > 0 ? page.Items[^1].Item1 : null;
+            string? next = page.GetResumeKey();
 
             // A page that names no key past the previous one cannot move the walk forward.
             if (next is null || (resumeAfter is not null && string.CompareOrdinal(next, resumeAfter) <= 0))

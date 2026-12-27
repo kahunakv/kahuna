@@ -712,10 +712,25 @@ locator resolves the **ordered set of descriptors** the scan spans, pages within
 **stitches** results in key order. `ClipRange` cuts the scan to the keys that each range owns, so each
 key is read from one partition only. When an inclusive `endKey` is the first key of a range, that
 range serves it, and the part of the range below ends before it. The partition below can still hold
-an old copy of that row. The cursor (`KeyValueRangeCursor`) encodes
-`(rangeGeneration, lastKey)`: if a split happens mid-scan, the generation miss triggers a
-re-resolve and the scan resumes from `lastKey`. Because the cursor is **key-based**, it
-survives splits — the boundaries are keys, not offsets.
+an old copy of that row.
+
+The cursor (`KeyValueRangeCursor`) names the last key that the page consumed, and the next page starts
+strictly after it. Each page looks up the ranges in the live map from that key, so a split or a merge
+between two pages needs no special step.
+
+The last consumed key can be a key that is not live. A part of a page stops at its limit or after a
+number of deleted keys, and rows that a committed transaction deleted count until the delete is settled.
+A page can therefore have no items and `HasMore` true. Code that reads a whole range must use `HasMore`
+as the end condition and `KeyValueGetByRangeResult.GetResumeKey()` as the next start. A page with no
+items is not the end of the range.
+
+The limit of a page has the same meaning for one range and for several ranges:
+
+| Limit | Meaning |
+|---|---|
+| `0` | The page size of the server (`KeyValueScanLimits.MaxRangePageSize`) |
+| `int.MaxValue` | No limit. Only a caller in the same process can ask for it; the endpoints reduce it to the page size of the server |
+| Negative | Refused with `InvalidInput` |
 
 ### Multi-range bucket reads (`LocateAndGetByBucket`)
 

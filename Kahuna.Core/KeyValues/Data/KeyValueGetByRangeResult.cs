@@ -26,7 +26,9 @@ public sealed class KeyValueGetByRangeResult
     public string? NextCursor { get; }
 
     /// <summary>
-    /// True when the result was capped by the page limit and more items remain.
+    /// True when the scan stopped before the end of the range: at the page limit, or after a number of keys that are
+    /// not live. A page can have no items and more rows after it, so the end of a range is a page with
+    /// <see cref="HasMore"/> false, and not a page with no items.
     /// </summary>
     public bool HasMore { get; }
 
@@ -57,5 +59,20 @@ public sealed class KeyValueGetByRangeResult
         HasMore = hasMore;
         Observation = observation;
         Blocker = blocker;
+    }
+
+    /// <summary>
+    /// The key the next page starts strictly after: the last key this page consumed, which is a returned row or a key
+    /// that is not live. Null when <see cref="HasMore"/> is false, and when the page names no such key.
+    /// </summary>
+    internal string? GetResumeKey()
+    {
+        if (!HasMore)
+            return null;
+
+        if (NextCursor is not null && KeyValueRangeCursor.TryDecode(NextCursor, out string lastKey, out _, out _, out _))
+            return lastKey;
+
+        return Items.Count > 0 ? Items[^1].Item1 : null;
     }
 }

@@ -59,4 +59,15 @@ public static class KeyValueScanLimits
         limit = requested == 0 || requested > MaxRangePageSize ? MaxRangePageSize : requested;
         return true;
     }
+
+    /// <summary>
+    /// Resolves the page size a caller in this process asked of the paginated range read. Zero and a negative limit
+    /// mean what they mean to a client (see <see cref="TryBoundRangePageLimit"/>). A larger request is kept, because
+    /// the caller holds the page in its own process, and <see cref="int.MaxValue"/> asks for a page with no limit.
+    /// </summary>
+    internal static bool TryResolveRangePageLimit(int requested, out int limit)
+    {
+        limit = requested == 0 ? MaxRangePageSize : requested;
+        return requested >= 0;
+    }
 }

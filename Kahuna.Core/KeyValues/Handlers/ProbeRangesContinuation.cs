@@ -196,18 +196,6 @@ internal sealed class ProbeRangesContinuation : ReadContinuation
         if (page.Type != KeyValueResponseType.Get)
             return KeyValueProbeRangeResult.MustRetry with { Type = page.Type, Locked = locked };
 
-        string? resumeKey = null;
-
-        if (page.HasMore)
-        {
-            // The cursor names the last key the page consumed, a returned row or a dead row the walk stopped on; the
-            // rest of the seek starts strictly after it.
-            if (page.NextCursor is not null && KeyValueRangeCursor.TryDecode(page.NextCursor, out string lastKey, out _, out _, out _))
-                resumeKey = lastKey;
-            else if (page.Items.Count > 0)
-                resumeKey = page.Items[^1].Item1;
-        }
-
-        return new(KeyValueResponseType.Get, page.Items, page.HasMore, resumeKey, default, locked);
+        return new(KeyValueResponseType.Get, page.Items, page.HasMore, page.GetResumeKey(), default, locked);
     }
 }

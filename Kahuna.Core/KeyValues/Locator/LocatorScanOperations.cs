@@ -231,6 +231,9 @@ internal sealed class LocatorScanOperations
     ///
     /// <para><paramref name="snapshotAtLeader"/> replaces <paramref name="readTimestamp"/> with a snapshot
     /// minted on each serving leader, after its leadership check; see <see cref="IKahuna.LocateAndGetByRange"/>.</para>
+    ///
+    /// <para>A <paramref name="limit"/> of zero asks for the page size of the server, <see cref="int.MaxValue"/> for a
+    /// page with no limit, and a negative one is refused with <c>InvalidInput</c>.</para>
     /// </summary>
     public async Task<KeyValueGetByRangeResult> LocateAndGetByRange(
         HLCTimestamp transactionId,
@@ -252,6 +255,9 @@ internal sealed class LocatorScanOperations
         // A statement read without a timestamp has no snapshot to read at; refused before it is routed.
         // A leader-minted snapshot supplies the timestamp on the serving node, so it is well formed here.
         if (!snapshotAtLeader && !KeyValueReadModeChecks.IsWellFormed(readMode, readTimestamp))
+            return new(KeyValueResponseType.InvalidInput, [], null, false);
+
+        if (!KeyValueScanLimits.TryResolveRangePageLimit(limit, out limit))
             return new(KeyValueResponseType.InvalidInput, [], null, false);
 
         // Fast path: unsplit space (or hash space) — single partition, no fan-out overhead.
@@ -285,24 +291,27 @@ internal sealed class LocatorScanOperations
             return new(KeyValueResponseType.Get, [], null, false, default(KeyValueScanObservation));
 
         var accumulated = new List<(string, ReadOnlyKeyValueEntry)>();
-        int remaining   = limit > 0 ? limit : int.MaxValue;
-        bool hasMore    = false;
+        int remaining   = limit;
+        // The key the next page starts strictly after. Null while the scan has not stopped before the end.
+        string? resumeKey = null;
         // The stitched page costs the sum of its parts; one part with an unknown cost makes the sum unknown.
         KeyValueScanObservation? observation = default(KeyValueScanObservation);
 
         foreach (RangeDescriptor descriptor in descriptors)
         {
-            if (remaining <= 0) { hasMore = true; break; }
+            if (remaining <= 0)
+            {
+                resumeKey = accumulated[^1].Item1;
+                break;
+            }
 
             (string? clStart, bool clStartInc, string? clEnd, bool clEndInc) =
                 ClipRange(startKey, startInclusive, endKey, endInclusive, descriptor);
 
-            int pageLimit = remaining == int.MaxValue ? 0 : remaining;
-
             KeyValueGetByRangeResult part = await QueryDescriptorRange(
                 descriptor.PartitionId, transactionId, prefix,
                 clStart, clStartInc, clEnd, clEndInc,
-                pageLimit, readTimestamp, durability, cancellationToken, snapshotAtLeader, readMode);
+                remaining, readTimestamp, durability, cancellationToken, snapshotAtLeader, readMode);
 
             observation = KeyValueScanObservation.Combine(observation, part.Observation);
 
@@ -320,27 +329,35 @@ internal sealed class LocatorScanOperations
 
             accumulated.AddRange(part.Items);
 
-            if (limit > 0)
+            // A page with no limit has none in any of its parts.
+            if (limit != int.MaxValue)
                 remaining -= part.Items.Count;
 
-            if (part.HasMore) { hasMore = true; break; }
+            if (part.HasMore)
+            {
+                // The part names the last key it consumed. When the keys at its end are not live, that key is past the
+                // last row of the part, and the part can have no rows at all.
+                resumeKey = part.GetResumeKey();
+
+                // The rows after this part cannot be reached without that key, and a page with no cursor reads as the
+                // end of the range.
+                if (resumeKey is null)
+                    return new(KeyValueResponseType.Errored, [], null, false, observation);
+
+                break;
+            }
         }
 
-        if (accumulated.Count == 0)
-            return new(KeyValueResponseType.Get, [], null, false, observation);
+        if (resumeKey is null)
+            return new(KeyValueResponseType.Get, accumulated, null, false, observation);
 
-        string? cursor = null;
-        if (hasMore)
-        {
-            string lastKey = accumulated[^1].Item1;
-            HLCTimestamp ts = readTimestamp.IsNull() ? HLCTimestamp.Zero : readTimestamp;
-            // Intentionally generation-free: each page re-resolves FindIntersecting from lastKey
-            // against the live map, so a split between pages is handled unconditionally — no
-            // generation miss-detection needed. Do not add rangeGeneration here.
-            cursor = KeyValueRangeCursor.Encode(lastKey, durability, prefix, ts);
-        }
+        HLCTimestamp ts = readTimestamp.IsNull() ? HLCTimestamp.Zero : readTimestamp;
+        // Intentionally generation-free: each page re-resolves FindIntersecting from the resume key
+        // against the live map, so a split between pages is handled unconditionally — no
+        // generation miss-detection needed. Do not add rangeGeneration here.
+        string cursor = KeyValueRangeCursor.Encode(resumeKey, durability, prefix, ts);
 
-        return new(KeyValueResponseType.Get, accumulated, cursor, hasMore, observation);
+        return new(KeyValueResponseType.Get, accumulated, cursor, true, observation);
     }
 
     /// <summary>

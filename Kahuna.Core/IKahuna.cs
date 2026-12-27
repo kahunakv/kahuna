@@ -120,6 +120,16 @@ public interface IKahuna
     /// <summary>
     /// Reads one page of a range scan from the partition leaders that serve it.
     ///
+    /// <para>A <paramref name="limit"/> of zero asks for the page size of the server
+    /// (<see cref="KeyValueScanLimits.MaxRangePageSize"/>), and <see cref="int.MaxValue"/> asks for a page with no
+    /// limit. A negative limit is refused with <see cref="KeyValueResponseType.InvalidInput"/>. The meaning is the same
+    /// for a key space with one range and for a split one.</para>
+    ///
+    /// <para>A page can have no items and more rows after it, because a scan stops after a number of keys that are not
+    /// live. The end of the range is a page with <see cref="KeyValueGetByRangeResult.HasMore"/> false. Every other page
+    /// has a <see cref="KeyValueGetByRangeResult.NextCursor"/>, and the next page starts strictly after the key in
+    /// it.</para>
+    ///
     /// <para><paramref name="snapshotAtLeader"/> asks each serving leader to mint the page's snapshot on its own
     /// clock, after its leadership is confirmed, instead of reading at <paramref name="readTimestamp"/> (which
     /// is then ignored). Such a page is a snapshot read that orders after every write intent already planted
@@ -142,6 +152,10 @@ public interface IKahuna
     /// <paramref name="pageSize"/> items. When <paramref name="readTimestamp"/> is non-Zero the whole
     /// scan is pinned to that snapshot; when Zero the snapshot is captured on the first page. Either
     /// way it is held fixed across all subsequent pages for a consistent read.
+    ///
+    /// <para>A <paramref name="pageSize"/> of zero or of <see cref="int.MaxValue"/> means what the limit of
+    /// <see cref="LocateAndGetByRange"/> means. A negative one fails the scan with
+    /// <see cref="KeyValueResponseType.InvalidInput"/>.</para>
     ///
     /// <para>When <paramref name="observations"/> is given, the scan adds each served page's
     /// <see cref="KeyValueScanObservation"/> and retry count to it; read it after the enumeration ends.

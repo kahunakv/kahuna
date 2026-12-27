@@ -676,17 +676,18 @@ internal sealed class RangeMerger
                 ct,
                 snapshotAtLeader: true);
 
-            // A refused page (anything but Get) leaves the count unfinished; an empty Get page is the
-            // genuine end of the range.
+            // A refused page (anything but Get) leaves the count unfinished.
             if (page.Type != KeyValueResponseType.Get)
                 return (count, false);
 
-            if (page.Items.Count == 0)
-                break;
-
             count  += page.Items.Count;
-            cursor  = page.Items[^1].Item1;
             hasMore = page.HasMore;
+
+            // A page with no rows can have more rows after it, so the page names the key to resume at. Without
+            // that key the count is unfinished.
+            cursor = page.GetResumeKey();
+            if (hasMore && cursor is null)
+                return (count, false);
         }
 
         return (count, true);

@@ -161,21 +161,16 @@ internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
                 throw new KahunaServerException(
                     $"ExportRange: page for [{cursorKey ?? "-inf"},{endKey ?? "+inf"}) could not be served ({page.Type}, {KeyValueScanBlocker.Describe(page.Blocker)}); refusing to emit a truncated snapshot.");
 
-            if (page.Items.Count == 0)
-            {
-                // Genuinely empty (a served page with no rows): emit the terminal empty page so the
-                // importer always sees a hasMore=false sentinel and never has to detect EOF.
-                WritePage(stream, [], hasMore: false);
-                break;
-            }
+            // The last page is written also when it has no rows, so the importer always sees a hasMore=false
+            // sentinel and never has to detect EOF. A page with no rows and more rows after it adds nothing.
+            if (page.Items.Count > 0 || !page.HasMore)
+                WritePage(stream, page.Items, page.HasMore);
 
-            bool hasMore = page.HasMore && page.Items.Count > 0;
-            WritePage(stream, page.Items, hasMore);
-
-            if (!hasMore)
+            if (!page.HasMore)
                 break;
 
-            cursorKey = page.Items[^1].Item1;   // resume strictly after the last key
+            cursorKey = page.GetResumeKey() ?? throw new KahunaServerException(
+                $"ExportRange: page for [{cursorKey ?? "-inf"},{endKey ?? "+inf"}) has more rows and no key to resume at; refusing to emit a truncated snapshot.");
             cursorInclusive = false;
         }
 

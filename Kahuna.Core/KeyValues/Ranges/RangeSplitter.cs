@@ -749,8 +749,9 @@ internal sealed class RangeSplitter
         // the window makes the whole page retryable, and so do a leadership change or a partition still
         // restoring. Reading those as "this half is empty" refuses the split for a structural reason that
         // is not true, and the halves most likely to carry an in-flight write are the busy ones this exists
-        // to split.
-        return result.Type == KeyValueResponseType.Get ? HalfProbe.Empty : HalfProbe.Indeterminate;
+        // to split. A served page with no items and more rows after it is not an empty half either: the rows it
+        // read were deleted by a transaction that is not settled yet.
+        return result.Type == KeyValueResponseType.Get && !result.HasMore ? HalfProbe.Empty : HalfProbe.Indeterminate;
     }
 
     private static bool ValidateSplitKey(RangeDescriptor descriptor, string splitKey, out string? error)
@@ -806,7 +807,8 @@ internal sealed class RangeSplitter
 
 /// <summary>
 /// Whether one half of a range being split holds any key. <see cref="Indeterminate"/> is the answer a
-/// scan gives when it could not be served at all, which must not be confused with an empty half.
+/// scan gives when it could not be served at all, or when it stopped before the end of the half with no live
+/// key found. Neither one must be confused with an empty half.
 /// </summary>
 internal enum HalfProbe
 {

@@ -1,6 +1,7 @@
 
 using System.Text;
 using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Shared.KeyValue;
 using Kommander;
 using Kommander.Time;
@@ -183,6 +184,80 @@ public class TestGetByRangeMultiNode : BaseCluster
             (string _, ReadOnlyKeyValueEntry? entry) = p1.Items.FirstOrDefault(i => i.Item1 == updatedKey);
             if (entry is not null)
                 Assert.NotEqual("post-snapshot", Encoding.UTF8.GetString(entry.Value ?? []));
+        }
+        finally
+        {
+            await LeaveCluster(n1, n2, n3);
+        }
+    }
+
+    /// <summary>
+    /// The page of a key space with two ranges is made from one part for each range. Each node asks for it, so at least
+    /// one node gets every part from another node. The limit reaches the leader of each part with its meaning.
+    /// </summary>
+    [Theory]
+    [InlineData(KeyValueDurability.Persistent)]
+    [InlineData(KeyValueDurability.Ephemeral)]
+    public async Task TestGetByRangeMultiNodeAcrossTwoRanges(KeyValueDurability durability)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft n1, IRaft n2, IRaft n3, IKahuna k1, IKahuna k2, IKahuna k3) =
+            await AssembleThreNodeCluster("memory", 4, raftLogger, kahunaLogger);
+
+        try
+        {
+            const string prefix = "rng:ranges";
+            const int    total  = 8;
+
+            IRaft[]         rafts    = [n1, n2, n3];
+            KahunaManager[] managers = [(KahunaManager)k1, (KahunaManager)k2, (KahunaManager)k3];
+
+            foreach (KahunaManager manager in managers)
+                manager.RegisterKeyRange(prefix);
+
+            RangeDescriptor[] ranges =
+            [
+                new() { KeySpace = prefix, StartKey = null, EndKey = $"{prefix}/0004", PartitionId = 1, Generation = 1 },
+                new() { KeySpace = prefix, StartKey = $"{prefix}/0004", EndKey = null, PartitionId = 2, Generation = 1 }
+            ];
+
+            await WaitUntilAsync(async () =>
+            {
+                for (int i = 0; i < rafts.Length; i++)
+                {
+                    if (await rafts[i].AmILeaderIfHosted(RangeMapStore.MetaPartitionId, ct))
+                        return await managers[i].RangeMapStore.MutateAsync(_ => ranges, ct);
+                }
+
+                return false;
+            }, timeoutMs: 30_000);
+
+            foreach (KahunaManager manager in managers)
+                await WaitUntilAsync(() => manager.RangeMapStore.Current.FindAll(prefix).Count == ranges.Length, timeoutMs: 30_000);
+
+            await SeedKeys(k1, prefix, total, durability);
+
+            List<string> expected = [.. Enumerable.Range(0, total).Select(static i => $"{prefix}/{i:D4}")];
+
+            foreach (KahunaManager manager in managers)
+            {
+                foreach (int limit in new[] { 0, total, int.MaxValue })
+                {
+                    KeyValueGetByRangeResult all = await RetryOnMustRetryAsync(
+                        () => manager.LocateAndGetByRange(
+                            HLCTimestamp.Zero, prefix, null, true, null, false, limit, HLCTimestamp.Zero, durability, ct),
+                        static page => page.Type, timeoutMs: 30_000);
+
+                    Assert.Equal(KeyValueResponseType.Get, all.Type);
+                    Assert.Equal(expected, all.Items.Select(static item => item.Item1));
+                    Assert.False(all.HasMore);
+                }
+
+                KeyValueGetByRangeResult refused = await manager.LocateAndGetByRange(
+                    HLCTimestamp.Zero, prefix, null, true, null, false, -1, HLCTimestamp.Zero, durability, ct);
+                Assert.Equal(KeyValueResponseType.InvalidInput, refused.Type);
+            }
         }
         finally
         {
