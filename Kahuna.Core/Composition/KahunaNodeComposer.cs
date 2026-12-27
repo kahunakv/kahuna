@@ -242,6 +242,15 @@ internal static class KahunaNodeComposer
             durabilityProvider.NoteInstalledThrough(partitionId, upToIndex);
         });
 
+        // The purge of a lost partition removes the persisted floor before it deletes a row. The live watermark and the
+        // cached floor go with it: a node that hosts the partition again applies its log from the first entry, and a
+        // watermark kept from the earlier copy would count those entries as durable before their rows are written.
+        keyValues.PartitionStateTransfer.AddProjectionPurgeObserver(partitionId =>
+        {
+            durabilityTracker.Forget(partitionId);
+            durabilityProvider.Forget(partitionId);
+        });
+
         return new KahunaNodeComponents(
             persistenceBackend,
             backendReadScheduler,

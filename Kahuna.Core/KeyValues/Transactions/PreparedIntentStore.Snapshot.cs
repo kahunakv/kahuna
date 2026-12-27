@@ -1023,9 +1023,9 @@ internal sealed partial class PreparedIntentStore
     /// <summary>
     /// Drops every intent whose key satisfies <paramref name="shouldRemove"/> and returns how many were
     /// removed. This is the un-host purge: when this node stops being a replica of the keys' partition, the
-    /// intents' resolution lives with the partition's replicas (and returns in a seeding snapshot on any
-    /// re-gain), so the local copies are dead retention. Byte accounting is adjusted and the change stamp
-    /// bumped so the next per-partition snapshot rewrites the emptied slice.
+    /// intents' resolution lives with the partition's replicas (and returns on any re-gain, in a seeding
+    /// snapshot or with the partition's log), so the local copies are dead retention. Byte accounting is
+    /// adjusted and the change stamp bumped so the next per-partition snapshot rewrites the emptied slice.
     /// </summary>
     public int PurgeWhere(Func<string, bool> shouldRemove)
     {

@@ -1110,9 +1110,9 @@ internal sealed class TransactionRecordStore
     /// <summary>
     /// Drops every record whose anchor satisfies <paramref name="shouldRemoveAnchor"/> and returns how many
     /// were removed. This is the un-host purge: when this node stops being a replica of the anchors'
-    /// partition, the canonical decisions live on the partition's replicas (and return in a seeding snapshot
-    /// on any re-gain), so the local copies are dead retention. Bumps the change stamp so the next per-
-    /// partition snapshot rewrites the emptied slice.
+    /// partition, the canonical decisions live on the partition's replicas (and return on any re-gain, in a
+    /// seeding snapshot or with the partition's log), so the local copies are dead retention. Bumps the change
+    /// stamp so the next per-partition snapshot rewrites the emptied slice.
     /// </summary>
     public int PurgeWhere(Func<string, bool> shouldRemoveAnchor)
     {

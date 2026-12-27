@@ -56,6 +56,8 @@ public sealed class TestHostedSetBackgroundGating
 
         public readonly PartitionDurabilityTracker Tracker = new();
 
+        public readonly MemoryPersistenceBackend Backend = new();
+
         public readonly BackgroundWriterActor Writer;
 
         public WriterHarness(TestBackupService.StubRaft raft, KahunaConfiguration config)
@@ -66,7 +68,7 @@ public sealed class TestHostedSetBackgroundGating
             scheduler.Start();
 
             IActorRef<BackgroundWriterActor, BackgroundWriteRequest> bg = actorSystem.Spawn<BackgroundWriterActor, BackgroundWriteRequest>(
-                "bg-hosted-gating", raft, scheduler, new MemoryPersistenceBackend(),
+                "bg-hosted-gating", raft, scheduler, Backend,
                 null!, null!, null!, null!,
                 config, NullLogger<IKahuna>.Instance, new FlushNotificationSink(), Tracker);
 
@@ -271,6 +273,25 @@ public sealed class TestHostedSetBackgroundGating
         Assert.True(writer.HasPartitionBookkeeping(1));
         Assert.Contains(1, tracker.ObservedPartitions);
         Assert.Equal(5, tracker.GetWatermark(1));
+    }
+
+    [Fact]
+    public async Task FlushAfterTheLoss_WritesNoFloorOfTheLostPartition()
+    {
+        TestBackupService.StubRaft raft = MakeRaft(1, 2);
+
+        using WriterHarness harness = new(raft, Config());
+
+        // The purge of partition 2 removed its floor. An apply that was in progress at the loss leaves a flushed entry
+        // in the tracker after that, and its floor would vouch for the rows that the purge deletes.
+        raft.HostsPartitionOverride = partitionId => partitionId != 2;
+        harness.Tracker.RegisterDurable(1, 5);
+        harness.Tracker.RegisterDurable(2, 7);
+
+        await harness.Writer.Receive(new(BackgroundWriteType.FlushForStateTransfer));
+
+        Assert.Equal(5, harness.Backend.GetDurabilityFloor(1));
+        Assert.Equal(-1, harness.Backend.GetDurabilityFloor(2));
     }
 
     [Fact]

@@ -1172,17 +1172,23 @@ internal sealed partial class PreparedIntentStore
     private long AppliedLogIndexOf(int partitionId) =>
         appliedLogIndexByPartition.TryGetValue(partitionId, out long index) ? index : 0;
 
-    /// <summary>Drops one partition's ledger slice — the un-host purge: when this node stops replicating the
-    /// partition its slice is dead retention (a re-gain installs the current one with the seeding snapshot).</summary>
+    /// <summary>Drops one partition's ledger slice and its applied log position — the un-host purge: when this node
+    /// stops replicating the partition the slice is dead retention. A re-gain installs the current slice with a
+    /// snapshot, or rebuilds it from the partition's log. The position goes with the slice, because a checkpoint of the
+    /// new copy certifies the entries at or below it as reflected: a position kept from the earlier copy would certify
+    /// entries that the new copy did not apply yet, and a restart would then install none of their prepares.</summary>
     internal void PurgePartitionLedger(int partitionId)
     {
         lock (applyGate)
         {
+            bool positionDropped = appliedLogIndexByPartition.TryRemove(partitionId, out _);
+
             if (ledgers.TryRemove(partitionId, out _))
-            {
                 RecomputeLedgerSizeFloorLocked();
-                StampPartitionDirty(partitionId);
-            }
+            else if (!positionDropped)
+                return;
+
+            StampPartitionDirty(partitionId);
         }
     }
 

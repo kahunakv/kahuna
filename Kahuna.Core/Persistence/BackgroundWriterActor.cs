@@ -1223,7 +1223,7 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
     }
 
     /// <summary>
-    /// Writes to the backend the floor of every partition whose watermark advanced past its last persisted floor
+    /// Writes to the backend the floor of every hosted partition whose watermark advanced past its last persisted floor
     /// (see <b>Floor persistence</b> in <see cref="AdvanceDurabilityFloors"/>). A failed write is retried at the
     /// next flush cycle, because the list is computed again from the tracker.
     /// </summary>
@@ -1236,6 +1236,11 @@ internal sealed class BackgroundWriterActor : IActor<BackgroundWriteRequest>
 
         foreach (int partitionId in durabilityTracker.ObservedPartitions)
         {
+            // The purge of a lost partition removes its floor and then its rows. A floor written again after that would
+            // vouch for the deleted rows when this node hosts the partition again.
+            if (raft.IsInitialized && !raft.HostsPartition(partitionId))
+                continue;
+
             long watermark = durabilityTracker.GetWatermark(partitionId);
 
             if (watermark >= 0 && watermark > lastPersistedFloors.GetValueOrDefault(partitionId, -1))

@@ -348,11 +348,12 @@ alone rejected a bundled commit. Such a replica misses acknowledged writes and h
 transactions' intents as read-only keys, and nothing else in normal operation reveals that.
 
 The applied id describes the projection the node holds now. When a node stops hosting a partition,
-the purge of its rows sets the applied id back to 0 before it deletes the first row. A replica that
-is added back to the partition later reports only the entries it applies again. Without the reset,
-it reports the id of its earlier tenure over an empty projection until the backfill arrives, and
-the comparison at the leader change gates a healthy replica. A whole-partition install sets the
-applied id to the install boundary, also when the id was above it.
+the purge of its rows sets the applied id back to 0 and drops the committed-head ledger before it
+deletes the first row. A replica that is added back to the partition later reports only the entries
+it applies again. Without the reset, it reports the id of its earlier tenure over an empty
+projection until the backfill arrives, and the comparison at the leader change gates a healthy
+replica. A whole-partition install sets the applied id to the install boundary, also when the id was
+above it.
 
 The live-intent fields are not a pure function of one partition's log. They count the intents whose
 keys route to the partition, and after a range move the log that carried an intent can be the source

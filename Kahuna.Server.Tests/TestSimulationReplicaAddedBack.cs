@@ -2,6 +2,7 @@ using System.Text;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Data;
 using Kahuna.Server.KeyValues.Ranges;
+using Kahuna.Server.Replication;
 using Kahuna.Server.Tests.Simulation;
 using Kahuna.Shared.KeyValue;
 using Kommander.Data;
@@ -36,17 +37,7 @@ public sealed class TestSimulationReplicaAddedBack
         using CancellationTokenSource deadline = Deadline();
         CancellationToken ct = deadline.Token;
 
-        await using KahunaSimulationCluster cluster = await KahunaSimulationCluster.StartAsync(new KahunaSimulationOptions
-        {
-            Seed = 97,
-            NodeCount = NodeCount,
-            PlacementPassIntervalMilliseconds = 500,
-            ConfigureNode = node =>
-            {
-                node.ReplicationFactor = NodeCount;
-                node.EnablePlacementRebalancer = true;
-            },
-        }, ct);
+        await using KahunaSimulationCluster cluster = await StartWithPlacementAsync(seed: 97, ct);
 
         string[] keys = TestSimulationCrashRecovery.PickKeysOnPartition(cluster, PartitionId, KeyCount);
         IKahuna kahuna = cluster.GetNode(0).Node!.Kahuna;
@@ -92,6 +83,123 @@ public sealed class TestSimulationReplicaAddedBack
         Assert.Empty(gated);
         Assert.Equal(KeyCount, CountPresent(trimmed, keys));
         Assert.True(dispatcher.AppliedIndex(PartitionId) > 0);
+    }
+
+    /// <summary>
+    /// The node hosts the partition again while the purge of its earlier copy is part of the way through the rows. The
+    /// new copy applies the log from its first entry, and each committed value must come back. The memory of the settled
+    /// transactions must not outlive the rows: it refuses the prepares of the log as repeats, and the settles then find
+    /// no value to write.
+    /// </summary>
+    [Fact]
+    public async Task ReplicaAddedBack_WhileThePurgeDeletesItsRows_HoldsEveryCommittedValue()
+    {
+        using CancellationTokenSource deadline = Deadline();
+        CancellationToken ct = deadline.Token;
+
+        await using KahunaSimulationCluster cluster = await StartWithPlacementAsync(seed: 103, ct);
+
+        string[] keys = TestSimulationCrashRecovery.PickKeysOnPartition(cluster, PartitionId, KeyCount);
+        string elsewhere = TestSimulationCrashRecovery.PickKeysOnPartition(cluster, PartitionId + 1, 1)[0];
+        IKahuna kahuna = cluster.GetNode(0).Node!.Kahuna;
+
+        // One transaction of a single partition, one over two partitions, and one write outside a transaction.
+        await CommitAsync(cluster, kahuna, [keys[0], keys[1]], "first", ct);
+        await CommitAsync(cluster, kahuna, [keys[0], keys[1]], "second", ct);
+        await CommitAsync(cluster, kahuna, [keys[2], keys[3], elsewhere], "both", ct);
+        await WriteAsync(cluster, kahuna, keys[4], ct);
+
+        string[] written = keys[..5];
+        await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () => cluster.Nodes.All(node =>
+            node.Raft!.GetPartitionReplicas(PartitionId).Count == NodeCount && CountRows(node, written) == written.Length) ? cluster : null, ct);
+
+        TaskCompletionSource<int> rowsDeleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        foreach (KahunaSimulationNode node in cluster.Nodes)
+        {
+            TransferOf(node).UnhostedRowPageDeletedForTesting = async partitionId =>
+            {
+                if (partitionId != PartitionId)
+                    return;
+
+                rowsDeleted.TrySetResult(partitionId);
+                await resume.Task;
+            };
+        }
+
+        await SetReplicationFactorAsync(cluster, NodeCount - 1, ct);
+        await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () => rowsDeleted.Task.IsCompleted ? cluster : null, ct);
+
+        KahunaSimulationNode trimmed = Assert.Single(cluster.Nodes, node => !node.Raft!.HostsPartition(PartitionId));
+        KahunaSimulationNode keeper = cluster.Nodes.First(node => node.Index != trimmed.Index);
+        Assert.Equal(0, CountRows(trimmed, written));
+
+        await SetReplicationFactorAsync(cluster, 0, ct);
+
+        await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () =>
+            trimmed.Raft!.HostsPartition(PartitionId)
+            && DispatcherOf(trimmed).AppliedIndex(PartitionId) >= DispatcherOf(keeper).AppliedIndex(PartitionId) ? cluster : null, ct);
+
+        // The purge goes on after the new copy applied the log, and it must not touch what the new copy wrote.
+        resume.SetResult();
+
+        await cluster.WaitForConvergenceAsync(400, ct);
+        Assert.Equal(written.Length, CountRows(trimmed, written));
+        Assert.Equal("second", Encoding.UTF8.GetString(trimmed.Storage.Backend!.Written.GetKeyValue(keys[0])!.Value!));
+    }
+
+    /// <summary>
+    /// The stopped copy of a partition can still deliver entries for a short time after the committed map took the
+    /// partition away from the node. They change nothing: an entry applied after the purge would leave a row, a
+    /// settled transaction and a durability floor for a partition that the node does not hold, and a copy that the node
+    /// gets later would build on them.
+    /// </summary>
+    [Fact]
+    public async Task EntriesOfAPartitionTheNodeLost_AreNotApplied()
+    {
+        using CancellationTokenSource deadline = Deadline();
+        CancellationToken ct = deadline.Token;
+
+        await using KahunaSimulationCluster cluster = await StartWithPlacementAsync(seed: 107, ct);
+
+        string[] keys = TestSimulationCrashRecovery.PickKeysOnPartition(cluster, PartitionId, KeyCount);
+        IKahuna kahuna = cluster.GetNode(0).Node!.Kahuna;
+
+        await CommitAsync(cluster, kahuna, [keys[0], keys[1]], "first", ct);
+        await WriteAsync(cluster, kahuna, keys[2], ct);
+
+        string[] written = keys[..3];
+        await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () => cluster.Nodes.All(node =>
+            node.Raft!.GetPartitionReplicas(PartitionId).Count == NodeCount && CountRows(node, written) == written.Length) ? cluster : null, ct);
+
+        await SetReplicationFactorAsync(cluster, NodeCount - 1, ct);
+        KahunaSimulationNode trimmed = await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () =>
+            cluster.Nodes.FirstOrDefault(node => !node.Raft!.HostsPartition(PartitionId)), ct);
+        KahunaSimulationNode keeper = cluster.Nodes.First(node => node.Index != trimmed.Index);
+
+        await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () => CountRows(trimmed, written) == 0 ? cluster : null, ct);
+        await cluster.RunStepsAsync(20, ct);
+
+        List<RaftLog> log = keeper.Wal.ReadLogsRange(PartitionId, 1);
+        Assert.Contains(log, entry => entry.LogType == ReplicationTypes.KeyValues);
+
+        foreach (RaftLog entry in log)
+        {
+            if (entry.LogType is null || entry.Type != RaftLogType.Committed)
+                continue;
+
+            Assert.True(await trimmed.Node!.Kahuna.OnReplicationReceived(PartitionId, entry));
+            Assert.True(await trimmed.Node!.Kahuna.OnLogRestored(PartitionId, entry));
+        }
+
+        // Longer than the flush interval of the writer.
+        await cluster.RunStepsAsync(40, ct);
+
+        Assert.Equal(0, CountRows(trimmed, written));
+        Assert.Equal(0, DispatcherOf(trimmed).AppliedIndex(PartitionId));
+        Assert.True(trimmed.Storage.Backend!.Written.GetDurabilityFloor(PartitionId) <= 0);
+        Assert.Empty(((KahunaManager)trimmed.Node!.Kahuna).KeyValues.DurablePreparedIntentStore.SnapshotLedger(PartitionId));
     }
 
     [Fact]
@@ -144,6 +252,30 @@ public sealed class TestSimulationReplicaAddedBack
         await cluster.WaitForConvergenceAsync(400, ct);
         Assert.Equal(KeyCount + 1, CountPresent(follower, keys));
     }
+
+    private static Task<KahunaSimulationCluster> StartWithPlacementAsync(int seed, CancellationToken ct) =>
+        KahunaSimulationCluster.StartAsync(new KahunaSimulationOptions
+        {
+            Seed = seed,
+            NodeCount = NodeCount,
+            PlacementPassIntervalMilliseconds = 500,
+            ConfigureNode = node =>
+            {
+                node.ReplicationFactor = NodeCount;
+                node.EnablePlacementRebalancer = true;
+            },
+        }, ct);
+
+    private static async Task CommitAsync(KahunaSimulationCluster cluster, IKahuna kahuna, string[] keys, string value, CancellationToken ct) =>
+        Assert.Equal(KeyValueResponseType.Committed, await cluster.RunAsync(
+            token => TestSimulatedInterNodeTransport.CommitWritesAsync(kahuna, keys, value, token), ct));
+
+    /// <summary>How many of <paramref name="keys"/> have a row with a value in the store of the node.</summary>
+    private static int CountRows(KahunaSimulationNode node, string[] keys) =>
+        keys.Count(key => node.Storage.Backend?.Written.GetKeyValue(key)?.Value is not null);
+
+    private static PartitionStateTransfer TransferOf(KahunaSimulationNode node) =>
+        ((KahunaManager)node.Node!.Kahuna).KeyValues.PartitionStateTransfer;
 
     private static KeyValueReplicationDispatcher DispatcherOf(KahunaSimulationNode node) =>
         ((KahunaManager)node.Node!.Kahuna).KeyValues.ReplicationDispatcher;

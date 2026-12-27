@@ -1,6 +1,7 @@
 
 using System.Text;
 using Kahuna;
+using Kommander.Data;
 using Kommander.Time;
 
 using Kahuna.Server.KeyValues;
@@ -10,6 +11,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Replication;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Locks;
 using Microsoft.Extensions.Logging;
@@ -66,20 +68,22 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
 
     /// <summary>A node whose purge walk starts from <paramref name="walkMap"/> and decides each page and the store
     /// purges against <paramref name="currentMap"/>.</summary>
-    private Node MakeNode(Func<RangeMap> walkMap, Func<RangeMap> currentMap, ConfirmedRangeMapAccess? mapAccess)
+    private Node MakeNode(
+        Func<RangeMap> walkMap, Func<RangeMap> currentMap, ConfirmedRangeMapAccess? mapAccess,
+        Func<IPersistenceBackend, Task>? drain = null, PreparedIntentStore? intentStore = null)
     {
         MemoryPersistenceBackend backend = new();
 
         CompletionReceiptStore receipts = new();
         TransactionRecordStore records = new();
-        PreparedIntentStore intents = new();
+        PreparedIntentStore intents = intentStore ?? new();
 
         PartitionDataEnumerator enumerator = new(backend, walkMap, new DataPartitionRouter(HashPoolSize));
 
         PartitionStateTransfer transfer = new(
             enumerator, backend, receipts, records, intents,
             currentMap, new DataPartitionRouter(HashPoolSize),
-            () => Task.CompletedTask,
+            () => drain is null ? Task.CompletedTask : drain(backend),
             tempDir, "rev", NullLogger<IKahuna>.Instance,
             mapAccess: mapAccess);
 
@@ -112,6 +116,25 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
         lastUsedNode: 0, lastUsedPhysical: 0, lastUsedCounter: 0,
         lastModifiedNode: 0, lastModifiedPhysical: 1, lastModifiedCounter: 0,
         state: (int)LockState.Locked);
+
+    private static PreparedIntent Intent(string key, long tx) => new(
+        Ts(tx), 1, key, ManifestHash: 42, RecordAnchorKey: key, CommitTimestamp: Ts(tx + 1),
+        State: KeyValueState.Set, Value: [7], Bucket: null, Revision: 1, Expires: HLCTimestamp.Zero,
+        NoRevision: false, BaseRevision: PreparedIntent.UnknownBaseRevision, BaseState: KeyValueState.Undefined,
+        RecoveryDeadline: HLCTimestamp.Zero, Resolution: PreparedIntentResolution.Pending);
+
+    private static RaftLog Entry(long index, PreparedIntentCommand command) =>
+        new() { Id = index, LogType = ReplicationTypes.PreparedIntent, LogData = [.. PreparedIntentStore.SerializeDelta([command])] };
+
+    /// <summary>Applies the prepare, the commit and the removal of one transaction as three entries of partition 2's
+    /// log, which leaves a committed head and a settled identity in the ledger of the partition.</summary>
+    private static void ApplySettled(PreparedIntentStore intents, string key, long tx, long firstIndex)
+    {
+        Assert.True(intents.Replicate(2, Entry(firstIndex, new PrepareIntentCommand(Intent(key, tx)))));
+        Assert.True(intents.Replicate(2, Entry(firstIndex + 1, new ResolveIntentCommand(Ts(tx), 1, key, Commit: true))));
+        Assert.True(intents.Replicate(2, Entry(firstIndex + 2, new RemoveIntentCommand(Ts(tx), 1, key))));
+        Assert.Single(intents.SnapshotLedger(2));
+    }
 
     /// <summary>First generated hash key space owned by / not owned by partition 2.</summary>
     private static string HashSpace(bool ownedByPartition2)
@@ -208,6 +231,71 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
         Assert.Equal(UnhostedPurgeStatus.Completed, (await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken)).Status);
 
         Assert.Null(node.Backend.GetKeyValue("ranged1/a"));
+    }
+
+    /// <summary>
+    /// The new copy of a partition that the node hosts again applies the log from its first entry. A purge that stopped
+    /// after it deleted rows must leave a store that accepts those entries: a remembered settlement refuses the prepare
+    /// as a repeat, and the value it carries is then lost on this node.
+    /// </summary>
+    [Fact]
+    public async Task StoppedPurge_LeavesAStoreThatAcceptsTheLogFromItsFirstEntry()
+    {
+        RangeMap map = BuildMap();
+        bool unhosted = true;
+        Node? node = null;
+
+        PreparedIntentStore intents = new(tempDir, "intents", NullLogger<IKahuna>.Instance);
+        intents.AttachPartitionResolver(_ => 2);
+
+        node = MakeNode(() => map, () => map, Access(now: Ts(5_000)), intentStore: intents);
+        node.Transfer.UnhostedRowPageDeletedForTesting = _ =>
+        {
+            unhosted = false;
+            return Task.CompletedTask;
+        };
+
+        Assert.True(node.Backend.StoreKeyValues([KvItem("ranged1/a")]));
+        Assert.True(node.Backend.StoreLocks([LockItem($"{HashSpace(ownedByPartition2: true)}/l")]));
+        ApplySettled(intents, "ranged1/a", tx: 1000, firstIndex: 1);
+        Assert.True(intents.PersistSnapshot(2));
+        Assert.Equal(3, intents.GetAppliedLogIndex(2));
+
+        UnhostedPurgeResult result = await node.Transfer.PurgeUnhostedPartitionAsync(2, () => unhosted, TestContext.Current.CancellationToken);
+
+        Assert.Equal(UnhostedPurgeStatus.Regained, result.Status);
+        Assert.Null(node.Backend.GetKeyValue("ranged1/a"));
+
+        // The position of the earlier copy would certify entries that the new copy did not apply.
+        Assert.Equal(0, intents.GetAppliedLogIndex(2));
+
+        Assert.True(intents.Replicate(2, Entry(1, new PrepareIntentCommand(Intent("ranged1/a", 1000)))));
+        Assert.NotNull(intents.Get("ranged1/a"));
+
+        // A restart in the middle of the purge loads the slice from the disk.
+        PreparedIntentStore restarted = new(tempDir, "intents", NullLogger<IKahuna>.Instance);
+        restarted.AttachPartitionResolver(_ => 2);
+        Assert.Empty(restarted.SnapshotLedger(2));
+        Assert.True(restarted.Replicate(2, Entry(1, new PrepareIntentCommand(Intent("ranged1/a", 1000)))));
+        Assert.NotNull(restarted.Get("ranged1/a"));
+    }
+
+    [Fact]
+    public async Task Purge_RemovesAFloorThatTheDrainOfTheWriterPersisted()
+    {
+        // The flush that the purge waits for also persists the floors that advanced.
+        RangeMap map = BuildMap();
+        Node node = MakeNode(() => map, () => map, mapAccess: null, drain: backend =>
+        {
+            Assert.True(backend.StoreDurabilityFloors([(2, 50)]));
+            return Task.CompletedTask;
+        });
+        Assert.True(node.Backend.StoreKeyValues([KvItem("ranged1/a")]));
+
+        Assert.Equal(UnhostedPurgeStatus.Completed, (await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken)).Status);
+
+        Assert.Null(node.Backend.GetKeyValue("ranged1/a"));
+        Assert.Equal(-1, node.Backend.GetDurabilityFloor(2));
     }
 
     // ── rows that a range move holds ─────────────────────────────────────────────
@@ -328,22 +416,30 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
     public async Task Purge_DeletesNothingMore_WhenThePartitionIsHostedAgainDuringAConfirmation(int regainedAt, int firstKeptRow)
     {
         // 300 rows make two pages. The confirmations come before the walk (1), before each page (2 and 3) and before
-        // the store purges (4). The node hosts the partition again during confirmation number regainedAt, and the log
-        // of the partition can write rows and store entries from then on.
+        // the last purge of the stores (4). The node hosts the partition again during confirmation number regainedAt, and
+        // the log of the partition can write rows and store entries from then on.
         RangeMap map = BuildMap();
         int confirmations = 0;
         bool unhosted = true;
-        bool floorAtAPage = false;
+        bool describedAtAPage = false;
+        HLCTimestamp earlierTx = Ts(1000), laterTx = Ts(2000);
         Node? node = null;
 
         node = MakeNode(() => map, () => map, Access(now: Ts(5_000), confirm: _ =>
         {
-            // A restore of the re-gained partition reads the floor: no row may go while the floor still vouches for it.
-            if (++confirmations >= 2 && node is not null && node.Backend.GetDurabilityFloor(2) >= 0)
-                floorAtAPage = true;
+            // A restore of the re-gained partition reads the floor, and its replay reads the stores: no row may go while
+            // one of them still vouches for it.
+            if (++confirmations >= 2 && node is not null
+                && (node.Backend.GetDurabilityFloor(2) >= 0
+                    || node.Receipts.Contains(earlierTx, "ranged1/a", KeyValueDurability.Persistent)
+                    || node.Intents.SnapshotLedger(2).Count > 0))
+                describedAtAPage = true;
 
             if (confirmations == regainedAt)
+            {
                 unhosted = false;
+                node!.Receipts.Record(laterTx, "ranged1/a", null, KeyValueDurability.Persistent);
+            }
 
             return Task.FromResult(true);
         }));
@@ -354,18 +450,22 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
         Assert.True(node.Backend.StoreKeyValues(rows));
         Assert.True(node.Backend.StoreDurabilityFloors([(2, 50)]));
 
-        HLCTimestamp tx = Ts(1000);
-        node.Receipts.Record(tx, "ranged1/a", null, KeyValueDurability.Persistent);
+        node.Receipts.Record(earlierTx, "ranged1/a", null, KeyValueDurability.Persistent);
+        ApplySettled(node.Intents, "ranged1/k0000", tx: 1000, firstIndex: 1);
 
         UnhostedPurgeResult result = await node.Transfer.PurgeUnhostedPartitionAsync(2, () => unhosted, TestContext.Current.CancellationToken);
 
         Assert.Equal(UnhostedPurgeStatus.Regained, result.Status);
         Assert.Equal(regainedAt, confirmations);
-        Assert.True(node.Receipts.Contains(tx, "ranged1/a", KeyValueDurability.Persistent));
-        Assert.False(floorAtAPage);
+        Assert.False(describedAtAPage);
 
-        // A re-gain before the walk starts keeps the floor, and the rows that it vouches for stay.
+        // What the new copy recorded stays.
+        Assert.True(node.Receipts.Contains(laterTx, "ranged1/a", KeyValueDurability.Persistent));
+
+        // A re-gain before the walk starts keeps the floor, the stores and the rows that they describe.
         Assert.Equal(regainedAt == 1 ? 50 : -1, node.Backend.GetDurabilityFloor(2));
+        Assert.Equal(regainedAt == 1, node.Receipts.Contains(earlierTx, "ranged1/a", KeyValueDurability.Persistent));
+        Assert.Equal(regainedAt == 1 ? 1 : 0, node.Intents.SnapshotLedger(2).Count);
 
         for (int i = 0; i < 300; i++)
             Assert.Equal(i >= firstKeptRow, node.Backend.GetKeyValue($"ranged1/k{i:D4}") is not null);
@@ -402,6 +502,42 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
             if (partitionB != partitionA)
                 return (spaceA, partitionA, spaceB, partitionB);
         }
+    }
+
+    /// <summary>
+    /// Kommander asks the node for the durability floor of the partition when it hosts the partition again. After the
+    /// purge of the rows, neither the live watermark nor the cached floor may still vouch for them.
+    /// </summary>
+    [Fact]
+    public async Task Purge_ForgetsTheLiveWatermarkAndTheCachedFloor()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using EmbeddedKahunaNode node = await StartNode(loggerFactory, ct);
+        KahunaManager manager = (KahunaManager)node.Kahuna;
+
+        (string space, int partition, string otherSpace, int otherPartition) = TwoSpacesOnDifferentPartitions();
+
+        foreach (string key in new[] { $"{space}/k", $"{otherSpace}/k" })
+        {
+            KeyValueWriteAnswer written = await node.Kahuna.LocateAndTrySetKeyValue(
+                HLCTimestamp.Zero, key, [1], null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct);
+            Assert.Equal(KeyValueResponseType.Set, written.Type);
+        }
+
+        await manager.KeyValues.PartitionStateTransfer.DrainPersistenceAsync();
+
+        // The loss of a partition evicts its cached floor. A question that comes between the loss and the purge, such as
+        // one of a compaction that still runs, caches the persisted floor again.
+        ((KahunaDurabilityProvider)manager.DurabilityProvider).Forget(partition);
+        Assert.True(manager.DurabilityProvider.GetDurablyAppliedIndex(partition) > 0);
+        long otherFloor = manager.DurabilityProvider.GetDurablyAppliedIndex(otherPartition);
+        Assert.True(otherFloor > 0);
+
+        UnhostedPurgeResult result = await manager.KeyValues.PartitionStateTransfer.PurgeUnhostedPartitionAsync(partition, () => true, ct);
+
+        Assert.Equal(UnhostedPurgeStatus.Completed, result.Status);
+        Assert.True(manager.DurabilityProvider.GetDurablyAppliedIndex(partition) <= 0);
+        Assert.True(manager.DurabilityProvider.GetDurablyAppliedIndex(otherPartition) >= otherFloor);
     }
 
     [Fact]

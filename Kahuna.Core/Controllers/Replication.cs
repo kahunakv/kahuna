@@ -16,6 +16,9 @@ public sealed partial class KahunaManager
 
     public Task<bool> OnLogRestored(int partitionId, RaftLog log)
     {
+        if (placement.RestoresLostPartition(partitionId))
+            return DiscardEntryOfLostPartition(partitionId);
+
         return ReplicationLogRouter.OwnerOf(log.LogType) switch
         {
             ReplicationLogOwner.KeyValues => keyValues.OnLogRestored(partitionId, log),
@@ -26,12 +29,26 @@ public sealed partial class KahunaManager
 
     public Task<bool> OnReplicationReceived(int partitionId, RaftLog log)
     {
+        if (placement.DeliversFromStoppedCopy(partitionId))
+            return DiscardEntryOfLostPartition(partitionId);
+
         return ReplicationLogRouter.OwnerOf(log.LogType) switch
         {
             ReplicationLogOwner.KeyValues => keyValues.OnReplicationReceived(partitionId, log),
             ReplicationLogOwner.Locks => locks.OnReplicationReceived(partitionId, log),
             _ => TrueTask
         };
+    }
+
+    /// <summary>
+    /// Leaves out an entry that the stopped copy of a lost partition still delivers. The purge of the partition can be
+    /// over by then, so an applied entry would leave state of the partition behind it. A completion of this node that
+    /// waits for the apply gets no result here, so it is released and its producer asks the partition's leader.
+    /// </summary>
+    private Task<bool> DiscardEntryOfLostPartition(int partitionId)
+    {
+        keyValues.ReplicationDispatcher.ReleaseParkedCompletions(partitionId, "partition no longer hosted");
+        return TrueTask;
     }
 
     public void OnReplicationError(int partitionId, RaftLog log)

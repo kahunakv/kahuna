@@ -240,30 +240,55 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
     /// </summary>
     private bool IsPartitionCommittedAbsent(int partitionId)
     {
-        if (!raft.IsInitialized)
+        if (FindPlacedRange(partitionId) is not { } range)
             return false;
 
         string localEndpoint = raft.GetLocalEndpoint();
 
-        foreach (Kommander.System.RaftPartitionRange range in raft.GetPartitionMap())
+        foreach (Kommander.System.RaftReplica replica in range.Replicas)
         {
-            if (range.PartitionId != partitionId)
-                continue;
-
-            if (range.State == Kommander.System.RaftPartitionState.Removed || range.Replicas.Count == 0)
+            if (string.Equals(replica.Endpoint, localEndpoint, StringComparison.Ordinal))
                 return false;
-
-            foreach (Kommander.System.RaftReplica replica in range.Replicas)
-            {
-                if (string.Equals(replica.Endpoint, localEndpoint, StringComparison.Ordinal))
-                    return false;
-            }
-
-            return true;
         }
 
-        return false;
+        return true;
     }
+
+    /// <summary>The live range of <paramref name="partitionId"/> in the committed map when the map assigns it a replica
+    /// set. Null before the first map, for an unknown partition, for a removed one, and for a range that every node
+    /// hosts.</summary>
+    private Kommander.System.RaftPartitionRange? FindPlacedRange(int partitionId)
+    {
+        if (!raft.IsInitialized)
+            return null;
+
+        foreach (Kommander.System.RaftPartitionRange range in raft.GetPartitionMap())
+        {
+            if (range.PartitionId == partitionId)
+                return range.State == Kommander.System.RaftPartitionState.Removed || range.Replicas.Count == 0 ? null : range;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Whether a committed entry that Raft delivers for <paramref name="partitionId"/> comes from a copy that this node
+    /// lost. Raft takes a lost partition out of the hosted set first, and then lets the copy finish the entries it
+    /// already queued. A copy that this node hosts receives an entry only after it is in the hosted set, and a new copy
+    /// starts only after the stop of the lost one ended, so an entry of a partition that is not hosted is always one of
+    /// the lost copy, also when the map already gives the partition back. The entries of a removed partition are not
+    /// meant: a merge can still need their settles (see <see cref="Transactions.PreparedIntentStore.RetireCarriers"/>).
+    /// Runs for each applied entry: a hosted partition costs one lookup.
+    /// </summary>
+    internal bool DeliversFromStoppedCopy(int partitionId) =>
+        !raft.HostsPartition(partitionId) && FindPlacedRange(partitionId) is not null;
+
+    /// <summary>
+    /// The same question for an entry that a restore replays. A new copy starts its restore before it is in the hosted
+    /// set, so the committed map must also leave this node out.
+    /// </summary>
+    internal bool RestoresLostPartition(int partitionId) =>
+        !raft.HostsPartition(partitionId) && IsPartitionCommittedAbsent(partitionId);
 
     /// <summary>
     /// Background purge of one un-hosted partition: durable state through the key-value manager
@@ -271,7 +296,9 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
     /// then the resident lock leases. What the purge left goes to the later passes
     /// (<see cref="RecordLeftovers"/>): a failed purge runs again there, and so does each purge
     /// that a range move made wait. A purge that stopped because the partition was re-gained does
-    /// not run again: the re-gain's snapshot install replaces the partition's data.
+    /// not run again. The new copy installs a snapshot, which replaces the partition's data, or it applies the
+    /// partition's log from the first entry: the purge removed the memory of the earlier copy before it deleted a row,
+    /// so the log brings each committed value back.
     /// <paramref name="evictWhenFailed"/> is false for a purge of a later pass: the first attempt
     /// evicted the resident entries already, and no new entry of the partition arrives.
     /// </summary>
@@ -288,15 +315,18 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
 
             result = await keyValues.PurgeUnhostedPartitionDataAsync(partitionId, StillUnhosted, stopping.Token);
 
+            if (logger.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Information))
+                logger.LogUnhostedPurgeEnded(partitionId, result.Status, result.HeldWindows.Count, result.MovedOwners.Count);
+
             if (result.Status == UnhostedPurgeStatus.Completed)
                 await locks.EvictPartitionLocksAsync(partitionId);
             else if (result.Status == UnhostedPurgeStatus.Failed && evictWhenFailed && StillUnhosted())
             {
-                // The durable purge did not complete. If the cause was a re-gain, the incoming
-                // snapshot install invalidates the resident caches itself — and delivery has
-                // resumed, so evicting here could race live proposals. If the partition is still
-                // un-hosted, delivery has stopped: drop the resident entries now so nothing stale
-                // can outlive this tenure; a later pass finishes the durable purge.
+                // The durable purge did not complete. If the cause was a re-gain, a snapshot install
+                // invalidates the resident caches itself, and a replay advances each resident entry
+                // that it meets; delivery has resumed, so evicting here could race live proposals.
+                // If the partition is still un-hosted, delivery has stopped: drop the resident entries
+                // now so nothing stale can outlive this tenure; a later pass finishes the durable purge.
                 await keyValues.EvictPartitionEntriesAsync(partitionId);
                 await locks.EvictPartitionLocksAsync(partitionId);
             }

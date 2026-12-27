@@ -403,6 +403,9 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Information, Message = "Stopped hosting {Count} partition(s): {PartitionIds}")]
     public static partial void LogHostedPartitionsLost(this ILogger<IKahuna> logger, int count, string partitionIds);
 
+    [LoggerMessage(Level = LogLevel.Information, Message = "Purge of un-hosted partition #{PartitionId} ended: {Status} ({HeldRanges} range(s) held by a range move, {MovedOwners} partition(s) that a range move gave rows of it)")]
+    internal static partial void LogUnhostedPurgeEnded(this ILogger<IKahuna> logger, int partitionId, Ranges.UnhostedPurgeStatus status, int heldRanges, int movedOwners);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "Script engine registered {Count} user-defined function(s) on node {Node} (functions {Fingerprint}). Every node of the cluster must register the same set")]
     public static partial void LogUserFunctionsRegistered(this ILogger<IKahuna> logger, int count, string node, string fingerprint);
 
