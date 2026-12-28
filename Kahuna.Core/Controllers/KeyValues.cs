@@ -148,10 +148,11 @@ public sealed partial class KahunaManager
         List<(string key, long revision, KeyValueDurability durability)> keys,
         CancellationToken cancellationToken,
         string coordinatorKey = "",
-        TransactionOperationId operationId = default
+        TransactionOperationId operationId = default,
+        HLCTimestamp lockOwnerId = default
     )
     {
-        return keyValues.LocateAndTryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken, coordinatorKey, operationId);
+        return keyValues.LocateAndTryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken, coordinatorKey, operationId, lockOwnerId);
     }
 
     public Task<KeyValueResponseType> LocateAndTryCheckWriteIntent(

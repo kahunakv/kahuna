@@ -290,6 +290,7 @@ internal sealed class LocalKeyValueReadOperations
         long revision,
         HLCTimestamp readTimestamp,
         KeyValueDurability durability,
+        HLCTimestamp lockOwnerId = default,
         CancellationToken cancellationToken = default
     )
     {
@@ -314,6 +315,7 @@ internal sealed class LocalKeyValueReadOperations
         );
 
         request.ReadTimestamp = readTimestamp;
+        request.LockOwnerId = lockOwnerId;
 
         try
         {
@@ -436,6 +438,7 @@ internal sealed class LocalKeyValueReadOperations
         HLCTimestamp transactionId,
         HLCTimestamp readTimestamp,
         List<(string key, long revision, KeyValueDurability durability)> keys,
+        HLCTimestamp lockOwnerId = default,
         CancellationToken cancellationToken = default
     )
     {
@@ -459,6 +462,7 @@ internal sealed class LocalKeyValueReadOperations
                 item.revision,
                 readTimestamp,
                 item.durability,
+                lockOwnerId,
                 cancellationToken
             );
 

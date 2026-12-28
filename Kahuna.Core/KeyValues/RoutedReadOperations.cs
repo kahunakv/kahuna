@@ -333,12 +333,13 @@ internal sealed class RoutedReadOperations
         List<(string key, long revision, KeyValueDurability durability)> keys,
         CancellationToken cancellationToken,
         string coordinatorKey = "",
-        TransactionOperationId operationId = default
+        TransactionOperationId operationId = default,
+        HLCTimestamp lockOwnerId = default
     )
     {
         RegistrationRouting routing = ClassifyRegistration(transactionId, coordinatorKey, operationId);
         if (routing is RegistrationRouting.Legacy)
-            return locator.LocateAndTryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken);
+            return locator.LocateAndTryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken, lockOwnerId);
         if (routing is RegistrationRouting.Malformed)
             return Task.FromResult(BuildManyReadRejection(keys, KeyValueResponseType.InvalidInput));
 

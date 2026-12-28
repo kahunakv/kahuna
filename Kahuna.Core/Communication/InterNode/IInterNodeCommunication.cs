@@ -72,7 +72,13 @@ public interface IInterNodeCommunication
     /// </summary>
     public Task<KeyValueProbeRangeResult[]> TryProbeManyRanges(string node, HLCTimestamp transactionId, HLCTimestamp readTimestamp, string prefix, KeyValueProbeRange[] seeks, KeyValueProbeLock lockMode, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, KeyValueReadMode readMode = KeyValueReadMode.Default);
 
-    public Task TryExistsManyNodeValues(string node, HLCTimestamp transactionId, HLCTimestamp readTimestamp, List<(string key, long revision, KeyValueDurability durability)> keys, Lock lockSync, List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> responses, CancellationToken cancellationToken);
+    /// <summary>
+    /// Forwards a batched exists read to the node that leads its keys' partitions, which routes the keys again on
+    /// arrival. A prefix lock of <paramref name="lockOwnerId"/> does not refuse the read (see
+    /// <see cref="IKahuna.LocateAndTryExistsManyValues"/>). A node of a version that does not know the owner ignores
+    /// it, and answers <c>MustRetry</c> for a key under such a lock.
+    /// </summary>
+    public Task TryExistsManyNodeValues(string node, HLCTimestamp transactionId, HLCTimestamp readTimestamp, List<(string key, long revision, KeyValueDurability durability)> keys, Lock lockSync, List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> responses, CancellationToken cancellationToken, HLCTimestamp lockOwnerId = default);
 
     public Task<KeyValueResponseType> TryCheckWriteIntentValue(string node, HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken);
 

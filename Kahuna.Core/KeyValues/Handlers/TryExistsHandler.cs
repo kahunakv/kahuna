@@ -146,14 +146,16 @@ internal sealed class TryExistsHandler : BaseHandler
         }
 
         // Prefix lock check. The empty-table guard also skips deriving the bucket substring —
-        // prefix locks are rare, and the common workload never pays for the probe.
+        // prefix locks are rare, and the common workload never pays for the probe. A read that a commit makes to
+        // validate its transaction carries no transaction id, so that it sees the committed state, and names the
+        // transaction as the lock owner: its own lock must not refuse it, because nobody else releases that lock.
         if (context.LocksByPrefix.Count > 0)
         {
             string? bucket = entry is not null ? entry.Bucket : GetBucket(message.Key);
 
             if (bucket is not null && context.LocksByPrefix.TryGetValue(bucket, out KeyValueWriteIntent? intent))
             {
-                if (intent.TransactionId != message.TransactionId)
+                if (intent.TransactionId != message.TransactionId && intent.TransactionId != message.LockOwnerId)
                 {
                     if (KeyValueWriteIntentLease.IsLive(context, bucket, intent, currentTime))
                         return KeyValueStaticResponses.MustRetryResponse;

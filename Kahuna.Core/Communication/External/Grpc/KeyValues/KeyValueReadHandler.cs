@@ -409,7 +409,8 @@ internal sealed class KeyValueReadHandler
             new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
             new(request.ReadTimestampNode, request.ReadTimestampPhysical, request.ReadTimestampCounter),
             GetRequestManyValuesItems(request.Items),
-            context.CancellationToken
+            context.CancellationToken,
+            lockOwnerId: new(request.LockOwnerNode, request.LockOwnerPhysical, request.LockOwnerCounter)
         );
 
         GrpcTryExistsManyValuesResponse response = new();

@@ -92,7 +92,7 @@ internal sealed partial class KeyValuesManager
         KeyValueDurability durability,
         CancellationToken cancellationToken = default
     ) =>
-        localKeyValueReads.TryExistsValue(transactionId, key, revision, readTimestamp, durability, cancellationToken);
+        localKeyValueReads.TryExistsValue(transactionId, key, revision, readTimestamp, durability, cancellationToken: cancellationToken);
 
     public Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> TryGetManyValues(
         HLCTimestamp transactionId,
@@ -119,9 +119,10 @@ internal sealed partial class KeyValuesManager
         HLCTimestamp transactionId,
         HLCTimestamp readTimestamp,
         List<(string key, long revision, KeyValueDurability durability)> keys,
+        HLCTimestamp lockOwnerId = default,
         CancellationToken cancellationToken = default
     ) =>
-        localKeyValueReads.TryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken);
+        localKeyValueReads.TryExistsManyValues(transactionId, readTimestamp, keys, lockOwnerId, cancellationToken);
 
     public Task<List<(KeyValueResponseType type, string key, KeyValueDurability durability)>> TryCheckManyWriteIntentValues(
         HLCTimestamp transactionId,

@@ -109,9 +109,10 @@ internal sealed partial class KeyValuesManager
         List<(string key, long revision, KeyValueDurability durability)> keys,
         CancellationToken cancellationToken,
         string coordinatorKey = "",
-        TransactionOperationId operationId = default
+        TransactionOperationId operationId = default,
+        HLCTimestamp lockOwnerId = default
     ) =>
-        routedReads.LocateAndTryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken, coordinatorKey, operationId);
+        routedReads.LocateAndTryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken, coordinatorKey, operationId, lockOwnerId);
 
     public Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> LocateAndTryExistsManyValuesUnconfirmed(
         HLCTimestamp transactionId,

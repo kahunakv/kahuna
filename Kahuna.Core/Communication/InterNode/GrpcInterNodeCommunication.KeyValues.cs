@@ -563,7 +563,8 @@ public partial class GrpcInterNodeCommunication
         List<(string key, long revision, KeyValueDurability durability)> keys,
         Lock lockSync,
         List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> responses,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        HLCTimestamp lockOwnerId = default
     )
     {
         GrpcServerBatcher batcher = GetSharedBatcher(node);
@@ -575,7 +576,10 @@ public partial class GrpcInterNodeCommunication
             TransactionIdCounter = transactionId.C,
             ReadTimestampNode = readTimestamp.N,
             ReadTimestampPhysical = readTimestamp.L,
-            ReadTimestampCounter = readTimestamp.C
+            ReadTimestampCounter = readTimestamp.C,
+            LockOwnerNode = lockOwnerId.N,
+            LockOwnerPhysical = lockOwnerId.L,
+            LockOwnerCounter = lockOwnerId.C
         };
 
         AddTryManyValuesRequestItems(request.Items, keys);

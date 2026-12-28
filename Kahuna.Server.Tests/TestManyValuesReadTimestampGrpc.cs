@@ -120,6 +120,43 @@ public class TestManyValuesReadTimestampGrpc
 
         Assert.True(fake.ExistsReadTimestamp.HasValue);
         Assert.Equal(HLCTimestamp.Zero, fake.ExistsReadTimestamp!.Value);
+        Assert.Equal(HLCTimestamp.Zero, fake.ExistsLockOwnerId);
+    }
+
+    /// <summary>
+    /// The lock owner of a read that a commit forwards to another node arrives there unchanged, and does not become
+    /// the transaction of the read.
+    /// </summary>
+    [Fact]
+    public async Task ExistsMany_LockOwner_SurvivesTheWireBetweenNodes()
+    {
+        CapturingKahuna fake = new();
+        await NewService(fake).TryExistsManyValuesInternal(WireRoundTrip(LockOwnerRequest(), GrpcTryExistsManyValuesRequest.Parser), new StubServerCallContext());
+
+        Assert.Equal(SampleTs, fake.ExistsLockOwnerId);
+        Assert.Equal(HLCTimestamp.Zero, fake.ExistsTransactionId);
+    }
+
+    /// <summary>A client cannot name a lock owner: it would read past the lock of a transaction that is not its own.</summary>
+    [Fact]
+    public async Task ExistsMany_LockOwner_IsIgnoredFromAClient()
+    {
+        CapturingKahuna fake = new();
+        await NewService(fake).TryExistsManyValues(WireRoundTrip(LockOwnerRequest(), GrpcTryExistsManyValuesRequest.Parser), new StubServerCallContext());
+
+        Assert.Equal(HLCTimestamp.Zero, fake.ExistsLockOwnerId);
+    }
+
+    private static GrpcTryExistsManyValuesRequest LockOwnerRequest()
+    {
+        GrpcTryExistsManyValuesRequest request = new()
+        {
+            LockOwnerNode     = SampleTs.N,
+            LockOwnerPhysical = SampleTs.L,
+            LockOwnerCounter  = SampleTs.C
+        };
+        request.Items.Add(new GrpcTryManyValuesRequestItem { Key = "k", Revision = -1 });
+        return request;
     }
 
     /// <summary>
@@ -148,6 +185,8 @@ public class TestManyValuesReadTimestampGrpc
     {
         public HLCTimestamp? GetReadTimestamp { get; private set; }
         public HLCTimestamp? ExistsReadTimestamp { get; private set; }
+        public HLCTimestamp? ExistsLockOwnerId { get; private set; }
+        public HLCTimestamp? ExistsTransactionId { get; private set; }
 
         // The inter-node handlers route the keys again on arrival, so the timestamp reaches the locating entry
         // points; the non-locating ones below are unreachable from the handlers under test.
@@ -161,9 +200,11 @@ public class TestManyValuesReadTimestampGrpc
             return Task.FromResult(new List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>());
         }
 
-        public Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> LocateAndTryExistsManyValues(HLCTimestamp transactionId, HLCTimestamp readTimestamp, List<(string key, long revision, KeyValueDurability durability)> keys, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+        public Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> LocateAndTryExistsManyValues(HLCTimestamp transactionId, HLCTimestamp readTimestamp, List<(string key, long revision, KeyValueDurability durability)> keys, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default, HLCTimestamp lockOwnerId = default)
         {
             ExistsReadTimestamp = readTimestamp;
+            ExistsLockOwnerId = lockOwnerId;
+            ExistsTransactionId = transactionId;
             return Task.FromResult(new List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>());
         }
 

@@ -1087,7 +1087,8 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         List<(string key, long revision, KeyValueDurability durability)> keys,
         Lock lockSync,
         List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> responses,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        HLCTimestamp lockOwnerId = default
     )
     {
         if (TryGetNode(node, out IKahuna? kahunaNode))
@@ -1101,7 +1102,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
                     node,
                     nameof(TryExistsManyNodeValues),
                     kahunaNode,
-                    async target => await target.LocateAndTryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken),
+                    async target => await target.LocateAndTryExistsManyValues(transactionId, readTimestamp, keys, cancellationToken, lockOwnerId: lockOwnerId),
                     static () => null,
                     cancellationToken);
 

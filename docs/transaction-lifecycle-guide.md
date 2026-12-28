@@ -288,7 +288,11 @@ A `Staged` record takes a commit or an abort only from a node that knows the sta
    refused prepare to the eight-round budget. A node of an older version does not know the call
    (`unsupported`).
 3. **Validate** the read set — revision comparison plus a concurrent-writer probe, read through the
-   intent-aware path. Only meaningful once every prepare is durable.
+   intent-aware path. Only meaningful once every prepare is durable. The revision read runs outside the
+   transaction, so it answers the committed state and not the pins or the staged writes of the transaction. It
+   names the transaction as the owner of its locks, so a prefix lock that the transaction itself holds does not
+   refuse it. A prefix lock of another transaction refuses it with `MustRetry`. During a rolling upgrade, a node
+   of an older version ignores the owner and also refuses the read under the transaction's own prefix lock.
 4. **Decide.** Compare-and-set the canonical record: `Commit` only if every prepare is durable *and*
    validation passed; otherwise `Abort`. This is the point of no return. The finalizer reports whatever the
    record *became* — a concurrent recovery abort can win the race.

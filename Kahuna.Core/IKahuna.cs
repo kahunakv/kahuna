@@ -107,7 +107,16 @@ public interface IKahuna
     /// </summary>
     public Task<KeyValueProbeResult[]> LocateAndTryProbeMany(HLCTimestamp transactionId, HLCTimestamp readTimestamp, IReadOnlyList<string> keys, KeyValueProbeLock lockMode, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default, KeyValueReadMode readMode = KeyValueReadMode.Default, KeyValueIntentWait intentWait = default);
 
-    public Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> LocateAndTryExistsManyValues(HLCTimestamp transactionId, HLCTimestamp readTimestamp, List<(string key, long revision, KeyValueDurability durability)> keys, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
+    /// <summary>
+    /// Checks many keys, each on the leader of its partition. Returns one result per key.
+    /// <para>
+    /// <paramref name="lockOwnerId"/> is for a read outside any transaction (<paramref name="transactionId"/> is zero)
+    /// that is made for a transaction: a prefix lock of that transaction does not refuse the read. The read still
+    /// answers the committed state, never a staged write of the transaction, and leaves no read pin. The commit of a
+    /// transaction validates its reads this way. The default names no owner.
+    /// </para>
+    /// </summary>
+    public Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> LocateAndTryExistsManyValues(HLCTimestamp transactionId, HLCTimestamp readTimestamp, List<(string key, long revision, KeyValueDurability durability)> keys, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default, HLCTimestamp lockOwnerId = default);
 
     /// <summary>Deletes one key. A registered delete answers the record anchor as <see cref="LocateAndTrySetKeyValue"/> does.</summary>
     public Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);

@@ -138,7 +138,8 @@ public sealed class TestManyValuesRoutingOverride
 
         public override Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> LocateAndTryExistsManyValues(
             HLCTimestamp transactionId, HLCTimestamp readTimestamp, List<(string key, long revision, KeyValueDurability durability)> keys,
-            CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
+            CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default,
+            HLCTimestamp lockOwnerId = default)
         {
             LocateExistsCalled = true;
             return Task.FromResult(BuildGot(keys, exists: true));

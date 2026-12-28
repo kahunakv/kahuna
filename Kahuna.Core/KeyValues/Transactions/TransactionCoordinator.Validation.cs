@@ -250,8 +250,13 @@ internal sealed partial class TransactionCoordinator
         for (int i = 0; i < toValidate.Count; i++)
             probes.Add((toValidate[i].Key!, -1, toValidate[i].Durability));
 
+        // The read is outside the transaction: a read inside it would answer from the pins of the transaction, which
+        // are what must be compared with the committed state. It names the transaction as the lock owner, because the
+        // transaction can hold a prefix lock over a key that it read and did not write, and a read with no owner is
+        // refused by that lock on every attempt.
         List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> results =
-            await manager.LocateAndTryExistsManyValues(HLCTimestamp.Zero, HLCTimestamp.Zero, probes, cancellationToken);
+            await manager.LocateAndTryExistsManyValues(
+                HLCTimestamp.Zero, HLCTimestamp.Zero, probes, cancellationToken, lockOwnerId: context.TransactionId);
 
         Dictionary<(string key, KeyValueDurability durability), (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry)> currentByKey = new(results.Count);
 

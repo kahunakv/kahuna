@@ -521,6 +521,11 @@ message GrpcTryExistsManyValuesRequest {
   int32 ReadTimestampNode = 5;
   int64 ReadTimestampPhysical = 6;
   uint32 ReadTimestampCounter = 7;
+  // The transaction a read outside any transaction is made for: its own prefix lock does not refuse the read.
+  // Read from the messages between nodes only. The client-facing calls ignore it.
+  int32 LockOwnerNode = 8;
+  int64 LockOwnerPhysical = 9;
+  uint32 LockOwnerCounter = 10;
 }
 
 message GrpcTryExistsManyValuesResponse {

@@ -82,6 +82,14 @@ public sealed class KeyValueRequest : IConsistentHashable
     public HLCTimestamp ReadTimestamp { get; internal set; }
 
     /// <summary>
+    /// On an exists read outside any transaction (<see cref="TransactionId"/> is zero): the transaction the read is
+    /// made for. A prefix lock of that transaction does not refuse the read. Nothing else of the transaction applies:
+    /// the read answers the committed state, never a staged write, and leaves no read pin. The commit of a transaction
+    /// validates its reads this way. Zero on every other request.
+    /// </summary>
+    public HLCTimestamp LockOwnerId { get; internal set; }
+
+    /// <summary>
     /// How a point read, a batched probe, a range page or a batched range probe treats the reading transaction's
     /// own state at <see cref="ReadTimestamp"/>. <see cref="KeyValueReadMode.StatementSnapshot"/> shows the
     /// transaction's own staged writes and ignores its read pins; it is malformed without a read timestamp
@@ -400,6 +408,7 @@ public sealed class KeyValueRequest : IConsistentHashable
         RangeLockImportList = null;
         Limit = 0;
         ReadTimestamp = HLCTimestamp.Zero;
+        LockOwnerId = HLCTimestamp.Zero;
         ReadMode = KeyValueReadMode.Default;
         IntentWait = KeyValueIntentWait.None;
         ParkedRead = null;

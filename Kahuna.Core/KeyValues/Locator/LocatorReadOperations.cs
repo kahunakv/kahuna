@@ -202,7 +202,8 @@ internal sealed class LocatorReadOperations
         HLCTimestamp transactionId,
         HLCTimestamp readTimestamp,
         List<(string key, long revision, KeyValueDurability durability)> keys,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        HLCTimestamp lockOwnerId = default
     )
     {
         if (keys.Count == 0)
@@ -236,7 +237,7 @@ internal sealed class LocatorReadOperations
         List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)> responses = new(keys.Count);
 
         foreach ((string leader, List<(string key, long revision, KeyValueDurability durability)> xkeys) in acquisitionPlan)
-            tasks.Add(TryExistsManyNodeValues(transactionId, readTimestamp, leader, localNode, leaderByPartition, xkeys, lockSync, responses, cancellationToken));
+            tasks.Add(TryExistsManyNodeValues(transactionId, readTimestamp, leader, localNode, leaderByPartition, xkeys, lockSync, responses, lockOwnerId, cancellationToken));
 
         await Task.WhenAll(tasks);
 
@@ -288,12 +289,12 @@ internal sealed class LocatorReadOperations
         }
 
         if (fallbackKeys is null)
-            return await manager.TryExistsManyValues(transactionId, readTimestamp, localKeys!, cancellationToken);
+            return await manager.TryExistsManyValues(transactionId, readTimestamp, localKeys!, cancellationToken: cancellationToken);
 
         List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)> responses = new(keys.Count);
 
         if (localKeys is not null)
-            responses.AddRange(await manager.TryExistsManyValues(transactionId, readTimestamp, localKeys, cancellationToken));
+            responses.AddRange(await manager.TryExistsManyValues(transactionId, readTimestamp, localKeys, cancellationToken: cancellationToken));
 
         responses.AddRange(await LocateAndTryExistsManyValues(transactionId, readTimestamp, fallbackKeys, cancellationToken));
 
@@ -398,6 +399,7 @@ internal sealed class LocatorReadOperations
         List<(string key, long revision, KeyValueDurability durability)> xkeys,
         Lock lockSync,
         List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> responses,
+        HLCTimestamp lockOwnerId,
         CancellationToken cancellationToken
     )
     {
@@ -417,7 +419,7 @@ internal sealed class LocatorReadOperations
             }
 
             List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> readResponses =
-                await manager.TryExistsManyValues(transactionId, readTimestamp, xkeys, cancellationToken);
+                await manager.TryExistsManyValues(transactionId, readTimestamp, xkeys, lockOwnerId, cancellationToken);
 
             lock (lockSync)
             {
@@ -428,7 +430,7 @@ internal sealed class LocatorReadOperations
             return;
         }
 
-        await interNodeCommunication.TryExistsManyNodeValues(leader, transactionId, readTimestamp, xkeys, lockSync, responses, cancellationToken);
+        await interNodeCommunication.TryExistsManyNodeValues(leader, transactionId, readTimestamp, xkeys, lockSync, responses, cancellationToken, lockOwnerId);
     }
 
     private async Task TryGetManyNodeValues(
