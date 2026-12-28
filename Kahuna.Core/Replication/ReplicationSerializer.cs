@@ -119,6 +119,22 @@ public static class ReplicationSerializer
     public static SnapshotFloorDeltaMessage UnserializeSnapshotFloorDeltaMessage(ReadOnlySpan<byte> serializedData) =>
         SnapshotFloorDeltaMessage.Parser.ParseFrom(serializedData);
 
+    public static byte[] Serialize(RangeSealDeltaMessage message)
+    {
+        return Encode(message);
+    }
+
+    public static RangeSealDeltaMessage UnserializeRangeSealDeltaMessage(ReadOnlySpan<byte> serializedData) =>
+        RangeSealDeltaMessage.Parser.ParseFrom(serializedData);
+
+    public static byte[] Serialize(RangeSealStateMessage message)
+    {
+        return Encode(message);
+    }
+
+    public static RangeSealStateMessage UnserializeRangeSealStateMessage(ReadOnlySpan<byte> serializedData) =>
+        RangeSealStateMessage.Parser.ParseFrom(serializedData);
+
     public static byte[] Serialize(HistoryHoldStateMessage message)
     {
         return Encode(message);

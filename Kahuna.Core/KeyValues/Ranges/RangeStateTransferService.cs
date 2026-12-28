@@ -13,6 +13,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Replication;
+using Kahuna.Server.Replication.Protos;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
@@ -242,13 +243,101 @@ internal sealed class RangeStateTransferService
     /// commit whose validation ran before the move's range lock existed is appended after the hand-off, is
     /// acknowledged, and is left on a partition the range no longer routes to.</para>
     ///
-    /// <para>True when the source leader confirmed, and also when it is a node that does not know the call (an
-    /// older version in a rolling upgrade): the move then goes on as it did before the confirmation existed,
-    /// with a warning. False when no leader confirmed in time; the caller refuses the move attempt, which is
-    /// retryable.</para>
+    /// <para>Answers the term in which the source leader confirmed. The seal of the move
+    /// (<see cref="SealMovedRangeOnPartitionLeaderAsync"/>) must be made in the same term. The answer is 0 when the
+    /// leader is a node of an older version, which does not know the call or does not name its term: the move then goes
+    /// on as it did before the confirmation existed. Null when no leader confirmed in time; the caller refuses the move
+    /// attempt, which is retryable.</para>
     /// </summary>
-    internal async Task<bool> ConfirmRangeQuiesceOnPartitionLeaderAsync(
+    internal async Task<long?> ConfirmRangeQuiesceOnPartitionLeaderAsync(
         int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken)
+    {
+        (RangeQuiesceAnswer answer, string? leader) = await AskSourceLeaderAsync(
+            partitionId, keySpace, startKey, endKey, owner, sealGeneration: 0, expectedTerm: 0, cancellationToken).ConfigureAwait(false);
+
+        switch (answer.Type)
+        {
+            case KeyValueResponseType.Locked:
+                return answer.Term;
+
+            case KeyValueResponseType.DoesNotExist:
+                logger.LogWarning(
+                    "The leader {Leader} of partition {PartitionId} does not know the range quiesce confirmation (an older version); the move of {Space} [{Start},{End}) goes on without it",
+                    leader, partitionId, keySpace, startKey ?? "-inf", endKey ?? "+inf");
+
+                return 0;
+
+            default:
+                logger.LogWarning(
+                    "The leader of partition {PartitionId} ({Leader}) did not confirm within {DeadlineMs} ms that it enforces the quiesce of {Space} [{Start},{End}); last answer {Answer}",
+                    partitionId, leader ?? "none resolved", QuiesceConfirmationDeadlineMs, keySpace, startKey ?? "-inf", endKey ?? "+inf", answer.Type);
+
+                return null;
+        }
+    }
+
+    /// <summary>
+    /// The mover's half of the seal: the last step of a range move before its cutover. Asks the leader of
+    /// <paramref name="partitionId"/>, the source of the move, to record in the partition's log that
+    /// <c>[startKey, endKey)</c> of <paramref name="keySpace"/> leaves the partition under
+    /// <paramref name="generation"/>, the generation that the cutover publishes (see <see cref="RangeSealStore"/>).
+    ///
+    /// <para>Why the move cannot cut over without it. The cutover is committed on the meta partition only. A replica of
+    /// the source can be current on the log of the partition and behind on the meta partition. If it leads the source
+    /// after the cutover, its map still gives it the range, and it would accept writes and answer reads of keys that the
+    /// destination owns.</para>
+    ///
+    /// <para>The seal is made only in <paramref name="term"/>, the term in which the source leader confirmed the
+    /// quiesce. A leader of a later term can have a map without the quiesce, so it can have accepted a write after the
+    /// copy. The move then stops.</para>
+    ///
+    /// <para>True when the seal is applied on the source leader. Also true, with a warning, when the leader is a node of
+    /// an older version that cannot seal: the move goes on as it did before the seal existed. False when the leader
+    /// changed or did not answer in time. The seal can be in the log of the partition then, and
+    /// <see cref="RangeMoveRecovery"/> lifts it.</para>
+    /// </summary>
+    internal async Task<bool> SealMovedRangeOnPartitionLeaderAsync(
+        int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, long generation, long term, CancellationToken cancellationToken)
+    {
+        (RangeQuiesceAnswer answer, string? leader) = await AskSourceLeaderAsync(
+            partitionId, keySpace, startKey, endKey, owner, generation, term, cancellationToken).ConfigureAwait(false);
+
+        switch (answer.Type)
+        {
+            case KeyValueResponseType.Locked when answer.Sealed:
+                return true;
+
+            case KeyValueResponseType.Locked:
+            case KeyValueResponseType.DoesNotExist:
+                logger.LogWarning(
+                    "The leader {Leader} of partition {PartitionId} cannot seal a moved range (an older version); the move of {Space} [{Start},{End}) goes on without the seal, so a later leader of the partition with an old range map can still serve the range",
+                    leader, partitionId, keySpace, startKey ?? "-inf", endKey ?? "+inf");
+
+                return true;
+
+            case KeyValueResponseType.Aborted:
+                logger.LogWarning(
+                    "The leadership of partition {PartitionId} changed since term {Term}, in which its leader confirmed the quiesce of {Space} [{Start},{End}); {Leader} does not seal the range",
+                    partitionId, term, keySpace, startKey ?? "-inf", endKey ?? "+inf", leader);
+
+                return false;
+
+            default:
+                logger.LogWarning(
+                    "The leader of partition {PartitionId} ({Leader}) did not seal {Space} [{Start},{End}) within {DeadlineMs} ms; last answer {Answer}",
+                    partitionId, leader ?? "none resolved", keySpace, startKey ?? "-inf", endKey ?? "+inf", QuiesceConfirmationDeadlineMs, answer.Type);
+
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Asks the leader of <paramref name="partitionId"/> to confirm the quiesce of a move, and to seal the interval when
+    /// <paramref name="sealGeneration"/> is above zero. Asks again after an answer that is retryable, until
+    /// <see cref="QuiesceConfirmationDeadlineMs"/> runs out. Returns the last answer and the node that gave it.
+    /// </summary>
+    private async Task<(RangeQuiesceAnswer Answer, string? Leader)> AskSourceLeaderAsync(
+        int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, long sealGeneration, long expectedTerm, CancellationToken cancellationToken)
     {
         long deadline = clock.TickCount64 + QuiesceConfirmationDeadlineMs;
         string localEndpoint = raft.GetLocalEndpoint();
@@ -258,7 +347,7 @@ internal sealed class RangeStateTransferService
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            KeyValueResponseType answer = KeyValueResponseType.MustRetry;
+            RangeQuiesceAnswer answer = new(KeyValueResponseType.MustRetry);
 
             // One attempt never outlives the budget: a leader that stalls inside its answer costs what is left
             // of it, and the move is refused.
@@ -276,8 +365,8 @@ internal sealed class RangeStateTransferService
                 if (leader is not null)
                 {
                     answer = string.Equals(leader, localEndpoint, StringComparison.Ordinal)
-                        ? await ConfirmRangeQuiesceLocalAsync(partitionId, keySpace, startKey, endKey, owner, attempt.Token).ConfigureAwait(false)
-                        : await interNodeCommunication.ConfirmRangeQuiesce(leader, partitionId, keySpace, startKey, endKey, owner, attempt.Token).ConfigureAwait(false);
+                        ? await ConfirmRangeQuiesceLocalAsync(partitionId, keySpace, startKey, endKey, owner, attempt.Token, sealGeneration, expectedTerm).ConfigureAwait(false)
+                        : await interNodeCommunication.ConfirmRangeQuiesce(leader, partitionId, keySpace, startKey, endKey, owner, attempt.Token, sealGeneration, expectedTerm).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -293,26 +382,9 @@ internal sealed class RangeStateTransferService
                     partitionId, asked ?? "no known leader", ex.GetType().Name, ex.Message);
             }
 
-            if (answer == KeyValueResponseType.Locked)
-                return true;
-
-            if (answer == KeyValueResponseType.DoesNotExist)
-            {
-                logger.LogWarning(
-                    "The leader {Leader} of partition {PartitionId} does not know the range quiesce confirmation (an older version); the move of {Space} [{Start},{End}) goes on without it",
-                    asked, partitionId, keySpace, startKey ?? "-inf", endKey ?? "+inf");
-
-                return true;
-            }
-
-            if (clock.TickCount64 >= deadline)
-            {
-                logger.LogWarning(
-                    "The leader of partition {PartitionId} ({Leader}) did not confirm within {DeadlineMs} ms that it enforces the quiesce of {Space} [{Start},{End}); last answer {Answer}",
-                    partitionId, asked ?? "none resolved", QuiesceConfirmationDeadlineMs, keySpace, startKey ?? "-inf", endKey ?? "+inf", answer);
-
-                return false;
-            }
+            if (answer.Type is KeyValueResponseType.Locked or KeyValueResponseType.DoesNotExist or KeyValueResponseType.Aborted
+                || clock.TickCount64 >= deadline)
+                return (answer, asked);
 
             await clock.Delay(QuiesceConfirmationRetryDelayMs, cancellationToken).ConfigureAwait(false);
         }
@@ -337,55 +409,103 @@ internal sealed class RangeStateTransferService
     /// not show it yet, a confirmed read of the meta partition brings the applied state up to everything
     /// committed before the call, so the answer does not wait for the next replication round to arrive on its
     /// own.</para>
+    ///
+    /// <para><b>One term.</b> The term is read before the map, and the entry behind the dispatched writes is proposed in
+    /// that term. When the entry commits, this node led the partition in that term through all three steps. The answer
+    /// names the term.</para>
+    ///
+    /// <para><b>Seal.</b> With <paramref name="sealGeneration"/> above zero the entry is the seal of the interval
+    /// (<see cref="RangeSealStore"/>). It is proposed only in <paramref name="expectedTerm"/>, the term of the earlier
+    /// confirmation. In that term this node enforced the quiesce over every write it dispatched since. A leader of a
+    /// later term has the seal in its log before it serves, because the entry is committed when this call answers. The
+    /// quiesce is checked again after the apply: the seal protects the interval only from there on, so the quiesce must
+    /// hold until then.</para>
     /// </summary>
-    internal async Task<KeyValueResponseType> ConfirmRangeQuiesceLocalAsync(
-        int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken)
+    internal async Task<RangeQuiesceAnswer> ConfirmRangeQuiesceLocalAsync(
+        int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken,
+        long sealGeneration = 0, long expectedTerm = 0)
     {
         if (manager.Stopping)
-            return KeyValueResponseType.MustRetry;
+            return new(KeyValueResponseType.MustRetry);
 
         if (raft.Joined && !await raft.ConfirmLeadershipIfHosted(partitionId, cancellationToken).ConfigureAwait(false))
-            return KeyValueResponseType.MustRetry;
+            return new(KeyValueResponseType.MustRetry);
+
+        long term = raft.GetPartitionTerm(partitionId);
+
+        if (sealGeneration > 0 && term != expectedTerm)
+            return new(KeyValueResponseType.Aborted);
 
         if (!rangeMapStore.IsQuiescedBy(keySpace, startKey, endKey, owner))
         {
             if (!raft.Joined || !await raft.ConfirmLocalApplicationAsync(RangeMapStore.MetaPartitionId, cancellationToken).ConfigureAwait(false))
-                return KeyValueResponseType.MustRetry;
+                return new(KeyValueResponseType.MustRetry);
 
             if (!rangeMapStore.IsQuiescedBy(keySpace, startKey, endKey, owner))
-                return KeyValueResponseType.MustRetry;
+                return new(KeyValueResponseType.MustRetry);
         }
 
-        return await DrainDispatchedWritesAsync(partitionId, cancellationToken).ConfigureAwait(false)
-            ? KeyValueResponseType.Locked
-            : KeyValueResponseType.MustRetry;
+        if (sealGeneration <= 0)
+            return await ProposeAndApplyAsync(partitionId, ReplicationTypes.ProgressTick, ProgressEntryPayload, term, cancellationToken).ConfigureAwait(false)
+                ? new(KeyValueResponseType.Locked, term)
+                : new(KeyValueResponseType.MustRetry);
+
+        RangeSeal seal = new(keySpace, startKey, endKey, sealGeneration, owner);
+        RangeSealDeltaMessage delta = new();
+        delta.Sealed.Add(RangeSealStore.ToMessage(seal));
+
+        if (!await ProposeAndApplyAsync(partitionId, ReplicationTypes.RangeSeal, ReplicationSerializer.Serialize(delta), term, cancellationToken).ConfigureAwait(false))
+            return new(KeyValueResponseType.MustRetry);
+
+        // The apply can fail to write the seal to the disk of this node. Then the log keeps the entry, and the seal is
+        // in force here all the same.
+        if (!Array.Exists(runtime.RangeSeals.Of(partitionId), held => held.IsSameMove(seal))
+            || !rangeMapStore.IsQuiescedBy(keySpace, startKey, endKey, owner))
+            return new(KeyValueResponseType.MustRetry);
+
+        return new(KeyValueResponseType.Locked, term, Sealed: true);
     }
 
     /// <summary>
-    /// Waits until every submission this node's write scheduler dispatched for <paramref name="partitionId"/>
-    /// before the call is applied to this node's stores. It proposes one progress entry, which carries nothing,
-    /// through the same scheduler: the entry is appended behind everything dispatched earlier, and this node's
-    /// ordered apply reaches it only after all of that.
+    /// Proposes the entry that lifts <paramref name="seals"/> from <paramref name="partitionId"/>, whose leader this node
+    /// is, and waits until this node applied it. False when the entry did not commit or the apply did not reach it inside
+    /// the bound.
+    /// </summary>
+    internal async Task<bool> LiftSealsAsync(int partitionId, IReadOnlyList<RangeSeal> seals, CancellationToken cancellationToken)
+    {
+        RangeSealDeltaMessage delta = new();
+
+        foreach (RangeSeal seal in seals)
+            delta.Lifted.Add(RangeSealStore.ToMessage(seal));
+
+        return await ProposeAndApplyAsync(
+            partitionId, ReplicationTypes.RangeSeal, ReplicationSerializer.Serialize(delta), raft.GetPartitionTerm(partitionId), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Proposes one entry through the write scheduler of this node and waits until this node applied it. The entry is
+    /// appended behind everything the scheduler dispatched for <paramref name="partitionId"/> earlier, and the ordered
+    /// apply reaches it only after all of that. So the call also waits for each of those submissions. A caller that needs
+    /// only that proposes a progress entry, which carries nothing.
     ///
     /// <para>The caller has just seen the dispatch fence turn for a range. A submission that passed the fence a
     /// moment before can still be between its proposal and the stores, where neither the fence nor a read of
     /// the stores sees it. Behind this wait there is no such submission left.</para>
     ///
+    /// <para>The entry is appended only in <paramref name="expectedTerm"/>, as every scheduled write is: a node that lost
+    /// the partition and leads it again in a newer term is refused instead of appending an entry that orders nothing.</para>
+    ///
     /// <para>False when the entry did not commit (this node stopped leading the partition, or the scheduler
     /// turned it away) or the apply did not reach it inside the bound. Nothing is known then, and the caller
     /// answers that it cannot confirm.</para>
     /// </summary>
-    private async Task<bool> DrainDispatchedWritesAsync(int partitionId, CancellationToken cancellationToken)
+    private async Task<bool> ProposeAndApplyAsync(int partitionId, string logType, byte[] payload, long expectedTerm, CancellationToken cancellationToken)
     {
         TaskCompletionSource<bool> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        // Proposed under the term read here, as every scheduled write is: a node that lost the partition and
-        // leads it again in a newer term is refused instead of appending an entry that orders nothing.
-        long expectedTerm = raft.GetPartitionTerm(partitionId);
-
         Writes.DurableProposalSubmission marker = new(
             partitionId,
-            [new RaftProposalEntry(ReplicationTypes.ProgressTick, ProgressEntryPayload, AutoCommit: true, ExpectedGeneration: 0, ExpectedTerm: expectedTerm)],
+            [new RaftProposalEntry(logType, payload, AutoCommit: true, ExpectedGeneration: 0, ExpectedTerm: expectedTerm)],
             completion,
             Writes.WriteAdmissionClass.Terminal,
             Writes.WriteSubmissionStage.Other,
@@ -400,9 +520,8 @@ internal sealed class RangeStateTransferService
     }
 
     /// <summary>
-    /// The completion of the entry <see cref="DrainDispatchedWritesAsync"/> proposed: waits for this node's
-    /// ordered apply of the partition to pass the entry's log index. The entry applies nothing, so its index is
-    /// only a position in the log; an executor that reported none leaves nothing to wait on.
+    /// The completion of the entry <see cref="ProposeAndApplyAsync"/> proposed: waits for this node's ordered apply of
+    /// the partition to pass the entry's log index. An executor that reported no index leaves nothing to wait on.
     /// </summary>
     private async Task<Writes.DurableCompletionAnswer> AwaitAppliedThroughAsync(int partitionId, IReadOnlyList<long>? entryLogIndices, CancellationToken cancellationToken)
     {

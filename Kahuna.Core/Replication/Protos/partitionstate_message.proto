@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package Kahuna.Server.Replication.Protos;
 
+import "Replication/Protos/rangeseal_message.proto";
+
 // Header of a whole-partition snapshot stream (the first length-delimited message). The stream
 // layout is: header, key-value RangeSnapshotPage sequence (terminated by hasMore=false), lock
 // page sequence (terminated by hasMore=false), store section. Every section is checksummed so a
@@ -28,6 +30,9 @@ message PartitionStateHeader {
   int32 highestLeadingCommitNode = 10;
   int64 highestLeadingCommitPhysical = 11;
   uint32 highestLeadingCommitCounter = 12;
+  // The seals that range moves left on the partition, replacing those of the importer. Absent from an exporter that
+  // predates the field: it says nothing about seals, and the importer keeps its own.
+  RangeSealPartitionMessage rangeSeals = 13;
 }
 
 // A snapshot-hold timestamp a whole-partition snapshot answers exactly.

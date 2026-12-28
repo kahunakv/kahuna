@@ -53,10 +53,11 @@ internal sealed class KeyValueLocator
         KeySpaceRegistry keySpaceRegistry,
         PartitionDivergenceContainment divergenceContainment,
         Writes.UndeliveredKeys undeliveredKeys,
+        RangeSealGate rangeSeals,
         ILogger<IKahuna> logger
     )
     {
-        routing = new LocatorRouting(manager, configuration, raft, interNodeCommunication, keySpaceRegistry, divergenceContainment, undeliveredKeys, logger);
+        routing = new LocatorRouting(manager, configuration, raft, interNodeCommunication, keySpaceRegistry, divergenceContainment, undeliveredKeys, rangeSeals, logger);
         writes = new LocatorWriteOperations(routing);
         reads = new LocatorReadOperations(routing);
         writeIntents = new LocatorWriteIntentOperations(routing);
@@ -248,6 +249,10 @@ internal sealed class KeyValueLocator
     /// through, in one classification pass (see <see cref="LocatorRouting.LocateRangeWithMode"/>).</summary>
     internal (int PartitionId, long Generation, bool IsKeyRange, Ranges.RangeDescriptor? Descriptor) LocateRangeWithMode(string key) =>
         routing.LocateRangeWithMode(key);
+
+    /// <summary>Whether a range move took <paramref name="key"/> away from <paramref name="partitionId"/> and the
+    /// range map of this node is older than the move (see <see cref="RangeSealGate"/>).</summary>
+    internal bool RefusesMovedKey(int partitionId, string key) => routing.RefusesKey(partitionId, key);
 
     /// <summary>True when <paramref name="key"/> lies in the quiesced part of a range whose data is being moved
     /// (see <see cref="LocatorRouting.IsKeyQuiesced"/>).</summary>

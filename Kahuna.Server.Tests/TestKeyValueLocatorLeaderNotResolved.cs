@@ -116,6 +116,7 @@ public sealed class TestKeyValueLocatorLeaderNotResolved
             keySpaceRegistry: null!,
             new PartitionDivergenceContainment(raft, NullLogger<IKahuna>.Instance, NodeClock.System),
             new Kahuna.Server.KeyValues.Writes.UndeliveredKeys(),
+            new Kahuna.Server.KeyValues.Ranges.RangeSealGate(new(storagePath: null, storageRevision: null, NullLogger<IKahuna>.Instance), maps: null!),
             NullLogger<IKahuna>.Instance);
 
     /// <summary>

@@ -208,7 +208,7 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
 
     /// <summary>Waits until every node's map agrees with the meta leader's about <see cref="MovingKey"/> and shows
     /// no quiesce over it.</summary>
-    private static async Task WaitForMapsToAgree(KahunaManager[] kahunas, KahunaManager driver)
+    private static async Task WaitForMapsToAgree(KahunaManager[] kahunas, KahunaManager driver, int timeoutMs = 30_000)
     {
         foreach (KahunaManager kahuna in kahunas)
         {
@@ -223,7 +223,7 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
                     && seen.QuiescedUntil == HLCTimestamp.Zero
                     && seen.Generation == committed.Generation
                     && seen.PartitionId == committed.PartitionId;
-            }, timeoutMs: 30_000);
+            }, timeoutMs);
         }
     }
 
@@ -424,13 +424,13 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
 
         // No quiesce at all: nobody confirms one.
         foreach (KahunaManager kahuna in kahunas)
-            Assert.Equal(KeyValueResponseType.MustRetry, await kahuna.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, owner, ct));
+            Assert.Equal(KeyValueResponseType.MustRetry, (await kahuna.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, owner, ct)).Type);
 
         Assert.True(await driver.RangeMapStore.QuiesceRangeAsync(Space, SplitKey, null, owner, until, ct));
 
         // Asked at once, with no wait for the source leader's map.
         Assert.Equal(KeyValueResponseType.Locked, await RetryOnMustRetryAsync(
-            () => sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, owner, ct), t => t));
+            async () => (await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, owner, ct)).Type, t => t));
 
         // A node that does not lead the partition cannot confirm for it, whatever its map shows.
         foreach (KahunaManager kahuna in kahunas)
@@ -441,22 +441,62 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
             KahunaManager observer = kahuna;
             await WaitUntilAsync(() => observer.KeyValues.IsKeyQuiesced(MovingKey));
 
-            Assert.Equal(KeyValueResponseType.MustRetry, await kahuna.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, owner, ct));
+            Assert.Equal(KeyValueResponseType.MustRetry, (await kahuna.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, owner, ct)).Type);
         }
 
         // The mover's side reaches the leader from every node.
         foreach (KahunaManager kahuna in kahunas)
-            Assert.True(await kahuna.KeyValues.ConfirmRangeQuiesceOnPartitionLeaderAsync(sourcePartition, Space, SplitKey, null, owner, ct));
+            Assert.NotNull(await kahuna.KeyValues.ConfirmRangeQuiesceOnPartitionLeaderAsync(sourcePartition, Space, SplitKey, null, owner, ct));
 
         // Another move's id, and an interval the quiesce does not cover, are not confirmed.
-        Assert.Equal(KeyValueResponseType.MustRetry, await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, stranger, ct));
-        Assert.Equal(KeyValueResponseType.MustRetry, await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, null, null, owner, ct));
-        Assert.Equal(KeyValueResponseType.Locked, await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, Space + "/q", Space + "/t", owner, ct));
+        Assert.Equal(KeyValueResponseType.MustRetry, (await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, stranger, ct)).Type);
+        Assert.Equal(KeyValueResponseType.MustRetry, (await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, null, null, owner, ct)).Type);
+        Assert.Equal(KeyValueResponseType.Locked, (await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, Space + "/q", Space + "/t", owner, ct)).Type);
 
         // The window closed: nothing is confirmed any more.
         Assert.True(await driver.RangeMapStore.ReleaseQuiesceAsync(owner, ct));
         await WaitUntilAsync(async () =>
-            await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, owner, ct) == KeyValueResponseType.MustRetry);
+            (await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, owner, ct)).Type == KeyValueResponseType.MustRetry);
+    }
+
+    /// <summary>
+    /// A move whose node lost the leadership of the meta partition cannot remove its quiesce. The next leader removes it,
+    /// also when its map gets the quiesce only after it took the leadership.
+    /// </summary>
+    [Fact]
+    public async Task TheNextMetaLeader_ReleasesTheQuiesceOfTheFormerOne_WhenItsMapGetsItLater()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, KahunaManager[] kahunas, KahunaManager driver, _, _) = await Setup(ct);
+
+        int next = Array.FindIndex(kahunas, kahuna => !ReferenceEquals(kahuna, driver));
+        string nextEndpoint = rafts[next].GetLocalEndpoint();
+
+        using (HeldRangeMaps held = new(kahunas[next]))
+        {
+            HLCTimestamp owner = rafts[0].HybridLogicalClock.TrySendOrLocalEvent(rafts[0].GetLocalNodeId());
+            Assert.True(await driver.RangeMapStore.QuiesceRangeAsync(Space, SplitKey, null, owner, owner + 60_000, ct));
+            await WaitUntilAsync(() => held.Count >= 1);
+
+            await WaitUntilAsync(async () =>
+            {
+                (IRaft leader, KahunaManager leading) = await LeaderOf(RangeMapStore.MetaPartitionId, rafts, kahunas, ct);
+
+                if (ReferenceEquals(leading, kahunas[next]))
+                    return true;
+
+                await leader.TransferLeadershipAsync(RangeMapStore.MetaPartitionId, nextEndpoint, ct);
+                return false;
+            });
+
+            // Long enough for the pass that the leader change starts.
+            await Task.Delay(300, ct);
+            Assert.True(driver.KeyValues.IsKeyQuiesced(MovingKey));
+        }
+
+        // Sooner than the periodic pass or another leader change would remove it.
+        await WaitForMapsToAgree(kahunas, kahunas[next], timeoutMs: 5_000);
     }
 
     /// <summary>
@@ -498,7 +538,7 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
 
         try
         {
-            answer = await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, owner, ct);
+            answer = (await sourceLeader.ConfirmRangeQuiesce(sourcePartition, Space, SplitKey, null, owner, ct)).Type;
             answeredAt = Stopwatch.GetTimestamp();
         }
         finally

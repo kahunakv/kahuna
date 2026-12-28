@@ -164,6 +164,49 @@ public sealed class TestPartitionStateTransfer : IDisposable
         Assert.Equal(PreparedIntentResolution.Pending, target.Intents.Get("ranged1/pending")!.Resolution);
     }
 
+    /// <summary>The range seals of a partition travel with its snapshot: the log entries that recorded them can be
+    /// compacted. A snapshot of an older version has none, and the seals of the receiver then stay.</summary>
+    [Fact]
+    public async Task RoundTrip_CarriesTheRangeSealsOfThePartition_AndASnapshotWithoutThemChangesNone()
+    {
+        static RangeSealStore SealsWith(int partitionId, RangeSeal seal)
+        {
+            RangeSealDeltaMessage delta = new();
+            delta.Sealed.Add(RangeSealStore.ToMessage(seal));
+
+            RangeSealStore store = new(null, null, NullLogger<IKahuna>.Instance);
+            Assert.True(store.Apply(partitionId, new RaftLog { Id = 1, LogType = ReplicationTypes.RangeSeal, LogData = ReplicationSerializer.Serialize(delta) }));
+            return store;
+        }
+
+        RangeSeal carried = new("ranged2", "ranged2/m", null, 2, Ts(700));
+        RangeSeal replaced = new("ranged2", "ranged2/a", "ranged2/b", 1, Ts(600));
+
+        Node source = MakeNode();
+        byte[] withoutSeals = await Export(source, 1);
+
+        source.Transfer.AttachRangeSeals(SealsWith(1, carried));
+        byte[] withSeals = await Export(source, 1);
+
+        Node destination = MakeNode();
+        RangeSealStore received = SealsWith(1, replaced);
+        destination.Transfer.AttachRangeSeals(received);
+
+        await Import(destination, 1, withoutSeals);
+        Assert.Equal([replaced], received.Of(1));
+
+        await Import(destination, 1, withSeals);
+        Assert.Equal([carried], received.Of(1));
+
+        // The next replica gets them from this one.
+        Node next = MakeNode();
+        RangeSealStore last = new(null, null, NullLogger<IKahuna>.Instance);
+        next.Transfer.AttachRangeSeals(last);
+
+        await Import(next, 1, await Export(destination, 1));
+        Assert.Equal([carried], last.Of(1));
+    }
+
     [Fact]
     public async Task RoundTrip_HashPartition_CarriesItsLocks()
     {

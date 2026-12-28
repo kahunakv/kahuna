@@ -105,7 +105,12 @@ internal sealed class LocatorScanOperations
             int singlePartitionId = routing.RoutePrefixKey(prefixedKey);
 
             if (!raft.Joined || await routing.ConfirmLeadershipForRead(singlePartitionId, cancellationToken))
+            {
+                if (raft.Joined && routing.RefusesInterval(singlePartitionId, prefixedKey, null, null, endInclusive: false))
+                    return new(KeyValueResponseType.MustRetry, []);
+
                 return await manager.GetByBucket(transactionId, prefixedKey, readTimestamp, durability, cancellationToken);
+            }
 
             string? singleLeader = await routing.TryWaitForLeader(singlePartitionId, cancellationToken);
             if (singleLeader is null || singleLeader == raft.GetLocalEndpoint())
@@ -117,8 +122,8 @@ internal sealed class LocatorScanOperations
         }
 
         // Multi-range path (parallel): key-range space is split; fan out to all descriptors
-        // concurrently. Snapshot the map once — safe because orphan retention + MVCC means the source
-        // partition still answers snapshot reads for stale entries after a cutover.
+        // concurrently. The map is read once. When a cutover moves a range after that, the leader of the
+        // source partition refuses the page (see RangeSealGate), and the caller starts the scan again.
         // The map knows the key space by its bare name; the scan prefix may spell it with a trailing slash.
         string keySpace = KeyValueKeySpace.OfPrefix(prefixedKey);
         IReadOnlyList<RangeDescriptor> descriptors = manager.RangeMapStore.Current.FindAll(keySpace);
@@ -272,7 +277,7 @@ internal sealed class LocatorScanOperations
         {
             int singlePartitionId = routing.RoutePrefixKey(prefix);
 
-            if (!raft.Joined || await routing.ConfirmLeadershipForRead(singlePartitionId, cancellationToken))
+            if (!raft.Joined || await ConfirmLeadershipForPage(singlePartitionId, prefix, startKey, endKey, endInclusive, cancellationToken))
                 return await ServeRangePage(singlePartitionId, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, snapshotAtLeader, readMode, cancellationToken);
 
             string? singleLeader = await routing.TryWaitForLeader(singlePartitionId, cancellationToken);
@@ -285,10 +290,10 @@ internal sealed class LocatorScanOperations
         }
 
         // Multi-range path: key-range space has been split; fan out across intersecting descriptors.
-        // RangeMap is snapshotted once for this page. A split landing mid-fan-out means the loop
-        // may query a now-stale source partition, but that is safe: the split transaction orphan-retains [K,E) on
-        // the source, so the fixed readTimestamp (MVCC) still resolves correctly from there. The
-        // next page re-resolves RangeMapStore.Current fresh and routes to the new partition.
+        // The map is read once for this page. When a cutover moves a range after that, the leader of the
+        // source partition refuses the part that moved (see RangeSealGate): a write that the destination
+        // acknowledged can be below the read timestamp, and the source does not hold it. The caller sends
+        // the page again, and it is routed by the new map.
         // The map knows the key space by its bare name; the scan prefix may spell it with a trailing slash.
         string keySpace = KeyValueKeySpace.OfPrefix(prefix);
         RangeMap rangeMap = manager.RangeMapStore.Current;
@@ -548,6 +553,16 @@ internal sealed class LocatorScanOperations
         return result;
     }
 
+    /// <summary>
+    /// Whether this node may serve a range page of <paramref name="partitionId"/>: a quorum confirms that it leads the
+    /// partition, and no range move took a part of the page away that the range map of this node still gives to the
+    /// partition.
+    /// </summary>
+    private async ValueTask<bool> ConfirmLeadershipForPage(
+        int partitionId, string prefix, string? startKey, string? endKey, bool endInclusive, CancellationToken cancellationToken) =>
+        await routing.ConfirmLeadershipForRead(partitionId, cancellationToken)
+        && !routing.RefusesInterval(partitionId, prefix, startKey, endKey, endInclusive);
+
     /// <summary>Routes a GetByRange page to <paramref name="partitionId"/>'s leader.</summary>
     private async Task<KeyValueGetByRangeResult> QueryDescriptorRange(
         int partitionId,
@@ -562,7 +577,7 @@ internal sealed class LocatorScanOperations
         bool snapshotAtLeader = false,
         KeyValueReadMode readMode = KeyValueReadMode.Default)
     {
-        if (!raft.Joined || await routing.ConfirmLeadershipForRead(partitionId, cancellationToken))
+        if (!raft.Joined || await ConfirmLeadershipForPage(partitionId, prefix, startKey, endKey, endInclusive, cancellationToken))
             return await ServeRangePage(partitionId, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, snapshotAtLeader, readMode, cancellationToken);
 
         string? leader = await routing.TryWaitForLeader(partitionId, cancellationToken);

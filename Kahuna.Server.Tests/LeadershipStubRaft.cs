@@ -22,6 +22,9 @@ internal sealed class LeadershipStubRaft : IRaft
 
     public bool Answer { get; set; } = true;
 
+    /// <summary>Whether <see cref="Answer"/> also holds for the meta partition.</summary>
+    public bool LeadsMeta { get; set; } = true;
+
     public string LeaderEndpoint { get; set; } = "node2:2070";
 
     public string LocalEndpoint { get; set; } = "node1:2070";
@@ -48,7 +51,8 @@ internal sealed class LeadershipStubRaft : IRaft
 
     public ValueTask<bool> AmILeader(int partitionId, CancellationToken cancellationToken) => new(Raw(Answer));
 
-    public ValueTask<bool> AmILeaderQuick(int partitionId) => new(Raw(Answer));
+    public ValueTask<bool> AmILeaderQuick(int partitionId) =>
+        new(Raw(Answer && (LeadsMeta || partitionId != Server.KeyValues.Ranges.RangeMapStore.MetaPartitionId)));
 
     public ValueTask<bool> ConfirmLeadershipAsync(int partitionId, CancellationToken cancellationToken = default) => new(Raw(Answer));
 

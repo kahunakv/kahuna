@@ -200,7 +200,7 @@ internal sealed class LocatorProbeOperations
             // A probe that may wait behind a write intent can be answered long after the confirmation above: confirm
             // again, as a single read does. A key that took a lock keeps reporting it, so the caller releases it.
             if (LocatorReadOperations.MayHaveWaited(transactionId, readTimestamp, intentWait, servedFromPublishedHead: false)
-                && !await routing.ConfirmLeadershipAfterWait(partitionId, cancellationToken))
+                && !await routing.ConfirmLeadershipAfterWait(partitionId, keys, positions, cancellationToken))
             {
                 for (int j = 0; j < answers.Length; j++)
                     answers[j] = KeyValueProbeResult.MustRetry with { Locked = answers[j].Locked };
@@ -477,6 +477,12 @@ internal sealed class LocatorProbeOperations
             bool confirmed = lockMode == KeyValueProbeLock.None
                 ? await routing.ConfirmLeadershipForRead(partitionId, cancellationToken)
                 : await routing.ConfirmLeadershipForActorMutation(partitionId, KeyValueActorOperation.LockGrant, cancellationToken);
+
+            for (int j = 0; confirmed && j < positions.Count; j++)
+            {
+                KeyValueProbeRange seek = seeks[positions[j]];
+                confirmed = !routing.RefusesInterval(partitionId, prefix, seek.StartKey, seek.EndKey, seek.EndInclusive);
+            }
 
             if (!confirmed)
             {

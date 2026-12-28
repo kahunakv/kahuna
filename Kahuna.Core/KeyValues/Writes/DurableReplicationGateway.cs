@@ -1131,6 +1131,8 @@ internal sealed class DurableReplicationGateway
                 throw new PartitionNotHostedException(partitionId);
         }
 
+        ThrowIfAnchorMoved(partitionId, anchorKey);
+
         TransactionRecord? record = transactionRecordStore.Get(transactionId, epoch);
         return record is null ? null : TransactionRecordStore.SerializeRecords([record]);
     }
@@ -1152,6 +1154,7 @@ internal sealed class DurableReplicationGateway
         TransactionRecord? record;
         if (leader is null)
         {
+            ThrowIfAnchorMoved(partitionId, anchorKey);
             record = transactionRecordStore.Get(transactionId, epoch);
         }
         else
@@ -1167,6 +1170,17 @@ internal sealed class DurableReplicationGateway
             Interlocked.Increment(ref durableRecordLookupCacheSize);
 
         return record;
+    }
+
+    /// <summary>
+    /// Refuses, with the retryable routing exception, a record lookup on a partition whose log says that the anchor
+    /// moved to another partition while the range map of this node is older. The new partition decides the record from
+    /// then on, so the copy here can be absent or undecided for a transaction that committed.
+    /// </summary>
+    private void ThrowIfAnchorMoved(int partitionId, string anchorKey)
+    {
+        if (raft.Joined && locator.RefusesMovedKey(partitionId, anchorKey))
+            throw new PartitionNotHostedException(partitionId);
     }
 
     /// <summary>

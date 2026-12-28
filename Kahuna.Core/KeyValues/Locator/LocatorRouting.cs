@@ -52,6 +52,7 @@ internal sealed class LocatorRouting
         KeySpaceRegistry keySpaceRegistry,
         PartitionDivergenceContainment divergenceContainment,
         Writes.UndeliveredKeys undeliveredKeys,
+        RangeSealGate rangeSeals,
         ILogger<IKahuna> logger
     )
     {
@@ -62,6 +63,7 @@ internal sealed class LocatorRouting
         this.keySpaceRegistry = keySpaceRegistry;
         this.divergenceContainment = divergenceContainment;
         this.undeliveredKeys = undeliveredKeys;
+        this.rangeSeals = rangeSeals;
         this.dataPartitionRouter = new DataPartitionRouter(raft);
         this.advertiser = ClientEndpointAdvertiserFactory.Create(raft, configuration);
         this.logger = logger;
@@ -97,7 +99,90 @@ internal sealed class LocatorRouting
     // resolver answers "no target", so every caller takes its existing MustRetry path and the client
     // retries against the replica that leads next.
 
+    //
+    // Leadership of a partition does not prove that the partition still owns a key: a split or a merge publishes the
+    // new owner on the meta partition, and this node can be behind there. The helpers that take a key, a group of keys
+    // or an interval also ask the range seals of the partition, after the confirmation. An operation that confirms the
+    // partition alone must ask RefusesKey or RefusesInterval itself.
+
     private readonly PartitionDivergenceContainment divergenceContainment;
+
+    private readonly RangeSealGate rangeSeals;
+
+    /// <summary>
+    /// Whether a range move took <paramref name="key"/> away from <paramref name="partitionId"/> and the range map of
+    /// this node does not show it yet (see <see cref="RangeSealGate"/>). Ask after the leadership check.
+    /// </summary>
+    internal bool RefusesKey(int partitionId, string key) => rangeSeals.RefusesKey(partitionId, key);
+
+    /// <summary><see cref="RefusesKey"/> for an operation on an interval of <paramref name="prefix"/>. A null bound is
+    /// that side's infinity.</summary>
+    internal bool RefusesInterval(int partitionId, string prefix, string? startKey, string? endKey, bool endInclusive) =>
+        rangeSeals.MayRefuse(partitionId)
+        && rangeSeals.RefusesInterval(partitionId, KeyValueKeySpace.OfPrefix(prefix), startKey, endKey, endInclusive);
+
+    /// <summary>
+    /// Whether this node must refuse a group of keys whose partitions it confirmed: those that
+    /// <paramref name="leaderByPartition"/> gives to <paramref name="leader"/>. Each key was routed before the
+    /// confirmations, so it is routed again when one of these partitions has a seal. The key must be on a partition of
+    /// the group, and that partition must not refuse it.
+    /// </summary>
+    internal bool RefusesAny<T>(string leader, Dictionary<int, string> leaderByPartition, List<T> items, Func<T, (string Key, KeyValueDurability Durability)> keyOf)
+    {
+        bool mayRefuse = false;
+
+        foreach ((int partitionId, string partitionLeader) in leaderByPartition)
+        {
+            if (partitionLeader == leader && rangeSeals.MayRefuse(partitionId))
+            {
+                mayRefuse = true;
+                break;
+            }
+        }
+
+        if (!mayRefuse)
+            return false;
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            string key = keyOf(items[i]).Key;
+
+            if (!TryLocateRange(key, out int partitionId)
+                || !leaderByPartition.TryGetValue(partitionId, out string? partitionLeader)
+                || partitionLeader != leader
+                || rangeSeals.RefusesKey(partitionId, key))
+                return true;
+        }
+
+        return false;
+    }
+
+    private bool RefusesAny(int partitionId, IReadOnlyList<string> keys, IReadOnlyList<int> positions)
+    {
+        if (!rangeSeals.MayRefuse(partitionId))
+            return false;
+
+        for (int i = 0; i < positions.Count; i++)
+        {
+            if (rangeSeals.RefusesKey(partitionId, keys[positions[i]]))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>The answer of a leadership confirmation, and then of the range seals for <paramref name="key"/>. A
+    /// partition with no seal keeps the confirmation as it is, so a lease that answers at once stays synchronous.</summary>
+    private ValueTask<bool> AndServesKey(ValueTask<bool> confirmation, int partitionId, string key)
+    {
+        if (confirmation.IsCompletedSuccessfully)
+            return new(confirmation.Result && !rangeSeals.RefusesKey(partitionId, key));
+
+        return Awaited(confirmation, partitionId, key);
+
+        async ValueTask<bool> Awaited(ValueTask<bool> pending, int partition, string item) =>
+            await pending && !rangeSeals.RefusesKey(partition, item);
+    }
 
     internal async ValueTask<bool> AmILeaderIfHosted(int partitionId, CancellationToken cancellationToken) =>
         !divergenceContainment.IsGated(partitionId) && await raft.AmILeaderIfHosted(partitionId, cancellationToken);
@@ -250,6 +335,10 @@ internal sealed class LocatorRouting
 
         if (current < term
             || !await Confirm(partitionId, KeyValueActorOperation.CommitCheck, waitForApply: !configuration.KeyScopedApplyWait, cancellationToken))
+            return KeyValueResponseType.MustRetry;
+
+        // The term of the partition says nothing about a key that moved to another partition.
+        if (rangeSeals.RefusesKey(partitionId, key))
             return KeyValueResponseType.MustRetry;
 
         return raft.GetPartitionTerm(partitionId) == term ? KeyValueResponseType.DoesNotExist : KeyValueResponseType.Aborted;
@@ -422,15 +511,15 @@ internal sealed class LocatorRouting
     internal ValueTask<bool> ConfirmLeadershipForKeyRead(int partitionId, string key, KeyValueDurability durability, CancellationToken cancellationToken)
     {
         if (!configuration.KeyScopedApplyWait)
-            return ConfirmLeadershipForRead(partitionId, cancellationToken);
+            return AndServesKey(ConfirmLeadershipForRead(partitionId, cancellationToken), partitionId, key);
 
         if (durability == KeyValueDurability.Persistent && undeliveredKeys.MayChange(partitionId, key))
         {
             KeyValueReadMetrics.UndeliveredKey();
-            return ConfirmLeadershipForRead(partitionId, cancellationToken);
+            return AndServesKey(ConfirmLeadershipForRead(partitionId, cancellationToken), partitionId, key);
         }
 
-        return ConfirmLeadershipLeaseIfHosted(partitionId, cancellationToken);
+        return AndServesKey(ConfirmLeadershipLeaseIfHosted(partitionId, cancellationToken), partitionId, key);
     }
 
     /// <summary>
@@ -438,7 +527,15 @@ internal sealed class LocatorRouting
     /// needs the leadership to hold still. What it answered from was read before this call, so there is nothing left
     /// for an apply to change.
     /// </summary>
-    internal ValueTask<bool> ConfirmLeadershipAfterWait(int partitionId, CancellationToken cancellationToken) =>
+    internal ValueTask<bool> ConfirmLeadershipAfterWait(int partitionId, string key, CancellationToken cancellationToken) =>
+        AndServesKey(ConfirmAfterWait(partitionId, cancellationToken), partitionId, key);
+
+    /// <summary><see cref="ConfirmLeadershipAfterWait(int, string, CancellationToken)"/> for the keys at
+    /// <paramref name="positions"/>, all of one partition.</summary>
+    internal async ValueTask<bool> ConfirmLeadershipAfterWait(int partitionId, IReadOnlyList<string> keys, IReadOnlyList<int> positions, CancellationToken cancellationToken) =>
+        await ConfirmAfterWait(partitionId, cancellationToken) && !RefusesAny(partitionId, keys, positions);
+
+    private ValueTask<bool> ConfirmAfterWait(int partitionId, CancellationToken cancellationToken) =>
         configuration.KeyScopedApplyWait
             ? ConfirmLeadershipLeaseIfHosted(partitionId, cancellationToken)
             : ConfirmLeadershipForRead(partitionId, cancellationToken);
@@ -446,19 +543,22 @@ internal sealed class LocatorRouting
     /// <summary>
     /// <see cref="ConfirmLeadershipForKeyRead"/> for the keys at <paramref name="positions"/>, all of one partition.
     /// </summary>
-    internal ValueTask<bool> ConfirmLeadershipForKeysRead(
+    internal async ValueTask<bool> ConfirmLeadershipForKeysRead(
         int partitionId, IReadOnlyList<string> keys, IReadOnlyList<int> positions, KeyValueDurability durability, CancellationToken cancellationToken)
     {
-        if (!configuration.KeyScopedApplyWait)
-            return ConfirmLeadershipForRead(partitionId, cancellationToken);
+        bool waitForApply = !configuration.KeyScopedApplyWait;
 
-        if (durability == KeyValueDurability.Persistent && AnyUndelivered(partitionId, keys, positions))
+        if (!waitForApply && durability == KeyValueDurability.Persistent && AnyUndelivered(partitionId, keys, positions))
         {
             KeyValueReadMetrics.UndeliveredKey();
-            return ConfirmLeadershipForRead(partitionId, cancellationToken);
+            waitForApply = true;
         }
 
-        return ConfirmLeadershipLeaseIfHosted(partitionId, cancellationToken);
+        bool confirmed = waitForApply
+            ? await ConfirmLeadershipForRead(partitionId, cancellationToken)
+            : await ConfirmLeadershipLeaseIfHosted(partitionId, cancellationToken);
+
+        return confirmed && !RefusesAny(partitionId, keys, positions);
     }
 
     /// <summary>
@@ -489,7 +589,7 @@ internal sealed class LocatorRouting
                 return false;
         }
 
-        return true;
+        return !RefusesAny(leader, leaderByPartition, keys, static item => (item.key, item.durability));
     }
 
     /// <summary>
@@ -624,12 +724,12 @@ internal sealed class LocatorRouting
     /// </summary>
     internal ValueTask<bool> ConfirmLeadershipForKeyMutation(
         int partitionId, string key, KeyValueDurability durability, KeyValueActorOperation operation, CancellationToken cancellationToken) =>
-        ConfirmForActorMutation(partitionId, operation, WaitsForApply(partitionId, key, durability, operation), cancellationToken);
+        AndServesKey(ConfirmForActorMutation(partitionId, operation, WaitsForApply(partitionId, key, durability, operation), cancellationToken), partitionId, key);
 
     /// <summary>
     /// <see cref="ConfirmLeadershipForKeyMutation"/> for the keys at <paramref name="positions"/>, all of one partition.
     /// </summary>
-    internal ValueTask<bool> ConfirmLeadershipForKeysMutation(
+    internal async ValueTask<bool> ConfirmLeadershipForKeysMutation(
         int partitionId, IReadOnlyList<string> keys, IReadOnlyList<int> positions, KeyValueDurability durability, KeyValueActorOperation operation, CancellationToken cancellationToken)
     {
         bool wait = !configuration.KeyScopedApplyWait;
@@ -640,7 +740,7 @@ internal sealed class LocatorRouting
             wait = true;
         }
 
-        return ConfirmForActorMutation(partitionId, operation, wait, cancellationToken);
+        return await ConfirmForActorMutation(partitionId, operation, wait, cancellationToken) && !RefusesAny(partitionId, keys, positions);
     }
 
     private async ValueTask<bool> ConfirmForActorMutation(int partitionId, KeyValueActorOperation operation, bool waitForApply, CancellationToken cancellationToken)
@@ -677,7 +777,7 @@ internal sealed class LocatorRouting
                 return false;
         }
 
-        return true;
+        return !RefusesAny(leader, leaderByPartition, items, keyOf);
     }
 
     /// <summary>
@@ -685,14 +785,16 @@ internal sealed class LocatorRouting
     /// <see cref="ConfirmLeadershipForKeyMutation"/> describes, under the same rule.
     /// </summary>
     internal ValueTask<bool> ConfirmLeadershipForCommitCheck(int partitionId, string key, KeyValueDurability durability, CancellationToken cancellationToken) =>
-        Confirm(partitionId, KeyValueActorOperation.CommitCheck, WaitsForApply(partitionId, key, durability, KeyValueActorOperation.CommitCheck), cancellationToken);
+        AndServesKey(
+            Confirm(partitionId, KeyValueActorOperation.CommitCheck, WaitsForApply(partitionId, key, durability, KeyValueActorOperation.CommitCheck), cancellationToken),
+            partitionId, key);
 
     /// <summary>
     /// <see cref="ConfirmLeadershipForCommitCheck(int, string, KeyValueDurability, CancellationToken)"/> for the probes
     /// of <paramref name="partitionId"/>: those whose entry of <paramref name="partitionOf"/> names it. A leader-term
     /// probe is not asked for its key, because it confirms by itself (<see cref="CheckLeaderTerm"/>).
     /// </summary>
-    internal ValueTask<bool> ConfirmLeadershipForCommitCheck(int partitionId, List<KeyValueConflictProbe> probes, int[] partitionOf, CancellationToken cancellationToken)
+    internal async ValueTask<bool> ConfirmLeadershipForCommitCheck(int partitionId, List<KeyValueConflictProbe> probes, int[] partitionOf, CancellationToken cancellationToken)
     {
         bool wait = probes.Count > MaxKeysAsked;
 
@@ -704,7 +806,21 @@ internal sealed class LocatorRouting
                 wait = WaitsForApply(partitionId, probe.Key, probe.Durability, KeyValueActorOperation.CommitCheck);
         }
 
-        return Confirm(partitionId, KeyValueActorOperation.CommitCheck, wait, cancellationToken);
+        if (!await Confirm(partitionId, KeyValueActorOperation.CommitCheck, wait, cancellationToken))
+            return false;
+
+        if (!rangeSeals.MayRefuse(partitionId))
+            return true;
+
+        for (int i = 0; i < probes.Count; i++)
+        {
+            if (partitionOf[i] == partitionId
+                && (probes[i].Checks & KeyValueConflictChecks.LeaderTerm) == 0
+                && rangeSeals.RefusesKey(partitionId, probes[i].Key))
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>

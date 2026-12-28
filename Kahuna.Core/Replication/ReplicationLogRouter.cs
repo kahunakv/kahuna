@@ -40,7 +40,8 @@ internal static class ReplicationLogRouter
             or ReplicationTypes.CompletionReceipt
             or ReplicationTypes.ProgressTick
             or ReplicationTypes.HistoryHold
-            or ReplicationTypes.OnePhaseBundle => ReplicationLogOwner.KeyValues,
+            or ReplicationTypes.OnePhaseBundle
+            or ReplicationTypes.RangeSeal => ReplicationLogOwner.KeyValues,
         ReplicationTypes.Locks => ReplicationLogOwner.Locks,
         _ => ReplicationLogOwner.None
     };

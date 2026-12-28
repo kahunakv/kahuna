@@ -2,6 +2,7 @@ using Google.Protobuf;
 using Grpc.Core;
 using Kahuna.Communication.External.Grpc;
 using Kahuna.Server.Communication;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -39,7 +40,7 @@ public class TestConfirmRangeQuiesceGrpc
             OwnerCounter  = Owner.C
         };
 
-        RecordingKahuna node = new() { Answer = KeyValueResponseType.Locked };
+        RecordingKahuna node = new() { Answer = new(KeyValueResponseType.Locked, 5_000_000_001L) };
 
         GrpcConfirmRangeQuiesceResponse response = await NewService(node).ConfirmRangeQuiesce(
             WireRoundTrip(request, GrpcConfirmRangeQuiesceRequest.Parser), new StubServerCallContext());
@@ -50,7 +51,42 @@ public class TestConfirmRangeQuiesceGrpc
         Assert.Equal("t:r/t", node.EndKey);
         Assert.Equal(Owner, node.Owner);
 
-        Assert.Equal(KeyValueResponseType.Locked, (KeyValueResponseType)WireRoundTrip(response, GrpcConfirmRangeQuiesceResponse.Parser).Type);
+        // A request with no seal fields, as a node of an older version sends it, asks for the confirmation only.
+        Assert.Equal(0, node.SealGeneration);
+        Assert.Equal(0, node.ExpectedTerm);
+
+        GrpcConfirmRangeQuiesceResponse answer = WireRoundTrip(response, GrpcConfirmRangeQuiesceResponse.Parser);
+
+        Assert.Equal(KeyValueResponseType.Locked, (KeyValueResponseType)answer.Type);
+        Assert.Equal(5_000_000_001L, answer.Term);
+        Assert.False(answer.Sealed);
+    }
+
+    [Fact]
+    public async Task TheSeal_SurvivesTheWire_AndTheAnswerSaysThatItIsApplied()
+    {
+        GrpcConfirmRangeQuiesceRequest request = new()
+        {
+            PartitionId    = 7,
+            KeySpace       = "t:r",
+            StartKey       = "t:r/m",
+            SealGeneration = 5_000_000_007L,
+            ExpectedTerm   = 6_000_000_009L
+        };
+
+        RecordingKahuna node = new() { Answer = new(KeyValueResponseType.Locked, 6_000_000_009L, Sealed: true) };
+
+        GrpcConfirmRangeQuiesceResponse response = await NewService(node).ConfirmRangeQuiesce(
+            WireRoundTrip(request, GrpcConfirmRangeQuiesceRequest.Parser), new StubServerCallContext());
+
+        Assert.Equal(5_000_000_007L, node.SealGeneration);
+        Assert.Equal(6_000_000_009L, node.ExpectedTerm);
+
+        GrpcConfirmRangeQuiesceResponse answer = WireRoundTrip(response, GrpcConfirmRangeQuiesceResponse.Parser);
+
+        Assert.Equal(KeyValueResponseType.Locked, (KeyValueResponseType)answer.Type);
+        Assert.Equal(6_000_000_009L, answer.Term);
+        Assert.True(answer.Sealed);
     }
 
     [Fact]
@@ -58,7 +94,7 @@ public class TestConfirmRangeQuiesceGrpc
     {
         GrpcConfirmRangeQuiesceRequest request = new() { PartitionId = 2, KeySpace = "t:r" };
 
-        RecordingKahuna node = new() { Answer = KeyValueResponseType.MustRetry, StartKey = "unset", EndKey = "unset" };
+        RecordingKahuna node = new() { Answer = new(KeyValueResponseType.MustRetry), StartKey = "unset", EndKey = "unset" };
 
         GrpcConfirmRangeQuiesceResponse response = await NewService(node).ConfirmRangeQuiesce(
             WireRoundTrip(request, GrpcConfirmRangeQuiesceRequest.Parser), new StubServerCallContext());
@@ -72,7 +108,11 @@ public class TestConfirmRangeQuiesceGrpc
 
     private sealed class RecordingKahuna : FakeKahunaBase
     {
-        public KeyValueResponseType Answer;
+        public RangeQuiesceAnswer Answer;
+
+        public long SealGeneration;
+
+        public long ExpectedTerm;
 
         public int PartitionId;
 
@@ -84,9 +124,12 @@ public class TestConfirmRangeQuiesceGrpc
 
         public HLCTimestamp Owner;
 
-        public override Task<KeyValueResponseType> ConfirmRangeQuiesce(
-            int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken ct)
+        public override Task<RangeQuiesceAnswer> ConfirmRangeQuiesce(
+            int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken ct,
+            long sealGeneration = 0, long expectedTerm = 0)
         {
+            SealGeneration = sealGeneration;
+            ExpectedTerm = expectedTerm;
             PartitionId = partitionId;
             KeySpace = keySpace;
             StartKey = startKey;

@@ -16,8 +16,8 @@ compacted log is rebuilt by exactly this snapshot install — see the
 ## What a data-partition snapshot carries
 
 `PartitionStateTransfer` exports key/value rows, persistent lock state, completion receipts,
-transaction records, prepared intents and the committed-head/settled-transaction ledger for the
-partition. The key/value rows are each key's current row, its revision at each registered snapshot hold,
+transaction records, prepared intents, the committed-head/settled-transaction ledger and the
+[range seals](key-range-sharding-guide.md#6-the-split-lifecycle) of the partition. The key/value rows are each key's current row, its revision at each registered snapshot hold,
 and every revision from five seconds before the export onward. Other history is not carried, and a read
 at a timestamp the snapshot did not carry is refused on the installed replica (see
 [reads on an installed replica](mvcc-snapshot-floor-guide.md#reads-on-a-replica-seeded-by-a-snapshot-install)).

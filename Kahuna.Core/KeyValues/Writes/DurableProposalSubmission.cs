@@ -103,6 +103,8 @@ internal sealed class DurableProposalSubmission : IProposalSubmission
     ///   <item>The <b>materialization</b> of a committed intent names none. It is proposed once the decision is
     ///   terminal, and the intent answers for the key until the settlement that follows the materialization.</item>
     ///   <item>A <b>completion receipt</b> and a <b>progress tick</b> change nothing that an operation answers.</item>
+    ///   <item>A <b>range seal</b> changes no key. The move that proposes it waits for the apply on this leader before
+    ///   another partition can own the interval, so an operation that does not see the seal yet answers from the owner.</item>
     ///   <item>Any other key-value record, such as a copied page of a range move, does not tell its keys. The move
     ///   completes when a quorum holds the page, so an operation that routes to this partition right after the cutover
     ///   must wait for the delivery.</item>
@@ -121,6 +123,7 @@ internal sealed class DurableProposalSubmission : IProposalSubmission
                 case ReplicationTypes.TransactionRecord:
                 case ReplicationTypes.CompletionReceipt:
                 case ReplicationTypes.ProgressTick:
+                case ReplicationTypes.RangeSeal:
                     break;
 
                 case ReplicationTypes.PreparedIntent:

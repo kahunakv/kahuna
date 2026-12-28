@@ -24,6 +24,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.KeyValues.Ranges;
 
 
 namespace Kahuna.Server.Communication.Internode;
@@ -322,16 +323,19 @@ public partial class GrpcInterNodeCommunication
     /// Unimplemented, which is reported as <see cref="KeyValueResponseType.DoesNotExist"/> so the move can go on
     /// as it did before the call existed.
     /// </summary>
-    public async Task<KeyValueResponseType> ConfirmRangeQuiesce(
-        string node, int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken)
+    public async Task<RangeQuiesceAnswer> ConfirmRangeQuiesce(
+        string node, int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken,
+        long sealGeneration = 0, long expectedTerm = 0)
     {
         GrpcConfirmRangeQuiesceRequest request = new()
         {
-            PartitionId   = partitionId,
-            KeySpace      = keySpace,
-            OwnerNode     = owner.N,
-            OwnerPhysical = owner.L,
-            OwnerCounter  = owner.C
+            PartitionId    = partitionId,
+            KeySpace       = keySpace,
+            OwnerNode      = owner.N,
+            OwnerPhysical  = owner.L,
+            OwnerCounter   = owner.C,
+            SealGeneration = sealGeneration,
+            ExpectedTerm   = expectedTerm
         };
 
         if (startKey is not null)
@@ -348,11 +352,11 @@ public partial class GrpcInterNodeCommunication
                 .ConfirmRangeQuiesceAsync(request, headers: InterNodeHeaders.ForwardedCall, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
 
-            return (KeyValueResponseType)response.Type;
+            return new((KeyValueResponseType)response.Type, response.Term, response.Sealed);
         }
         catch (RpcException ex) when (ex.StatusCode == StatusCode.Unimplemented)
         {
-            return KeyValueResponseType.DoesNotExist;
+            return new(KeyValueResponseType.DoesNotExist);
         }
         catch (RpcException ex) when (IsRetryableTransportFailure(ex))
         {

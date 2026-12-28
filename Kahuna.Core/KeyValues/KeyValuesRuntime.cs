@@ -77,6 +77,16 @@ internal sealed class KeyValuesRuntime
 
     internal required RangeMapStore RangeMapStore { get; init; }
 
+    /// <summary>The intervals that range moves took away from the data partitions of this node.</summary>
+    internal required RangeSealStore RangeSeals { get; init; }
+
+    /// <summary>Refuses what this node must not serve from a partition because of <see cref="RangeSeals"/>.</summary>
+    internal required RangeSealGate RangeSealGate { get; init; }
+
+    /// <summary>Ends what a failed range move leaves on the range map and in <see cref="RangeSeals"/>. Assigned after the
+    /// transfer service, which commits the lift of a seal, exists.</summary>
+    internal RangeMoveRecovery? RangeMoveRecovery { get; set; }
+
     internal required PartitionDataEnumerator PartitionDataEnumerator { get; init; }
 
     /// <summary>Whole-partition state transfer, used to drop resident entries of an installed partition.</summary>

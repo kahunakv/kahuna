@@ -104,6 +104,9 @@ internal sealed partial class KeyValuesManager
     /// <summary>The merge-transaction executor. Merges adjacent under-min ranges.</summary>
     internal RangeMerger RangeMerger => keySpaceAdmin.RangeMerger;
 
+    /// <summary>The range seals this node holds for a data partition. Test access.</summary>
+    internal RangeSeal[] RangeSealsOf(int partitionId) => runtime.RangeSeals.Of(partitionId);
+
     internal Task<List<KeyValueRangeLock>> GetRangeLocksAsync(string keySpace) =>
         rangeStateTransfer.GetRangeLocksAsync(keySpace);
 
@@ -125,15 +128,22 @@ internal sealed partial class KeyValuesManager
 
     /// <summary>The mover's half of a range move's quiesce confirmation; see
     /// <see cref="RangeStateTransferService.ConfirmRangeQuiesceOnPartitionLeaderAsync"/>.</summary>
-    internal Task<bool> ConfirmRangeQuiesceOnPartitionLeaderAsync(
+    internal Task<long?> ConfirmRangeQuiesceOnPartitionLeaderAsync(
         int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken) =>
         rangeStateTransfer.ConfirmRangeQuiesceOnPartitionLeaderAsync(partitionId, keySpace, startKey, endKey, owner, cancellationToken);
 
-    /// <summary>The source leader's half of a range move's quiesce confirmation; see
+    /// <summary>The mover's half of the seal of a moved range; see
+    /// <see cref="RangeStateTransferService.SealMovedRangeOnPartitionLeaderAsync"/>.</summary>
+    internal Task<bool> SealMovedRangeOnPartitionLeaderAsync(
+        int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, long generation, long term, CancellationToken cancellationToken) =>
+        rangeStateTransfer.SealMovedRangeOnPartitionLeaderAsync(partitionId, keySpace, startKey, endKey, owner, generation, term, cancellationToken);
+
+    /// <summary>The source leader's half of a range move's quiesce confirmation and of its seal; see
     /// <see cref="IKahuna.ConfirmRangeQuiesce"/>.</summary>
-    public Task<KeyValueResponseType> ConfirmRangeQuiesce(
-        int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken) =>
-        rangeStateTransfer.ConfirmRangeQuiesceLocalAsync(partitionId, keySpace, startKey, endKey, owner, cancellationToken);
+    public Task<RangeQuiesceAnswer> ConfirmRangeQuiesce(
+        int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken,
+        long sealGeneration = 0, long expectedTerm = 0) =>
+        rangeStateTransfer.ConfirmRangeQuiesceLocalAsync(partitionId, keySpace, startKey, endKey, owner, cancellationToken, sealGeneration, expectedTerm);
 
     /// <summary>The leader's half of the snapshot of a latest scan over several ranges; see
     /// <see cref="IKahuna.GetScanSnapshot"/>.</summary>
@@ -253,6 +263,7 @@ internal sealed partial class KeyValuesManager
     {
         NoteLeaderOfPartition(partitionId, node);
         runtime.BundlePeerGuard?.OnLeaderChanged(partitionId, node);
+        runtime.RangeMoveRecovery?.OnLeaderChanged(partitionId, node);
 
         return replicationDispatcher.OnLeaderChanged(partitionId, node);
     }

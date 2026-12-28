@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 using Kommander;
 using Kommander.Data;
 using Kommander.Time;
@@ -145,6 +147,10 @@ internal sealed class RangeMapStore : IDisposable
 
     /// <summary>Serializes the index check and the swap of <see cref="current"/>.</summary>
     private readonly object installLock = new();
+
+    /// <summary>The moves of this process that hold a quiesce now. A move runs on the leader of the meta partition and
+    /// needs that leadership for its cutover.</summary>
+    private readonly ConcurrentDictionary<HLCTimestamp, byte> ownMoves = new();
 
     /// <param name="clock">The node clock that bounds the settle wait.</param>
     /// <param name="storagePath">Directory for the durable snapshot file; empty disables disk persistence.</param>
@@ -505,6 +511,33 @@ internal sealed class RangeMapStore : IDisposable
         HLCTimestamp until,
         CancellationToken cancellationToken = default)
     {
+        // Before the stamp can commit, so no release of abandoned stamps takes it for one.
+        ownMoves[owner] = 0;
+        bool quiesced = false;
+
+        try
+        {
+            quiesced = await StampQuiesceAsync(keySpace, startKey, endKey, owner, until, cancellationToken).ConfigureAwait(false);
+            return quiesced;
+        }
+        finally
+        {
+            // The caller gives the move up and releases nothing. The stamp can still commit when the outcome of the
+            // mutation is unknown, and it is an abandoned one then. An install that this check does not see finds the
+            // move gone (see HoldsStampOfAnotherProcess).
+            if (!quiesced)
+            {
+                ownMoves.TryRemove(owner, out _);
+
+                if (current.Descriptors.Any(descriptor => descriptor.QuiesceOwner == owner))
+                    QuiesceAbandoned?.Invoke();
+            }
+        }
+    }
+
+    private async Task<bool> StampQuiesceAsync(
+        string keySpace, string? startKey, string? endKey, HLCTimestamp owner, HLCTimestamp until, CancellationToken cancellationToken)
+    {
         bool matched = false;
         bool heldByAnother = false;
 
@@ -674,8 +707,9 @@ internal sealed class RangeMapStore : IDisposable
     ///
     /// <para>
     /// Best-effort by design: the deadline stamped at <see cref="QuiesceRangeAsync"/> is the real
-    /// guarantee that the window ends, so a release that cannot commit (this node lost the meta
-    /// leadership, say) costs latency until the deadline lapses, not correctness.
+    /// guarantee that the window ends for writes, so a release that cannot commit (this node lost the meta
+    /// leadership, say) costs latency, not correctness. The stamp is an abandoned one then, and the leader of the
+    /// meta partition removes it (<see cref="ReleaseAbandonedQuiescesAsync"/>).
     /// </para>
     /// </summary>
     public async Task<bool> ReleaseQuiesceAsync(HLCTimestamp owner, CancellationToken cancellationToken = default)
@@ -683,17 +717,78 @@ internal sealed class RangeMapStore : IDisposable
         if (owner == HLCTimestamp.Zero)
             return true;
 
+        // The move is over. A stamp that this call cannot remove is an abandoned one from here on.
+        ownMoves.TryRemove(owner, out _);
+
         bool anyHeld = current.Descriptors.Any(d => d.QuiesceOwner == owner);
 
         if (!anyHeld)
             return true; // nothing of ours is quiesced (cutover already replaced the descriptor).
 
-        return await MutateAsync(existing =>
+        bool released = false;
+
+        try
+        {
+            released = await ReleaseQuiescesAsync(descriptor => descriptor.QuiesceOwner == owner, cancellationToken).ConfigureAwait(false);
+            return released;
+        }
+        finally
+        {
+            if (!released)
+                QuiesceAbandoned?.Invoke();
+        }
+    }
+
+    /// <summary>Raised when a move of this process ended and its stamp stays in the map. A handler must not block and
+    /// must not throw.</summary>
+    internal event Action? QuiesceAbandoned;
+
+    /// <summary>Whether <paramref name="map"/> shows a stamp that no move of this process holds.</summary>
+    internal bool HoldsStampOfAnotherProcess(RangeMap map)
+    {
+        foreach (RangeDescriptor descriptor in map.Descriptors)
+        {
+            if (descriptor.QuiesceOwner != HLCTimestamp.Zero && !ownMoves.ContainsKey(descriptor.QuiesceOwner))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Whether the map shows a quiesce that <see cref="ReleaseAbandonedQuiescesAsync"/> would close.</summary>
+    internal bool HasAbandonedQuiesce()
+    {
+        HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+        return current.Descriptors.Any(descriptor => IsAbandoned(descriptor, now));
+    }
+
+    /// <summary>
+    /// Closes every quiesce window whose move cannot cut over any more: the move does not run in this process, or the
+    /// deadline of the window passed. Call it on the leader of the meta partition. A move of another process lost that
+    /// leadership, or its process died. A cutover checks the stamp of its move in the same ordered log, so a move that
+    /// still runs somewhere fails at its cutover and changes nothing.
+    ///
+    /// <para>The deadline alone reopens the range for writes. This also removes the stamp, which is what the leader of the
+    /// source partition waits for before it lifts the seal of the move (<see cref="RangeMoveRecovery"/>).</para>
+    /// </summary>
+    internal async Task<bool> ReleaseAbandonedQuiescesAsync(CancellationToken cancellationToken = default)
+    {
+        HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+        return await ReleaseQuiescesAsync(descriptor => IsAbandoned(descriptor, now), cancellationToken).ConfigureAwait(false);
+    }
+
+    private bool IsAbandoned(RangeDescriptor descriptor, HLCTimestamp now) =>
+        descriptor.QuiesceOwner != HLCTimestamp.Zero
+        && (!ownMoves.ContainsKey(descriptor.QuiesceOwner) || !descriptor.IsQuiescedAt(now));
+
+    private Task<bool> ReleaseQuiescesAsync(Func<RangeDescriptor, bool> closes, CancellationToken cancellationToken) =>
+        MutateAsync(existing =>
         {
             List<RangeDescriptor> next = new(existing.Count);
 
             foreach (RangeDescriptor descriptor in existing)
-                next.Add(descriptor.QuiesceOwner == owner
+                next.Add(closes(descriptor)
                     ? descriptor with
                     {
                         QuiescedUntil = HLCTimestamp.Zero,
@@ -704,8 +799,7 @@ internal sealed class RangeMapStore : IDisposable
                     : descriptor);
 
             return next;
-        }, cancellationToken).ConfigureAwait(false);
-    }
+        }, cancellationToken);
 
     /// <summary>
     /// Checkpoints the meta partition (leader-only) so Kommander can compact its WAL down to the

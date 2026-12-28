@@ -24,6 +24,8 @@ namespace Kahuna.Server.KeyValues.Ranges;
 ///   <item>Quiesce window: acquire an exclusive range lock on <c>[K,E)</c> to block
 ///       concurrent 2PC commits on P; copy the range again at the quiesce timestamp; replicate the
 ///       rows no copy can see and the transaction state of the range onto the log of P'.</item>
+///   <item>Seal: record in the log of P that <c>[K,E)</c> leaves it (<see cref="RangeSealStore"/>), so a later
+///       leader of P whose range map is older than the cutover does not serve the range.</item>
 ///   <item>Atomic cutover: <see cref="RangeMapStore.MutateAsync"/> replaces <c>R</c> with
 ///       <c>[S,K)@P gen+1</c> and <c>[K,E)@P' gen+1</c> in one replicated meta entry.</item>
 ///   <item>Release range lock (fence now protects P'). <c>[K,E)</c> rows are left orphaned on P,
@@ -128,6 +130,10 @@ internal sealed class RangeSplitter
 
     /// <summary>Test seam, invoked between the bulk copy and the quiesce. Never set in production paths.</summary>
     internal Func<Task>? AfterBulkCopy { get; set; }
+
+    /// <summary>Test seam, invoked between the seal of the moving range and the cutover. Never set in production
+    /// paths.</summary>
+    internal Func<Task>? AfterSeal { get; set; }
 
     /// <summary>
     /// Executes the full split transaction for <paramref name="keySpace"/> at <paramref name="splitKey"/>,
@@ -425,8 +431,8 @@ internal sealed class RangeSplitter
             // map shows the quiesce and everything it had already dispatched for P is applied, so the
             // steps below run over a range that takes no new state on that leader. No answer inside the
             // budget refuses the attempt; the range reopens in the finally below and the trigger retries.
-            if (!await manager.ConfirmRangeQuiesceOnPartitionLeaderAsync(
-                    descriptor.PartitionId, keySpace, splitKey, descriptor.EndKey, splitTxId, windowCt))
+            if (await manager.ConfirmRangeQuiesceOnPartitionLeaderAsync(
+                    descriptor.PartitionId, keySpace, splitKey, descriptor.EndKey, splitTxId, windowCt) is not { } confirmedTerm)
             {
                 RangeSplitMetrics.UnconfirmedQuiesceRefusals.Add(1);
 
@@ -577,20 +583,39 @@ internal sealed class RangeSplitter
             // Everything above ran against the quiesce's remaining time, but a step may have overrun it, and
             // the test seam can hold the window open. Once the deadline passed, writes into [K,E) were
             // admitted on P again, after the catch-up copy; cutting over now would route them away for good.
-            HLCTimestamp beforeCutover = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
-            if (!RangeMoveQuiesce.AllowsCutover(quiescedUntil, beforeCutover, quiesceTtlMs))
-            {
-                logger.LogError(
-                    "RangeSplitter: the quiesce of {Space} [{Key},{End}) has {RemainingMs} ms left of its {TtlMs} ms when the cutover needs more than {MarginMs} ms; refusing the cutover, because a write admitted on P{Source} after the catch-up copy would be unreachable once the range routes to P{New}",
-                    keySpace, splitKey, descriptor.EndKey ?? "+inf", RangeMoveQuiesce.RemainingMs(quiescedUntil, beforeCutover), quiesceTtlMs,
-                    RangeMoveQuiesce.MarginMsOf(quiesceTtlMs), descriptor.PartitionId, newPartitionId);
+            if (!AllowsCutover(out HLCTimestamp beforeCutover))
                 return SplitOutcome.QuiesceExpired;
+
+            // Both halves get generation+1 to invalidate any stale routed-generation on either new range.
+            long newGeneration = descriptor.Generation + 1;
+
+            // ── 7f. Seal [K,E) in the log of P ─────────────────────────────────────
+            // The cutover below is committed on the meta partition only. A replica of P that is behind on the
+            // meta partition can lead P after it, and its map still gives it [K,E). The seal puts the same fact
+            // into the log of P, so each later leader of P knows it before it serves (see RangeSealStore). It is
+            // the last step before the cutover, because P answers no read of [K,E) from here until its map
+            // shows the cutover. It is made in the term of the confirmation above: a leader of a later term can
+            // have accepted a write that no copy holds.
+            if (!await manager.SealMovedRangeOnPartitionLeaderAsync(
+                    descriptor.PartitionId, keySpace, splitKey, descriptor.EndKey, splitTxId, newGeneration, confirmedTerm, windowCt))
+            {
+                RangeSplitMetrics.UnsealedSourceRefusals.Add(1);
+
+                logger.LogWarning(
+                    "RangeSplitter: the leader of P{Source} did not seal {Space} [{Key},{End}); refusing this split attempt before the cutover",
+                    descriptor.PartitionId, keySpace, splitKey, descriptor.EndKey ?? "+inf");
+
+                return SplitOutcome.QuiesceFailed;
             }
 
+            if (AfterSeal is not null)
+                await AfterSeal();
+
+            if (!AllowsCutover(out beforeCutover))
+                return SplitOutcome.QuiesceExpired;
+
             // ── 8. Atomic cutover ────────────────────────────────────────────────
-            // Replace R with [S,K)@P and [K,E)@P' — both get generation+1 to invalidate any
-            // stale routed-generation on either new range.
-            long newGeneration = descriptor.Generation + 1;
+            // Replace R with [S,K)@P and [K,E)@P'.
 
             bool raceDetected = false;
             bool cutoverOk;
@@ -599,10 +624,11 @@ internal sealed class RangeSplitter
             {
                 cutoverOk = await rangeMapStore.MutateAsync(existing =>
                 {
-                    // Race guard: verify R still exists at the same generation.
+                    // Race guard: verify R still exists at the same generation, under the quiesce of this split.
+                    // Once the stamp is gone the seal can be lifted, and P then serves [K,E) again.
                     RangeDescriptor? live = new RangeMap(existing).Find(keySpace, splitKey);
                     if (live is null || live.PartitionId != descriptor.PartitionId ||
-                        live.Generation != descriptor.Generation)
+                        live.Generation != descriptor.Generation || live.QuiesceOwner != splitTxId)
                     {
                         raceDetected = true;
                         // Return unchanged — MutateAsync will commit a no-op. We detect this via
@@ -690,6 +716,20 @@ internal sealed class RangeSplitter
                 RangeMoveQuiesce.RemainingMs(quiescedUntil, beforeCutover), quiesceTtlMs);
 
             return new SplitOutcome(SplitStatus.Succeeded, newPartitionId, newGeneration);
+
+            bool AllowsCutover(out HLCTimestamp now)
+            {
+                now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+                if (RangeMoveQuiesce.AllowsCutover(quiescedUntil, now, quiesceTtlMs))
+                    return true;
+
+                logger.LogError(
+                    "RangeSplitter: the quiesce of {Space} [{Key},{End}) has {RemainingMs} ms left of its {TtlMs} ms when the cutover needs more than {MarginMs} ms; refusing the cutover, because a write admitted on P{Source} after the catch-up copy would be unreachable once the range routes to P{New}",
+                    keySpace, splitKey, descriptor.EndKey ?? "+inf", RangeMoveQuiesce.RemainingMs(quiescedUntil, now), quiesceTtlMs,
+                    RangeMoveQuiesce.MarginMsOf(quiesceTtlMs), descriptor.PartitionId, newPartitionId);
+                return false;
+            }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -705,7 +745,7 @@ internal sealed class RangeSplitter
             // Reopen the range before releasing the lock. Scoped to this split's own id, so it is a
             // no-op after a successful cutover (the descriptor it stamped no longer exists) and can
             // never reopen a window a later split opened over the same bounds. If it cannot commit —
-            // this node lost the meta leadership — the deadline stamped above ends the window instead.
+            // this node lost the meta leadership — the leader of the meta partition removes the stamp.
             await rangeMapStore.ReleaseQuiesceAsync(splitTxId, CancellationToken.None);
 
             // ── 9. Release quiesce lock on the ORIGINAL partition by ID ──────────

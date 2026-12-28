@@ -852,6 +852,8 @@ internal sealed partial class KeyValuesManager : IDisposable
         // A gated partition's re-seed renewal loop must not outlive the node.
         runtime.DivergenceContainment.Shutdown();
 
+        runtime.RangeMoveRecovery?.Dispose();
+
         // Reject new writes and release any queued-but-not-dispatched ones retryably before tearing down.
         writeAggregator.Stop();
         txCoordinator.Dispose();

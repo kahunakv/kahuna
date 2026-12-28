@@ -47,7 +47,8 @@ internal sealed class OnePhaseBundlePeerGuard : IDisposable
         ReplicationTypes.PreparedIntent,
         ReplicationTypes.ProgressTick,
         ReplicationTypes.HistoryHold,
-        ReplicationTypes.OnePhaseBundle
+        ReplicationTypes.OnePhaseBundle,
+        ReplicationTypes.RangeSeal
     ];
 
     /// <summary>How long after an ask that did not confirm the leader asks again.</summary>

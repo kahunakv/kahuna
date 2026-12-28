@@ -61,6 +61,8 @@ internal sealed class KeyValuesManagerBuilder
     internal KeyValuesRuntime runtime = null!;
     internal IActorRef<ScriptParserEvicterActor, ScriptParserEvicterRequest> scriptParserEvicter = null!;
     internal RangeMapStore rangeMapStore = null!;
+    internal RangeSealStore rangeSeals = null!;
+    internal RangeSealGate rangeSealGate = null!;
     internal PartitionDataEnumerator partitionDataEnumerator = null!;
     internal SnapshotFloorStore snapshotFloorStore = null!;
     internal CompletionReceiptStore completionReceiptStore = null!;
@@ -152,6 +154,11 @@ internal sealed class KeyValuesManagerBuilder
         // snapshot loaded here included), so routing and the map can never disagree about a space the
         // map covers.
         rangeMapStore = new(configuration.Clock, raft, configuration.StoragePath, configuration.StorageRevision, logger, routingModes: keySpaceRegistry);
+
+        // The moves of ranges away from each data partition, from the partition's own log. Loaded here, before Raft
+        // starts the partitions, so a restart serves no key of an interval that moved.
+        rangeSeals = new(configuration.StoragePath, configuration.StorageRevision, logger);
+        rangeSealGate = new(rangeSeals, rangeMapStore);
 
         // The hash pool every classification of a hash-routed key below shares: its size is the bootstrap
         // partition count of the committed map, so a restart with another configured InitialPartitions
@@ -303,7 +310,7 @@ internal sealed class KeyValuesManagerBuilder
                 MergedSettleAwaiter = (partitionId, entries, entryLogIndices) =>
                     mergedSettleApply.AwaitAppliedAsync(partitionId, entries, entryLogIndices, CancellationToken.None)
             },
-            new Writes.RangeMapWriteFence(keySpaceRegistry, rangeMapStore, raft),
+            new Writes.RangeMapWriteFence(keySpaceRegistry, rangeMapStore, raft, rangeSealGate),
             logger,
             configuration.Clock.TimeProvider,
             undeliveredKeys
@@ -326,6 +333,8 @@ internal sealed class KeyValuesManagerBuilder
             WriteFrequencyRegistry = writeFrequencyRegistry,
             DurableApplyResults = durableApplyResults,
             RangeMapStore = rangeMapStore,
+            RangeSeals = rangeSeals,
+            RangeSealGate = rangeSealGate,
             PartitionDataEnumerator = partitionDataEnumerator,
             PartitionStateTransfer = partitionStateTransfer,
             DivergenceContainment = divergenceContainment,
@@ -417,11 +426,12 @@ internal sealed class KeyValuesManagerBuilder
             "snapshot-floor-reaper",
             snapshotFloorStore,
             historyHoldStore,
+            runtime,
             configuration,
             logger
         );
 
-        locator = new(manager, configuration, raft, interNodeCommunication, keySpaceRegistry, divergenceContainment, undeliveredKeys, logger);
+        locator = new(manager, configuration, raft, interNodeCommunication, keySpaceRegistry, divergenceContainment, undeliveredKeys, rangeSealGate, logger);
         runtime.Locator = locator;
 
         // Now that the locator exists, wire the anchor/key → data-partition resolvers the durable-intent stores
@@ -612,6 +622,8 @@ internal sealed class KeyValuesManagerBuilder
         // An un-host purge deletes the projection, so the high-water mark goes back to 0 with it: a replica added back
         // to the partition must not report an applied id from its earlier tenure over the rows it no longer holds.
         partitionStateTransfer.AddProjectionPurgeObserver(replicationDispatcher.ForgetApplyProgress);
+        partitionStateTransfer.AddProjectionPurgeObserver(rangeSeals.Forget);
+        partitionStateTransfer.AttachRangeSeals(rangeSeals);
 
         // An install or an un-host purge replaces a partition's state with no per-key entries, and a range-map
         // change can move a watched scope to other partitions: either way a watch cannot continue as it was.
@@ -669,6 +681,11 @@ internal sealed class KeyValuesManagerBuilder
         durableReplication = new(runtime, replicator);
         runtime.DurableReplication = durableReplication;
         rangeStateTransfer = new(runtime, manager);
+
+        runtime.RangeMoveRecovery = new(
+            raft, configuration.Clock, rangeMapStore, rangeSeals, rangeSealGate,
+            ConfirmedRangeMapAccess.ForNode(raft, configuration.Clock, TimeSpan.Zero),
+            rangeStateTransfer.LiftSealsAsync, logger, runtime.Shutdown.Token);
         localKeyValues = new(runtime);
         localKeyValueReads = new(runtime, localKeyValues);
         localLocks = new(runtime, localKeyValues);

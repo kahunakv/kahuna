@@ -430,7 +430,9 @@ internal sealed class LocatorWriteIntentOperations
 
             // Belief check only (no ack round): its fast path is a field comparison. A false
             // negative just routes the key through the confirmed path, which is always correct.
-            if (await routing.AmILeaderQuickIfHosted(routing.RouteKey(item.Key)))
+            int partitionId = routing.RouteKey(item.Key);
+
+            if (await routing.AmILeaderQuickIfHosted(partitionId) && !routing.RefusesKey(partitionId, item.Key))
                 (localKeys ??= new(keys.Count)).Add(item);
             else
                 (fallbackKeys ??= []).Add(item);

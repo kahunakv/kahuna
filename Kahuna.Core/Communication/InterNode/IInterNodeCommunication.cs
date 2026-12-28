@@ -6,6 +6,7 @@ using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Locks;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Locks;
 using Kahuna.Shared.Sequences;
@@ -321,10 +322,12 @@ public interface IInterNodeCommunication
     /// <paramref name="keySpace"/> (see <see cref="IKahuna.ConfirmRangeQuiesce"/>).
     /// <see cref="KeyValueResponseType.Locked"/> when it does; <see cref="KeyValueResponseType.MustRetry"/> when
     /// it cannot confirm now, and on a transport failure; <see cref="KeyValueResponseType.DoesNotExist"/> when
-    /// the node does not know the call, which is a node of an older version.
+    /// the node does not know the call, which is a node of an older version. A node that knows the call and not the
+    /// seal confirms with no term and with <see cref="RangeQuiesceAnswer.Sealed"/> false.
     /// </summary>
-    public Task<KeyValueResponseType> ConfirmRangeQuiesce(
-        string node, int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken);
+    public Task<RangeQuiesceAnswer> ConfirmRangeQuiesce(
+        string node, int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken,
+        long sealGeneration = 0, long expectedTerm = 0);
 
     /// <summary>
     /// Asks <paramref name="node"/>, which leads <paramref name="partitionId"/>, to settle the decided intents of

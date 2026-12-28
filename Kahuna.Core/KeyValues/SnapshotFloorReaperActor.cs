@@ -8,7 +8,8 @@ namespace Kahuna.Server.KeyValues;
 /// <summary>
 /// Periodically removes snapshot holds and history holds whose lease has expired without an explicit release (and
 /// history holds of partitions that no longer exist). Without this sweep, a crashed or unresponsive holder would pin
-/// MVCC revision history, or a partition's WAL, for the process lifetime.
+/// MVCC revision history, or a partition's WAL, for the process lifetime. The same period asks for the release of the
+/// quiesce windows that a dead range move left on the range map.
 /// </summary>
 internal sealed class SnapshotFloorReaperActor : IActor<SnapshotFloorReaperRequest>
 {
@@ -16,18 +17,22 @@ internal sealed class SnapshotFloorReaperActor : IActor<SnapshotFloorReaperReque
 
     private readonly HistoryHoldStore historyHoldStore;
 
+    private readonly KeyValuesRuntime runtime;
+
     private readonly ILogger<IKahuna> logger;
 
     public SnapshotFloorReaperActor(
         IActorContext<SnapshotFloorReaperActor, SnapshotFloorReaperRequest> context,
         SnapshotFloorStore floorStore,
         HistoryHoldStore historyHoldStore,
+        KeyValuesRuntime runtime,
         KahunaConfiguration configuration,
         ILogger<IKahuna> logger
     )
     {
         this.floorStore = floorStore;
         this.historyHoldStore = historyHoldStore;
+        this.runtime = runtime;
         this.logger = logger;
 
         NodeTicker.For(context.ActorSystem).StartPeriodic(
@@ -58,5 +63,7 @@ internal sealed class SnapshotFloorReaperActor : IActor<SnapshotFloorReaperReque
         {
             logger.LogError(ex, "Failed to purge expired history holds");
         }
+
+        runtime.RangeMoveRecovery?.ReleaseAbandonedStamps();
     }
 }

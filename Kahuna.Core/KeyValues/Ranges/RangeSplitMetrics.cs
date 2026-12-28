@@ -167,4 +167,30 @@ internal static class RangeSplitMetrics
         Meter.CreateCounter<long>(
             "kahuna.range.move.unconfirmed_quiesce_refusals",
             description: "Range moves refused because the source partition leader did not confirm that it enforces the quiesce.");
+
+    /// <summary>
+    /// Range moves (splits and merges) refused before the cutover because the source partition's leader did not seal
+    /// the moving range. The usual cause is a change of that leader inside the move: the new leader can have accepted
+    /// writes that the copies do not hold. The attempt is retryable.
+    /// </summary>
+    internal static readonly Counter<long> UnsealedSourceRefusals =
+        Meter.CreateCounter<long>(
+            "kahuna.range.move.unsealed_source_refusals",
+            description: "Range moves refused because the source partition leader did not seal the moving range before the cutover.");
+
+    /// <summary>
+    /// Requests refused with a retry because a range seal covers their key and the range map of this node is older than
+    /// the move. A short burst at each cutover is normal. A steady rate means that a node leads a partition while its
+    /// meta partition stays behind.
+    /// </summary>
+    internal static readonly Counter<long> SealRefusals =
+        Meter.CreateCounter<long>(
+            "kahuna.range.move.seal_refusals",
+            description: "Requests refused because a range seal covers the key and the range map of the node is older than the move.");
+
+    /// <summary>Range seals lifted because their move failed and the range stayed on its partition.</summary>
+    internal static readonly Counter<long> SealsLifted =
+        Meter.CreateCounter<long>(
+            "kahuna.range.move.seals_lifted",
+            description: "Range seals lifted because their move failed and the range stayed on its partition.");
 }

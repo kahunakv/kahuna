@@ -22,6 +22,7 @@ using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Routing;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Shared.Routing;
 using Kahuna.Shared.Communication.Grpc;
 using Kahuna.Shared.Communication.Rest;
@@ -157,15 +158,17 @@ internal sealed class KeyValueSnapshotHandler
     internal async Task<GrpcConfirmRangeQuiesceResponse> ConfirmRangeQuiesceCore(
         GrpcConfirmRangeQuiesceRequest request, ServerCallContext context)
     {
-        KeyValueResponseType type = await keyValues.ConfirmRangeQuiesce(
+        RangeQuiesceAnswer answer = await keyValues.ConfirmRangeQuiesce(
             request.PartitionId,
             request.KeySpace,
             request.HasStartKey ? request.StartKey : null,
             request.HasEndKey ? request.EndKey : null,
             new HLCTimestamp(request.OwnerNode, request.OwnerPhysical, request.OwnerCounter),
-            context.CancellationToken).ConfigureAwait(false);
+            context.CancellationToken,
+            request.SealGeneration,
+            request.ExpectedTerm).ConfigureAwait(false);
 
-        return new() { Type = (GrpcKeyValueResponseType)type };
+        return new() { Type = (GrpcKeyValueResponseType)answer.Type, Term = answer.Term, Sealed = answer.Sealed };
     }
 
     internal async Task<GrpcGetScanSnapshotResponse> GetScanSnapshotCore(

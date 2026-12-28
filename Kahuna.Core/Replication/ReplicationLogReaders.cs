@@ -45,19 +45,19 @@ internal static class ReplicationLogReaders
         ReplicationTypes.TransactionRecord or ReplicationTypes.PreparedIntent or ReplicationTypes.OnePhaseBundle => LogTypeUse.Read,
         ReplicationTypes.Locks or ReplicationTypes.KeyValues or ReplicationTypes.RangeMap or ReplicationTypes.SnapshotFloor
             or ReplicationTypes.CoordinatorDecision or ReplicationTypes.CompletionReceipt or ReplicationTypes.ProgressTick
-            or ReplicationTypes.HistoryHold => LogTypeUse.Skipped,
+            or ReplicationTypes.HistoryHold or ReplicationTypes.RangeSeal => LogTypeUse.Skipped,
         _ => LogTypeUse.Unknown
     };
 
     /// <summary><c>DurableProposalSubmission.KeysChangedBy</c>: names the keys of the intent and bundle entries. A
-    /// record, a receipt and a progress tick name none; any other entry does not tell its keys, so every operation of
+    /// record, a receipt, a range seal and a progress tick name none; any other entry does not tell its keys, so every operation of
     /// the partition waits for its delivery.</summary>
     internal static LogTypeUse SubmissionKeys(string logType) => logType switch
     {
         ReplicationTypes.PreparedIntent or ReplicationTypes.OnePhaseBundle => LogTypeUse.Read,
         ReplicationTypes.TransactionRecord or ReplicationTypes.CompletionReceipt or ReplicationTypes.ProgressTick
             or ReplicationTypes.Locks or ReplicationTypes.KeyValues or ReplicationTypes.RangeMap or ReplicationTypes.SnapshotFloor
-            or ReplicationTypes.CoordinatorDecision or ReplicationTypes.HistoryHold => LogTypeUse.Skipped,
+            or ReplicationTypes.CoordinatorDecision or ReplicationTypes.HistoryHold or ReplicationTypes.RangeSeal => LogTypeUse.Skipped,
         _ => LogTypeUse.Unknown
     };
 
@@ -68,7 +68,7 @@ internal static class ReplicationLogReaders
         ReplicationTypes.KeyValues or ReplicationTypes.PreparedIntent or ReplicationTypes.OnePhaseBundle => LogTypeUse.Read,
         ReplicationTypes.Locks or ReplicationTypes.RangeMap or ReplicationTypes.SnapshotFloor or ReplicationTypes.CoordinatorDecision
             or ReplicationTypes.CompletionReceipt or ReplicationTypes.TransactionRecord or ReplicationTypes.ProgressTick
-            or ReplicationTypes.HistoryHold => LogTypeUse.Skipped,
+            or ReplicationTypes.HistoryHold or ReplicationTypes.RangeSeal => LogTypeUse.Skipped,
         _ => LogTypeUse.Unknown
     };
 
@@ -79,7 +79,7 @@ internal static class ReplicationLogReaders
         ReplicationTypes.KeyValues or ReplicationTypes.PreparedIntent or ReplicationTypes.OnePhaseBundle => LogTypeUse.Read,
         ReplicationTypes.Locks or ReplicationTypes.RangeMap or ReplicationTypes.SnapshotFloor or ReplicationTypes.CoordinatorDecision
             or ReplicationTypes.CompletionReceipt or ReplicationTypes.TransactionRecord or ReplicationTypes.ProgressTick
-            or ReplicationTypes.HistoryHold => LogTypeUse.Skipped,
+            or ReplicationTypes.HistoryHold or ReplicationTypes.RangeSeal => LogTypeUse.Skipped,
         _ => LogTypeUse.Unknown
     };
 
@@ -90,7 +90,7 @@ internal static class ReplicationLogReaders
         ReplicationTypes.KeyValues or ReplicationTypes.PreparedIntent or ReplicationTypes.OnePhaseBundle => LogTypeUse.Read,
         ReplicationTypes.Locks or ReplicationTypes.RangeMap or ReplicationTypes.SnapshotFloor or ReplicationTypes.CoordinatorDecision
             or ReplicationTypes.CompletionReceipt or ReplicationTypes.TransactionRecord or ReplicationTypes.ProgressTick
-            or ReplicationTypes.HistoryHold => LogTypeUse.Skipped,
+            or ReplicationTypes.HistoryHold or ReplicationTypes.RangeSeal => LogTypeUse.Skipped,
         _ => LogTypeUse.Unknown
     };
 
@@ -101,7 +101,7 @@ internal static class ReplicationLogReaders
         ReplicationTypes.KeyValues or ReplicationTypes.PreparedIntent => LogTypeUse.Read,
         ReplicationTypes.OnePhaseBundle or ReplicationTypes.Locks or ReplicationTypes.RangeMap or ReplicationTypes.SnapshotFloor
             or ReplicationTypes.CoordinatorDecision or ReplicationTypes.CompletionReceipt or ReplicationTypes.TransactionRecord
-            or ReplicationTypes.ProgressTick or ReplicationTypes.HistoryHold => LogTypeUse.Skipped,
+            or ReplicationTypes.ProgressTick or ReplicationTypes.HistoryHold or ReplicationTypes.RangeSeal => LogTypeUse.Skipped,
         _ => LogTypeUse.Unknown
     };
 
@@ -112,7 +112,7 @@ internal static class ReplicationLogReaders
         ReplicationTypes.KeyValues or ReplicationTypes.TransactionRecord or ReplicationTypes.PreparedIntent
             or ReplicationTypes.OnePhaseBundle => LogTypeUse.Read,
         ReplicationTypes.Locks or ReplicationTypes.RangeMap or ReplicationTypes.SnapshotFloor or ReplicationTypes.CoordinatorDecision
-            or ReplicationTypes.CompletionReceipt or ReplicationTypes.ProgressTick or ReplicationTypes.HistoryHold => LogTypeUse.Skipped,
+            or ReplicationTypes.CompletionReceipt or ReplicationTypes.ProgressTick or ReplicationTypes.HistoryHold or ReplicationTypes.RangeSeal => LogTypeUse.Skipped,
         _ => LogTypeUse.Unknown
     };
 
@@ -123,7 +123,7 @@ internal static class ReplicationLogReaders
         ReplicationTypes.KeyValues or ReplicationTypes.TransactionRecord or ReplicationTypes.PreparedIntent
             or ReplicationTypes.OnePhaseBundle or ReplicationTypes.CompletionReceipt => LogTypeUse.Read,
         ReplicationTypes.Locks or ReplicationTypes.RangeMap or ReplicationTypes.SnapshotFloor or ReplicationTypes.CoordinatorDecision
-            or ReplicationTypes.ProgressTick or ReplicationTypes.HistoryHold => LogTypeUse.Skipped,
+            or ReplicationTypes.ProgressTick or ReplicationTypes.HistoryHold or ReplicationTypes.RangeSeal => LogTypeUse.Skipped,
         _ => LogTypeUse.Unknown
     };
 }

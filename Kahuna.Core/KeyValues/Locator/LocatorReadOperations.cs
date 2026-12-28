@@ -94,7 +94,7 @@ internal sealed class LocatorReadOperations
             // again, so its answer is never older than a leadership a quorum confirmed: a node that lost the
             // partition while the read waited answers MustRetry and the caller finds the new leader.
             if (MayHaveWaited(transactionId, readTimestamp, intentWait, local.ServedFromPublishedHead)
-                && !await routing.ConfirmLeadershipAfterWait(partitionId, cancellationToken))
+                && !await routing.ConfirmLeadershipAfterWait(partitionId, key, cancellationToken))
                 return (KeyValueResponseType.MustRetry, null);
 
             return (local.Type, local.Entry);
@@ -282,7 +282,9 @@ internal sealed class LocatorReadOperations
 
             // Belief check only (no ack round): its fast path is a field comparison. A false
             // negative just routes the key through the confirmed path, which is always correct.
-            if (await routing.AmILeaderQuickIfHosted(routing.RouteKey(item.key)))
+            int partitionId = routing.RouteKey(item.key);
+
+            if (await routing.AmILeaderQuickIfHosted(partitionId) && !routing.RefusesKey(partitionId, item.key))
                 (localKeys ??= new(keys.Count)).Add(item);
             else
                 (fallbackKeys ??= []).Add(item);

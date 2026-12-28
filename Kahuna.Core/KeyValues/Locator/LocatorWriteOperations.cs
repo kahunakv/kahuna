@@ -106,6 +106,10 @@ internal sealed class LocatorWriteOperations
                 ? await routing.ConfirmLeadershipForKeyMutation(partitionId, key, durability, KeyValueActorOperation.StagedWrite, cancellationToken)
                 : await routing.AmILeaderIfHosted(partitionId, cancellationToken))
         {
+            // The staged path asked the range seals with its confirmation.
+            if (!stagesInActor && routing.RefusesKey(partitionId, key))
+                return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+
             routing.RecordLocalKeyRoute(key, partitionId, routedGeneration);
 
             return await manager.TrySetKeyValue(
@@ -128,7 +132,7 @@ internal sealed class LocatorWriteOperations
         {
             // The election view names this node but the quorum did not confirm it above: a staged
             // write must not land on a belief-only leader.
-            if (stagesInActor)
+            if (stagesInActor || routing.RefusesKey(partitionId, key))
                 return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
 
             routing.RecordLocalKeyRoute(key, partitionId, routedGeneration);
@@ -318,8 +322,12 @@ internal sealed class LocatorWriteOperations
             // A transactional item stages in the actor without a proposal: the whole local group then needs the
             // quorum-confirmed gate (see the single-key set path). The check round takes the gate too, so a node
             // whose leadership no quorum confirmed refuses the batch before any other leader stages its items.
-            if (LocatorRouting.AnyTransactional(items) && !await routing.ConfirmLeadershipForGroupMutation(
-                    leader, leaderByPartition, items, static item => (item.Key!, item.Durability), KeyValueActorOperation.StagedWrite, cancellationToken))
+            bool admitted = LocatorRouting.AnyTransactional(items)
+                ? await routing.ConfirmLeadershipForGroupMutation(
+                    leader, leaderByPartition, items, static item => (item.Key!, item.Durability), KeyValueActorOperation.StagedWrite, cancellationToken)
+                : !routing.RefusesAny(leader, leaderByPartition, items, static item => (item.Key!, item.Durability));
+
+            if (!admitted)
             {
                 lock (lockSync)
                 {
@@ -405,8 +413,12 @@ internal sealed class LocatorWriteOperations
         if (leader == localNode)
         {
             // A transactional item stages in the actor without a proposal (see the set-many path).
-            if (LocatorRouting.AnyTransactional(items) && !await routing.ConfirmLeadershipForGroupMutation(
-                    leader, leaderByPartition, items, static item => (item.Key!, item.Durability), KeyValueActorOperation.StagedWrite, cancellationToken))
+            bool admitted = LocatorRouting.AnyTransactional(items)
+                ? await routing.ConfirmLeadershipForGroupMutation(
+                    leader, leaderByPartition, items, static item => (item.Key!, item.Durability), KeyValueActorOperation.StagedWrite, cancellationToken)
+                : !routing.RefusesAny(leader, leaderByPartition, items, static item => (item.Key!, item.Durability));
+
+            if (!admitted)
             {
                 lock (lockSync)
                 {
@@ -458,6 +470,10 @@ internal sealed class LocatorWriteOperations
                 ? await routing.ConfirmLeadershipForKeyMutation(partitionId, key, durability, KeyValueActorOperation.StagedWrite, cancellationToken)
                 : await routing.AmILeaderIfHosted(partitionId, cancellationToken))
         {
+            // The staged path asked the range seals with its confirmation.
+            if (!stagesInActor && routing.RefusesKey(partitionId, key))
+                return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+
             routing.RecordLocalKeyRoute(key, partitionId);
             return await manager.TryDeleteKeyValue(transactionId, key, durability);
         }
@@ -467,7 +483,7 @@ internal sealed class LocatorWriteOperations
             return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
         if (leader == raft.GetLocalEndpoint())
         {
-            if (stagesInActor)
+            if (stagesInActor || routing.RefusesKey(partitionId, key))
                 return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
 
             routing.RecordLocalKeyRoute(key, partitionId);
@@ -511,7 +527,7 @@ internal sealed class LocatorWriteOperations
 
         // A direct set replicates through Raft, so a node that lost the leadership after this check fails the
         // proposal and answers MustRetry by itself.
-        if (!await routing.AmILeaderIfHosted(partitionId, cancellationToken))
+        if (!await routing.AmILeaderIfHosted(partitionId, cancellationToken) || routing.RefusesKey(partitionId, key))
             return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
 
         return await manager.TrySetKeyValue(
@@ -541,7 +557,7 @@ internal sealed class LocatorWriteOperations
         if (!raft.Joined)
             return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
 
-        if (!await routing.AmILeaderIfHosted(partitionId, cancellationToken))
+        if (!await routing.AmILeaderIfHosted(partitionId, cancellationToken) || routing.RefusesKey(partitionId, key))
             return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
 
         return await manager.TryDeleteKeyValue(HLCTimestamp.Zero, key, durability);
@@ -573,6 +589,10 @@ internal sealed class LocatorWriteOperations
                 ? await routing.ConfirmLeadershipForKeyMutation(partitionId, key, durability, KeyValueActorOperation.StagedWrite, cancellationToken)
                 : await routing.AmILeaderIfHosted(partitionId, cancellationToken))
         {
+            // The staged path asked the range seals with its confirmation.
+            if (!stagesInActor && routing.RefusesKey(partitionId, key))
+                return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
+
             routing.RecordLocalKeyRoute(key, partitionId);
             return await manager.TryExtendKeyValue(transactionId, key, expiresMs, durability);
         }
@@ -582,7 +602,7 @@ internal sealed class LocatorWriteOperations
             return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
         if (leader == raft.GetLocalEndpoint())
         {
-            if (stagesInActor)
+            if (stagesInActor || routing.RefusesKey(partitionId, key))
                 return (KeyValueResponseType.MustRetry, 0, HLCTimestamp.Zero);
 
             routing.RecordLocalKeyRoute(key, partitionId);

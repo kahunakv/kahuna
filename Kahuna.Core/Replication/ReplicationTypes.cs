@@ -74,4 +74,13 @@ public static class ReplicationTypes
     /// leader proposes it only while every replica of the partition confirmed that it applies the type.
     /// </summary>
     public const string OnePhaseBundle = "onephasebundle";
+
+    /// <summary>
+    /// A change of the range seals of a data partition, replicated on that partition: a split or a merge seals the
+    /// interval that leaves the partition before it publishes the new owner on the meta partition, and the leader of
+    /// the partition lifts the seal of a move that failed. It gives every later leader of the partition the fact that
+    /// the interval moved, also a leader that did not apply the new range map yet. A build that does not know the type
+    /// skips the entry and serves as it did before.
+    /// </summary>
+    public const string RangeSeal = "rangeseal";
 }

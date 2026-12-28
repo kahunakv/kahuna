@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package Kahuna.Server.Replication.Protos;
+
+// The seal that a range move (a split or a merge) puts on the interval that leaves a data partition: from the entry
+// onward the partition serves no key of the interval to a node whose range map is older than the move.
+message RangeSealMessage {
+  string keySpace = 1;
+  optional string startKey = 2;   // absent = the start of the key space
+  optional string endKey   = 3;   // absent = the end of the key space; the bound is exclusive
+  int64  generation    = 4;       // the generation that the cutover of the move publishes
+  int32  ownerNode     = 5;       // the move that made the seal, as it is stamped on the descriptor
+  int64  ownerPhysical = 6;
+  uint32 ownerCounter  = 7;
+}
+
+// One change of the seals of the data partition whose log holds the entry. Both parts are idempotent, so an entry that
+// is delivered again, or a replay above an installed snapshot, gives the same seals.
+message RangeSealDeltaMessage {
+  repeated RangeSealMessage sealed = 1;
+  repeated RangeSealMessage lifted = 2;   // removed; matched by key space, bounds and owner
+}
+
+// The seals of one data partition. Used in the durable copy of a node and in a whole-partition snapshot.
+message RangeSealPartitionMessage {
+  int32 partitionId = 1;
+  repeated RangeSealMessage seals = 2;
+}
+
+// The durable copy of every seal a node holds.
+message RangeSealStateMessage {
+  repeated RangeSealPartitionMessage partitions = 1;
+}

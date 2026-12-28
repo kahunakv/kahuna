@@ -624,9 +624,9 @@ public sealed partial class KahunaManager
         GetPreparedIntentPresence(int partitionId, HLCTimestamp transactionId, long epoch, string key, CancellationToken ct) =>
         keyValues.GetPreparedIntentPresence(partitionId, transactionId, epoch, key, ct);
 
-    public Task<KeyValueResponseType>
-        ConfirmRangeQuiesce(int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken ct) =>
-        keyValues.ConfirmRangeQuiesce(partitionId, keySpace, startKey, endKey, owner, ct);
+    public Task<RangeQuiesceAnswer>
+        ConfirmRangeQuiesce(int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken ct, long sealGeneration = 0, long expectedTerm = 0) =>
+        keyValues.ConfirmRangeQuiesce(partitionId, keySpace, startKey, endKey, owner, ct, sealGeneration, expectedTerm);
 
     /// <inheritdoc/>
     public Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)>

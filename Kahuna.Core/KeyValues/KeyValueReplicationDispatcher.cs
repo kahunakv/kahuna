@@ -416,6 +416,15 @@ internal sealed class KeyValueReplicationDispatcher
             return BoolTask(result);
         }
 
+        if (log.LogType == ReplicationTypes.RangeSeal)
+        {
+            RegisterSynchronousApply(partitionId, log.Id);
+            bool result = runtime.RangeSeals.Apply(partitionId, log);
+            if (result)
+                durabilityTracker?.Resolve(partitionId, log.Id);
+            return BoolTask(result);
+        }
+
         if (log.LogType == ReplicationTypes.TransactionRecord)
         {
             durabilityTracker?.RegisterPending(partitionId, log.Id, DurabilityChannel.TransactionRecords);
@@ -450,7 +459,7 @@ internal sealed class KeyValueReplicationDispatcher
     }
 
     /// <summary>
-    /// Registers a WAL entry whose apply persists synchronously (range map, snapshot floor): it is
+    /// Registers a WAL entry whose apply persists synchronously (range map, snapshot floor, range seal): it is
     /// tracked pending across the apply so a failed apply leaves the durability floor below it, and
     /// resolves immediately on success. The Flush channel is only nominal — the resolve happens
     /// inline, never through a background flush.
@@ -556,6 +565,15 @@ internal sealed class KeyValueReplicationDispatcher
         {
             RegisterSynchronousApply(partitionId, log.Id);
             bool result = runtime.HistoryHoldStore.Replicate(partitionId, log);
+            if (result)
+                durabilityTracker?.Resolve(partitionId, log.Id);
+            return BoolTask(result);
+        }
+
+        if (log.LogType == ReplicationTypes.RangeSeal)
+        {
+            RegisterSynchronousApply(partitionId, log.Id);
+            bool result = runtime.RangeSeals.Apply(partitionId, log);
             if (result)
                 durabilityTracker?.Resolve(partitionId, log.Id);
             return BoolTask(result);

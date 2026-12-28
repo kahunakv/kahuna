@@ -167,6 +167,13 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
         raiseLeadingCommit = raise;
     }
 
+    // The intervals that range moves took away from each partition. A snapshot carries those of its partition, because
+    // the log entries that recorded them can be compacted.
+    private RangeSealStore? rangeSeals;
+
+    /// <summary>Wires the range seals that an export carries and an install replaces (manager construction).</summary>
+    internal void AttachRangeSeals(RangeSealStore store) => rangeSeals = store;
+
     /// <summary>
     /// Callbacks told that a partition's state on this node was replaced without per-key log entries: an install
     /// rewrote its rows from a snapshot, or an un-host purge deleted them. Nothing on the apply path reports such
@@ -391,6 +398,11 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
                 foreach (HLCTimestamp pin in plan.PinsNewestFirst)
                     header.HistoryPins.Add(new PartitionStateHistoryPin { Node = pin.N, Physical = pin.L, Counter = pin.C });
             }
+
+            // Captured with the partition's apply at or above the boundary: a seal from an entry above it is applied
+            // again on the receiver, which changes nothing.
+            if (rangeSeals is not null)
+                header.RangeSeals = rangeSeals.Export(partitionId);
 
             header.WriteDelimitedTo(stream);
 
@@ -936,6 +948,11 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
                 new HLCTimestamp(header.UnboundedCeilingNode, header.UnboundedCeilingPhysical, header.UnboundedCeilingCounter));
 
             RecordInstalledHistory(partitionId, header);
+
+            // Durable before the marker clears: a replica that leads the partition later must know each interval that
+            // moved away. An exporter that predates the field leaves the seals of this node as they are.
+            if (header.RangeSeals is not null)
+                rangeSeals?.Install(partitionId, header.RangeSeals);
 
             hooksTicks = EndPhase(ref phaseStartedAt);
 

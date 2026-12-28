@@ -2362,13 +2362,23 @@ message GrpcConfirmRangeQuiesceRequest {
   int32 OwnerNode = 5;
   int64 OwnerPhysical = 6;
   uint32 OwnerCounter = 7;
+  // Above zero when the move is ready to cut over: the node also records in the log of the partition that
+  // the interval leaves it, with this value as the generation the cutover publishes. ExpectedTerm is the
+  // term of an earlier answer; the node seals only when it still leads the partition in that term.
+  int64 SealGeneration = 8;
+  int64 ExpectedTerm = 9;
 }
 
 message GrpcConfirmRangeQuiesceResponse {
   // TYPE_LOCKED when a quorum confirms that the node leads the partition, its applied range map shows
-  // the quiesce, and every write it had dispatched for the partition is applied; TYPE_MUST_RETRY in
-  // every other state.
+  // the quiesce, and every write it had dispatched for the partition is applied; TYPE_ABORTED when the
+  // node leads the partition in another term than ExpectedTerm; TYPE_MUST_RETRY in every other state.
   GrpcKeyValueResponseType Type = 1;
+  // The term in which the node confirmed; 0 from a node that predates the field.
+  int64 Term = 2;
+  // True when the seal that the request asked for is applied on the node. False from a node that predates
+  // the field, which confirms and seals nothing.
+  bool Sealed = 3;
 }
 
 // Asked by the finalizer of a transaction whose prepare was refused, of the leader of the refused

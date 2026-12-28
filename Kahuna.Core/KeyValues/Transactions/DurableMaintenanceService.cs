@@ -1678,7 +1678,7 @@ internal sealed class DurableMaintenanceService
 
     private async Task<TransactionRecord?> DriveDurableAbortAsync(AbortTransactionCommand abort, string anchorKey, CancellationToken cancellationToken)
     {
-        int anchorPartition = locator.LocateRange(anchorKey).PartitionId;
+        DurableKeyRoute route = durableReplication.LocateDurablePartition(anchorKey);
 
         // Drive the abort through the durable gateway, which forwards to the anchor partition's leader when it
         // is remote; the leader's scheduler applies it in Raft order and the record state machine never lets an
@@ -1691,15 +1691,14 @@ internal sealed class DurableMaintenanceService
         // this node's record store would mint a divergent local tombstone over the canonical commit.
         byte[] delta = TransactionRecordStore.SerializeDelta([abort]);
         // A recovery-driven abort is terminal work resolving an already-prepared transaction — admit as Terminal.
-        await durableReplication.ReplicateDurableThroughScheduler(
-            anchorPartition, ReplicationTypes.TransactionRecord, delta, Writes.WriteAdmissionClass.Terminal,
-            Writes.WriteSubmissionStage.Decision, cancellationToken, projectRecordLocally: false).ConfigureAwait(false);
+        // Fenced at the generation of the anchor: a partition that lost the anchor to a range move must not record
+        // an abort beside a decision that the new partition already took.
+        await durableReplication.ReplicateDurableThroughSchedulerFenced(
+            route.PartitionId, ReplicationTypes.TransactionRecord, delta, [new Writes.RangeFence(anchorKey, route.Generation)],
+            Writes.WriteAdmissionClass.Terminal, Writes.WriteSubmissionStage.Decision, cancellationToken, projectRecordLocally: false).ConfigureAwait(false);
 
-        // Read back the winner — never assume the abort won. The local store is authoritative only when this
-        // node leads the anchor partition; otherwise ask the anchor leader.
-        if (!raft.Joined || await raft.AmILeaderIfHosted(anchorPartition, cancellationToken).ConfigureAwait(false))
-            return transactionRecordStore.Get(abort.TransactionId, abort.Epoch);
-
+        // Read back the winner — never assume the abort won. The lookup asks the leader of the anchor partition, and
+        // reads the local store only when this node is that leader.
         return await LookupDurableRecordRouted(abort.TransactionId, abort.Epoch, anchorKey, cancellationToken).ConfigureAwait(false);
     }
 

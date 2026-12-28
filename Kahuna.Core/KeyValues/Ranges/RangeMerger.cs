@@ -22,6 +22,8 @@ namespace Kahuna.Server.KeyValues.Ranges;
 ///       publish the same window on the replicated descriptor.</item>
 ///   <item>Settle the moving range's decided intents, then copy <c>[B,C)</c> at a fixed MVCC
 ///       snapshot into the survivor (P1).</item>
+///   <item>Seal: record in the log of P2 that <c>[B,C)</c> leaves it (<see cref="RangeSealStore"/>), so a later
+///       leader of P2 whose range map is older than the cutover does not serve the range.</item>
 ///   <item>Atomic cutover: <see cref="RangeMapStore.MutateAsync"/> replaces <c>{left, right}</c>
 ///       with <c>[A,C)@P1 gen+1</c>, which also clears the quiesce.</item>
 ///   <item>Release the range lock on P2 by partition id, and return <see cref="MergeOutcome"/>
@@ -107,6 +109,10 @@ internal sealed class RangeMerger
         quiesceTtlMs       = RangeMoveQuiesce.TtlMsOf(configuration);
         clock              = configuration.Clock;
     }
+
+    /// <summary>Test seam, invoked between the seal of the moving range and the cutover. Never set in production
+    /// paths.</summary>
+    internal Func<Task>? AfterSeal { get; set; }
 
     /// <summary>
     /// Merges two adjacent under-min ranges into the left (survivor) partition.
@@ -239,7 +245,7 @@ internal sealed class RangeMerger
             // Reopen the range before releasing the lock. Scoped to this merge's own id, so it is a
             // no-op after a successful cutover (the descriptor it stamped no longer exists) and can
             // never reopen a window a later move opened. If it cannot commit — this node lost the meta
-            // leadership — the deadline stamped above ends the window instead.
+            // leadership — the leader of the meta partition removes the stamp.
             await rangeMapStore.ReleaseQuiesceAsync(mergeTxId, CancellationToken.None);
 
             // Release the lock on the RETIRING partition by id. After cutover [B,C) routes to the
@@ -295,8 +301,8 @@ internal sealed class RangeMerger
         // map shows the quiesce and everything it had already dispatched for P2 is applied. No answer
         // inside the budget refuses the attempt; the caller's finally reopens the range and the
         // trigger retries.
-        if (!await manager.ConfirmRangeQuiesceOnPartitionLeaderAsync(
-                right.PartitionId, keySpace, right.StartKey, right.EndKey, mergeTxId, windowCt))
+        if (await manager.ConfirmRangeQuiesceOnPartitionLeaderAsync(
+                right.PartitionId, keySpace, right.StartKey, right.EndKey, mergeTxId, windowCt) is not { } confirmedTerm)
         {
             RangeSplitMetrics.UnconfirmedQuiesceRefusals.Add(1);
 
@@ -497,20 +503,36 @@ internal sealed class RangeMerger
         // A step may have overrun the window, and the test seam can hold it open. Once the deadline passed,
         // writes into [B,C) were admitted on P2 again, after the copy; cutting over now would retire the
         // partition that holds them.
-        HLCTimestamp beforeCutover = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
-        if (!RangeMoveQuiesce.AllowsCutover(quiescedUntil, beforeCutover, quiesceTtlMs))
-        {
-            logger.LogError(
-                "RangeMerger: the quiesce of {Space} [{Start},{End}) has {RemainingMs} ms left of its {TtlMs} ms when the cutover needs more than {MarginMs} ms; refusing the cutover, because a write admitted on P{Right} after the copy would be lost with the retired partition",
-                keySpace, right.StartKey, right.EndKey ?? "+inf", RangeMoveQuiesce.RemainingMs(quiescedUntil, beforeCutover), quiesceTtlMs,
-                RangeMoveQuiesce.MarginMsOf(quiesceTtlMs), right.PartitionId);
+        if (!AllowsCutover(out HLCTimestamp beforeCutover))
             return MergeOutcome.QuiesceExpired;
+
+        long newGeneration = Math.Max(left.Generation, right.Generation) + 1;
+
+        // -- 3d. Seal [B,C) in the log of the retiring partition --------------------
+        // Same reason as the splitter's: the cutover is committed on the meta partition only, and P2 keeps running
+        // until its Raft group is removed. A replica of P2 that is behind on the meta partition can lead it in between,
+        // and its map still gives it [B,C).
+        if (!await manager.SealMovedRangeOnPartitionLeaderAsync(
+                right.PartitionId, keySpace, right.StartKey, right.EndKey, mergeTxId, newGeneration, confirmedTerm, windowCt))
+        {
+            RangeSplitMetrics.UnsealedSourceRefusals.Add(1);
+
+            logger.LogWarning(
+                "RangeMerger: the leader of P{Source} did not seal {Space} [{Start},{End}); refusing this merge attempt before the cutover",
+                right.PartitionId, keySpace, right.StartKey, right.EndKey ?? "+inf");
+
+            return MergeOutcome.QuiesceFailed;
         }
+
+        if (AfterSeal is not null)
+            await AfterSeal();
+
+        if (!AllowsCutover(out beforeCutover))
+            return MergeOutcome.QuiesceExpired;
 
         // -- 4. Atomic cutover ----------------------------------------------------
         // Replace {left, right} with [A,C)@P1 gen+1. The merged descriptor carries no quiesce, so the
         // cutover ends the window atomically with the routing change it was protecting.
-        long newGeneration = Math.Max(left.Generation, right.Generation) + 1;
 
         bool raceDetected = false;
         bool cutoverOk;
@@ -527,7 +549,8 @@ internal sealed class RangeMerger
                 RangeDescriptor? liveRight = existing.FirstOrDefault(d =>
                     d.KeySpace == keySpace && d.PartitionId == right.PartitionId && d.Generation == right.Generation);
 
-                if (liveLeft is null || liveRight is null)
+                // Once the stamp of this merge is gone the seal can be lifted, and P2 then serves [B,C) again.
+                if (liveLeft is null || liveRight is null || liveRight.QuiesceOwner != mergeTxId)
                 {
                     raceDetected = true;
                     return existingMap;
@@ -600,6 +623,20 @@ internal sealed class RangeMerger
             RangeMoveQuiesce.RemainingMs(quiescedUntil, beforeCutover), quiesceTtlMs);
 
         return new MergeOutcome(MergeStatus.Succeeded, right.PartitionId, newGeneration);
+
+        bool AllowsCutover(out HLCTimestamp now)
+        {
+            now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+            if (RangeMoveQuiesce.AllowsCutover(quiescedUntil, now, quiesceTtlMs))
+                return true;
+
+            logger.LogError(
+                "RangeMerger: the quiesce of {Space} [{Start},{End}) has {RemainingMs} ms left of its {TtlMs} ms when the cutover needs more than {MarginMs} ms; refusing the cutover, because a write admitted on P{Right} after the copy would be lost with the retired partition",
+                keySpace, right.StartKey, right.EndKey ?? "+inf", RangeMoveQuiesce.RemainingMs(quiescedUntil, now), quiesceTtlMs,
+                RangeMoveQuiesce.MarginMsOf(quiesceTtlMs), right.PartitionId);
+            return false;
+        }
     }
 
     // -- helpers ------------------------------------------------------------------

@@ -11,6 +11,7 @@ using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Locks;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Shared.Communication.Rest;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Locks;
@@ -912,9 +913,16 @@ public interface IKahuna
     /// <paramref name="partitionId"/>, its applied range map shows the quiesce, and every write its scheduler
     /// dispatched for the partition before that is applied here: from then on nothing new enters the interval
     /// on this leader. <see cref="KeyValueResponseType.MustRetry"/> in every other state; the move asks again.
+    ///
+    /// <para>With <paramref name="sealGeneration"/> above zero the move asks for the seal of the interval, as its last
+    /// step before the cutover. The node then also records in the log of the partition that the interval leaves it
+    /// under that generation, and it answers after it applied the entry. It does so only when it still leads the
+    /// partition in <paramref name="expectedTerm"/>, the term of its earlier confirmation, and answers
+    /// <see cref="KeyValueResponseType.Aborted"/> in another term: another leader can have accepted writes in between,
+    /// under a range map that did not show the quiesce.</para>
     /// </summary>
-    public Task<KeyValueResponseType>
-        ConfirmRangeQuiesce(int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken ct);
+    public Task<RangeQuiesceAnswer>
+        ConfirmRangeQuiesce(int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken ct, long sealGeneration = 0, long expectedTerm = 0);
 
     /// <summary>
     /// Asked by a node that starts a latest scan over several ranges, of the node that leads

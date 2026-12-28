@@ -11,6 +11,7 @@ using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Locks;
 using Kahuna.Shared.Sequences;
 using Kahuna.Server.Time;
+using Kahuna.Server.KeyValues.Ranges;
 using Kommander.Time;
 
 namespace Kahuna.Server.Communication.Internode;
@@ -2468,14 +2469,15 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         return UnansweredResults.GetPreparedIntentPresence;
     }
 
-    public async Task<KeyValueResponseType> ConfirmRangeQuiesce(
-        string node, int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken)
+    public async Task<RangeQuiesceAnswer> ConfirmRangeQuiesce(
+        string node, int partitionId, string keySpace, string? startKey, string? endKey, HLCTimestamp owner, CancellationToken cancellationToken,
+        long sealGeneration = 0, long expectedTerm = 0)
     {
         if (TryGetNode(node, out IKahuna? kahunaNode))
         {
             using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
 
-            return await DispatchAsync(node, nameof(ConfirmRangeQuiesce), kahunaNode, target => target.ConfirmRangeQuiesce(partitionId, keySpace, startKey, endKey, owner, cancellationToken), static () => UnansweredResults.ConfirmRangeQuiesce, cancellationToken);
+            return await DispatchAsync(node, nameof(ConfirmRangeQuiesce), kahunaNode, target => target.ConfirmRangeQuiesce(partitionId, keySpace, startKey, endKey, owner, cancellationToken, sealGeneration, expectedTerm), static () => UnansweredResults.ConfirmRangeQuiesce, cancellationToken);
         }
 
         return UnansweredResults.ConfirmRangeQuiesce;

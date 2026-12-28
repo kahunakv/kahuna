@@ -136,6 +136,9 @@ internal sealed class LocatorLockOperations
 
         if (await routing.ConfirmLeadershipForActorMutation(partitionId, KeyValueActorOperation.LockGrant, cancellationToken))
         {
+            if (routing.RefusesInterval(partitionId, prefixKey, null, null, endInclusive: false))
+                return KeyValueResponseType.MustRetry;
+
             KeyValueResponseType granted = await manager.TryAcquireExclusivePrefixLock(transactionId, prefixKey, expiresMs, durability);
 
             if (granted == KeyValueResponseType.Locked)
@@ -634,6 +637,9 @@ internal sealed class LocatorLockOperations
 
         if (!raft.Joined || await ConfirmRangeLockGrant(partitionId, startKey, startInclusive, endKey, endInclusive, durability, mode, cancellationToken))
         {
+            if (raft.Joined && routing.RefusesInterval(partitionId, prefix, startKey, endKey, endInclusive))
+                return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero);
+
             (KeyValueResponseType, HLCTimestamp) granted;
 
             // The lock keeps the session mark only when this grant reports its term: the check of a lock whose

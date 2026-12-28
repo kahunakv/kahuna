@@ -13,7 +13,9 @@ internal interface IWriteRangeFence
 {
     /// <summary>True if the key routes to a key-range space whose descriptor moved/split since the write was
     /// admitted — the live generation or partition no longer matches the values captured at admission — so the
-    /// item must be released (retryable), not proposed. Hash spaces are never stale.</summary>
+    /// item must be released (retryable), not proposed. Also true when the log of the partition records a move of
+    /// the key that is newer than the admission, whatever the range map of this node shows. A key that never moved
+    /// out of a hash space is never stale.</summary>
     bool IsStale(string key, long admittedGeneration, int admittedPartitionId);
 
     /// <summary>True if the key lies in a range, or the part of one, that is refusing writes now because its
@@ -23,7 +25,8 @@ internal interface IWriteRangeFence
     bool IsQuiesced(string key);
 }
 
-/// <summary>Production fence over the live range map + key-space registry.</summary>
+/// <summary>Production fence over the live range map, the key-space registry and the range seals of the
+/// partition.</summary>
 internal sealed class RangeMapWriteFence : IWriteRangeFence
 {
     private readonly KeySpaceRegistry keySpaceRegistry;
@@ -32,16 +35,20 @@ internal sealed class RangeMapWriteFence : IWriteRangeFence
 
     private readonly IRaft raft;
 
-    public RangeMapWriteFence(KeySpaceRegistry keySpaceRegistry, RangeMapStore rangeMapStore, IRaft raft)
+    private readonly RangeSealGate rangeSeals;
+
+    public RangeMapWriteFence(KeySpaceRegistry keySpaceRegistry, RangeMapStore rangeMapStore, IRaft raft, RangeSealGate rangeSeals)
     {
+        this.rangeSeals = rangeSeals;
         this.keySpaceRegistry = keySpaceRegistry;
         this.rangeMapStore = rangeMapStore;
         this.raft = raft;
     }
 
     public bool IsStale(string key, long admittedGeneration, int admittedPartitionId) =>
-        RangeRouting.IsKeyRange(keySpaceRegistry, key) &&
-        RangeRouting.HasKeyRangeMovedSinceAdmission(rangeMapStore.Current, key, admittedGeneration, admittedPartitionId);
+        (RangeRouting.IsKeyRange(keySpaceRegistry, key) &&
+         RangeRouting.HasKeyRangeMovedSinceAdmission(rangeMapStore.Current, key, admittedGeneration, admittedPartitionId)) ||
+        rangeSeals.RefusesWrite(admittedPartitionId, key, admittedGeneration);
 
     /// <summary>
     /// Judged against this node's own applied map, on the partition leader, just before the entry is appended:

@@ -404,7 +404,7 @@ Step by step:
    thrashing). See `RangeSplitPolicy.cs`.
 
 2. **Create the target partition P'.** This needs `IRaft.CreatePartitionAsync`, which requires
-   the caller to be the **system-partition (0) leader**. The cutover (step 5) requires the
+   the caller to be the **system-partition (0) leader**. The cutover (step 6) requires the
    **meta-partition leader** — and since the map lives on P0, that's the *same* leader. So one
    node leading P0 can do both. `SplitAsync` still takes a **pre-created** `newPartitionId` (the
    caller creates P' first, then calls `SplitAsync`), but both steps now route through the single
@@ -514,9 +514,10 @@ Step by step:
    the settle barrier looked. The move asks again until the leader confirms; no confirmation within
    5 s refuses the attempt (`QuiesceFailed`, which the trigger retries) and is counted under
    `kahuna.range.move.unconfirmed_quiesce_refusals`. A leader of an older version does not know the
-   call, and the move then goes on as it did before, with a warning. The confirmation is about the
-   leader that answered: a leader promoted after it, whose map has not applied the quiesce yet, is
-   still a window, bounded by that node's own apply of the meta partition.
+   call, and the move then goes on as it did before, with a warning. The confirmation is valid for one
+   term of the source partition only. A leader of a later term can have a map without the quiesce, so it
+   can accept a write that no copy holds. The move therefore keeps the term and makes the seal (step 5)
+   in the same term. A leader change between the two refuses the attempt.
 
    The quiesce carries a **deadline**, not a flag: a split executor that dies mid-window leaves a
    range that reopens on its own rather than one that refuses writes forever. The release is scoped
@@ -547,8 +548,57 @@ Step by step:
    the span, both partitions, the generation and the quiesce time left, so a run's timeline can be
    read back from a node log kept at that level. Merge has the same guard.
 
-5. **Atomic cutover.** One `MutateAsync` meta-transaction on P0: bump generations,
-   write the two new descriptors (`[S,K)@P` and `[K,E)@P'`), remove the old one. Because
+5. **Seal the source.** The cutover changes the owner of `[K, E)` on P0 only. A replica of P can be
+   current on P's log and behind on P0. If it leads P after the cutover, its map still gives it
+   `[K, E)`, and it would accept writes and answer reads of keys that P' owns. So the last step before
+   the cutover puts the same fact into the log of P: an entry of type `rangeseal` with the key space, the
+   interval, the generation that the cutover publishes, and the id of the move
+   (`RangeStateTransferService.SealMovedRangeOnPartitionLeaderAsync`). The leader of P commits and applies
+   the entry before the move goes on. A later leader of P applied the whole log of its predecessors
+   before it serves, so it holds the seal.
+
+   **Rule.** The leader of P refuses a key that a seal covers with `MustRetry`, unless its own map places
+   the key on P with the generation of the seal or a higher one (`RangeSealGate`). It asks after it
+   confirmed its leadership. The rule applies to every read, write, scan page, probe and lock, and to the
+   dispatch of a prepare or a record. It does not apply to work that P accepted before the move: the
+   release of a lock, the settlement of a decided transaction, and the apply of the log. Each refusal
+   increments `kahuna.range.move.seal_refusals`. A range that a later merge gives back to P has a higher
+   generation, so P serves it, and the old seal can stay.
+
+   **Reads during the cutover.** From the seal until the leader of P applied the cutover, a read of
+   `[K, E)` answers `MustRetry`. This is normally one replication round of P0. The half that stays on P is
+   not affected.
+
+   **A move that fails after the seal.** The seal has no deadline: with one, P could serve the range again
+   while a cutover that it did not see yet is in force. `RangeMoveRecovery` ends what the move left:
+
+   1. The leader of P0 releases the quiesce stamp of each move that does not run in its own process, and
+      each stamp whose deadline passed. It does this when it takes the leadership, when its map gets such a
+      stamp later, when a move of its own process could not remove its stamp, and once for each
+      `--range-collection-interval`. A cutover requires the stamp of its move, so such a move can never
+      cut over.
+   2. The leader of P confirms that its map holds everything P0 committed. When the stamp is gone and the
+      map still places the interval on P with a lower generation, it proposes the entry that lifts the
+      seal. A refusal by the seal starts this work, and so does a new map or a leader change of P.
+
+   Reads work again after the lift. When the node that ran the move stopped, a write into `[K, E)` also
+   waits for the range lock of the move, which ends with `--range-move-quiesce-ttl`. A lift logs one
+   Warning line and increments `kahuna.range.move.seals_lifted`.
+
+   **Storage.** Each node keeps the seals of its partitions in memory and in one file
+   (`{StoragePath}/rangeseals_{revision}.snapshot`), because P's log is compacted. A whole-partition
+   snapshot carries the seals of its partition. When the file cannot be read, the node refuses every key
+   on the partitions it leads until it confirmed its map with P0.
+
+   **Failure and older versions.** A source leader that does not seal within 5 s, or that is in another
+   term, refuses the attempt (`QuiesceFailed`), counted under
+   `kahuna.range.move.unsealed_source_refusals`. A source leader of an older version cannot seal. The move
+   then goes on with a warning, and P has no protection from a leader with an old map. A replica of an
+   older version that becomes the leader of P ignores the seal. Upgrade all nodes before you rely on it.
+
+6. **Atomic cutover.** One `MutateAsync` meta-transaction on P0: bump generations,
+   write the two new descriptors (`[S,K)@P` and `[K,E)@P'`), remove the old one. The transaction changes
+   nothing when the descriptor no longer carries the quiesce stamp of this move. Because
    `MutateAsync` is the single serialized writer, overlap is impossible. After commit, routing
    sends `[K, E)` traffic to P'. In-flight requests against P for `[K, E)` fail the generation
    fence and retry onto P'. The quiesce is released in the cutover `finally`.
@@ -693,7 +743,9 @@ atomic `MutateMapAsync` cutover replacing the two descriptors with one `[A,C)@P1
 generation, and returns the retired partition id so the caller can `RemovePartitionAsync` it.
 Before copying, merge acquires a `WriteFence` on `[B,C)`, publishes descriptor quiesce and asks P2's
 leader to confirm it, exactly as a split does for its source; it settles decided intents and
-transfers transaction state before cutover. A failure prevents cutover.
+transfers transaction state before cutover. Its last step before the cutover seals `[B,C)` in P2's log
+(step 5 of the split), because P2 keeps running until its Raft group is removed. A failure prevents
+cutover.
 The same cutover entry lists P2 in the map's `RetiredPartitionIds`, so the pending removal is
 part of the committed map rather than a memory of the node that merged. The generation fence
 covers stale routing exactly as in split.
@@ -1058,6 +1110,7 @@ A write to a key-range space, start to finish:
      - quiesces [users/0500, users/0700) (WriteFence on P6's leader + a replicated
        QuiescedUntil deadline on the descriptor, visible on every node),
      - bulk copy (before the quiesce) + catch-up copy of that slice onto P8's log,
+     - seals [users/0500, users/0700) in P6's log with generation 43,
      - MutateAsync cutover on P0: P6 keeps [0250,0500) gen 43,
        P8 gets [0500,0700) gen 43, old descriptor removed,
      - releases the quiesce.
@@ -1127,6 +1180,9 @@ A condensed checklist — violating any of these silently corrupts the system:
    (coordinator + descriptor map, by log type) and never holds data. Splits allocate fresh
    higher-id partitions.
 8. **Flag a missing Kommander primitive upstream.** Do not work around it in Kahuna.
+9. **Ask the seal gate after the leadership check.** A new path that reads, writes or locks a key on the
+   leader of a data partition asks `RangeSealGate` for the partition whose leadership it confirmed. The
+   confirmation helpers of `LocatorRouting` that take a key or an interval do both.
 
 ---
 
@@ -1145,7 +1201,10 @@ Everything lives under `Kahuna.Core/KeyValues/Ranges/` unless noted.
 | `RangeRouting.cs` | The single routing funnel: `Locate`, `IsKeyRange`, `FindDescriptor` / `IsQuiescedForWrite` (the one quiesce check behind every write path), the leader-side `ResolveForDirectWrite` (quiesce + generation fence) and the dispatch-time `HasKeyRangeMovedSinceAdmission`. |
 | `RangeStateTransferService.cs` | The copy of a moving range, its held history and its transaction state onto the destination's log. |
 | `KvStateMachineTransfer.cs` | The paged, checksummed page format of a range, and the transfer of range locks. |
-| `RangeSplitter.cs` | The split transaction: create → transfer → quiesce → atomic cutover. |
+| `RangeSeal.cs`, `RangeSealStore.cs` | The intervals that moves took away from each partition: applied from the partition's log, kept in one file, carried by its snapshot. |
+| `RangeSealGate.cs` | Whether the leader of a partition may serve a key, an interval or an admitted write that a seal covers. |
+| `RangeMoveRecovery.cs` | What follows a failed move: the release of its quiesce stamp and the lift of its seal. |
+| `RangeSplitter.cs` | The split transaction: create → transfer → quiesce → seal → atomic cutover. |
 | `RangeSplitPolicy.cs` | Split-key selection (median / hot-tail), thresholds, min-size guard. |
 | `RangeSplitTrigger.cs`, `RangeSplitCheckerActor.cs` | Auto-split sampling + orchestration. |
 | `RangeMerger.cs` | The merge transaction (inverse of split). |
