@@ -568,7 +568,7 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
 
         bool copied = await driver.KeyValues.CopyRangeToPartitionAsync(
             Space, SplitKey, null, snapshot, ranges[1].PartitionId, ranges[0].PartitionId,
-            HLCTimestamp.Zero, throughDestinationLog: true, ct, pageDeadlineMs: 500);
+            HLCTimestamp.Zero, ct, pageDeadlineMs: 500);
 
         Volatile.Write(ref goOn, true);
 

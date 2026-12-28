@@ -412,12 +412,27 @@ Step by step:
    through it.
 
 3. **Transfer the data** for `[K, E)` from P to P'. Done in two passes by
-   `KvStateMachineTransfer.cs`: a **bulk export** at a fixed MVCC snapshot timestamp, then a
-   **catch-up export** under the quiesce lock that captures any writes in between. Import is
-   idempotent (re-importing the same keys overwrites harmlessly), so the overlap is fine.
-   The wire format is length-delimited `RangeSnapshotPage`s (256 entries each) with an FNV-1a
-   checksum verified on import. Import buffers the whole stream and applies only after a clean
-   checksum, so a crash mid-read is a no-op.
+   `RangeStateTransferService.CopyRangeToPartitionAsync`: a **bulk copy** at a fixed MVCC snapshot
+   timestamp, then a **catch-up copy** under the quiesce lock that captures any writes in between.
+   Each pass reads pages of 256 rows from P's leader and replicates each page onto the Raft log of P'
+   through the leader of P'. A replica keeps the newest revision of each row, so the overlap of the two
+   passes changes nothing. A page is a `RangeSnapshotPage` with an FNV-1a checksum that the leader of
+   P' verifies before it proposes the rows.
+
+   **The rows go through the log of P' at every replication factor**, full replication included. Under
+   full replication every node also hosts P, but a node can be behind on P's log. The election of P'
+   compares the log of P' only, so such a node can win it. It then holds every committed write of
+   `[K, E)`, because the writes are in the log that it leads. For the same reason the split reads the
+   transaction state of the range from P's leader, and not from the stores of the node that runs the
+   split. When that node applies the rest of P's log later, the entries of the moved keys have revisions
+   at or below the copied ones, and P' continues from the copied revisions. A late entry of P therefore
+   never replaces a row that P' wrote.
+
+   The bulk copy runs before the quiesce, so it does not block writes. The catch-up copy and the walk of
+   the deleted and expired keys (step 4) run inside the quiesce, and both read the whole moving range. The
+   time that the range refuses writes therefore grows with the number of its keys, deleted keys included.
+   A range with many times more keys than `--range-split-threshold` can need more time than
+   `--range-move-quiesce-ttl` allows. Its split attempt then fails, and the range stays on P.
 
 4. **Quiesce** the range during the catch-up→cutover window so no write is lost. Two
    complementary layers:
@@ -511,9 +526,11 @@ Step by step:
    A move also carries what its copies cannot: each key's revision at each snapshot hold, walked on
    the source leader (a split walks it ahead of the quiesce, with its bulk copy; a merge walks it
    inside the quiesce, because every merge write into the survivor's log must follow the stamp), and
-   inside the quiesce the holds registered since and the tombstones of keys deleted since the first copy. A snapshot scan shows neither a deleted key nor its
-   tombstone, so without that walk a key deleted between the bulk and the catch-up copies would come
-   back to life at the cutover. The moved range's descriptor records what it can answer, so every
+   inside the quiesce the holds registered since, every tombstone of the range and the last row of every
+   expired key. A snapshot scan shows neither a deleted key nor an expired one. Without that walk such a
+   key would come back to life at the cutover in two cases: the bulk copy carried an older row of it, or a
+   replica of the destination is behind on the source's log and holds an older row. The moved range's
+   descriptor records what it can answer, at every replication factor, so every
    replica refuses a read at any other timestamp below the move: see the
    [MVCC snapshot floor guide](mvcc-snapshot-floor-guide.md#reads-of-a-range-moved-by-a-split-or-merge).
 
@@ -649,11 +666,10 @@ acknowledged write as lost.
 ### Node-global storage and orphan retention
 
 - **The persistence backend is node-global, keyed by the full key string** — *not* physically
-  partitioned. Under **full replication**, the rows are already present on every replica, and local import
-  writes into that same store. Under **per-partition placement**, source and destination can have
-  different replica sets: the destination copy and replicated transaction-state handoff are required
-  to make the upper range available on its new hosts. Shared local storage does not imply that a
-  different node already has the data.
+  partitioned. Shared local storage does not imply that a different node already has the data. Under
+  **per-partition placement**, source and destination can have different replica sets. Under **full
+  replication**, every node hosts both, but a node can be behind on the source's log. So the copy of the
+  rows and the handoff of the transaction state go through the destination's log in both modes.
 
 - Because of that, after cutover the source `P` does **not** delete `[K, E)` — it **orphan-
   retains** those rows. They become unreachable through routing (everything for `[K,E)` now
@@ -1041,7 +1057,7 @@ A write to a key-range space, start to finish:
      - creates partition 8 (CreatePartitionAsync, P0 leader),
      - quiesces [users/0500, users/0700) (WriteFence on P6's leader + a replicated
        QuiescedUntil deadline on the descriptor, visible on every node),
-     - bulk + catch-up exports that slice to P8,
+     - bulk copy (before the quiesce) + catch-up copy of that slice onto P8's log,
      - MutateAsync cutover on P0: P6 keeps [0250,0500) gen 43,
        P8 gets [0500,0700) gen 43, old descriptor removed,
      - releases the quiesce.
@@ -1073,9 +1089,7 @@ The current un-host purge filters rows by ownership rather than issuing a partit
 It also keeps each row that a quiesce stamp covers, until one stamp lifetime after the stamp's
 deadline, because a destination partition that the node hosts can hold the copy in the same row.
 The cutover checks the deadline before it proposes and can commit after it. When no stamp holds the
-range any more, a later pass purges its owners that the node does not host. A row that the source
-deleted while the node was behind on the source log stays live on the node if the node hosts the
-destination.
+range any more, a later pass purges its owners that the node does not host.
 
 ### Other deferred work
 
@@ -1129,7 +1143,8 @@ Everything lives under `Kahuna.Core/KeyValues/Ranges/` unless noted.
 | `KeySpaceRegistry.cs` | Per-key-space mode lookup (prefix before last `/`). |
 | `DataPartitionRouter.cs` | Kahuna's hash assignment over user partitions `[1, N]`. |
 | `RangeRouting.cs` | The single routing funnel: `Locate`, `IsKeyRange`, `FindDescriptor` / `IsQuiescedForWrite` (the one quiesce check behind every write path), the leader-side `ResolveForDirectWrite` (quiesce + generation fence) and the dispatch-time `HasKeyRangeMovedSinceAdmission`. |
-| `KvStateMachineTransfer.cs` | `ExportRangeAsync` / `ImportRangeAsync`; paged, checksummed snapshot transfer. |
+| `RangeStateTransferService.cs` | The copy of a moving range, its held history and its transaction state onto the destination's log. |
+| `KvStateMachineTransfer.cs` | The paged, checksummed page format of a range, and the transfer of range locks. |
 | `RangeSplitter.cs` | The split transaction: create → transfer → quiesce → atomic cutover. |
 | `RangeSplitPolicy.cs` | Split-key selection (median / hot-tail), thresholds, min-size guard. |
 | `RangeSplitTrigger.cs`, `RangeSplitCheckerActor.cs` | Auto-split sampling + orchestration. |

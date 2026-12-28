@@ -14,17 +14,17 @@ namespace Kahuna.Server.KeyValues.Ranges;
 
 /// <summary>
 /// The key-range data-movement primitive: export a key range's KV state at a
-/// fixed MVCC snapshot to a stream, and import such a stream into a target store atomically. The split transaction uses this to move <c>[K, E)</c> from a partition to a freshly-created one.
+/// fixed MVCC snapshot to a stream, and import such a stream into a target store atomically. A split and a merge do not
+/// move rows with it: the import writes to the store of one node only, and their rows must reach each replica of the
+/// destination through the destination's log (see <see cref="RangeStateTransferService.CopyRangeToPartitionAsync"/>).
 ///
 /// <para>
 /// <b>Why a Kahuna-native API alongside <see cref="IRaftStateMachineTransfer"/>.</b> Kommander's
 /// <see cref="RaftSplitPlan"/> carries only a hash boundary — <b>no key range</b> — so the interface
 /// <see cref="ExportRange(RaftSplitPlan,long,System.Threading.CancellationToken)"/> cannot express
-/// <c>[K, E)</c>. Kahuna therefore drives key-range transfers through
-/// <see cref="ExportRangeAsync"/> / <see cref="ImportRangeAsync"/> with explicit bounds (it does not
-/// call <c>SplitPartitionAsync</c> for data). The instance is still registered with
-/// Kommander so any coordinator-driven <i>import</i> works; the plan-based <i>export</i> throws
-/// (it is never invoked by Kahuna's key-range path).
+/// <c>[K, E)</c>. <see cref="ExportRangeAsync"/> / <see cref="ImportRangeAsync"/> take explicit bounds.
+/// The instance is registered with Kommander so any coordinator-driven <i>import</i> works; the plan-based
+/// <i>export</i> throws (Kahuna does not call <c>SplitPartitionAsync</c> for data).
 /// </para>
 ///
 /// <para>
@@ -39,11 +39,8 @@ namespace Kahuna.Server.KeyValues.Ranges;
 /// are buffered and applied only after the whole stream is read + checksum-verified, so a crash while
 /// <i>reading</i> is a clean no-op. The apply itself is <b>not</b> cross-shard atomic:
 /// <see cref="IPersistenceBackend.StoreKeyValues"/> groups by shard and commits one transaction per
-/// shard, so a crash <i>mid-store</i> can leave a partial apply. That is safe by construction — the
-/// target is a fresh empty partition, the copy is idempotent (re-import overwrites the same keys), and
-/// the split's atomic point is the cutover meta-transaction, which runs <b>only after a
-/// fully-successful import</b>. A partial/failed import is retried or the fresh partition discarded; it
-/// is never cut over.
+/// shard, so a crash <i>mid-store</i> can leave a partial apply. The import is idempotent (a second
+/// import writes the same rows), so a caller retries a partial or failed import before it uses the target.
 /// </para>
 /// </summary>
 internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
@@ -556,11 +553,11 @@ internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
 
     /// <summary>
     /// Not supported: <see cref="RaftSplitPlan"/> carries no key range, so a plan-based export cannot
-    /// express <c>[K, E)</c>. Kahuna drives key-range exports via <see cref="ExportRangeAsync"/>.
+    /// express <c>[K, E)</c>. Use <see cref="ExportRangeAsync"/>, which takes the bounds.
     /// </summary>
     public Task<Stream> ExportRange(RaftSplitPlan plan, long upToIndex, CancellationToken ct) =>
         throw new NotSupportedException(
-            "Kahuna key-range transfers are driven via ExportRangeAsync with explicit key bounds; " +
+            "A key-range export needs explicit key bounds (ExportRangeAsync); " +
             "RaftSplitPlan carries no key range.");
 
     /// <summary>Coordinator-driven import — applies the stream exactly like the native path.</summary>

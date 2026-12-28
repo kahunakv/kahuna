@@ -366,7 +366,7 @@ internal sealed class RangeMerger
             // survivor partition is long-lived, so no first election needs to be waited out.
             if (!await manager.CopyRangeToPartitionAsync(
                     keySpace, right.StartKey, right.EndKey, snapshotTs, right.PartitionId, left.PartitionId,
-                    mergeTxId, throughDestinationLog: true, windowCt, RangeStateTransferService.RangeCopyQuiescedDeadlineMs))
+                    mergeTxId, windowCt, RangeStateTransferService.RangeCopyQuiescedDeadlineMs))
             {
                 logger.LogError(
                     "RangeMerger: bulk copy failed for {Space} [{Start},{End})",
@@ -460,7 +460,7 @@ internal sealed class RangeMerger
             // end of the retiring partition's log. The gather is pipelined with the handoff, one page
             // at a time, so the merge never holds the moving range's whole transaction state.
             RangeStateTransferService.RangeTransactionStateTransferOutcome transferred =
-                await manager.TransferRangeTransactionStateAsync(right.PartitionId, fromSourceLeader: true, right.StartKey, movingEndKey, left.PartitionId, windowCt);
+                await manager.TransferRangeTransactionStateAsync(right.PartitionId, right.StartKey, movingEndKey, left.PartitionId, windowCt);
 
             switch (transferred)
             {

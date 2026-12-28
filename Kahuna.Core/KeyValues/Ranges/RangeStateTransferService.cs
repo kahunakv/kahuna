@@ -100,8 +100,6 @@ internal sealed class RangeStateTransferService
 
     private Writes.DurableReplicationGateway durableReplication => runtime.DurableReplication;
 
-    private KvStateMachineTransfer kvStateMachineTransfer => manager.KvStateMachineTransfer;
-
     private Task<bool> HandOverTransactionRecords(int partitionId, byte[] recordDelta, CancellationToken cancellationToken) =>
         runtime.DurableReplication.HandOverTransactionRecords(partitionId, recordDelta, cancellationToken);
 
@@ -462,19 +460,19 @@ internal sealed class RangeStateTransferService
     }
 
     /// <summary>
-    /// Completion receipts whose key falls in <c>[startKey, endKey)</c> from this node's local store.
-    /// Read locally (the receipt store is node-global, like the backend the range export reads).
+    /// Completion receipts whose key falls in <c>[startKey, endKey)</c> from this node's local store. This node can be
+    /// behind on the partition that owns the range: a split or a merge reads the partition's leader instead (see
+    /// <see cref="TransferRangeTransactionStateAsync"/>).
     /// </summary>
     internal IReadOnlyCollection<CompletionReceiptRecord> GetLocalCompletionReceiptsForRange(string? startKey, string? endKey)
         => completionReceiptStore.SnapshotRange(startKey, endKey);
 
-    /// <summary>Canonical transaction records whose anchor moves into <c>[startKey, endKey)</c> — the durable
-    /// outcomes a split/merge must hand to the destination partition.</summary>
+    /// <summary>Canonical transaction records whose anchor falls in <c>[startKey, endKey)</c>, from this node's local
+    /// store.</summary>
     internal IReadOnlyList<Transactions.Data.TransactionRecord> GetLocalTransactionRecordsForRange(string? startKey, string? endKey)
         => transactionRecordStore.SnapshotRange(startKey, endKey);
 
-    /// <summary>Prepared intents whose key moves into <c>[startKey, endKey)</c> — the unresolved 2PC state a
-    /// split/merge must hand to the destination partition.</summary>
+    /// <summary>Prepared intents whose key falls in <c>[startKey, endKey)</c>, from this node's local store.</summary>
     internal IReadOnlyList<Transactions.Data.PreparedIntent> GetLocalPreparedIntentsForRange(string? startKey, string? endKey)
         => preparedIntentStore.SnapshotRange(startKey, endKey);
 
@@ -565,36 +563,18 @@ internal sealed class RangeStateTransferService
     /// prepared intents — from the source partition onto <paramref name="destinationPartitionId"/>, for a
     /// split/merge before its cutover.
     ///
-    /// <para>With <paramref name="fromSourceLeader"/> (the source has a committed replica set) the state is read
-    /// from the source leader's stores, and each gathered page is handed off before the next is fetched, so the
-    /// transfer holds one page at a time however much state the range carries — gathering everything first held
-    /// the range's whole record, receipt and intent sets, decoded, on the node driving the split. Otherwise
-    /// (legacy full replication) the state is read from this node's stores, which already hold it, and handed off
-    /// in chunks.</para>
+    /// <para>The state is read from the source leader's stores at every replication factor. This node can hold none
+    /// of it, and under full replication its own stores can be behind on the source's log. Each gathered page is
+    /// handed off before the next is fetched, so the transfer holds one page at a time however much state the range
+    /// carries.</para>
     ///
     /// <para>A failure part-way leaves the chunks already handed off on the destination, exactly as a failed
     /// records handoff after a durable receipts handoff always did: the caller aborts before cutover, the source
     /// still owns the range, and a re-driven transfer replays the same idempotent applies.</para>
     /// </summary>
     internal async Task<RangeTransactionStateTransferOutcome> TransferRangeTransactionStateAsync(
-        int sourcePartitionId, bool fromSourceLeader, string? startKey, string? endKey, int destinationPartitionId, CancellationToken cancellationToken)
+        int sourcePartitionId, string? startKey, string? endKey, int destinationPartitionId, CancellationToken cancellationToken)
     {
-        if (!fromSourceLeader)
-        {
-            if (!await ImportCompletionReceiptsToPartitionLeaderAsync(destinationPartitionId, GetLocalCompletionReceiptsForRange(startKey, endKey), cancellationToken).ConfigureAwait(false))
-                return RangeTransactionStateTransferOutcome.ReceiptHandoffFailed;
-
-            if (!await ImportDurableTransactionStateToPartitionLeaderAsync(
-                    destinationPartitionId, GetLocalTransactionRecordsForRange(startKey, endKey), GetLocalPreparedIntentsForRange(startKey, endKey), cancellationToken).ConfigureAwait(false))
-                return RangeTransactionStateTransferOutcome.StateHandoffFailed;
-
-            if (!await ImportCommittedHeadsToPartitionLeaderAsync(
-                    destinationPartitionId, preparedIntentStore.SnapshotCommittedHeadsRange(startKey, endKey), cancellationToken).ConfigureAwait(false))
-                return RangeTransactionStateTransferOutcome.StateHandoffFailed;
-
-            return RangeTransactionStateTransferOutcome.Transferred;
-        }
-
         foreach (KeyValueRangeStateKinds kind in (KeyValueRangeStateKinds[])
                  [KeyValueRangeStateKinds.Receipts, KeyValueRangeStateKinds.Records, KeyValueRangeStateKinds.Intents, KeyValueRangeStateKinds.CommittedHeads])
         {
@@ -726,22 +706,21 @@ internal sealed class RangeStateTransferService
     /// </summary>
     internal Action<int>? BeforeRangePageReplicated { get; set; }
 
-    /// <summary>Whether the partition has a committed replica set (per-partition placement); an empty
-    /// set is legacy full replication, where every node holds every partition's data locally.</summary>
-    private bool IsPlacedPartition(int partitionId) => raft.GetPartitionReplicas(partitionId).Count > 0;
-
     /// <summary>
     /// Copies <c>[startKey, endKey)</c> of <paramref name="keySpace"/> at the MVCC snapshot
     /// <paramref name="snapshotTs"/> from the source range into the destination partition — the
-    /// split/merge bulk and catch-up copy. Under legacy full replication (neither partition has a
-    /// committed replica set) this is the historical local export/import: every node holds the
-    /// data, so reading and writing the local backend is exact. Under placement the driving node
-    /// may host neither side, so the copy pages the range through the locator (which routes each
-    /// read to the source partition's leader) and replicates every page onto the destination
+    /// split/merge bulk and catch-up copy. The copy pages the range through the locator (which routes
+    /// each read to the source partition's leader) and replicates every page onto the destination
     /// partition's Raft log via its leader — every replica of the destination applies the entries
     /// through the ordinary consumer-apply path, a destination-leader change mid-copy loses
     /// nothing, and a replica that is down catches up from the retained log. Returns false when
     /// the copy could not complete; the caller must abort before cutover.
+    /// <para>
+    /// The rows go through the destination's log under full replication too. Every node then hosts the
+    /// source, but a node can be behind on the source's log. The election of the destination compares
+    /// the destination's log only, so such a node can lead the destination, and it must find there every
+    /// row that the source committed.
+    /// </para>
     /// <para>
     /// <paramref name="readerTransactionId"/> is the identity the pages are read under: the owner of
     /// the quiesce for a copy inside a quiesce window (the split's catch-up copy, the merge), and
@@ -755,12 +734,6 @@ internal sealed class RangeStateTransferService
     /// wait is bounded by <paramref name="pageDeadlineMs"/>, and a copy that gives up names the rule, the
     /// key and the transaction it waited for.
     /// </para>
-    /// <para>
-    /// <paramref name="throughDestinationLog"/> selects the paged copy through the destination's log under
-    /// full replication too. A merge needs it: the local copy counts on every replica to hold the source's
-    /// rows already, and a replica that did not apply the end of a retired source's log gets them from no
-    /// other log.
-    /// </para>
     /// </summary>
     internal async Task<bool> CopyRangeToPartitionAsync(
         string keySpace,
@@ -770,21 +743,9 @@ internal sealed class RangeStateTransferService
         int sourcePartitionId,
         int destinationPartitionId,
         HLCTimestamp readerTransactionId,
-        bool throughDestinationLog,
         CancellationToken cancellationToken,
         int pageDeadlineMs = RangeCopyOpenDeadlineMs)
     {
-        if (!throughDestinationLog && !IsPlacedPartition(sourcePartitionId) && !IsPlacedPartition(destinationPartitionId))
-        {
-            // Reads under the same identity as the paged path below.
-            Stream snapshot = await kvStateMachineTransfer.ExportRangeAsync(
-                keySpace, startKey, endKey, snapshotTs, KeyValueDurability.Persistent, cancellationToken,
-                readerTransactionId).ConfigureAwait(false);
-
-            await kvStateMachineTransfer.ImportRangeAsync(snapshot, cancellationToken).ConfigureAwait(false);
-            return true;
-        }
-
         string? cursorKey = startKey;
         bool cursorInclusive = true;
 
@@ -879,6 +840,11 @@ internal sealed class RangeStateTransferService
 
     private const long HeldHistoryPageBytes = 1024 * 1024;
 
+    // How long before its expiry a walk already carries a row as expired. The copy and the walk can run on two leaders,
+    // and the clock of the first can be ahead: a row that the copy left out as expired must not look live to the walk. A
+    // row that both carry is the same row twice, which changes nothing on the destination.
+    private const int ExpiredRowMarginMs = 10_000;
+
     // The term under which this node last landed its applied rows for a walk of each partition (see GetRangeHeldHistoryPageLocal).
     private readonly ConcurrentDictionary<int, long> heldHistoryDrainedTerm = new();
 
@@ -889,10 +855,11 @@ internal sealed class RangeStateTransferService
 
     /// <summary>
     /// Answers one page of what a moving range must carry beyond its current rows, when this node holds confirmed leadership
-    /// of the source partition: each key's revision at each of <paramref name="pins"/>, and the tombstone of each key deleted
-    /// after <paramref name="tombstonesSince"/>. The walk needs the physical rows: a snapshot scan answers neither a key
-    /// deleted since the hold nor its tombstone, and a copied revision of a deleted key would otherwise become that key's
-    /// head on the destination and bring it back to life.
+    /// of the source partition: each key's revision at each of <paramref name="pins"/>, and the row of each key that was
+    /// deleted, or written with an expiry that is over, after <paramref name="tombstonesSince"/>. The walk needs the physical
+    /// rows: a snapshot scan answers neither a deleted key nor an expired one. An older row of such a key would otherwise
+    /// become its head on the destination and bring it back to life: a copied revision, or the row of a replica that did not
+    /// apply the last writes of the source.
     /// </summary>
     public async Task<RangeHeldHistoryPage> GetRangeHeldHistoryPageLocal(
         int partitionId, string keySpace, string? startKey, string? endKey, IReadOnlyList<HLCTimestamp> pins, HLCTimestamp tombstonesSince, string? cursor, CancellationToken cancellationToken)
@@ -915,6 +882,8 @@ internal sealed class RangeStateTransferService
         RangeDescriptor? source = rangeMapStore.Current.Find(keySpace, startKey ?? keySpace);
         HLCTimestamp[] refused = [.. pins.Where(pin => !fence.IsServable(partitionId, pin) || source?.IsHistoryServable(pin) == false)];
         HLCTimestamp[] servable = [.. pins.Except(refused).Distinct().OrderDescending()];
+
+        HLCTimestamp expiredBy = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()) + ExpiredRowMarginMs;
 
         return await Task.Run(() =>
         {
@@ -942,7 +911,10 @@ internal sealed class RangeStateTransferService
 
                 int before = rows.Count;
 
-                if (head.State == KeyValueState.Deleted && head.LastModified.CompareTo(tombstonesSince) > 0)
+                bool unseenByCopies = head.State == KeyValueState.Deleted
+                    || (head.Expires != HLCTimestamp.Zero && head.Expires.CompareTo(expiredBy) < 0);
+
+                if (unseenByCopies && head.LastModified.CompareTo(tombstonesSince) > 0)
                     rows.Add((key, head));
 
                 PartitionStateTransfer.AppendRevisionsAtPins(persistenceBackend, key, head, head.Revision - 1, servable, rows);

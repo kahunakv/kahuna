@@ -19,15 +19,26 @@ namespace Kahuna.Server.KeyValues.Ranges;
 /// <list type="number">
 ///   <item>Validate <c>S &lt; K &lt; E</c> ordinal and both halves non-empty (no thrash).</item>
 ///   <item><c>P' = CreatePartitionAsync(newId, Unrouted)</c> — fresh empty Raft group.</item>
-///   <item>Initial bulk transfer: export <c>[K,E)</c> at <c>snapshotTs</c> (MVCC), import to P'.</item>
+///   <item>Bulk copy: read <c>[K,E)</c> at <c>snapshotTs</c> (MVCC) from P's leader and replicate
+///       the rows onto the log of P'.</item>
 ///   <item>Quiesce window: acquire an exclusive range lock on <c>[K,E)</c> to block
-///       concurrent 2PC commits on P; do a final catch-up export at the quiesce timestamp;
-///       import the catch-up to P'.</item>
+///       concurrent 2PC commits on P; copy the range again at the quiesce timestamp; replicate the
+///       rows no copy can see and the transaction state of the range onto the log of P'.</item>
 ///   <item>Atomic cutover: <see cref="RangeMapStore.MutateAsync"/> replaces <c>R</c> with
 ///       <c>[S,K)@P gen+1</c> and <c>[K,E)@P' gen+1</c> in one replicated meta entry.</item>
 ///   <item>Release range lock (fence now protects P'). <c>[K,E)</c> rows are left orphaned on P,
 ///       not deleted — see the <b>Orphan rows</b> note below.</item>
 /// </list>
+/// </para>
+///
+/// <para>
+/// <b>Everything goes through the log of P'.</b> The rows, the tombstones and the transaction state of
+/// <c>[K,E)</c> come from P's leader and reach each replica of P' through the log of P', at every
+/// replication factor. Under full replication each node hosts P too, but a node can be behind on the log
+/// of P. The election of P' compares the log of P' only, so that node can lead P' at once. It then holds
+/// every committed write of <c>[K,E)</c>, because it applied them from the log it leads. The entries of
+/// P that it applies later have revisions at or below the copied rows, and the rows of P' continue from
+/// those revisions, so a late entry never replaces a newer row.
 /// </para>
 ///
 /// <para>
@@ -174,10 +185,6 @@ internal sealed class RangeSplitter
         // ── 3. Check both halves are non-empty (min-range-size guard) ────────────
         // We probe by exporting exactly one key from each half at "now". An empty export means
         // that half is empty — splitting would produce a gap or a vacuous range.
-        // placedSource: whether the source partition has a committed replica set. It decides how
-        // step 7c gathers the moving range's transaction state (leader read vs local stores).
-        bool placedSource = raft.GetPartitionReplicas(descriptor.PartitionId).Count > 0;
-
         HLCTimestamp probeTs = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
 
         HalfProbe leftProbe = await ProbeHalfAsync(keySpace, descriptor.StartKey, splitKey, probeTs, ct);
@@ -276,12 +283,11 @@ internal sealed class RangeSplitter
         // ── 4. (Partition already created by caller) ─────────────────────────────
 
         // ── 4b. Carry the revisions the snapshot holds read ─────────────────────
-        // The copies below carry one revision per key. A replica of P' that never hosted P has no other, so a
-        // read at a hold would report a key changed since as missing. The walk runs ahead of the quiesce because
-        // its cost grows with the holds, and the revisions it reads are below the holds' timestamps and stop changing.
-        // Under legacy full replication every node holds every revision, and none of this is needed.
-        bool placedMove = placedSource || raft.GetPartitionReplicas(newPartitionId).Count > 0;
-        HLCTimestamp[] askedHolds = placedMove ? manager.SampleSnapshotHolds() : [];
+        // The copies below carry one revision per key. A replica of P' that never hosted P has no other, and a
+        // replica that is behind on P's log misses the ones it did not apply, so a read at a hold would report a
+        // key changed since as missing. The walk runs ahead of the quiesce because its cost grows with the holds,
+        // and the revisions it reads are below the holds' timestamps and stop changing.
+        HLCTimestamp[] askedHolds = manager.SampleSnapshotHolds();
         HashSet<HLCTimestamp> carriedHolds = [];
 
         if (askedHolds.Length > 0)
@@ -310,8 +316,8 @@ internal sealed class RangeSplitter
 
         // ── 5. Bulk copy [K,E) at snapshotTs → P' ───────────────────────────────
         // Routed through partition leaders: the source is paged via the locator and every page is
-        // replicated onto P''s Raft log, so the copy is correct even when this node hosts neither
-        // side. Under legacy full replication the copy degenerates to the local export/import.
+        // replicated onto P''s Raft log, so the copy is correct when this node hosts neither side, and
+        // when it is behind on P's log.
         HLCTimestamp snapshotTs = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
 
         try
@@ -321,7 +327,7 @@ internal sealed class RangeSplitter
             // still in flight for the first few seconds.
             if (!await manager.CopyRangeToPartitionAsync(
                     keySpace, splitKey, descriptor.EndKey, snapshotTs, descriptor.PartitionId, newPartitionId,
-                    HLCTimestamp.Zero, throughDestinationLog: false, ct))
+                    HLCTimestamp.Zero, ct))
             {
                 logger.LogError("RangeSplitter: bulk copy failed for {Space} [{Key},{End})",
                     keySpace, splitKey, descriptor.EndKey ?? "+inf");
@@ -467,7 +473,7 @@ internal sealed class RangeSplitter
                 // destination's leader is established by now (it accepted the bulk copy).
                 if (!await manager.CopyRangeToPartitionAsync(
                         keySpace, splitKey, descriptor.EndKey, catchupTs, descriptor.PartitionId, newPartitionId,
-                        splitTxId, throughDestinationLog: false, windowCt, RangeStateTransferService.RangeCopyQuiescedDeadlineMs))
+                        splitTxId, windowCt, RangeStateTransferService.RangeCopyQuiescedDeadlineMs))
                 {
                     logger.LogError("RangeSplitter: catch-up copy failed for {Space} [{Key},{End})",
                         keySpace, splitKey, descriptor.EndKey ?? "+inf");
@@ -484,36 +490,34 @@ internal sealed class RangeSplitter
             }
 
             // ── 7a. Carry what the copies cannot see ─────────────────────────────
-            // A snapshot scan does not answer a deleted key, so a key the bulk copy or the walk above carried and that
-            // was deleted since would keep that row as its head on P' and come back to life at the cutover. The range
-            // no longer changes, so this walk finds every such tombstone, along with the revisions of any hold
-            // registered after the first walk. A hold still unseen here can only be younger than this walk by the time
-            // its registration takes to arrive; reads at it are refused below rather than answered wrongly.
-            if (placedMove)
+            // A snapshot scan does not answer a deleted key or an expired one. Without its last row, such a key keeps an
+            // older row as its head on P' and comes back to life at the cutover in two cases: the bulk copy or the walk
+            // above carried that older row, or a replica of P' is behind on P's log and holds it already. So every such
+            // row of the range goes to P'. The range no longer changes, so this walk finds all of them, along with the
+            // revisions of any hold registered after the first walk. A hold still unseen here can only be younger than
+            // this walk by the time its registration takes to arrive; reads at it are refused below rather than answered
+            // wrongly.
+            HLCTimestamp[] newHolds = [.. manager.SampleSnapshotHolds().Where(hold => hold.CompareTo(catchupTs) < 0).Except(askedHolds)];
+
+            try
             {
-                HLCTimestamp[] newHolds = [.. manager.SampleSnapshotHolds().Where(hold => hold.CompareTo(catchupTs) < 0).Except(askedHolds)];
-                HLCTimestamp oldest = newHolds.Concat(askedHolds).Append(snapshotTs).Min();
+                HashSet<HLCTimestamp>? carried = await manager.CarryHeldHistoryAsync(
+                    keySpace, splitKey, descriptor.EndKey, descriptor.PartitionId, newPartitionId, newHolds, HLCTimestamp.Zero, windowCt);
 
-                try
+                if (carried is null)
                 {
-                    HashSet<HLCTimestamp>? carried = await manager.CarryHeldHistoryAsync(
-                        keySpace, splitKey, descriptor.EndKey, descriptor.PartitionId, newPartitionId, newHolds, oldest, windowCt);
-
-                    if (carried is null)
-                    {
-                        logger.LogError("RangeSplitter: tombstones and new holds did not reach P{New} for {Space} [{Key},{End})",
-                            newPartitionId, keySpace, splitKey, descriptor.EndKey ?? "+inf");
-                        return SplitOutcome.TransferFailedAt("the held-history copy did not complete");
-                    }
-
-                    carriedHolds.UnionWith(carried);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(ex, "RangeSplitter: tombstones and new holds did not reach P{New} for {Space} [{Key},{End})",
+                    logger.LogError("RangeSplitter: tombstones and new holds did not reach P{New} for {Space} [{Key},{End})",
                         newPartitionId, keySpace, splitKey, descriptor.EndKey ?? "+inf");
                     return SplitOutcome.TransferFailedAt("the held-history copy did not complete");
                 }
+
+                carriedHolds.UnionWith(carried);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "RangeSplitter: tombstones and new holds did not reach P{New} for {Space} [{Key},{End})",
+                    newPartitionId, keySpace, splitKey, descriptor.EndKey ?? "+inf");
+                return SplitOutcome.TransferFailedAt("the held-history copy did not complete");
             }
 
             // ── 7b. Transfer range locks: clamp P's live locks to [K,E), inject into P' ──
@@ -536,16 +540,15 @@ internal sealed class RangeSplitter
             // Completion receipts, canonical transaction records and prepared intents whose
             // key/anchor moves to [K,E) are replicated onto the destination partition's Raft log
             // so every replica of P' holds them — a re-commit, re-drive, recovery or finalize
-            // routed to P' after cutover still resolves even if P''s leader changes. With a
-            // committed replica set on the source the gather must read the source partition
-            // leader's stores (this node may hold none of them); under legacy full replication it
-            // reads this node's stores, which every replica of P's group populated. Neither
-            // handoff is best-effort: a lost receipt, decision or unresolved intent would strand
-            // its transaction, so a non-durable step aborts the split before cutover.
+            // routed to P' after cutover still resolves even if P''s leader changes. The gather reads
+            // the source partition leader's stores in every mode: this node may hold none of them, and
+            // under full replication its own stores can be behind on P's log. Neither handoff is
+            // best-effort: a lost receipt, decision or unresolved intent would strand its transaction,
+            // so a non-durable step aborts the split before cutover.
             // The gather is pipelined with the handoff, one page at a time, so the split never holds the moving
             // range's whole transaction state.
             RangeStateTransferService.RangeTransactionStateTransferOutcome transferred =
-                await manager.TransferRangeTransactionStateAsync(descriptor.PartitionId, placedSource, splitKey, movingEndKey, newPartitionId, windowCt);
+                await manager.TransferRangeTransactionStateAsync(descriptor.PartitionId, splitKey, movingEndKey, newPartitionId, windowCt);
 
             switch (transferred)
             {
@@ -636,10 +639,10 @@ internal sealed class RangeSplitter
                         PartitionId = newPartitionId,
                         Generation = newGeneration,
                         // What the copies gave P'. Every replica then answers alike, whether or not it also held P.
-                        HistoryCompleteFrom = placedMove ? catchupTs : live.HistoryCompleteFrom,
-                        HistoryPins = placedMove
-                            ? [.. carriedHolds.Where(hold => hold.CompareTo(catchupTs) < 0).Order()]
-                            : live.HistoryPins
+                        // Under full replication too, a replica that is behind on P's log misses the revisions between
+                        // its last applied entry and the copy.
+                        HistoryCompleteFrom = catchupTs,
+                        HistoryPins = [.. carriedHolds.Where(hold => hold.CompareTo(catchupTs) < 0).Order()]
                     });
 
                     return next;

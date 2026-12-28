@@ -1796,8 +1796,8 @@ message GrpcGetRangeTransactionStateRequest {
   // (the resume is strictly-after by key), so a page can exceed the cap by that key's items.
   // 0 means unbounded (the pre-paging behaviour).
   int32 MaxItems = 6;
-  // Kind 16 only: the range's key space, the snapshot holds to carry each key's revision at, and the time since which
-  // a key's tombstone must be carried because the copy could have seen the key live.
+  // Kind 16 only: the range's key space, the snapshot holds to carry each key's revision at, and the commit time after
+  // which the last row of a deleted or expired key must be carried. Zero carries every such row.
   optional string KeySpace = 7;
   repeated GrpcHistoryPin Pins = 8;
   GrpcHistoryPin TombstonesSince = 9;

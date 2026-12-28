@@ -28,7 +28,7 @@ namespace Kahuna.Server.Tests;
 ///
 /// <para>Most of the fixture places each data partition on exactly one node (replication factor 1), so the
 /// source leader is the partition's only replica and the questions it is asked have one possible answerer.
-/// The test that freezes the whole sequence runs under legacy full replication instead, and says why.</para>
+/// The test that freezes the whole sequence runs under full replication too.</para>
 /// </summary>
 public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
 {
@@ -228,37 +228,40 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
     }
 
     /// <summary>
-    /// The whole sequence, frozen. A session stages a write in the moving half. Its commit validates, and
-    /// before it proposes, a split of the range runs from its first step to its last while the source leader's
-    /// map is held behind. The commit then proposes on the source leader, whose map shows neither a quiesce nor
-    /// a new generation, so its dispatch fence lets the proposal through.
+    /// The whole sequence, frozen. A session stages a write in the moving half. A split of the range runs its bulk
+    /// copy, and before it quiesces the range, the commit of the session validates and stops ahead of its proposal.
+    /// The split then runs to its end while the source leader's map is held behind. The commit then proposes on the
+    /// source leader, whose map shows neither a quiesce nor a new generation, so its dispatch fence lets the
+    /// proposal through.
     ///
     /// <para>The move must not have cut over: the source leader could not confirm that it enforces the quiesce,
     /// so the attempt is refused and the range stays where it is, which is where the commit then lands.
     /// Whatever the commit answers, every node must agree with it. Before the confirmation existed the split
     /// succeeded here, and the commit was acknowledged on a partition its key no longer routed to.</para>
     ///
-    /// <para>Runs under legacy full replication. With a committed replica set the move pages the range through
-    /// scans, and a scan waits behind the write intent of a commit that is parked this way, so the move never
-    /// gets as far as its quiesce and the interleaving cannot be frozen. Under full replication the copy reads
-    /// the local backend and does not wait. Every node also holds every partition's rows there, so the write
-    /// left on the source stays readable; what this test pins is that the move did not go on.</para>
+    /// <para>The commit stops after the bulk copy and not before it, because a copy waits for a commit in progress
+    /// over a key it reads: a split that starts with the commit already stopped ends at the bulk copy and never
+    /// asks for the confirmation.</para>
     /// </summary>
     [Theory]
-    [InlineData(KeyValueTransactionLocking.Optimistic)]
-    [InlineData(KeyValueTransactionLocking.Pessimistic)]
-    public async Task CommitValidatedBeforeTheSplit_ProposedWhileTheSourceLeadersMapIsBehind_IsNotLeftOnTheSource(KeyValueTransactionLocking locking)
+    [InlineData(KeyValueTransactionLocking.Optimistic, 0)]
+    [InlineData(KeyValueTransactionLocking.Pessimistic, 0)]
+    [InlineData(KeyValueTransactionLocking.Optimistic, 1)]
+    [InlineData(KeyValueTransactionLocking.Pessimistic, 1)]
+    public async Task CommitValidatedBeforeTheQuiesce_ProposedWhileTheSourceLeadersMapIsBehind_IsNotLeftOnTheSource(
+        KeyValueTransactionLocking locking, int replicationFactor)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        (IRaft[] rafts, KahunaManager[] kahunas, KahunaManager driver, int sourcePartition, KahunaManager sourceLeader) = await Setup(ct, replicationFactor: 0);
+        (IRaft[] rafts, KahunaManager[] kahunas, KahunaManager driver, int sourcePartition, KahunaManager sourceLeader) = await Setup(ct, replicationFactor);
 
         TransactionHandle handle = await StageWriteOnTheSourceLeader(sourceLeader, sourcePartition, locking, ct);
 
+        using MetricCapture refusals = MetricCapture.OfThisFlow("reason", "kahuna.range.move.unconfirmed_quiesce_refusals");
         using HeldRangeMaps held = new(sourceLeader);
 
-        SplitOutcome splitOutcome = default;
-        bool splitRan = false;
+        TaskCompletionSource validated = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource propose = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int ran = 0;
 
         foreach (KahunaManager kahuna in kahunas)
@@ -268,25 +271,40 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
                 if (Interlocked.Exchange(ref ran, 1) != 0)
                     return;
 
-                (_, KahunaManager splitDriver) = await LeaderOf(RangeMapStore.MetaPartitionId, rafts, kahunas, hookCt);
-                splitOutcome = await splitDriver.ForceSplitAtKeyAsync(Space, SplitKey, null, hookCt);
-                splitRan = true;
+                validated.SetResult();
+                await propose.Task.WaitAsync(hookCt);
             };
         }
 
-        TransactionCommitAnswer answer;
+        (_, KahunaManager splitDriver) = await LeaderOf(RangeMapStore.MetaPartitionId, rafts, kahunas, ct);
+        Task<TransactionCommitAnswer>? commit = null;
+
+        splitDriver.RangeSplitter.AfterBulkCopy = async () =>
+        {
+            commit = sourceLeader.LocateAndCommitTransaction(handle, ct);
+            await Task.WhenAny(validated.Task, commit);
+        };
+
+        SplitOutcome splitOutcome;
 
         try
         {
-            answer = await sourceLeader.LocateAndCommitTransaction(handle, ct);
+            splitOutcome = await splitDriver.ForceSplitAtKeyAsync(Space, SplitKey, null, ct);
         }
         finally
         {
-            foreach (KahunaManager kahuna in kahunas)
-                kahuna.KeyValues.Coordinator.DurableFinalizerForTests.TestAfterReadSetValidationHook = null;
+            splitDriver.RangeSplitter.AfterBulkCopy = null;
+            propose.SetResult();
         }
 
-        Assert.True(splitRan, "the commit did not reach the gap between its validation and its proposal");
+        Assert.True(commit is not null, $"the split answered {splitOutcome.Status} before the end of its bulk copy");
+
+        TransactionCommitAnswer answer = await commit;
+
+        foreach (KahunaManager kahuna in kahunas)
+            kahuna.KeyValues.Coordinator.DurableFinalizerForTests.TestAfterReadSetValidationHook = null;
+
+        Assert.True(validated.Task.IsCompleted, "the commit did not reach the gap between its validation and its proposal");
 
         held.Release();
         await WaitForMapsToAgree(kahunas, driver);
@@ -294,6 +312,7 @@ public sealed class TestRangeMoveQuiesceConfirmation : BaseCluster
         // The source leader never showed the quiesce, so the move had no confirmation and changed nothing.
         Assert.True(splitOutcome.Status == SplitStatus.QuiesceFailed,
             $"the split answered {splitOutcome.Status} while the source leader's map was behind the quiesce");
+        Assert.Equal(1, refusals.Total("kahuna.range.move.unconfirmed_quiesce_refusals"));
 
         foreach (KahunaManager kahuna in kahunas)
         {

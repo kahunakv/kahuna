@@ -318,7 +318,7 @@ public sealed class TestRangeTransactionStatePaging : BaseCluster
         try
         {
             RangeStateTransferService.RangeTransactionStateTransferOutcome outcome =
-                await driver.KeyValues.TransferRangeTransactionStateAsync(sourcePartition, fromSourceLeader: true, Space + "/", Space + "0", destination, ct);
+                await driver.KeyValues.TransferRangeTransactionStateAsync(sourcePartition, Space + "/", Space + "0", destination, ct);
 
             Assert.Equal(RangeStateTransferService.RangeTransactionStateTransferOutcome.Transferred, outcome);
         }
@@ -336,7 +336,7 @@ public sealed class TestRangeTransactionStatePaging : BaseCluster
     }
 
     [Fact]
-    public async Task Transfer_FromLocalStores_ChunksByCount_AndIntentsByValueBytes()
+    public async Task Transfer_ChunksByCount_AndIntentsByValueBytes()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
@@ -362,9 +362,8 @@ public sealed class TestRangeTransactionStatePaging : BaseCluster
 
         try
         {
-            // Legacy full replication: the driver's own stores hold the range.
             Assert.Equal(RangeStateTransferService.RangeTransactionStateTransferOutcome.Transferred,
-                await driver.KeyValues.TransferRangeTransactionStateAsync(sourcePartition, fromSourceLeader: false, Space + "/z", Space + "/{", destination, ct));
+                await driver.KeyValues.TransferRangeTransactionStateAsync(sourcePartition, Space + "/z", Space + "/{", destination, ct));
 
             List<(string LogType, int Bytes)> heavyEntries = [.. log.Entries];
             Assert.All(heavyEntries, e => Assert.Equal(ReplicationTypes.PreparedIntent, e.LogType));
@@ -375,7 +374,7 @@ public sealed class TestRangeTransactionStatePaging : BaseCluster
                 log.Entries.Clear();
 
             Assert.Equal(RangeStateTransferService.RangeTransactionStateTransferOutcome.Transferred,
-                await driver.KeyValues.TransferRangeTransactionStateAsync(sourcePartition, fromSourceLeader: false, Space + "/", Space + "/z", destination, ct));
+                await driver.KeyValues.TransferRangeTransactionStateAsync(sourcePartition, Space + "/", Space + "/z", destination, ct));
         }
         finally
         {
@@ -401,7 +400,7 @@ public sealed class TestRangeTransactionStatePaging : BaseCluster
         try
         {
             Assert.Equal(RangeStateTransferService.RangeTransactionStateTransferOutcome.StateHandoffFailed,
-                await driver.KeyValues.TransferRangeTransactionStateAsync(sourcePartition, fromSourceLeader: true, Space + "/", Space + "0", destination, ct));
+                await driver.KeyValues.TransferRangeTransactionStateAsync(sourcePartition, Space + "/", Space + "0", destination, ct));
             Assert.Equal(2, log.Entries.Count);
             Assert.DoesNotContain(log.Entries, e => e.LogType == ReplicationTypes.PreparedIntent);
         }
@@ -415,7 +414,7 @@ public sealed class TestRangeTransactionStatePaging : BaseCluster
         try
         {
             Assert.Equal(RangeStateTransferService.RangeTransactionStateTransferOutcome.ReceiptHandoffFailed,
-                await driver.KeyValues.TransferRangeTransactionStateAsync(sourcePartition, fromSourceLeader: true, Space + "/", Space + "0", destination, ct));
+                await driver.KeyValues.TransferRangeTransactionStateAsync(sourcePartition, Space + "/", Space + "0", destination, ct));
             Assert.Empty(log.Entries);
         }
         finally

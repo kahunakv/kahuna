@@ -80,7 +80,8 @@ internal sealed record RangeDescriptor
     /// <para>
     /// A copy carries each key's current row and its revision at each snapshot hold, so a read at any other older
     /// timestamp would find an older revision or none, and report it as the answer. A replica that also hosted the source
-    /// could still answer it from rows left behind, so a replica's answer would depend on where it had been. This rides
+    /// could still answer it from rows left behind, if it was not behind on the source's log, so a replica's answer would
+    /// depend on where it had been. The bound applies at every replication factor, full replication included. This rides
     /// the range map because the map is replicated, durable and changes atomically with the routing that sends reads
     /// here, and every replica of the range then answers alike.
     /// </para>

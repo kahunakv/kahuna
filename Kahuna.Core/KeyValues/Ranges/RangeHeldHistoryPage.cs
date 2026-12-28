@@ -4,8 +4,8 @@ namespace Kahuna.Server.KeyValues.Ranges;
 
 /// <summary>
 /// One page of what a moving key range must carry beyond its current rows, read from the source partition's leader:
-/// each key's revision at each asked snapshot hold, and the tombstones of keys deleted since the copy could have seen
-/// them live (see <see cref="RangeStateTransferService.CarryHeldHistoryAsync"/>).
+/// each key's revision at each asked snapshot hold, and the last row of each deleted or expired key, which a copy does
+/// not see (see <see cref="RangeStateTransferService.CarryHeldHistoryAsync"/>).
 /// </summary>
 /// <param name="Ok">False when leadership could not be confirmed, so the caller re-routes. Never means "nothing to carry".</param>
 /// <param name="Served">False when the peer predates this kind of page and carried nothing.</param>

@@ -161,8 +161,8 @@ internal sealed partial class KeyValuesManager
         rangeStateTransfer.ImportCompletionReceipts(receiptsToImport);
 
     internal Task<RangeStateTransferService.RangeTransactionStateTransferOutcome> TransferRangeTransactionStateAsync(
-        int sourcePartitionId, bool fromSourceLeader, string? startKey, string? endKey, int destinationPartitionId, CancellationToken cancellationToken) =>
-        rangeStateTransfer.TransferRangeTransactionStateAsync(sourcePartitionId, fromSourceLeader, startKey, endKey, destinationPartitionId, cancellationToken);
+        int sourcePartitionId, string? startKey, string? endKey, int destinationPartitionId, CancellationToken cancellationToken) =>
+        rangeStateTransfer.TransferRangeTransactionStateAsync(sourcePartitionId, startKey, endKey, destinationPartitionId, cancellationToken);
 
     internal Task<bool> CopyRangeToPartitionAsync(
         string keySpace,
@@ -172,10 +172,9 @@ internal sealed partial class KeyValuesManager
         int sourcePartitionId,
         int destinationPartitionId,
         HLCTimestamp readerTransactionId,
-        bool throughDestinationLog,
         CancellationToken cancellationToken,
         int pageDeadlineMs = RangeStateTransferService.RangeCopyOpenDeadlineMs) =>
-        rangeStateTransfer.CopyRangeToPartitionAsync(keySpace, startKey, endKey, snapshotTs, sourcePartitionId, destinationPartitionId, readerTransactionId, throughDestinationLog, cancellationToken, pageDeadlineMs);
+        rangeStateTransfer.CopyRangeToPartitionAsync(keySpace, startKey, endKey, snapshotTs, sourcePartitionId, destinationPartitionId, readerTransactionId, cancellationToken, pageDeadlineMs);
 
     internal HLCTimestamp[] SampleSnapshotHolds() => rangeStateTransfer.SampleSnapshotHolds();
 

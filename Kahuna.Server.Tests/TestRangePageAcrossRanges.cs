@@ -248,7 +248,7 @@ public sealed class TestRangePageAcrossRanges
         // The count that decides a merge.
         Assert.Equal((live.Count, true), await manager.RangeMerger.CountRangeKeysAsync(range, 5_000, ct));
 
-        // The snapshot of a range that a local copy imports.
+        // The exported stream of a range.
         HLCTimestamp snapshot = manager.Raft.HybridLogicalClock.TrySendOrLocalEvent(manager.Raft.GetLocalNodeId());
         await using Stream exported = await manager.KvStateMachineTransfer.ExportRangeAsync(
             OneRange, null, null, snapshot, KeyValueDurability.Persistent, ct);
@@ -258,8 +258,7 @@ public sealed class TestRangePageAcrossRanges
         int pages = 0;
         manager.KeyValues.BeforeRangePageReplicated = _ => pages++;
         Assert.True(await manager.KeyValues.CopyRangeToPartitionAsync(
-            OneRange, null, null, snapshot, range.PartitionId, range.PartitionId + 1, HLCTimestamp.Zero,
-            throughDestinationLog: true, ct));
+            OneRange, null, null, snapshot, range.PartitionId, range.PartitionId + 1, HLCTimestamp.Zero, ct));
         Assert.Equal(1, pages);
 
         // The probe before a split. A half that starts with such rows is not an empty half, so the split can be
