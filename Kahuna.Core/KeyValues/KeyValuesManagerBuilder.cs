@@ -624,6 +624,7 @@ internal sealed class KeyValuesManagerBuilder
         historyBounds.AttachLogEnd(partitionId => raft.WalAdapter.GetMaxLog(partitionId));
         partitionStateTransfer.AttachHistoryBounds(historyBounds.RecordInstall, historyBounds.UnboundedCeiling);
         partitionStateTransfer.AttachLeadingCommit(historyBounds.HighestLeadingCommit, historyBounds.RaiseLeadingCommit);
+        rangeMapStore.BeforeMapSwap = historyBounds.InheritLeadingCommits;
 
         // An install carries only part of a partition's revision history, so it records what it can answer, and every
         // snapshot read honors that record. A partition an older build installed has no record: it carried no history.

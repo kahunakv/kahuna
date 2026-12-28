@@ -3,6 +3,7 @@ using System.Text;
 
 using Kommander.Time;
 
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Time;
 
 namespace Kahuna.Server.KeyValues.Watch;
@@ -31,7 +32,7 @@ namespace Kahuna.Server.KeyValues.Watch;
 /// the log entry that carried it. The clock of this node is at or above the time of every entry it applied, so only
 /// such a commit can be above the clock. A scan that needs a timestamp at or above every applied commit takes the
 /// higher of the two. Kept in memory: a restart rebuilds it from the retained log, and a partition snapshot carries
-/// it.</para>
+/// it. A range that moves takes it to its new partition (<see cref="InheritLeadingCommits"/>).</para>
 ///
 /// <para><b>Fails closed.</b> An existing file that cannot be read or parsed fences the node: no line of it is
 /// trusted, and each partition takes at least its current log end as its boundary the first time a replay asks, so
@@ -143,6 +144,33 @@ internal sealed class PartitionHistoryBounds
         {
             if (commitTimestamp > leadingCommits.GetValueOrDefault(partitionId, HLCTimestamp.Zero))
                 leadingCommits[partitionId] = commitTimestamp;
+        }
+    }
+
+    /// <summary>
+    /// Raises the highest leading commit of each partition that takes a range in <paramref name="next"/> to the one of the
+    /// partition that has the range in <paramref name="current"/>. A split or a merge can leave the rows of the range in
+    /// the store of the node, and then no entry in the log of the new partition names their commits.
+    /// </summary>
+    public void InheritLeadingCommits(RangeMap current, RangeMap next)
+    {
+        lock (leadingCommitLock)
+        {
+            if (leadingCommits.Count == 0)
+                return;
+        }
+
+        IReadOnlyList<RangeDescriptor> descriptors = next.Descriptors;
+
+        for (int i = 0; i < descriptors.Count; i++)
+        {
+            RangeDescriptor range = descriptors[i];
+
+            foreach (RangeDescriptor before in current.FindIntersecting(range.KeySpace, range.StartKey, range.EndKey, endInclusive: false))
+            {
+                if (before.PartitionId != range.PartitionId)
+                    RaiseLeadingCommit(range.PartitionId, HighestLeadingCommit(before.PartitionId));
+            }
         }
     }
 

@@ -261,7 +261,7 @@ internal sealed class TryGetByRangeHandler : BaseHandler
             memItems, memEnd, memEndIncl, memBatch, memMaybeMore, diskCursor,
             promise, message.ForeignScanDecisions,
             stagedWritesOnly: KeyValueReadModeChecks.IsStatementRead(message.ReadMode, message.TransactionId, message.ReadTimestamp),
-            pinsRowsAtSnapshot: KeyValueReadModeChecks.PinsScannedRows(message.ReadMode, message.TransactionId, message.ReadTimestamp));
+            isScanSnapshot: KeyValueReadModeChecks.IsScanSnapshot(message.ReadMode, message.ReadTimestamp));
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -298,7 +298,8 @@ internal sealed class TryGetByRangeHandler : BaseHandler
         HLCTimestamp snapshotTs,
         HLCTimestamp currentTime,
         Func<bool>? shouldAbort,
-        SteppedDeadRuns? steppedOver = null)
+        SteppedDeadRuns? steppedOver = null,
+        bool keepsAbsentRows = false)
     {
         KeyValueScanTally tally = default;
 
@@ -316,7 +317,7 @@ internal sealed class TryGetByRangeHandler : BaseHandler
 
         return ProjectSnapshotPage(
             rawPage, pageSize, isSnapshotRead, snapshotTs, currentTime, backend, shouldAbort, tally, unflushed,
-            steppedOver is { Count: > 0 } ? steppedOver : null);
+            steppedOver is { Count: > 0 } ? steppedOver : null, keepsAbsentRows);
     }
 
     /// <summary>
@@ -359,6 +360,11 @@ internal sealed class TryGetByRangeHandler : BaseHandler
     /// the newest few, all past the snapshot, and only the flushed history below them holds its as-of
     /// image.
     /// </para>
+    /// <para>
+    /// The projection drops a row that the history shows as deleted or expired at the snapshot.
+    /// <paramref name="keepsAbsentRows"/> keeps it, for a merge that compares the row with a resident entry of the
+    /// key: an entry older than the delete would otherwise be served. The merge leaves the row out of the result.
+    /// </para>
     /// </summary>
     internal static RangeDiskPage ProjectSnapshotPage(
         List<(string, ReadOnlyKeyValueEntry)> rawPage,
@@ -370,7 +376,8 @@ internal sealed class TryGetByRangeHandler : BaseHandler
         Func<bool>? shouldAbort = null,
         KeyValueScanTally tally = default,
         UnflushedKeyValueWritesIndex? unflushed = null,
-        SteppedDeadRuns? steppedOver = null)
+        SteppedDeadRuns? steppedOver = null,
+        bool keepsAbsentRows = false)
     {
         // Derive raw pagination facts before any projection filtering.
         bool rawHasMore = rawPage.Count >= pageSize;
@@ -438,6 +445,13 @@ internal sealed class TryGetByRangeHandler : BaseHandler
             }
 
             ReadOnlyKeyValueEntry? snap = backend.GetKeyValueRevisionAtOrBefore(k, historyCeiling, snapshotTs, ref tally);
+
+            if (keepsAbsentRows && !fenced && snap is not null)
+            {
+                projected.Add((k, snap));
+                continue;
+            }
+
             if (snap is null || snap.State is KeyValueState.Deleted or KeyValueState.Undefined
                 || (snap.Expires != HLCTimestamp.Zero && snap.Expires.CompareTo(currentTime) < 0))
             {

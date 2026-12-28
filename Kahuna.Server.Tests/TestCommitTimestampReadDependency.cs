@@ -132,7 +132,7 @@ public sealed class TestCommitTimestampReadDependency : BaseCluster
             if (startedBeforeT1Committed)
                 t2 = await StartTransaction(session, coordinatorPartition, shape, ct);
 
-            HLCTimestamp c1 = await InstallCommittedWrite(managers[readLeader], rafts, keyA, "t1-value", rowInstalled);
+            HLCTimestamp c1 = await InstallCommittedWrite(managers[readLeader], rafts, readPartition, keyA, "t1-value", rowInstalled);
 
             if (!startedBeforeT1Committed)
                 t2 = await StartTransaction(session, coordinatorPartition, shape, ct);
@@ -182,7 +182,7 @@ public sealed class TestCommitTimestampReadDependency : BaseCluster
             await MoveLeadershipTo(rafts, readPartition, 0, ct);
             await MoveLeadershipTo(rafts, writePartition, 1, ct);
 
-            HLCTimestamp c1 = await InstallCommittedWrite(managers[0], rafts, keyA, "t1-value", rowInstalled: false);
+            HLCTimestamp c1 = await InstallCommittedWrite(managers[0], rafts, readPartition, keyA, "t1-value", rowInstalled: false);
 
             const string script = """
             BEGIN (locking=pessimistic, timeout=20000)
@@ -214,14 +214,16 @@ public sealed class TestCommitTimestampReadDependency : BaseCluster
 
     /// <summary>
     /// Installs T1's committed write of <paramref name="key"/> on the key's leader, with a commit timestamp
-    /// <see cref="LeadMs"/> ahead of the highest clock in the cluster. Only the stores change: no clock is moved.
+    /// <see cref="LeadMs"/> ahead of the highest clock in the cluster. Only the stores change: no clock is moved. The
+    /// write is applied for <paramref name="partitionId"/>, as an entry of its log is, so the partition knows that the
+    /// commit is ahead of the clock.
     ///
     /// <para>The write is a committed prepared intent with no key value record behind it. The leader's store
     /// reports such an intent to the node, which installs the row from it on a background task. With
     /// <paramref name="rowInstalled"/> the method returns after the leader's backend holds the row. Without it the
     /// report is turned off first, so the intent stays the only copy of the write for the whole test.</para>
     /// </summary>
-    private static async Task<HLCTimestamp> InstallCommittedWrite(KahunaManager leader, IRaft[] rafts, string key, string value, bool rowInstalled)
+    private static async Task<HLCTimestamp> InstallCommittedWrite(KahunaManager leader, IRaft[] rafts, int partitionId, string key, string value, bool rowInstalled)
     {
         HLCTimestamp highest = HLCTimestamp.Zero;
         foreach (IRaft raft in rafts)
@@ -245,8 +247,8 @@ public sealed class TestCommitTimestampReadDependency : BaseCluster
         if (!rowInstalled)
             store.AttachCommittedSettleObserver(static _ => { });
 
-        store.Apply(new PrepareIntentCommand(intent));
-        store.Apply(new ResolveIntentCommand(transactionId, intent.Epoch, key, Commit: true));
+        store.Apply(new PrepareIntentCommand(intent), partitionId);
+        store.Apply(new ResolveIntentCommand(transactionId, intent.Epoch, key, Commit: true), partitionId);
 
         if (rowInstalled)
             await WaitUntilAsync(() => leader.PersistenceBackend.GetKeyValue(key) is { Value: not null }, timeoutMs: 30_000);

@@ -27,7 +27,8 @@ public enum KeyValueScanBlockRule
     /// <summary>Revisions of the key that the snapshot can need are not flushed to the backend yet.</summary>
     UnflushedHistory = 5,
 
-    /// <summary>A prepared intent reached the key after the page read stepped over the stored head of the key.</summary>
+    /// <summary>A prepared intent reached the key after the page read stepped over the stored head of the key, or that
+    /// head changed between the page read and its own lookup.</summary>
     HeadNotRead = 6,
 
     /// <summary>The scheduler of the backend reads refused the page. No key is involved.</summary>

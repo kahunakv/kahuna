@@ -24,9 +24,10 @@ internal static class KeyValueReadModeChecks
         readMode == KeyValueReadMode.StatementSnapshot && transactionId != HLCTimestamp.Zero && !readTimestamp.IsNull();
 
     /// <summary>
-    /// True when a range page at a timestamp pins the rows it serves for the transaction, as a page without a timestamp
-    /// does: the first page of a latest scan that covers several ranges.
+    /// True for the first page of a latest scan, which reads the current state at the timestamp of the scan. It pins the
+    /// rows it serves for the transaction and compares a resident entry with the stored head of its key, as a page
+    /// without a timestamp does.
     /// </summary>
-    public static bool PinsScannedRows(KeyValueReadMode readMode, HLCTimestamp transactionId, HLCTimestamp readTimestamp) =>
-        readMode == KeyValueReadMode.ScanSnapshot && transactionId != HLCTimestamp.Zero && !readTimestamp.IsNull();
+    public static bool IsScanSnapshot(KeyValueReadMode readMode, HLCTimestamp readTimestamp) =>
+        readMode == KeyValueReadMode.ScanSnapshot && !readTimestamp.IsNull();
 }

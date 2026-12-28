@@ -126,11 +126,16 @@ public interface IKahuna
     /// for a key space with one range and for a split one.</para>
     ///
     /// <para>With a zero <paramref name="readTimestamp"/> the page shows the current state, and its cursor carries the
-    /// timestamp at which the next pages must read to show the same snapshot. When the request covers several ranges
-    /// with persistent keys, the leaders of all of them give that timestamp first (see <see cref="GetScanSnapshot"/>)
-    /// and the page is read at it: the page answers <see cref="KeyValueResponseType.MustRetry"/> when one of the ranges
-    /// has no leader that confirms. A page of ephemeral keys over several ranges has a zero timestamp in its cursor,
-    /// and each page then reads the current state.</para>
+    /// timestamp at which the next pages must read to show the same snapshot. A page of persistent keys is read at that
+    /// timestamp too, so the scan shows all the writes of a transaction or none. The leader of the range gives the
+    /// timestamp. When the request covers several ranges, the leaders of all of them give it (see
+    /// <see cref="GetScanSnapshot"/>), and the page answers <see cref="KeyValueResponseType.MustRetry"/> when one of the
+    /// ranges has no leader that confirms. The page waits for a transaction in its commit that can be part of its rows,
+    /// and answers <see cref="KeyValueResponseType.MustRetry"/> when the commit does not end in a limited time.</para>
+    ///
+    /// <para>A page of ephemeral keys is read without a timestamp. Its cursor carries the time of the page when the
+    /// request covers one range. It has a zero timestamp when the request covers several ranges, and each page then
+    /// reads the current state.</para>
     ///
     /// <para>A page can have no items and more rows after it, because a scan stops after a number of keys that are not
     /// live. The end of the range is a page with <see cref="KeyValueGetByRangeResult.HasMore"/> false. Every other page

@@ -726,38 +726,50 @@ items is not the end of the range.
 
 #### Snapshot of a scan
 
-A scan of persistent keys with no `readTimestamp` shows one snapshot over all its pages. The cursor of the
-first page carries the timestamp of the snapshot, and each later page reads at it. How the first page gets
-the timestamp depends on the number of ranges that the request covers:
+A scan of persistent keys with no `readTimestamp` shows one snapshot over all its pages. Every page reads at
+the timestamp of the snapshot, the first page included, and the cursor carries it to the next page. How the
+first page gets the timestamp depends on the number of ranges that the request covers:
 
-| Ranges | First page |
+| Ranges | Timestamp of the first page |
 |---|---|
-| One | The leader reads the current state and writes its clock into the cursor |
+| One | The leader that serves the page takes it (`LocatorScanOperations.ServeRangePage`) |
 | Several | The locator asks the leader of each range for a timestamp (`GetScanSnapshot`), takes the highest one, and reads every range at it |
 
-Each leader confirms its leadership with a quorum, and answers a timestamp at or above every commit that
-is applied on its ranges. The highest answer is therefore at or above every write that was acknowledged
-before the scan. A commit timestamp comes from the clock of its coordinator, which can be ahead of the
+Each leader confirms its leadership with a quorum, and takes a timestamp at or above every commit that
+is applied on its ranges. The timestamp of the scan is therefore at or above every write that was
+acknowledged before the scan. A commit timestamp comes from the clock of its coordinator, which can be ahead of the
 clock of the leader. Each node keeps the highest such commit for each partition
-(`PartitionHistoryBounds.HighestLeadingCommit`), and the answer is not below it.
+(`PartitionHistoryBounds.HighestLeadingCommit`), and the timestamp is not below it. A range that a split or
+a merge moves takes this value to its new partition before the new map is visible.
 
-A first page over several ranges has these properties:
+A first page has these properties:
+
+- It waits for each transaction in its commit whose commit timestamp can be at or below the snapshot. The
+  leader waits at the same timestamp for at most 1 second (`LocalScanOperations.ScanSnapshotWaitMs`), and
+  then answers `MustRetry`. A commit that starts during the wait does not extend it.
+- In a transaction, it shows the staged writes of the transaction and pins the rows that it serves. A row
+  that changed after the snapshot gets no pin.
+- It repairs an entry in memory that is older than the stored row of its key, and does not serve it. A page
+  at a `readTimestamp` of the caller does not do this.
+- A leader refuses a read more than 5 seconds ahead of its clock (`CommitAdmission.MaxClockLeadMs`). After
+  a commit with a larger lead, the scans of its range answer `MustRetry` until the clock is near the commit.
+
+A first page over several ranges also has these properties:
 
 - It costs one more round trip. The locator asks all the leaders at the same time.
 - It answers `MustRetry` when one of the ranges has no leader that confirms, also when the page ends
   before that range.
-- It waits for each transaction in its commit whose commit timestamp can be at or below the snapshot. The
-  first page over one range waits only when the transaction is already prepared on the range.
-- In a transaction, it shows the staged writes of the transaction and pins the rows that it serves. A row
-  that changed after the snapshot gets no pin.
-- A leader refuses a read more than 5 seconds ahead of its clock (`CommitAdmission.MaxClockLeadMs`). After
-  a commit with a larger lead, the scans of its range answer `MustRetry` until the clock is near the commit.
+- The clock of a leader can be below the timestamp of the scan until a page reads one of its ranges. A write
+  that starts during the scan on such a range can have a commit timestamp at or below the snapshot, and the
+  scan then shows it. The scan still shows all the writes of a transaction or none of them.
 
 A long scan can answer `SnapshotTooOld` when the history at its timestamp is no longer kept. Use a snapshot
 hold for such a scan.
 
-A scan of ephemeral keys over several ranges has no common timestamp. Each page reads the current state of
-each range. The same applies while a leader runs a version that does not know `GetScanSnapshot`.
+A scan of ephemeral keys does not have this guarantee. Its first page reads the current state. Over one range
+the later pages read at the time of the first page, and the scan can show a part of a transaction. Over
+several ranges each page reads the current state of each range. The same applies to persistent keys while a
+leader runs a version that does not know `GetScanSnapshot`.
 
 #### Page limits
 
@@ -779,7 +791,9 @@ interval `[P, P⁺)` where `P⁺` is P's ordinal upper bound, then:
 - **Single-range fast path:** if the prefix lives in one range, short-circuit to the old
   single-leader path — no coordination cost when there's nothing to coordinate.
 - Otherwise fan out **in parallel** (bounded by a `SemaphoreSlim(8)`), each partition clipping
-  its scan to `[max(StartKey, P), min(EndKey, P⁺))`, and merge the key-sorted streams.
+  its scan to `[max(StartKey, P), min(EndKey, P⁺))`, and merge the key-sorted streams. Each range
+  is read with range pages, and with no `readTimestamp` each page is read as the first page of a scan. The
+  bucket has no common timestamp.
 
 Hash-mode and `{db}/meta` buckets keep the simple single-leader path untouched — they don't
 split, so there's nothing to union.

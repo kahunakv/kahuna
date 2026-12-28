@@ -26,11 +26,13 @@ public enum KeyValueReadMode
     StatementSnapshot = 1,
 
     /// <summary>
-    /// A range page at the timestamp of a latest scan that covers several ranges. The node that starts the scan sets
-    /// it on the parts of the first page. The rows are the committed state at the timestamp, and the transaction's own
-    /// staged writes are visible. As on a page without a timestamp, a row that is the current state of its key is
-    /// pinned for the transaction. Requires a read timestamp; with a zero transaction id, and on every request that is
-    /// not a range page, it behaves as <see cref="Default"/>.
+    /// The first page of a latest scan of persistent keys, read at the timestamp of the scan. The server sets it: the
+    /// node that starts the scan when the page covers several ranges, and the leader that serves the page when it
+    /// covers one. The rows are the committed state at the timestamp, and the transaction's own staged writes are
+    /// visible. As on a page without a timestamp, a row that is the current state of its key is pinned for the
+    /// transaction, and a resident entry that is older than the stored row is repaired and not served. The page waits
+    /// for a limited time on a commit in progress. Requires a read timestamp; on a request that is not a range page
+    /// it behaves as <see cref="Default"/>.
     /// </summary>
     ScanSnapshot = 2
 }

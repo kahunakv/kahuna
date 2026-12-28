@@ -1,6 +1,7 @@
 using System.Text;
 using Kahuna;
 using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
@@ -25,6 +26,9 @@ public sealed class TestDurableIntentScanVisibility
     {
         loggerFactory = TestLogFactory.Create(outputHelper);
     }
+
+    /// <summary>The one data partition of the node, which serves every key.</summary>
+    private const int DataPartition = RangeMapStore.FirstDataPartitionId;
 
     private static PreparedIntent Intent(string key, byte[] value) => new(
         TransactionId: new HLCTimestamp(0, 100, 0), Epoch: 1, Key: key, ManifestHash: 0, RecordAnchorKey: key,
@@ -149,8 +153,8 @@ public sealed class TestDurableIntentScanVisibility
         store.AttachCommittedSettleObserver(static _ => { });
 
         PreparedIntent ahead = IntentAheadOfTheClock(manager, Prefix + "/b", Encoding.UTF8.GetBytes("B2"));
-        store.Apply(new PrepareIntentCommand(ahead));
-        store.Apply(new ResolveIntentCommand(ahead.TransactionId, ahead.Epoch, ahead.Key, Commit: true));
+        store.Apply(new PrepareIntentCommand(ahead), DataPartition);
+        store.Apply(new ResolveIntentCommand(ahead.TransactionId, ahead.Epoch, ahead.Key, Commit: true), DataPartition);
 
         (KeyValueResponseType type, List<(string, ReadOnlyKeyValueEntry)> items) = await Scan(node, shape, ct);
 
@@ -180,7 +184,7 @@ public sealed class TestDurableIntentScanVisibility
         KahunaManager manager = (KahunaManager)node.Kahuna;
 
         manager.DurablePreparedIntentStore.Apply(
-            new PrepareIntentCommand(IntentAheadOfTheClock(manager, Prefix + "/b", Encoding.UTF8.GetBytes("B2"))));
+            new PrepareIntentCommand(IntentAheadOfTheClock(manager, Prefix + "/b", Encoding.UTF8.GetBytes("B2"))), DataPartition);
 
         (KeyValueResponseType type, List<(string, ReadOnlyKeyValueEntry)> items) = await Scan(node, shape, ct);
 
@@ -189,7 +193,8 @@ public sealed class TestDurableIntentScanVisibility
     }
 
     /// <summary>A pending intent that creates <paramref name="key"/>, with a commit timestamp three seconds above
-    /// the node's clock. No clock is moved.</summary>
+    /// the node's clock. No clock is moved. Apply it for <see cref="DataPartition"/>, as an entry of the log is applied:
+    /// the partition then knows that the commit is ahead of the clock.</summary>
     private static PreparedIntent IntentAheadOfTheClock(KahunaManager manager, string key, byte[] value)
     {
         HLCTimestamp now = manager.Raft.HybridLogicalClock.TrySendOrLocalEvent(manager.Raft.GetLocalNodeId());

@@ -1286,8 +1286,10 @@ internal sealed class RangeSplitTrigger : IDisposable
     /// <para>A node that hosts the range's partition reads its own replica. Its applied state can lag the leader,
     /// which a size estimate accepts, and its write histogram, which the split key also reads, comes from the same
     /// replica. A node that does not host the partition reads every page through the locator, on the range's
-    /// partition leader: under replica placement its own store holds none of the range's keys. Either read has no
-    /// timestamp, so it reads committed heads and is not refused for a live write intent.</para>
+    /// partition leader: under replica placement its own store holds none of the range's keys. The local read has no
+    /// timestamp, so it reads committed heads and is not refused for a live write intent. A page through the locator
+    /// is read at the time of the leader. An open transaction does not refuse it. A commit in progress makes it wait,
+    /// and refuses it when the commit does not end in a limited time.</para>
     ///
     /// <para>The next page starts after the key that the page's cursor names, as for every paged reader of the
     /// range scan. The cursor can name a key past the last key the page returned.</para>

@@ -764,11 +764,19 @@ internal sealed class RangeMapStore : IDisposable
     /// </summary>
     private void Publish(RangeMap map)
     {
+        BeforeMapSwap?.Invoke(current, map);
         routingModes?.ReconcileTo(map);
         TestAfterRoutingModeReconcile?.Invoke();
         current = map;
         Interlocked.Increment(ref mapVersion);
     }
+
+    /// <summary>
+    /// Called with the current map and the map that replaces it, before the swap. No request is routed by the new map
+    /// until it returns, so state that a range takes from the partition it leaves is in place for the first request on
+    /// the new partition. Runs under <see cref="installLock"/>: it must not block, throw or call the store.
+    /// </summary>
+    internal Action<RangeMap, RangeMap>? BeforeMapSwap { get; set; }
 
     /// <summary>Test seam: runs inside <see cref="Publish"/>, under <see cref="installLock"/>, after the routing
     /// modes are reconciled and before the map is swapped, so a test can hold an install open in that window.</summary>

@@ -2190,6 +2190,13 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
         return req;
     }
 
+    private static KeyValueRequest MakeFirstPageOfAScan(string prefix, int limit, HLCTimestamp snapshotTs)
+    {
+        KeyValueRequest req = MakeSnapshotRangeScan(prefix, limit, snapshotTs);
+        req.ReadMode = KeyValueReadMode.ScanSnapshot;
+        return req;
+    }
+
     // ── Same-key memory/disk collisions: decided by (revision, commit HLC), not residency ──
 
     private static KeyValueRequest MakeGet(string key) =>
@@ -2207,13 +2214,16 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
     /// <summary>
     /// A stale resident entry that missed its coherence notification must not shadow a newer
     /// durable row: the plain current-read scan serves the newer disk row, and the collision
-    /// schedules a coherence reconcile that converges the resident entry off the scan.
+    /// schedules a coherence reconcile that converges the resident entry off the scan. The first page
+    /// of a latest scan has a timestamp and does the same.
     /// </summary>
-    [Fact]
-    public async Task PersistentRangeScan_SameKeyCollision_NewerDiskRowWinsAndHealsTheResident()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PersistentRangeScan_SameKeyCollision_NewerDiskRowWinsAndHealsTheResident(bool firstPageOfAScan)
     {
         (RaftManager raft, FairReadScheduler scheduler, KahunaConfiguration config,
-            ILogger<IKahuna> logger) = CreateRaftAndConfig("range-collision-disk-newer");
+            ILogger<IKahuna> logger) = CreateRaftAndConfig("range-collision-disk-newer-" + firstPageOfAScan);
 
         scheduler.Start();
         try
@@ -2234,8 +2244,11 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
                 MakeSet("doc/x", Encoding.UTF8.GetBytes("mem-stale")),
                 TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
-            KeyValueResponse? resp = await actorRef.Ask(
-                MakeRangeScan("doc/", limit: 10), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            KeyValueRequest scan = firstPageOfAScan
+                ? MakeFirstPageOfAScan("doc/", limit: 10, raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()))
+                : MakeRangeScan("doc/", limit: 10);
+
+            KeyValueResponse? resp = await actorRef.Ask(scan, TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
 
             Assert.NotNull(resp);
             Assert.Equal(KeyValueResponseType.Get, resp!.Type);
@@ -2262,6 +2275,108 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
                 Assert.True(Environment.TickCount64 < deadline, "the resident entry did not converge to the newer durable row");
                 await Task.Delay(20, TestContext.Current.CancellationToken);
             }
+        }
+        finally { scheduler.Stop(); }
+    }
+
+    /// <summary>
+    /// A resident entry is older than a delete of its key, and the key was written again after the timestamp of the
+    /// scan. The history has the delete at that timestamp, so the first page of the scan leaves the key out.
+    /// </summary>
+    [Fact]
+    public async Task FirstPageOfAScan_KeyDeletedBeforeTheSnapshotAndWrittenAfterIt_DoesNotShowTheOlderResident()
+    {
+        (RaftManager raft, FairReadScheduler scheduler, KahunaConfiguration config,
+            ILogger<IKahuna> logger) = CreateRaftAndConfig("range-first-page-deleted-before");
+
+        scheduler.Start();
+        try
+        {
+            MemoryPersistenceBackend backend = new();
+
+            using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
+            IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
+                actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
+                    "range-first-page-deleted-actor", null!, null!, backend, raft,
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
+
+            await actorRef.Ask(
+                MakeSet("doc/b", Encoding.UTF8.GetBytes("mem-stale")),
+                TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            HLCTimestamp snapshotTs = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+            backend.StoreKeyValues([FlushedRow("doc/a", "a-disk"), FlushedRow("doc/c", "c-disk")]);
+            backend.StoreKeyValues([TombstoneRow("doc/b", revision: 5, physical: snapshotTs.L - 1)]);
+            backend.StoreKeyValues([FlushedRow("doc/b", "b-later", revision: 6, physical: snapshotTs.L + 1_000)]);
+
+            KeyValueResponse? resp = await actorRef.Ask(
+                MakeFirstPageOfAScan("doc/", limit: 10, snapshotTs), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+            Assert.Equal(KeyValueResponseType.Get, resp!.Type);
+            Assert.Equal(["doc/a", "doc/c"], resp.RangeResult!.Items.Select(static item => item.Item1));
+        }
+        finally { scheduler.Stop(); }
+    }
+
+    /// <summary>
+    /// A resident entry is older than a revision that is queued for the writer, and the key was written again after the
+    /// timestamp of the scan. The queued revision is the row at the timestamp, and neither the entry nor the flushed
+    /// history has it. The first page of the scan waits for the flush and then serves the revision.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FirstPageOfAScan_ResidentOlderThanAQueuedRevision_WaitsForTheFlush(bool olderRevisionFlushed)
+    {
+        (RaftManager raft, FairReadScheduler scheduler, KahunaConfiguration config,
+            ILogger<IKahuna> logger) = CreateRaftAndConfig("range-first-page-queued-" + olderRevisionFlushed);
+
+        scheduler.Start();
+        try
+        {
+            MemoryPersistenceBackend memory = new();
+            UnflushedKeyValueWritesIndex unflushed = new();
+            UnflushedOverlayPersistenceBackend backend = new(memory, unflushed, new UnflushedLockWritesIndex());
+
+            using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
+            IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
+                actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
+                    "range-first-page-queued-actor", null!, null!, backend, raft,
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
+
+            await actorRef.Ask(
+                MakeSet("doc/b", Encoding.UTF8.GetBytes("mem-stale")),
+                TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            HLCTimestamp snapshotTs = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+            HLCTimestamp before = new(0, snapshotTs.L - 1, 0);
+            HLCTimestamp after = new(0, snapshotTs.L + 1_000, 0);
+
+            memory.StoreKeyValues([FlushedRow("doc/a", "a-disk")]);
+            if (olderRevisionFlushed)
+                memory.StoreKeyValues([FlushedRow("doc/b", "b-flushed", revision: 1)]);
+
+            unflushed.Record("doc/b", Encoding.UTF8.GetBytes("b-queued"), 3, HLCTimestamp.Zero, before, before, KeyValueState.Set, false);
+            unflushed.Record("doc/b", Encoding.UTF8.GetBytes("b-later"), 4, HLCTimestamp.Zero, after, after, KeyValueState.Set, false);
+
+            KeyValueResponse? waits = await actorRef.Ask(
+                MakeFirstPageOfAScan("doc/", limit: 10, snapshotTs), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+            Assert.Equal(KeyValueResponseType.MustRetry, waits!.RangeResult!.Type);
+            Assert.Equal((KeyValueScanBlockRule.UnflushedHistory, "doc/b"), (waits.RangeResult.Blocker!.Rule, waits.RangeResult.Blocker.Key));
+
+            memory.StoreKeyValues([FlushedRow("doc/b", "b-queued", revision: 3, physical: before.L)]);
+            memory.StoreKeyValues([FlushedRow("doc/b", "b-later", revision: 4, physical: after.L)]);
+            unflushed.RemoveFlushed("doc/b", 4, after);
+
+            KeyValueResponse? served = await actorRef.Ask(
+                MakeFirstPageOfAScan("doc/", limit: 10, snapshotTs), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+            Assert.Equal(KeyValueResponseType.Get, served!.RangeResult!.Type);
+            Assert.Equal(
+                [("doc/a", "a-disk"), ("doc/b", "b-queued")],
+                served.RangeResult.Items.Select(static item => (item.Item1, Encoding.UTF8.GetString(item.Item2.Value!))));
         }
         finally { scheduler.Stop(); }
     }

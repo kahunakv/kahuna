@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Handlers;
@@ -1212,14 +1213,68 @@ public sealed class TestDeadRunRangeScan
 
             // The delete records reach the store without the entries in memory: "b" and "d" stay resident
             // with their values.
-            IPersistenceBackend backend = ((KahunaManager)kahuna).PersistenceBackend;
-            long later = NowMs + 60_000;
-            Assert.True(backend.StoreKeyValues([DeleteRecord(bucket + "b", 1, later), DeleteRecord(bucket + "d", 1, later)]));
+            KahunaManager manager = (KahunaManager)kahuna;
+            long later = manager.Raft.HybridLogicalClock.TrySendOrLocalEvent(manager.Raft.GetLocalNodeId()).L;
+            Assert.True(manager.PersistenceBackend.StoreKeyValues([DeleteRecord(bucket + "b", 1, later), DeleteRecord(bucket + "d", 1, later)]));
 
             List<string> expected = [bucket + "a", bucket + "c", bucket + "e"];
 
             foreach (int limit in (int[])[50, 1, 2, 3])
                 Assert.Equal(expected.Take(limit).ToList(), await ScanKeys(kahuna, bucket, limit, HLCTimestamp.Zero, ct));
+        }
+        finally
+        {
+            DeleteDirectory(path);
+        }
+    }
+
+    /// <summary>
+    /// A deleted key is written again while the first page of a scan looks up its delete record: after the page read
+    /// stepped over the record, and before the lookup of the head. The new head is newer than the timestamp of the
+    /// scan, so the page reads the key again. It must not return the resident value, which is older than the delete.
+    /// </summary>
+    [Fact]
+    public async Task Node_DeletedKeyWrittenAgainDuringThePageRead_DoesNotShowTheOlderResidentValue()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string path = NewDirectory();
+
+        try
+        {
+            Action<string[]>? beforeHeadLookup = null;
+
+            EmbeddedKahunaOptions options = NodeOptions(path);
+            options.PersistenceBackendDecorator = created => HeadLookupHook.Over(created, keys => beforeHeadLookup?.Invoke(keys));
+
+            await using EmbeddedKahunaNode node = new(options, loggerFactory);
+            await node.StartAsync(ct);
+
+            string bucket = "deadagain/" + Guid.NewGuid().ToString("N")[..8] + "/";
+            await node.WaitForLeaderForKeyAsync(bucket + "a", ct);
+
+            KahunaManager manager = (KahunaManager)node.Kahuna;
+
+            foreach (string name in (string[])["a", "b", "c"])
+            {
+                (KeyValueResponseType set, _, _) = await manager.LocateAndTrySetKeyValue(
+                    HLCTimestamp.Zero, bucket + name, [1], null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct);
+                Assert.Equal(KeyValueResponseType.Set, set);
+            }
+
+            await manager.FlushPersistenceAsync();
+
+            long Now() => manager.Raft.HybridLogicalClock.TrySendOrLocalEvent(manager.Raft.GetLocalNodeId()).L;
+            Assert.True(manager.PersistenceBackend.StoreKeyValues([DeleteRecord(bucket + "b", 1, Now())]));
+
+            int written = 0;
+            beforeHeadLookup = keys =>
+            {
+                if (keys.Contains(bucket + "b") && Interlocked.Exchange(ref written, 1) == 0)
+                    Assert.True(manager.PersistenceBackend.StoreKeyValues([Value(bucket + "b", 2, Now() + 10_000)]));
+            };
+
+            Assert.Equal([bucket + "a", bucket + "c"], await ScanKeys(manager, bucket, 50, HLCTimestamp.Zero, ct));
+            Assert.Equal(1, written);
         }
         finally
         {
@@ -1493,5 +1548,29 @@ public sealed class TestDeadRunRangeScan
         {
             DeleteDirectory(path);
         }
+    }
+}
+
+/// <summary>A backend that runs a callback before each batched lookup of stored heads.</summary>
+public class HeadLookupHook : DispatchProxy
+{
+    private IPersistenceBackend inner = null!;
+
+    private Action<string[]> beforeLookup = null!;
+
+    public static IPersistenceBackend Over(IPersistenceBackend inner, Action<string[]> beforeLookup)
+    {
+        IPersistenceBackend proxy = Create<IPersistenceBackend, HeadLookupHook>();
+        ((HeadLookupHook)(object)proxy).inner = inner;
+        ((HeadLookupHook)(object)proxy).beforeLookup = beforeLookup;
+        return proxy;
+    }
+
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+        if (targetMethod!.Name == nameof(IPersistenceBackend.GetKeyValues))
+            beforeLookup((string[])args![0]!);
+
+        return targetMethod.Invoke(inner, args);
     }
 }

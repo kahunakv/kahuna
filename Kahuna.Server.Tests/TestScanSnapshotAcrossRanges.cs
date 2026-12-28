@@ -5,6 +5,7 @@ using Grpc.Core;
 using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Ranges;
+using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
 using Kommander;
@@ -15,15 +16,17 @@ using Microsoft.Extensions.Logging;
 namespace Kahuna.Server.Tests;
 
 /// <summary>
-/// A latest scan over a key space with several ranges reads every range at one timestamp, and its later pages use the
-/// same timestamp. The two ranges of the key space have their leaders on different nodes here, so no clock of one node
-/// orders all the writes.
+/// A latest scan reads all its pages at one timestamp, the first page included, and it reads every range at that
+/// timestamp when the key space has several. The two ranges of a key space have their leaders on different nodes here, so
+/// no clock of one node orders all the writes.
 /// </summary>
 public sealed class TestScanSnapshotAcrossRanges : BaseCluster
 {
     private const string OneRange = "sn:one";
 
     private const string TwoRanges = "sn:two";
+
+    private const string HashRouted = "sn:hash";
 
     private const int LowerPartition = 1;
 
@@ -48,12 +51,15 @@ public sealed class TestScanSnapshotAcrossRanges : BaseCluster
     public Task Scan_KeepsOneSnapshotOverItsPages(string space) =>
         OnCluster((cluster, ct) => AssertScansKeepOneSnapshot(cluster, space, ct));
 
-    [Fact]
-    public Task ScansOverGrpc_KeepOneSnapshotAndPinTheirRows() => OnGrpcCluster(async (cluster, ct) =>
+    [Theory]
+    [InlineData(OneRange)]
+    [InlineData(TwoRanges)]
+    public Task ScansOverGrpc_KeepOneSnapshotAndPinTheirRows(string space) => OnGrpcCluster(async (cluster, ct) =>
     {
-        await AssertScansKeepOneSnapshot(cluster, TwoRanges, ct);
-        await AssertFirstPagePinsItsRows(cluster, TwoRanges, registered: true, ct);
-        await AssertScansShowStagedWrites(cluster, TwoRanges, ct);
+        await AssertScansKeepOneSnapshot(cluster, space, ct);
+        await AssertFirstPagePinsItsRows(cluster, space, registered: true, ct);
+        await AssertScansShowStagedWrites(cluster, space, ct);
+        await AssertScansNeverShowHalfOfATransaction(cluster, space, ct);
     });
 
     [Fact]
@@ -82,6 +88,7 @@ public sealed class TestScanSnapshotAcrossRanges : BaseCluster
             (string after, HLCTimestamp timestamp) = CursorOf(page);
             Assert.NotEqual(HLCTimestamp.Zero, timestamp);
 
+            await PassTheClocks(cluster, ct);
             await ChangeUpperRows(reader, space, ct);
 
             KeyValueGetByRangeResult next = await Page(reader, HLCTimestamp.Zero, space, after, 3, timestamp, ct);
@@ -110,11 +117,12 @@ public sealed class TestScanSnapshotAcrossRanges : BaseCluster
     });
 
     [Theory]
-    [InlineData(LowerPartition)]
-    [InlineData(UpperPartition)]
-    public Task Timestamp_IsNotBelowTheAnswerOfAnyLeader(int partitionId) => OnCluster(async (cluster, ct) =>
+    [InlineData(OneRange, LowerPartition)]
+    [InlineData(TwoRanges, LowerPartition)]
+    [InlineData(TwoRanges, UpperPartition)]
+    public Task Timestamp_IsNotBelowTheAnswerOfAnyLeader(string space, int partitionId) => OnCluster(async (cluster, ct) =>
     {
-        await SeedFourRows(cluster.Nodes[0], TwoRanges, ct);
+        await SeedFourRows(cluster.Nodes[0], space, ct);
 
         // One leader applied a commit that is ahead of every clock, so its answer is the highest one.
         KahunaManager leader = cluster.Node(partitionId == LowerPartition ? cluster.LowerLeader : cluster.UpperLeader);
@@ -123,63 +131,85 @@ public sealed class TestScanSnapshotAcrossRanges : BaseCluster
 
         foreach (KahunaManager reader in cluster.Nodes)
         {
-            HLCTimestamp timestamp = CursorOf(await Page(reader, HLCTimestamp.Zero, TwoRanges, null, 1, HLCTimestamp.Zero, ct)).Timestamp;
+            HLCTimestamp timestamp = CursorOf(await Page(reader, HLCTimestamp.Zero, space, null, 1, HLCTimestamp.Zero, ct)).Timestamp;
             Assert.True(timestamp >= ahead, $"The scan reads at {timestamp}, below the commit at {ahead}");
         }
     });
 
+    [Theory]
+    [InlineData(OneRange)]
+    [InlineData(TwoRanges)]
+    [InlineData(HashRouted)]
+    public Task Scan_NeverShowsHalfOfATransaction(string space) =>
+        OnCluster((cluster, ct) => AssertScansNeverShowHalfOfATransaction(cluster, space, ct));
+
+    /// <summary>
+    /// The decision of a commit is on another leader than its row, and it comes while the page waits. The page asks that
+    /// leader again and shows the row.
+    /// </summary>
     [Fact]
-    public Task Scan_NeverShowsHalfOfATransaction() => OnCluster(async (cluster, ct) =>
+    public Task DecisionThatAnotherLeaderGetsDuringTheWait_EndsTheWait() => OnCluster(async (cluster, ct) =>
     {
-        await Set(cluster.Nodes[0], TwoRanges + "/b", "0", KeyValueDurability.Persistent, ct);
-        await Set(cluster.Nodes[0], TwoRanges + "/p", "0", KeyValueDurability.Persistent, ct);
+        const string key = OneRange + "/b";
+        const string anchor = TwoRanges + "/p";
 
-        using CancellationTokenSource written = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        int commits = 0, scans = 0;
+        KahunaManager reader = cluster.Node(cluster.LowerLeader);
+        KahunaManager anchorLeader = cluster.Node(cluster.UpperLeader);
+        await Set(reader, key, "old", KeyValueDurability.Persistent, ct);
 
-        Task writer = Task.Run(async () =>
+        HLCTimestamp Now() => reader.Raft.HybridLogicalClock.TrySendOrLocalEvent(reader.Raft.GetLocalNodeId());
+        HLCTimestamp transactionId = Now(), commitTimestamp = Now(), farDeadline = new(0, long.MaxValue, 0);
+
+        anchorLeader.DurableTransactionRecordStore.Apply(new InitializeTransactionCommand(
+            transactionId, 1, "sn-coordinator", anchor, commitTimestamp, farDeadline, 42,
+            [new(key, KeyValueDurability.Persistent)], HLCTimestamp.Zero, transactionId));
+
+        reader.DurablePreparedIntentStore.ImportIntents([new(
+            TransactionId: transactionId, Epoch: 1, Key: key, ManifestHash: 42, RecordAnchorKey: anchor,
+            CommitTimestamp: commitTimestamp, State: KeyValueState.Set, Value: "new"u8.ToArray(), Bucket: null,
+            Revision: 1, Expires: HLCTimestamp.Zero, NoRevision: false,
+            BaseRevision: 0, BaseState: KeyValueState.Set,
+            RecoveryDeadline: farDeadline, Resolution: PreparedIntentResolution.Pending)]);
+
+        Task<KeyValueGetByRangeResult> page = reader.LocateAndGetByRange(
+            HLCTimestamp.Zero, OneRange, null, true, null, false, 10, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct);
+
+        await Task.Delay(100, ct);
+        Assert.False(page.IsCompleted, "The page did not wait for the commit");
+
+        anchorLeader.DurableTransactionRecordStore.Apply(new CommitTransactionCommand(transactionId, 1, 42, commitTimestamp, transactionId));
+
+        KeyValueGetByRangeResult served = await page;
+        Assert.Equal(["/b"], KeysOf(served, OneRange));
+        Assert.Equal("new", ValueOf(served.Items[0].Item2));
+    });
+
+    [Fact]
+    public Task BucketOverSeveralRanges_ShowsEveryAcknowledgedWrite() => OnCluster(async (cluster, ct) =>
+    {
+        await SeedFourRows(cluster.Nodes[0], TwoRanges, ct);
+
+        for (int i = 0; i < 30; i++)
         {
-            for (int i = 1; i <= 200; i++)
+            KahunaManager writer = cluster.Nodes[i % 3];
+            string value = "v" + i;
+
+            TransactionHandle transaction = await Begin(writer, TwoRanges, ct);
+            Assert.Equal(KeyValueResponseType.Set, await SetIn(writer, transaction, TwoRanges + "/b", value, ct));
+            Assert.Equal(KeyValueResponseType.Set, await SetIn(writer, transaction, TwoRanges + "/p", value, ct));
+            Assert.Equal(KeyValueResponseType.Committed, (await writer.LocateAndCommitTransaction(transaction, ct)).Type);
+
+            foreach (KahunaManager reader in cluster.Nodes)
             {
-                KahunaManager node = cluster.Nodes[i % 3];
-                TransactionHandle transaction = await Begin(node, TwoRanges, ct);
+                KeyValueGetByBucketResult bucket = await RetryOnMustRetryAsync(
+                    () => reader.LocateAndGetByBucket(HLCTimestamp.Zero, TwoRanges, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct),
+                    static r => r.Type, timeoutMs: 30_000);
 
-                bool staged = await SetIn(node, transaction, TwoRanges + "/b", i.ToString(), ct) == KeyValueResponseType.Set
-                    && await SetIn(node, transaction, TwoRanges + "/p", i.ToString(), ct) == KeyValueResponseType.Set;
-
-                if (staged && (await node.LocateAndCommitTransaction(transaction, ct)).Type == KeyValueResponseType.Committed)
-                    commits++;
-                else
-                    await node.LocateAndRollbackTransaction(transaction, ct);
+                Assert.Equal(
+                    new() { ["/a"] = "old", ["/b"] = value, ["/n"] = "old", ["/p"] = value },
+                    bucket.Items.ToDictionary(static item => item.Item1[TwoRanges.Length..], static item => ValueOf(item.Item2)));
             }
-
-            await written.CancelAsync();
-        }, ct);
-
-        await Task.WhenAll([writer, .. cluster.Nodes.Select(reader => Task.Run(async () =>
-        {
-            while (!written.IsCancellationRequested)
-            {
-                KeyValueGetByRangeResult page = await reader.LocateAndGetByRange(
-                    HLCTimestamp.Zero, TwoRanges, null, true, null, false, 1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct);
-
-                if (page.Type != KeyValueResponseType.Get)
-                    continue;
-
-                (string after, HLCTimestamp timestamp) = CursorOf(page);
-                KeyValueGetByRangeResult next = await reader.LocateAndGetByRange(
-                    HLCTimestamp.Zero, TwoRanges, after, false, null, false, 1, timestamp, KeyValueDurability.Persistent, ct);
-
-                if (next.Type != KeyValueResponseType.Get)
-                    continue;
-
-                Assert.Equal(ValueOf(Assert.Single(page.Items).Item2), ValueOf(Assert.Single(next.Items).Item2));
-                Interlocked.Increment(ref scans);
-            }
-        }, ct))]);
-
-        Assert.True(commits > 0, "No transaction committed");
-        Assert.True(scans > 0, "No scan completed");
+        }
     });
 
     [Theory]
@@ -305,7 +335,10 @@ public sealed class TestScanSnapshotAcrossRanges : BaseCluster
             await foreach ((string key, ReadOnlyKeyValueEntry entry) in Scan(reader, HLCTimestamp.Zero, space, ct))
             {
                 if (rows.Count == 0)
+                {
+                    await PassTheClocks(cluster, ct);
                     await ChangeUpperRows(reader, space, ct);
+                }
 
                 rows[key[space.Length..]] = ValueOf(entry);
             }
@@ -313,6 +346,63 @@ public sealed class TestScanSnapshotAcrossRanges : BaseCluster
             Assert.Equal(new() { ["/a"] = "old", ["/b"] = "old", ["/n"] = "old", ["/p"] = "old" }, rows);
             Assert.Equal(new() { ["/a"] = "old", ["/b"] = "old", ["/p"] = "new", ["/q"] = "new" }, await ReadAll(reader, HLCTimestamp.Zero, space, ct));
         }
+    }
+
+    private static async Task AssertScansNeverShowHalfOfATransaction(Cluster cluster, string space, CancellationToken ct)
+    {
+        // The two rows of the transactions are the only rows, so each page of one row has one of them.
+        foreach (string key in (string[])["/a", "/n", "/q"])
+            await Delete(cluster.Nodes[0], space + key, ct);
+
+        await Set(cluster.Nodes[0], space + "/b", "0", KeyValueDurability.Persistent, ct);
+        await Set(cluster.Nodes[0], space + "/p", "0", KeyValueDurability.Persistent, ct);
+
+        using CancellationTokenSource written = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        int commits = 0, scans = 0;
+
+        Task writer = Task.Run(async () =>
+        {
+            for (int i = 1; i <= 200; i++)
+            {
+                KahunaManager node = cluster.Nodes[i % 3];
+                TransactionHandle transaction = await Begin(node, space, ct);
+
+                bool staged = await SetIn(node, transaction, space + "/b", i.ToString(), ct) == KeyValueResponseType.Set
+                    && await SetIn(node, transaction, space + "/p", i.ToString(), ct) == KeyValueResponseType.Set;
+
+                if (staged && (await node.LocateAndCommitTransaction(transaction, ct)).Type == KeyValueResponseType.Committed)
+                    commits++;
+                else
+                    await node.LocateAndRollbackTransaction(transaction, ct);
+            }
+
+            await written.CancelAsync();
+        }, ct);
+
+        await Task.WhenAll([writer, .. cluster.Nodes.Select(reader => Task.Run(async () =>
+        {
+            while (!written.IsCancellationRequested)
+            {
+                KeyValueGetByRangeResult page = await reader.LocateAndGetByRange(
+                    HLCTimestamp.Zero, space, null, true, null, false, 1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct);
+
+                if (page.Type != KeyValueResponseType.Get)
+                    continue;
+
+                (string after, HLCTimestamp timestamp) = CursorOf(page);
+                KeyValueGetByRangeResult next = await reader.LocateAndGetByRange(
+                    HLCTimestamp.Zero, space, after, false, null, false, 1, timestamp, KeyValueDurability.Persistent, ct);
+
+                if (next.Type != KeyValueResponseType.Get)
+                    continue;
+
+                Assert.Equal(ValueOf(Assert.Single(page.Items).Item2), ValueOf(Assert.Single(next.Items).Item2));
+                Interlocked.Increment(ref scans);
+            }
+        }, ct))]);
+
+        Assert.True(commits > 0, "No transaction committed");
+        Assert.True(scans > 0, "No scan completed");
     }
 
     private static async Task AssertFirstPagePinsItsRows(Cluster cluster, string space, bool registered, CancellationToken ct)
@@ -503,6 +593,24 @@ public sealed class TestScanSnapshotAcrossRanges : BaseCluster
             await Set(node, space + key, "old", KeyValueDurability.Persistent, ct);
 
         await Delete(node, space + "/q", ct);
+    }
+
+    /// <summary>
+    /// Waits until the clock of every node is above each timestamp that a node gave before the call. The leader of a range
+    /// that a scan did not read yet can have a clock below the timestamp of the scan. A write that it accepts then is at
+    /// or below that timestamp, and the scan shows it.
+    /// </summary>
+    private static async Task PassTheClocks(Cluster cluster, CancellationToken ct)
+    {
+        static HLCTimestamp Now(KahunaManager node) => node.Raft.HybridLogicalClock.TrySendOrLocalEvent(node.Raft.GetLocalNodeId());
+
+        HLCTimestamp given = cluster.Nodes.Max(Now);
+
+        foreach (KahunaManager node in cluster.Nodes)
+        {
+            while (Now(node) <= given)
+                await Task.Delay(1, ct);
+        }
     }
 
     /// <summary>Deletes a row, changes a row and adds a row, all in the upper range.</summary>

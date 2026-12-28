@@ -65,11 +65,18 @@ internal sealed class RangeScanContinuation : ReadContinuation
     private readonly bool stagedWritesOnly;
 
     /// <summary>
-    /// True for a snapshot page that pins, for the transaction, each row whose current state is the state at the
-    /// snapshot, as a page without a timestamp does: the first page of a latest scan that covers several ranges. A row
-    /// that changed after the snapshot is served as of it and gets no pin.
+    /// True for the first page of a latest scan: a snapshot page that stands for the current state. It pins, for the
+    /// transaction, each row whose current state is the state at the snapshot, and it compares heads
+    /// (<see cref="ComparesHeads"/>). A row that changed after the snapshot is served as of it and gets no pin.
     /// </summary>
-    private readonly bool pinsRowsAtSnapshot;
+    private readonly bool isScanSnapshot;
+
+    /// <summary>
+    /// True when the page compares the stored head of a key with a resident entry and with a prepared intent of the
+    /// key, because either of them can be older than the head. A page that stands for the current state does. A page at
+    /// a timestamp of the caller serves the resident entry and does not repair it.
+    /// </summary>
+    private bool ComparesHeads => !isSnapshotRead || isScanSnapshot;
 
     // Heads of rows this scan evaluated and left out of its page, kept across disk pages for the intent merge.
     // Allocated only while prepared intents linger (see DurableSnapshotSource.RecordExcludedHead).
@@ -152,15 +159,17 @@ internal sealed class RangeScanContinuation : ReadContinuation
     //
     // A backend that steps over dead runs leaves the current row of a deleted key out of a page
     // (see IPersistenceBackend.GetKeyValueByRange with a SteppedDeadRuns). Such a key reads as absent
-    // with or without the row, so the rows of the scan do not change. A snapshot read needs nothing
-    // more: it makes no decision from the head of a key it leaves out.
+    // with or without the row, so the rows of the scan do not change. A read at a timestamp of the
+    // caller needs nothing more: it makes no decision from the head of a key it leaves out.
     //
-    // A latest read compares the stored head of a key with two other versions of the key, and the
-    // page must hold the head for both:
+    // A page that stands for the current state (ComparesHeads) compares the stored head of a key with
+    // two other versions of the key, and the page must hold the head for both:
     //   - a prepared intent on the key, which a newer head replaces (HeadSupersedesIntent);
     //   - a resident entry with a value, which a newer head replaces (the same-key branch of the merge).
     // The page read looks up the heads of these keys and adds them to the page as rows
-    // (AddHeadsToKeep), so the merge decides them as it does on a page with every row.
+    // (AddHeadsToKeep), so the merge decides them as it does on a page with every row. The lookup can
+    // find a head that was committed after the snapshot of the page. The page then answers MustRetry
+    // (IsPastScanSnapshot), because the row at the snapshot was not read.
     //
     // The page read knows the intents captured before it. An intent that reaches the intent store
     // later, on a key whose head a page of this scan stepped over, is judged without that head. The
@@ -175,8 +184,8 @@ internal sealed class RangeScanContinuation : ReadContinuation
     private SteppedDeadRuns? steppedRuns;
 
     /// <summary>
-    /// True from <see cref="CaptureIntentsAhead"/> to the merge of the next page. A latest read steps over
-    /// delete records only on a page read that follows a capture, because the captured intents name the
+    /// True from <see cref="CaptureIntentsAhead"/> to the merge of the next page. A page that compares heads steps
+    /// over delete records only on a page read that follows a capture, because the captured intents name the
     /// keys whose heads the page must hold.
     /// </summary>
     private bool intentsCapturedForNextPage;
@@ -188,8 +197,8 @@ internal sealed class RangeScanContinuation : ReadContinuation
     private HashSet<string>? residentHeadsToKeep;
 
     /// <summary>
-    /// The runs of delete records that the latest pages of this scan stepped over, from every page. Null
-    /// until a page steps over one. Written and read on the actor thread.
+    /// The runs of delete records that the pages of this scan stepped over, from every page, when the scan compares
+    /// heads. Null until a page steps over one. Written and read on the actor thread.
     /// </summary>
     private SteppedDeadRuns? steppedInScan;
 
@@ -223,7 +232,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
         KeyValueReplyRef promise,
         IReadOnlyDictionary<(HLCTimestamp TransactionId, long Epoch), TransactionDecision>? routedDecisions = null,
         bool stagedWritesOnly = false,
-        bool pinsRowsAtSnapshot = false) : base(promise)
+        bool isScanSnapshot = false) : base(promise)
     {
         this.prefix = prefix;
         this.limit = limit;
@@ -245,7 +254,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
         this.diskCursor = diskCursor;
         this.routedDecisions = routedDecisions;
         this.stagedWritesOnly = stagedWritesOnly;
-        this.pinsRowsAtSnapshot = pinsRowsAtSnapshot;
+        this.isScanSnapshot = isScanSnapshot;
         this.accumulated = [];
 
         // The first page seeks at the request's start key; when that start is exclusive, the row at the
@@ -342,29 +351,30 @@ internal sealed class RangeScanContinuation : ReadContinuation
     /// only the immutable scan identity and the cursor fields the last merge left, so it may run on a scheduler
     /// thread while the actor is free, as long as no merge of this scan runs at the same time.
     /// <para>
-    /// The page leaves out the delete records a backend steps over, for a snapshot read and for a latest read
-    /// that follows <see cref="CaptureIntentsAhead"/>. See "Delete records the backend steps over".
+    /// The page leaves out the delete records a backend steps over, for a read at a timestamp of the caller and for
+    /// a page that compares heads and follows <see cref="CaptureIntentsAhead"/>. See "Delete records the backend
+    /// steps over".
     /// </para>
     /// </summary>
     internal RangeDiskPage ReadPage(IPersistenceBackend backend, Func<bool>? shouldAbort)
     {
         SteppedDeadRuns? stepped = null;
 
-        if ((isSnapshotRead || intentsCapturedForNextPage) && backend.StepsOverDeadRuns)
+        if ((!ComparesHeads || intentsCapturedForNextPage) && backend.StepsOverDeadRuns)
             stepped = steppedRuns ??= new();
 
         RangeDiskPage page = TryGetByRangeHandler.ReadDiskPage(
             backend, prefix, diskCursor, cursorRowExcluded, endKey, endInclusive, limit,
-            isSnapshotRead, snapshotTs, currentTime, shouldAbort, stepped);
+            isSnapshotRead, snapshotTs, currentTime, shouldAbort, stepped, keepsAbsentRows: isScanSnapshot);
 
-        if (!isSnapshotRead && page.SteppedOver is { } steppedOver)
+        if (ComparesHeads && page.SteppedOver is { } steppedOver)
             AddHeadsToKeep(backend, page.Projected, page.RawHasMore, steppedOver);
 
         return page;
     }
 
     /// <summary>
-    /// Adds to a latest page the stored head of each key the merge compares with another version of the key,
+    /// Adds to a page the stored head of each key the merge compares with another version of the key,
     /// when the backend stepped over that head: the keys of the captured intents and
     /// <see cref="residentHeadsToKeep"/>. Runs with the page read, off the actor thread; both sets are written
     /// on the actor thread only between page reads.
@@ -513,6 +523,30 @@ internal sealed class RangeScanContinuation : ReadContinuation
         return true;
     }
 
+    /// <summary>
+    /// True for a row that was committed after the snapshot of the first page of a latest scan. The rows of the page
+    /// read are at or before the snapshot, so such a row is a stored head that <see cref="AddHeadsToKeep"/> looked up
+    /// after the page read. The key was deleted at the snapshot or has an older row there, and this page has neither.
+    /// </summary>
+    private bool IsPastScanSnapshot(ReadOnlyKeyValueEntry row) => isScanSnapshot && row.LastModified > snapshotTs;
+
+    /// <summary>
+    /// True when the resident entry of a fenced key (<see cref="RangeDiskPage.HistoryFencedKeys"/>) is behind its
+    /// oldest revision that is queued for the writer. The queued revision can be the row at the snapshot. Neither the
+    /// entry nor the flushed history holds it, so the page waits for the flush.
+    /// </summary>
+    private bool LacksQueuedRevision(string key, KeyValueEntry resident, Dictionary<string, long>? fencedKeys)
+    {
+        if (resident.LastModified > snapshotTs)
+            return false;
+
+        long ceiling = 0;
+
+        return ((fencedKeys is not null && fencedKeys.TryGetValue(key, out ceiling))
+                || (walkedFencedCeilings is not null && walkedFencedCeilings.TryGetValue(key, out ceiling)))
+               && ceiling >= resident.Revision;
+    }
+
     /// <summary>What ended the page with an answer that has to be retried, set by <see cref="Block"/>.</summary>
     private KeyValueScanBlocker? blocker;
 
@@ -542,8 +576,8 @@ internal sealed class RangeScanContinuation : ReadContinuation
         // The capture stands for the page that is merged now; a later page read needs its own.
         intentsCapturedForNextPage = false;
 
-        // The delete records a latest page left out. Null for a snapshot read, which decides nothing from them.
-        SteppedDeadRuns? steppedOver = isSnapshotRead ? null : RangeScanPage?.SteppedOver;
+        // The delete records a page that compares heads left out. Any other page decides nothing from them.
+        SteppedDeadRuns? steppedOver = ComparesHeads ? RangeScanPage?.SteppedOver : null;
 
         // The final overlay asks which keys any page of the scan stepped over; the page object names the
         // runs of one page only, and the next page read clears it.
@@ -655,6 +689,9 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 keyToProcess = memKey!;
                 entry = memItems[memIdx].Entry;
                 memIdx++;
+
+                if (isScanSnapshot && LacksQueuedRevision(keyToProcess, entry, fencedKeys))
+                    return RetryPage(new(KeyValueScanBlockRule.UnflushedHistory, keyToProcess, HLCTimestamp.Zero));
             }
             else if (cmp > 0)
             {
@@ -662,6 +699,9 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 ReadOnlyKeyValueEntry de = diskPage[diskIdx].Item2;
                 diskIdx++;
                 lastDiskKeyMerged = keyToProcess;
+
+                if (IsPastScanSnapshot(de))
+                    return RetryPage(new(KeyValueScanBlockRule.HeadNotRead, keyToProcess, HLCTimestamp.Zero));
 
                 if (fencedKeys is not null && fencedKeys.ContainsKey(keyToProcess)
                     && context.Store.TryGetValue(keyToProcess, out KeyValueEntry? nowResident))
@@ -692,12 +732,16 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 diskIdx++;
                 lastDiskKeyMerged = keyToProcess;
 
-                // In snapshot mode the disk page is as-of projected, so this comparison is only a
-                // staleness signal there, never a serving decision.
+                if (IsPastScanSnapshot(diskEntry))
+                    return RetryPage(new(KeyValueScanBlockRule.HeadNotRead, keyToProcess, HLCTimestamp.Zero));
+
+                // On a snapshot page the disk row is the row at the snapshot. A page at a timestamp of the
+                // caller takes only a staleness signal from this comparison and serves the resident entry.
+                // The first page of a latest scan serves the row, as a page without a timestamp does.
                 bool diskIsNewer = diskEntry.Revision > memEntry.Revision
                     || (diskEntry.Revision == memEntry.Revision && diskEntry.LastModified > memEntry.LastModified);
 
-                if (diskIsNewer && !isSnapshotRead)
+                if (diskIsNewer && ComparesHeads)
                 {
                     // Converge the resident entry off this scan through the coherence-reconcile apply,
                     // which adopts the durable row only when strictly newer and owns the intent/fence
@@ -729,16 +773,19 @@ internal sealed class RangeScanContinuation : ReadContinuation
                     );
                 }
 
-                if (diskIsNewer && !isSnapshotRead && transactionId == HLCTimestamp.Zero)
+                if (diskIsNewer && ComparesHeads && transactionId == HLCTimestamp.Zero)
                 {
                     // Plain current read: serve the newer committed durable row
-                    // (populateCache:false semantics, like the disk-only branch). Transactional and
-                    // snapshot reads keep the resident base — its MVCC / RYOW / intent state must not
-                    // be bypassed — and converge through the reconcile sent above.
+                    // (populateCache:false semantics, like the disk-only branch). Transactional reads
+                    // keep the resident base — its MVCC / RYOW / intent state must not be bypassed —
+                    // and converge through the reconcile sent above.
                     diskRow = diskEntry;
                 }
                 else
                     entry = memEntry;
+
+                if (isScanSnapshot && LacksQueuedRevision(keyToProcess, memEntry, fencedKeys))
+                    return RetryPage(new(KeyValueScanBlockRule.UnflushedHistory, keyToProcess, HLCTimestamp.Zero));
             }
 
             // Exclusive-start enforcement: the BTree honours this natively; apply it to
@@ -792,7 +839,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
                 // A head the page leaves out (a delete, an expired value) still supersedes an older committed intent
                 // on the key; remember it for the intent merge, which otherwise sees no row and would inject the
                 // intent's older value.
-                if (!isSnapshotRead)
+                if (ComparesHeads)
                     DurableSnapshotSource.RecordExcludedHead(context, ref excludedHeads, keyToProcess, headRevision, headModified);
                 continue;
             }
@@ -1232,9 +1279,9 @@ internal sealed class RangeScanContinuation : ReadContinuation
             // No existing MVCC entry for this key and transaction.
             // For AS-OF snapshot scans: fall through — the snapshot-visibility path below
             // serves the committed revision at-or-before the snapshot, matching the read-only
-            // contract (no OCC tracking for snapshot scans). The first page of a latest scan over
-            // several ranges is the exception: it pins a row whose current state is the state at the
-            // snapshot (see pinsRowsAtSnapshot).
+            // contract (no OCC tracking for snapshot scans). The first page of a latest scan is the
+            // exception: it pins a row whose current state is the state at the snapshot (see
+            // isScanSnapshot).
             //
             // OCC snapshot + byte accounting mutate actor-owned state, so they may run only on an
             // entry that is genuinely resident *now*. `entry` was captured from the stage-1 memory
@@ -1245,7 +1292,7 @@ internal sealed class RangeScanContinuation : ReadContinuation
             // one still in the store; otherwise (evicted, replaced, or disk-only) treat it as
             // non-resident — fall through to the committed-state read with no OCC tracking.
             if (entry is not null
-                && (!isSnapshotRead || (pinsRowsAtSnapshot && entry.LastModified <= snapshotTs))
+                && (!isSnapshotRead || (isScanSnapshot && entry.LastModified <= snapshotTs))
                 && context.Store.TryGetValue(key, out KeyValueEntry? liveEntry)
                 && ReferenceEquals(liveEntry, entry))
             {

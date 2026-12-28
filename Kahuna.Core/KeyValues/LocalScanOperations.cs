@@ -27,6 +27,13 @@ internal sealed class LocalScanOperations
 {
     private const int MaxRetries = 3;
 
+    /// <summary>
+    /// How long the first page of a latest scan (<see cref="KeyValueReadMode.ScanSnapshot"/>) waits for the commits in
+    /// progress on its rows before it answers <c>MustRetry</c>. It covers the latency of a slow commit. A longer wait
+    /// means that the coordinator of the commit is lost, and the caller then decides whether to ask again.
+    /// </summary>
+    private const int ScanSnapshotWaitMs = 1_000;
+
     private readonly KeyValuesRuntime runtime;
 
     private readonly LocalKeyValueOperations localKeyValues;
@@ -291,6 +298,12 @@ internal sealed class LocalScanOperations
 
     /// <summary>
     /// Executes a bounded, cursor-paged range scan over keys starting with <paramref name="prefix"/>.
+    ///
+    /// <para>The first page of a latest scan (<see cref="KeyValueReadMode.ScanSnapshot"/>) waits at its timestamp, for
+    /// at most <see cref="ScanSnapshotWaitMs"/>, while a commit in progress can be part of its rows. A commit that
+    /// starts during the wait gets a later timestamp and does not extend it. A caller that asks again gets a new
+    /// timestamp and meets the commits that started since, so a writer without a pause could refuse it every time.
+    /// Every other page is tried <see cref="MaxRetries"/> times.</para>
     /// </summary>
     public async Task<KeyValueGetByRangeResult> GetByRange(
         HLCTimestamp transactionId,
@@ -329,10 +342,14 @@ internal sealed class LocalScanOperations
         // What the last refused attempt waited for. The answer that ends the retries carries it to the caller.
         KeyValueScanBlocker? blocker = null;
 
+        bool waitsAtSnapshot = readMode == KeyValueReadMode.ScanSnapshot;
+        long waitDeadline = waitsAtSnapshot ? clock.TickCount64 + ScanSnapshotWaitMs : 0;
+        int backoffMs = 1;
+
         try
         {
             LazyRetryDelays retryDelays = new(TimeSpan.FromMilliseconds(1), MaxRetries);
-            for (int retryAttempt = 0; retryAttempt < MaxRetries; retryAttempt++)
+            for (int retryAttempt = 0; waitsAtSnapshot || retryAttempt < MaxRetries; retryAttempt++)
             {
                 KeyValueResponse? response;
 
@@ -355,7 +372,17 @@ internal sealed class LocalScanOperations
                     retriedAttempts = AddRetriedAttempt(retriedAttempts, response.RangeResult);
                     retries++;
                     Transactions.DurableTransactionMetrics.AddKvRetryWait("GetByRange_6135");
-                    if (retryDelays.TryNext(out TimeSpan delay)) await clock.Delay(delay, cancellationToken);
+
+                    if (waitsAtSnapshot)
+                    {
+                        if (clock.TickCount64 >= waitDeadline)
+                            break;
+
+                        await clock.Delay(ReadWaitBackoff.Next(clock, ref backoffMs, waitDeadline), cancellationToken);
+                    }
+                    else if (retryDelays.TryNext(out TimeSpan delay))
+                        await clock.Delay(delay, cancellationToken);
+
                     continue;
                 }
 
@@ -385,6 +412,22 @@ internal sealed class LocalScanOperations
                         request.ForeignScanDecisions = routed;
                         continue;
                     }
+                }
+
+                if (waitsAtSnapshot
+                    && response.RangeResult is { Type: KeyValueResponseType.MustRetry, Blocker: { } waitsFor }
+                    && waitsFor.Rule != KeyValueScanBlockRule.ReadRefused
+                    && clock.TickCount64 < waitDeadline)
+                {
+                    retriedAttempts = AddRetriedAttempt(retriedAttempts, response.RangeResult);
+                    retries++;
+                    Transactions.DurableTransactionMetrics.AddKvRetryWait("GetByRange_ScanSnapshot");
+
+                    await clock.Delay(ReadWaitBackoff.Next(clock, ref backoffMs, waitDeadline), cancellationToken);
+
+                    // A decision that the anchor did not have before the wait can be there now.
+                    attemptedRoutedResolve = false;
+                    continue;
                 }
 
                 if (response.RangeResult is { } served)

@@ -403,7 +403,7 @@ enum GrpcKeyValueReadMode {
   // One timestamp per statement: own staged writes visible, every other key at the timestamp, earlier read
   // observations neither served, checked nor created. Requires a read timestamp.
   GRPC_READ_MODE_STATEMENT_SNAPSHOT = 1;
-  // First page of a latest scan over several ranges, read at the timestamp of the scan: own staged writes are
+  // First page of a latest scan of persistent keys, read at the timestamp of the scan: own staged writes are
   // visible, and the rows are pinned as a latest read pins them. Requires a read timestamp.
   GRPC_READ_MODE_SCAN_SNAPSHOT = 2;
 }

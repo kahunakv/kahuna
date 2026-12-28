@@ -232,11 +232,12 @@ internal sealed class LocatorScanOperations
     /// <para><paramref name="snapshotAtLeader"/> replaces <paramref name="readTimestamp"/> with a snapshot
     /// minted on each serving leader, after its leadership check; see <see cref="IKahuna.LocateAndGetByRange"/>.</para>
     ///
-    /// <para>A persistent page with no read timestamp that covers several ranges is read at one timestamp in every range
-    /// (see <see cref="LocateScanSnapshot"/>), and its cursor carries that timestamp for the pages after it. Such a page of
-    /// ephemeral keys has no common timestamp: each range answers its current state. An ephemeral key keeps few old
-    /// revisions, so a read at a past time can miss a key that is written often, and an ephemeral transaction has no
-    /// single commit timestamp.</para>
+    /// <para>A persistent page with no read timestamp is read at one timestamp, and its cursor carries that timestamp for
+    /// the pages after it. The leader of the range takes it when the page covers one range (see
+    /// <see cref="ServeRangePage"/>), and the leaders of all the ranges give it when the page covers several (see
+    /// <see cref="LocateScanSnapshot"/>). A page of ephemeral keys shows the current state of each range. An ephemeral key
+    /// keeps few old revisions, so a read at a past time can miss a key that is written often, and an ephemeral
+    /// transaction has no single commit timestamp.</para>
     ///
     /// <para>A <paramref name="limit"/> of zero asks for the page size of the server, <see cref="int.MaxValue"/> for a
     /// page with no limit, and a negative one is refused with <c>InvalidInput</c>.</para>
@@ -272,7 +273,7 @@ internal sealed class LocatorScanOperations
             int singlePartitionId = routing.RoutePrefixKey(prefix);
 
             if (!raft.Joined || await routing.ConfirmLeadershipForRead(singlePartitionId, cancellationToken))
-                return await manager.GetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, ServedPageSnapshot(readTimestamp, snapshotAtLeader), durability, readMode, cancellationToken);
+                return await ServeRangePage(singlePartitionId, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, snapshotAtLeader, readMode, cancellationToken);
 
             string? singleLeader = await routing.TryWaitForLeader(singlePartitionId, cancellationToken);
             if (singleLeader is null || singleLeader == raft.GetLocalEndpoint())
@@ -301,8 +302,8 @@ internal sealed class LocatorScanOperations
 
         if (readTimestamp.IsNull() && !snapshotAtLeader && durability == KeyValueDurability.Persistent)
         {
-            // One range serves the whole request, so its page is the answer. The cursor of that page has the time of
-            // the page on the leader, as in a key space that is not split.
+            // One range serves the whole request, so its page is the answer. Its leader takes the timestamp of the
+            // page, as in a key space that is not split.
             if (descriptors.Count == 1)
             {
                 (string? start, bool startInc, string? end, bool endInc) =
@@ -527,6 +528,15 @@ internal sealed class LocatorScanOperations
         return highest;
     }
 
+    /// <summary><see cref="MintScanSnapshot(IReadOnlyList{int})"/> for one partition.</summary>
+    private HLCTimestamp MintScanSnapshot(int partitionId)
+    {
+        HLCTimestamp now     = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+        HLCTimestamp leading = manager.HighestLeadingCommit(partitionId);
+
+        return leading > now ? leading : now;
+    }
+
     /// <summary>
     /// Flags a page a peer served. A page with no observation (a peer on an older build) stays unknown.
     /// </summary>
@@ -553,7 +563,7 @@ internal sealed class LocatorScanOperations
         KeyValueReadMode readMode = KeyValueReadMode.Default)
     {
         if (!raft.Joined || await routing.ConfirmLeadershipForRead(partitionId, cancellationToken))
-            return await manager.GetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, ServedPageSnapshot(readTimestamp, snapshotAtLeader), durability, readMode, cancellationToken);
+            return await ServeRangePage(partitionId, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, snapshotAtLeader, readMode, cancellationToken);
 
         string? leader = await routing.TryWaitForLeader(partitionId, cancellationToken);
         if (leader is null || leader == raft.GetLocalEndpoint())
@@ -563,15 +573,42 @@ internal sealed class LocatorScanOperations
     }
 
     /// <summary>
-    /// The snapshot a range page served by this node reads at. A leader-minted snapshot is taken here —
-    /// on the serving node, after its leadership was confirmed — so it orders after every write intent
-    /// already planted on this node's actors: each plant folds the writer's transaction id into this
-    /// node's clock, and a later local event is strictly above it. That is what makes the safe-time
-    /// rule wait on all of those intents. Minted anywhere else, the snapshot only orders after the
-    /// intents whose transaction ids happen to sort below the minting node's clock.
+    /// Serves a range page of <paramref name="partitionId"/> on this node, after its leadership was confirmed. Two
+    /// kinds of page get their timestamp here:
+    /// <list type="bullet">
+    /// <item>A page with <paramref name="snapshotAtLeader"/> reads at a new event of the clock of this node. The event
+    /// orders after every write intent that is planted on the actors of this node, because each plant folds the
+    /// transaction id of the writer into the clock. The safe-time rule therefore waits on all of them. A timestamp of
+    /// another node orders only after the intents whose transaction ids sort below its clock.</item>
+    /// <item>A persistent page with no read timestamp can be the first page of a scan, whose later pages read at the
+    /// timestamp in its cursor. It reads at that timestamp too (see <see cref="MintScanSnapshot(int)"/>). A page of the
+    /// current state does not wait for a transaction in its commit, and a later page shows what that transaction wrote:
+    /// the scan then shows one half of it.</item>
+    /// </list>
     /// </summary>
-    private HLCTimestamp ServedPageSnapshot(HLCTimestamp readTimestamp, bool snapshotAtLeader) =>
-        snapshotAtLeader ? raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()) : readTimestamp;
+    private Task<KeyValueGetByRangeResult> ServeRangePage(
+        int partitionId,
+        HLCTimestamp transactionId,
+        string prefix,
+        string? startKey, bool startInclusive,
+        string? endKey,   bool endInclusive,
+        int limit,
+        HLCTimestamp readTimestamp,
+        KeyValueDurability durability,
+        bool snapshotAtLeader,
+        KeyValueReadMode readMode,
+        CancellationToken cancellationToken)
+    {
+        if (snapshotAtLeader)
+            readTimestamp = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+        else if (readTimestamp.IsNull() && durability == KeyValueDurability.Persistent)
+        {
+            readTimestamp = MintScanSnapshot(partitionId);
+            readMode      = KeyValueReadMode.ScanSnapshot;
+        }
+
+        return manager.GetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, readMode, cancellationToken);
+    }
 
     /// <summary>
     /// Clips the caller's query range from <c>queryStart</c> to <c>queryEnd</c> to the descriptor's half-open
