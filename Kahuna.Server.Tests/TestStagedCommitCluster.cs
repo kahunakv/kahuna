@@ -550,7 +550,12 @@ public sealed class TestStagedCommitCluster
         if (answer.Type == KeyValueResponseType.MustRetry)
             answer = await CommitAsync(cluster, layout.Owner, handle, ct);
 
-        Assert.Equal(KeyValueResponseType.Aborted, answer.Type);
+        // The periodic check of the coordinator can find the abort at the anchor before the retry arrives. It then ends
+        // the session as rolled back, and the retry gets that outcome. Both answers say that nothing was committed.
+        Assert.True(
+            answer.Type is KeyValueResponseType.Aborted or KeyValueResponseType.RolledBack,
+            $"The commit answered {answer.Type}");
+
         await AssertEndedAsync(cluster, handle.TransactionId, anchor, second, TransactionDecision.Abort, null, ct);
     }
 
