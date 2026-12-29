@@ -13,9 +13,9 @@ namespace Kahuna.Server.KeyValues.Transactions;
 /// that answers holds it. A node that does not answer counts as one that does not hold it.
 ///
 /// <para>The entry point that routes a commit or a rollback passes this check to the coordinator when it
-/// searched for the session itself: it leads the coordinator partition and offered the call to each peer, or the
-/// node is not in a cluster. A call that another node sent as such an offer carries none, so only one node
-/// concludes that the session is lost.</para>
+/// searched for the session itself: it leads the coordinator partition and asked each peer, or the node is not in
+/// a cluster. A call that another node sent as such an offer carries none, so only one node concludes that the
+/// session is lost.</para>
 /// </summary>
 internal delegate Task<bool> LostSessionPeerCheck(TransactionHandle handle, CancellationToken cancellationToken);
 

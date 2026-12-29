@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
@@ -7,6 +8,7 @@ using Grpc.Core;
 
 using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.Communication.Internode.Grpc;
+using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Data;
 using Kahuna.Server.KeyValues.Ranges;
@@ -20,6 +22,7 @@ using Kommander;
 using Kommander.Time;
 
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Kahuna.Server.Tests;
 
@@ -178,8 +181,11 @@ public sealed class TestForwardsToFormerLeader : BaseCluster
 
         Stopwatch sinceMoved = Stopwatch.StartNew();
 
-        // A question for the silent node itself: the new leader does not know the session, and asks each peer for it.
-        Task<TransactionCommitAnswer> askedForItself = cluster.Kahunas[Successor].LocateAndCommitTransaction(new TransactionHandle(new(1, 101, 0), moved.Coordinator), ct);
+        // A request for the silent node itself, not for the leader of a partition.
+        GrpcInterNodeCommunication transport = new(
+            new KahunaConfiguration { InterNodeGrpcScheme = "http://" }, new RaftTransportSecurityOptions(), NullLogger<GrpcInterNodeCommunication>.Instance);
+        Task<TransactionCommitAnswer> askedForItself = transport.CommitTransaction(
+            cluster.Rafts[Silent].GetLocalEndpoint(), new TransactionHandle(new(1, 101, 0), moved.Coordinator), ct);
 
         await Task.WhenAny(Task.WhenAll([.. forwards.Values, .. others.Values]), Task.Delay(ReleaseBound, ct));
 
@@ -256,7 +262,7 @@ public sealed class TestForwardsToFormerLeader : BaseCluster
     private static string[] Finished(Dictionary<string, Task<object?>> calls) => [.. calls.Where(static call => call.Value.IsCompleted).Select(static call => call.Key)];
 
     /// <summary>Makes a node lead a partition, and waits until every node names it as the leader.</summary>
-    private static Task MoveLeader(TransportTestCluster cluster, int partition, int target, CancellationToken ct)
+    internal static Task MoveLeader(TransportTestCluster cluster, int partition, int target, CancellationToken ct)
     {
         IRaft[] rafts = cluster.Rafts;
         string endpoint = rafts[target].GetLocalEndpoint();
@@ -294,7 +300,14 @@ public sealed class Silence : IDisposable
 {
     private readonly TaskCompletionSource ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private readonly ConcurrentQueue<string> unanswered = new();
+
     private volatile bool active;
+
+    /// <summary>The calls that the node took and did not answer, by name, in the order of their arrival.</summary>
+    public string[] Unanswered => [.. unanswered];
+
+    public void Took(string call) => unanswered.Enqueue(call);
 
     public bool Active => active;
 
@@ -328,6 +341,8 @@ public class SilentInterceptor : DispatchProxy
 
         if (silence.Active)
         {
+            silence.Took(targetMethod.Name);
+
             if (returned == typeof(Task))
                 return NoAnswer<bool>();
 

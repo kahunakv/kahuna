@@ -16,6 +16,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
 
 using Kahuna.Server.Routing;
+using Kahuna.Server.Time;
 using Kahuna.Shared.Routing;
 
 namespace Kahuna.Server.KeyValues;
@@ -42,12 +43,23 @@ internal sealed class LocatorTransactionOperations
     // node made for ONE transaction) is only readable here.
     private readonly SessionRegistrationTelemetry sessionRegistration = new();
 
-    // The check that a commit or a rollback served here passes to the coordinator after this node offered the
-    // call to every peer. One delegate for the life of the node.
+    private readonly NodeClock clock;
+
+    /// <summary>
+    /// How long a peer has to answer a question that it answers from its memory, such as whether it holds a session.
+    /// A machine that is gone gives no answer and no error, and the transport gives up on it only after
+    /// <see cref="GrpcServerBatcher.RequestDeadline"/>. A peer that is silent for this long counts as one that did
+    /// not answer, never as one that said no.
+    /// </summary>
+    internal const int PeerAnswerLimitMs = PartitionApplyFingerprintProbe.PeerTimeoutMs;
+
+    // The check that a commit or a rollback served here passes to the coordinator when a peer held the session and
+    // did not finish the call: the session can have ended since. One delegate for the life of the node.
     private readonly LostSessionPeerCheck noReachablePeerHoldsSession;
 
-    // The check of a node that is in no cluster: no other node exists to hold the session.
-    private static readonly LostSessionPeerCheck NoPeerExists = static (_, _) => Task.FromResult(true);
+    // The check when it is known already that no peer that answers holds the session: this node just asked each of
+    // them, or it is in no cluster. A session is never created again, so asking again cannot find one.
+    private static readonly LostSessionPeerCheck NoPeerHoldsSession = static (_, _) => Task.FromResult(true);
 
     internal LocatorTransactionOperations(LocatorRouting routing)
     {
@@ -57,6 +69,7 @@ internal sealed class LocatorTransactionOperations
         this.dataPartitionRouter = routing.DataPartitionRouter;
         this.logger = routing.Logger;
         this.routing = routing;
+        this.clock = routing.Configuration.Clock;
         this.noReachablePeerHoldsSession = NoReachablePeerHoldsSessionAsync;
     }
 
@@ -204,15 +217,188 @@ internal sealed class LocatorTransactionOperations
     private static bool MayProbePeersForOwner => !ForwardedRequestScope.IsTerminal;
 
     /// <summary>
-    /// Offers a commit or rollback for a session this leader does not hold to each peer in turn and returns the
-    /// first definitive answer: the peer that owns the session (it was begun on the previous leader and stayed
-    /// there) serves it and answers Committed/Aborted/RolledBack; every other peer answers unknown (Errored) or
-    /// MustRetry, which is skipped. Null when no peer served it, so the caller falls back to its local answer
-    /// (a retained terminal outcome, the canonical record, or unknown). The membership roster cannot name the
-    /// owner directly — peers' node ids are not carried on it — so the probe is the round trip that replaces
-    /// it, and it runs only on the rare leader-but-not-owner path, never on a steady-state commit.
+    /// Asks one peer something that it answers from its memory, and waits at most <see cref="PeerAnswerLimitMs"/>.
+    /// A peer that is silent for longer gives <paramref name="unanswered"/>, which is what the transport gives for a
+    /// peer that it cannot reach. The call can still arrive, as any call whose answer was lost.
     /// </summary>
-    private async Task<T?> ProbePeersForSessionAsync<T>(Func<string, Task<T>> ask, Func<T, KeyValueResponseType> status, CancellationToken cancellationToken) where T : struct
+    private async Task<T> AskPeerAsync<T>(Func<CancellationToken, Task<T>> ask, T unanswered, CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        clock.CancelAfter(limit, PeerAnswerLimitMs);
+
+        try
+        {
+            // A batched call does not end with its token, so the wait for it does.
+            return await ask(limit.Token).WaitAsync(limit.Token).ConfigureAwait(false);
+        }
+        catch (Exception) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            return unanswered;
+        }
+    }
+
+    /// <summary>
+    /// What the peers of this node answered to the question whether they hold a session.
+    /// </summary>
+    /// <param name="Holder">The peer that holds the session, or null when no peer that answered holds it.</param>
+    /// <param name="Reached">Without a holder: the peers that were not silent. One of them can also have failed at
+    /// once, or run a version that gives no clear answer.</param>
+    /// <param name="Silent">Without a holder: whether a peer gave no answer in time, so it can hold the session.</param>
+    /// <param name="Absent">Every peer answered that it holds no session. The session is gone for good.</param>
+    private readonly record struct SessionSearch(string? Holder, List<string> Reached, bool Silent, bool Absent);
+
+    /// <summary>
+    /// Asks every peer at the same time whether it holds the session of <paramref name="transactionId"/>, and returns
+    /// as soon as one says that it does. Without a holder this takes at most <see cref="PeerAnswerLimitMs"/>,
+    /// whatever the number of peers that are gone.
+    ///
+    /// <para>The question is the release of an operation that no session has registered, which each peer answers for
+    /// itself (<see cref="ForwardedRequestScope.EnterTerminal"/>): the owner acknowledges it and changes nothing, and
+    /// a peer without the session answers <see cref="OperationRegistrar.SessionAbsent"/>. A peer built before the
+    /// no-session answer gives neither. The witnesses of a standalone node run no coordinator and never answer, so
+    /// they hold no session and are not asked.</para>
+    /// </summary>
+    private async Task<SessionSearch> FindSessionAsync(string coordinatorKey, HLCTimestamp transactionId, CancellationToken cancellationToken)
+    {
+        using ForwardedRequestScope.Scope terminal = ForwardedRequestScope.EnterTerminal();
+
+        string local = raft.GetLocalEndpoint();
+        TransactionOperationId questionId = TransactionOperationId.NewRandom();
+        OperationCompletionPayload question = new() { CachedType = KeyValueResponseType.MustRetry };
+
+        List<Task<(string Peer, KeyValueResponseType? Answer)>> asked = [];
+
+        foreach (RaftNode peer in raft.GetNodes())
+        {
+            if (peer.Endpoint != local && !EmbeddedRaftCommunication.IsWitness(peer.Endpoint))
+                asked.Add(AskForSessionAsync(peer.Endpoint));
+        }
+
+        List<string> reached = new(asked.Count);
+        bool silent = false;
+        bool absent = true;
+
+        await foreach (Task<(string Peer, KeyValueResponseType? Answer)> ended in Task.WhenEach(asked).ConfigureAwait(false))
+        {
+            (string peer, KeyValueResponseType? answer) = await ended.ConfigureAwait(false);
+
+            // The questions still open end by themselves, at the latest at the limit.
+            if (answer == KeyValueResponseType.Set)
+                return new SessionSearch(peer, [], Silent: false, Absent: false);
+
+            absent &= answer == OperationRegistrar.SessionAbsent;
+
+            if (answer is null)
+                silent = true;
+            else
+                reached.Add(peer);
+        }
+
+        return new SessionSearch(null, reached, silent, absent);
+
+        // The type of the peer's answer, or null when it gave none in time.
+        async Task<(string Peer, KeyValueResponseType? Answer)> AskForSessionAsync(string peer)
+        {
+            try
+            {
+                return (peer, await AskPeerAsync<KeyValueResponseType?>(
+                    async token => (await interNodeCommunication.CompleteOperation(peer, coordinatorKey, transactionId, questionId, question, token).ConfigureAwait(false)).outcome,
+                    unanswered: null, cancellationToken).ConfigureAwait(false));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                if (logger.IsEnabled(LogLevel.Debug))
+                    logger.LogSessionProbeFailed(peer, transactionId, ex.GetType().Name, ex.Message);
+
+                return (peer, KeyValueResponseType.MustRetry);
+            }
+        }
+    }
+
+    /// <summary>What came of offering a commit, a rollback or a close to the peers.</summary>
+    /// <param name="Served">The definitive answer of a peer, or null when no peer gave one.</param>
+    /// <param name="PeerHeldSession">Whether a peer said that it holds the session.</param>
+    /// <param name="Undecided">Whether a peer that did not serve the call can hold the session: it was silent, it
+    /// failed, or it answered <c>MustRetry</c>.</param>
+    private readonly record struct SessionOffer<T>(T? Served, bool PeerHeldSession, bool Undecided) where T : struct;
+
+    /// <summary>
+    /// Offers a commit, a rollback or a close for a session this leader does not hold to the peer that holds it: the
+    /// session was begun on the previous leader and stayed there. The membership roster cannot name that peer, because
+    /// peers' node ids are not carried on it, so the peers are asked first (<see cref="FindSessionAsync"/>). This runs
+    /// only on the rare leader-but-not-owner path, never on a steady-state commit.
+    ///
+    /// <para>The holder does the work of the call, so it gets the time that the transport allows. When no peer holds
+    /// the session, the call goes to each peer that was not silent, in turn: a peer that also takes itself for the
+    /// leader answers from the outcome it kept or from the record. That is no work for a session, so it is limited
+    /// like the question. A silent peer is not offered the call. The caller falls back to its local answer when no
+    /// peer served it.</para>
+    /// </summary>
+    private async Task<SessionOffer<T>> OfferToSessionHolderAsync<T>(
+        string coordinatorKey, HLCTimestamp transactionId, Func<string, CancellationToken, Task<T>> offer, T unanswered,
+        Func<T, KeyValueResponseType> status, CancellationToken cancellationToken) where T : struct
+    {
+        SessionSearch search = await FindSessionAsync(coordinatorKey, transactionId, cancellationToken);
+
+        using ForwardedRequestScope.Scope terminal = ForwardedRequestScope.EnterTerminal();
+
+        if (search.Holder is { } holder)
+        {
+            (T? served, bool undecided) = await ReadPeerAsync(holder, peer => offer(peer, cancellationToken), status);
+            return new SessionOffer<T>(served, PeerHeldSession: true, undecided);
+        }
+
+        bool anyUndecided = search.Silent;
+
+        foreach (string reached in search.Reached)
+        {
+            (T? served, bool undecided) = await ReadPeerAsync(
+                reached, peer => AskPeerAsync(token => offer(peer, token), unanswered, cancellationToken), status);
+
+            if (served is not null)
+                return new SessionOffer<T>(served, PeerHeldSession: false, Undecided: false);
+
+            anyUndecided |= undecided;
+        }
+
+        return new SessionOffer<T>(null, PeerHeldSession: false, anyUndecided);
+    }
+
+    /// <summary>
+    /// Sends one call to <paramref name="peer"/> and returns its answer when it is definitive. <c>Errored</c> is the
+    /// answer of a peer that does not hold the session. <c>MustRetry</c> and a failure leave open whether it does.
+    /// </summary>
+    private async Task<(T? Served, bool Undecided)> ReadPeerAsync<T>(string peer, Func<string, Task<T>> ask, Func<T, KeyValueResponseType> status) where T : struct
+    {
+        try
+        {
+            T answer = await ask(peer);
+
+            return status(answer) switch
+            {
+                KeyValueResponseType.Errored => (null, false),
+                KeyValueResponseType.MustRetry => (null, true),
+                _ => (answer, false)
+            };
+        }
+        catch (KahunaServerException)
+        {
+            // A refusal, not a failure of the peer.
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Probing {Peer} for the owner of a transaction session failed; trying the next peer", peer);
+        }
+
+        return (null, true);
+    }
+
+    /// <summary>
+    /// Offers the registration or the working-set query of a session this leader does not hold to each peer in turn,
+    /// and returns the first definitive answer, or null when no peer served it. The owner answers both from its
+    /// memory, so <paramref name="ask"/> limits the wait for each peer (<see cref="AskPeerAsync"/>).
+    /// </summary>
+    private async Task<T?> ProbePeersForSessionAsync<T>(Func<string, Task<T>> ask, Func<T, KeyValueResponseType> status) where T : struct
     {
         // Each peer answers for itself: one that does not hold the session must not send the probe back to this
         // leader, and one that also believes it leads must not start a round of its own.
@@ -225,60 +411,25 @@ internal sealed class LocatorTransactionOperations
             if (peer.Endpoint == local)
                 continue;
 
-            try
-            {
-                T answer = await ask(peer.Endpoint);
-                KeyValueResponseType type = status(answer);
-                if (type is not (KeyValueResponseType.Errored or KeyValueResponseType.MustRetry))
-                    return answer;
-            }
-            catch (KahunaServerException)
-            {
-                // The peer does not hold the session either.
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                logger.LogWarning(ex, "Probing {Peer} for the owner of a transaction session failed; trying the next peer", peer.Endpoint);
-            }
+            (T? served, _) = await ReadPeerAsync(peer.Endpoint, ask, status);
+            if (served is not null)
+                return served;
         }
 
         return null;
     }
 
     /// <summary>
-    /// Asks each peer for the working set of the session of <paramref name="handle"/>, and returns false when
-    /// one of them holds the session. A peer answers this call for itself only: its working set when it holds
-    /// the session, nothing otherwise. A peer that does not answer counts as one that does not hold it, which
-    /// is the case of a dead node and also of a live node that is cut off from this one.
+    /// Asks the peers for the session of <paramref name="handle"/>, and returns false when one of them holds it. A
+    /// peer that does not answer counts as one that does not hold it, which is the case of a dead node, of a live node
+    /// that is cut off from this one, and of a live node that is silent for <see cref="PeerAnswerLimitMs"/>. The
+    /// caller then aborts through the record at the anchor, so a commit of that node that is first in the log wins.
     ///
-    /// <para>The commit and rollback offers of <see cref="ProbePeersForSessionAsync"/> cannot give this answer:
-    /// a peer that holds the session and cannot finish the call now answers <c>MustRetry</c>, as a peer without
-    /// the session does.</para>
+    /// <para>The offer of a commit or a rollback cannot give this answer: a peer that holds the session and cannot
+    /// finish the call now answers <c>MustRetry</c>, as a peer without the session does.</para>
     /// </summary>
-    private async Task<bool> NoReachablePeerHoldsSessionAsync(TransactionHandle handle, CancellationToken cancellationToken)
-    {
-        using ForwardedRequestScope.Scope terminal = ForwardedRequestScope.EnterTerminal();
-
-        string local = raft.GetLocalEndpoint();
-
-        foreach (RaftNode peer in raft.GetNodes())
-        {
-            if (peer.Endpoint == local)
-                continue;
-
-            try
-            {
-                if (await interNodeCommunication.GetTransactionWorkingSet(peer.Endpoint, handle.CoordinatorKey, handle.TransactionId, cancellationToken) is not null)
-                    return false;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                logger.LogWarning(ex, "Asking {Peer} whether it holds the session of transaction {TransactionId} failed; the peer counts as one that does not hold it", peer.Endpoint, handle.TransactionId);
-            }
-        }
-
-        return true;
-    }
+    private async Task<bool> NoReachablePeerHoldsSessionAsync(TransactionHandle handle, CancellationToken cancellationToken) =>
+        (await FindSessionAsync(handle.CoordinatorKey, handle.TransactionId, cancellationToken)).Holder is null;
 
     public async Task<TransactionCommitAnswer> LocateAndCommitTransaction(TransactionHandle handle, CancellationToken cancellationToken)
     {
@@ -301,22 +452,24 @@ internal sealed class LocatorTransactionOperations
         if (!raft.Joined || await routing.AmILeaderIfHosted(partitionId, cancellationToken))
         {
             // This node leads the coordinator partition but did not begin the session: leadership moved after
-            // the session began. Offer the commit to the peers, one of which owns it; if none does, the local
-            // answer (a retained outcome, the canonical record, or unknown) stands.
+            // the session began. Offer the commit to the peer that owns it; if none does, the local answer (a
+            // retained outcome, the canonical record, or unknown) stands.
             //
-            // The node that made the offers, or a node in no cluster, is the one that may conclude that the
+            // The node that looked for the session, or a node in no cluster, is the one that may conclude that the
             // session is lost. A commit that arrives as such an offer is answered from this node's own state.
-            LostSessionPeerCheck? lostSession = raft.Joined ? null : NoPeerExists;
+            LostSessionPeerCheck? lostSession = raft.Joined ? null : NoPeerHoldsSession;
 
             if (raft.Joined && MayProbePeersForOwner)
             {
-                TransactionCommitAnswer? served = await ProbePeersForSessionAsync<TransactionCommitAnswer>(
-                    peer => interNodeCommunication.CommitTransaction(peer, handle, cancellationToken), r => r.Type, cancellationToken);
+                SessionOffer<TransactionCommitAnswer> offer = await OfferToSessionHolderAsync(
+                    handle.CoordinatorKey, handle.TransactionId,
+                    (peer, token) => interNodeCommunication.CommitTransaction(peer, handle, token),
+                    UnansweredResults.CommitTransaction(handle), static r => r.Type, cancellationToken);
 
-                if (served is { } answer)
+                if (offer.Served is { } answer)
                     return Answered(timeline, CommitCallPath.Forwarded, answer);
 
-                lostSession = noReachablePeerHoldsSession;
+                lostSession = offer.PeerHeldSession ? noReachablePeerHoldsSession : NoPeerHoldsSession;
             }
 
             return await manager.CommitTransaction(handle, timeline, lostSession);
@@ -366,18 +519,20 @@ internal sealed class LocatorTransactionOperations
 
         if (!raft.Joined || await routing.AmILeaderIfHosted(partitionId, cancellationToken))
         {
-            // As in LocateAndCommitTransaction: the node that made the offers may conclude that the session is lost.
-            LostSessionPeerCheck? lostSession = raft.Joined ? null : NoPeerExists;
+            // As in LocateAndCommitTransaction: the node that looked for the session may conclude that it is lost.
+            LostSessionPeerCheck? lostSession = raft.Joined ? null : NoPeerHoldsSession;
 
             if (raft.Joined && MayProbePeersForOwner)
             {
-                KeyValueResponseType? served = await ProbePeersForSessionAsync<KeyValueResponseType>(
-                    peer => interNodeCommunication.RollbackTransaction(peer, handle, cancellationToken), r => r, cancellationToken);
+                SessionOffer<KeyValueResponseType> offer = await OfferToSessionHolderAsync(
+                    handle.CoordinatorKey, handle.TransactionId,
+                    (peer, token) => interNodeCommunication.RollbackTransaction(peer, handle, token),
+                    UnansweredResults.RollbackTransaction, static r => r, cancellationToken);
 
-                if (served is { } answer)
+                if (offer.Served is { } answer)
                     return answer;
 
-                lostSession = noReachablePeerHoldsSession;
+                lostSession = offer.PeerHeldSession ? noReachablePeerHoldsSession : NoPeerHoldsSession;
             }
 
             return await manager.RollbackTransaction(handle, lostSession);
@@ -568,7 +723,9 @@ internal sealed class LocatorTransactionOperations
             KeyValueResponseType[] remote;
             try
             {
-                remote = await interNodeCommunication.RenewTransactionLeases(peer.Endpoint, batch, cancellationToken).ConfigureAwait(false);
+                remote = await AskPeerAsync(
+                    token => interNodeCommunication.RenewTransactionLeases(peer.Endpoint, batch, token),
+                    UnansweredResults.RenewTransactionLeases(batch.Length), cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -669,8 +826,7 @@ internal sealed class LocatorTransactionOperations
         ProbePeersForRegistrationAsync(
             SessionRegistrationOp.Begin,
             peer => SendRegistration(peer, null, coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken),
-            r => RegistrationProbeStatus(r.outcome, r.cachedType),
-            cancellationToken);
+            r => RegistrationProbeStatus(r.outcome, r.cachedType));
 
     /// <summary>
     /// Sends a registration to <paramref name="node"/>. A registration that gets no answer, or whose send throws,
@@ -694,7 +850,9 @@ internal sealed class LocatorTransactionOperations
         {
             // Around the send only: the release started below outlives this call and asks the peers one by one.
             using LeaderForwardScope.Scope waiting = ledPartitionId is { } led ? LeaderForwardScope.Enter(raft, node, led) : default;
-            answer = await interNodeCommunication.BeginOperation(node, coordinatorKey, transactionId, operationId, kind, payloadDigest, cancellationToken, itemCount);
+            answer = ledPartitionId is null
+                ? await AskPeerForRegistration(node, coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken)
+                : await interNodeCommunication.BeginOperation(node, coordinatorKey, transactionId, operationId, kind, payloadDigest, cancellationToken, itemCount);
         }
         catch
         {
@@ -708,6 +866,14 @@ internal sealed class LocatorTransactionOperations
         manager.ReleaseUnansweredRegistration(coordinatorKey, transactionId, operationId);
         return UnansweredResults.UnroutedRegistration;
     }
+
+    /// <summary>The send of <see cref="SendRegistration"/> to a peer that is asked for itself. A method of its own, so
+    /// that a registration sent to the leader allocates no closure.</summary>
+    private Task<(OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy)> AskPeerForRegistration(
+        string peer, string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationKind kind, byte[]? payloadDigest, int itemCount, CancellationToken cancellationToken) =>
+        AskPeerAsync(
+            token => interNodeCommunication.BeginOperation(peer, coordinatorKey, transactionId, operationId, kind, payloadDigest, token, itemCount),
+            UnansweredResults.BeginOperation, cancellationToken);
 
     /// <summary>Returns the partition id that owns the coordinator session for <paramref name="coordinatorKey"/>.</summary>
     public int LocatePartition(string coordinatorKey) => LocateCoordinator(coordinatorKey);
@@ -819,15 +985,16 @@ internal sealed class LocatorTransactionOperations
             {
                 async Task<(bool Found, TransactionWorkingSet? WorkingSet)> AskPeer(string peer)
                 {
-                    TransactionWorkingSet? workingSet = await interNodeCommunication.GetTransactionWorkingSet(peer, coordinatorKey, transactionId, cancellationToken);
+                    TransactionWorkingSet? workingSet = await AskPeerAsync(
+                        token => interNodeCommunication.GetTransactionWorkingSet(peer, coordinatorKey, transactionId, token),
+                        UnansweredResults.GetTransactionWorkingSet, cancellationToken);
                     return (workingSet is not null, workingSet);
                 }
 
                 (bool Found, TransactionWorkingSet? WorkingSet)? served = await ProbePeersForRegistrationAsync(
                     SessionRegistrationOp.WorkingSet,
                     AskPeer,
-                    r => r.Found ? KeyValueResponseType.Set : KeyValueResponseType.Errored,
-                    cancellationToken);
+                    r => r.Found ? KeyValueResponseType.Set : KeyValueResponseType.Errored);
 
                 if (served is { } answer)
                     return answer.WorkingSet;
@@ -888,34 +1055,19 @@ internal sealed class LocatorTransactionOperations
             // LocateAndBeginOperation); the local close answers Errored for a session that is not here.
             if (!owner && raft.Joined && MayProbePeersForOwner)
             {
-                bool undecided = false;
+                SessionOffer<(KeyValueResponseType Type, TransactionWorkingSet? WorkingSet)> offer =
+                    await OfferToSessionHolderAsync<(KeyValueResponseType Type, TransactionWorkingSet? WorkingSet)>(
+                    coordinatorKey, transactionId,
+                    (peer, token) => interNodeCommunication.CloseTransaction(peer, coordinatorKey, transactionId, token),
+                    UnansweredResults.CloseTransaction, static r => r.Type, cancellationToken);
 
-                async Task<(KeyValueResponseType Type, TransactionWorkingSet? WorkingSet)> AskPeer(string peer)
-                {
-                    (KeyValueResponseType Type, TransactionWorkingSet? WorkingSet) reply = (KeyValueResponseType.MustRetry, null);
-
-                    try
-                    {
-                        reply = await interNodeCommunication.CloseTransaction(peer, coordinatorKey, transactionId, cancellationToken);
-                        return reply;
-                    }
-                    finally
-                    {
-                        // A call that throws leaves the initial value: the peer was not reached.
-                        undecided |= reply.Type == KeyValueResponseType.MustRetry;
-                    }
-                }
-
-                (KeyValueResponseType Type, TransactionWorkingSet? WorkingSet)? served =
-                    await ProbePeersForSessionAsync(AskPeer, r => r.Type, cancellationToken);
-
-                if (served is { } answer)
+                if (offer.Served is { } answer)
                     return answer;
 
                 // A peer that does not hold the session answers Errored, so a MustRetry is the owner's (the session
                 // still drains, or another finalize holds it), or the peer was not reached. Neither shows that the
                 // session is gone, which is what the local answer would say.
-                if (undecided)
+                if (offer.Undecided)
                     return (KeyValueResponseType.MustRetry, null);
             }
 
@@ -967,7 +1119,9 @@ internal sealed class LocatorTransactionOperations
                 try
                 {
                     (KeyValueResponseType outcome, string? anchor) answer =
-                        await interNodeCommunication.CompleteOperation(peer.Endpoint, coordinatorKey, transactionId, operationId, payload, cancellationToken);
+                        await AskPeerAsync(
+                            token => interNodeCommunication.CompleteOperation(peer.Endpoint, coordinatorKey, transactionId, operationId, payload, token),
+                            UnansweredResults.CompleteOperation, cancellationToken);
 
                     if (answer.outcome == KeyValueResponseType.Set)
                     {
@@ -1005,12 +1159,9 @@ internal sealed class LocatorTransactionOperations
     /// Says whether any node holds the session of <paramref name="transactionId"/>. A session lives on the node
     /// that began its transaction and is never created again, so <see cref="SessionPresence.Absent"/> is final.
     ///
-    /// <para>This node answers from its own table when it holds the session or is the only node. Otherwise it
-    /// sends each peer the release of an operation that no session has registered, as a probe that each peer
-    /// answers for itself (<see cref="ForwardedRequestScope.EnterTerminal"/>): the owner acknowledges it and
-    /// changes nothing, and a peer without the session answers <see cref="OperationRegistrar.SessionAbsent"/>.
-    /// A peer that gives neither answer, or none, can hold the session, and the result is then
-    /// <see cref="SessionPresence.Unknown"/>. A peer built before the no-session answer gives neither. A
+    /// <para>This node answers from its own table when it holds the session or is the only node. Otherwise it asks
+    /// its peers (<see cref="FindSessionAsync"/>). A peer that gives no clear answer in time can hold the session, and
+    /// the result is then <see cref="SessionPresence.Unknown"/>, unless another peer says that it holds it. A
     /// standalone node has only its witnesses as peers and answers from its own table.</para>
     /// </summary>
     internal async Task<SessionPresence> LocateSessionAsync(HLCTimestamp transactionId, CancellationToken cancellationToken)
@@ -1021,45 +1172,15 @@ internal sealed class LocatorTransactionOperations
         if (!raft.Joined)
             return SessionPresence.Absent;
 
-        using ForwardedRequestScope.Scope terminal = ForwardedRequestScope.EnterTerminal();
+        if (cancellationToken.IsCancellationRequested)
+            return SessionPresence.Unknown;
 
-        string local = raft.GetLocalEndpoint();
-        TransactionOperationId probeId = TransactionOperationId.NewRandom();
-        OperationCompletionPayload probe = new() { CachedType = KeyValueResponseType.MustRetry };
+        SessionSearch search = await FindSessionAsync(SessionProbeCoordinatorKey, transactionId, cancellationToken).ConfigureAwait(false);
 
-        foreach (RaftNode peer in raft.GetNodes())
-        {
-            // The witnesses of a standalone node run no coordinator and never answer, so they hold no session.
-            if (peer.Endpoint == local || EmbeddedRaftCommunication.IsWitness(peer.Endpoint))
-                continue;
+        if (search.Holder is not null)
+            return SessionPresence.Present;
 
-            if (cancellationToken.IsCancellationRequested)
-                return SessionPresence.Unknown;
-
-            KeyValueResponseType outcome;
-
-            try
-            {
-                (outcome, _) = await interNodeCommunication
-                    .CompleteOperation(peer.Endpoint, SessionProbeCoordinatorKey, transactionId, probeId, probe, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                if (logger.IsEnabled(LogLevel.Debug))
-                    logger.LogSessionProbeFailed(peer.Endpoint, transactionId, ex.GetType().Name, ex.Message);
-
-                return SessionPresence.Unknown;
-            }
-
-            if (outcome == KeyValueResponseType.Set)
-                return SessionPresence.Present;
-
-            if (outcome != OperationRegistrar.SessionAbsent)
-                return SessionPresence.Unknown;
-        }
-
-        return SessionPresence.Absent;
+        return search.Absent ? SessionPresence.Absent : SessionPresence.Unknown;
     }
 
     /// <summary>
@@ -1067,13 +1188,13 @@ internal sealed class LocatorTransactionOperations
     /// <paramref name="op"/> in this node's registration telemetry: it is remote traffic the routed exit did not
     /// predict, like an inbound completion redirect, and the transaction waited for it.
     /// </summary>
-    private async Task<T?> ProbePeersForRegistrationAsync<T>(SessionRegistrationOp op, Func<string, Task<T>> ask, Func<T, KeyValueResponseType> status, CancellationToken cancellationToken) where T : struct
+    private async Task<T?> ProbePeersForRegistrationAsync<T>(SessionRegistrationOp op, Func<string, Task<T>> ask, Func<T, KeyValueResponseType> status) where T : struct
     {
         SessionRegistrationForward forward = sessionRegistration.BeginForward(op);
 
         try
         {
-            T? served = await ProbePeersForSessionAsync(ask, status, cancellationToken);
+            T? served = await ProbePeersForSessionAsync(ask, status);
 
             forward.Answered(served is not null);
             return served;

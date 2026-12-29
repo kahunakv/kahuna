@@ -671,16 +671,17 @@ each commit and rollback, so the call can be resolved after the session node fai
 #### Presumed abort of a lost session
 
 A handle with an anchor and no record has two causes: the session did not begin its commit, or the proposals
-of its commit are not in the log yet. The node that leads the coordinator partition offers the call to each
-peer first (section 6.6 of the [transaction lifecycle guide](transaction-lifecycle-guide.md)). When no peer
-serves the call and the anchor holds no record, that node does these steps:
+of its commit are not in the log yet. The node that leads the coordinator partition first asks its peers who
+holds the session, and offers the call to that peer (section 6.6 of the
+[transaction lifecycle guide](transaction-lifecycle-guide.md)). When no peer serves the call and the anchor
+holds no record, that node does these steps:
 
 1. It reads the range of the anchor and the generation of that range.
 2. It compares the age of the transaction id with the absence window, on its HLC. An older transaction
    answers `MustRetry` with class `Unresolved`, and the node proposes nothing.
-3. It asks each peer whether the peer holds the session. One peer that holds the session stops the
-   procedure with `MustRetry`, class `Unresolved`: that peer can still finish the call. A peer that does not
-   answer counts as a peer that does not hold the session.
+3. When a peer held the session and did not finish the call, it asks the peers again. One peer that still
+   holds the session stops the procedure with `MustRetry`, class `Unresolved`: that peer can still finish the
+   call. A peer that does not answer within 2 seconds counts as a peer that does not hold the session.
 4. It proposes an abort to the log of the anchor partition, fenced at the generation from step 1. The abort
    applies only when the log holds no record of the transaction. It leaves an abort record of class
    `SessionLost` that carries no manifest.

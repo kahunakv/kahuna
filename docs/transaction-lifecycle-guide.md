@@ -703,16 +703,32 @@ commit for its own sessions to its successor, which had no such session, and eac
 client's deadline (~100 indeterminate commits per leader pause under a paused disk).
 
 A leader that receives a commit, rollback, close, working-set query, operation registration or completion for
-a session it does not hold (the session began on the previous leader) offers it to its peers once, in turn;
+a session it does not hold (the session began on the previous leader) looks for the owner among its peers once;
 the owner serves it and every other peer answers unknown. The probe runs whether the request reached the leader
 directly or was forwarded to it, which is how a client's commit arrives when the client talks to the data leader
 rather than to the coordinator leader. The forwarding node never probes. A probe is terminal
 (`ForwardedRequestScope.EnterTerminal`): the peer answers for itself, sends the request to no other node and
 starts no probes of its own. A request therefore costs at most two forwards and one probe of each peer, whichever
-node the caller reached and whether or not any node holds the session. Before the forwarded request was admitted,
+node the caller reached and whether or not any node holds the session. A commit, a rollback and a close cost one
+more call to each peer that answered when no peer holds the session. Before the forwarded request was admitted,
 a commit the data leader forwarded to the new coordinator leader was answered as an unknown transaction, and the
 session's range locks stayed on the data leaders until their lease ran out. The membership roster does not carry
 peers' node ids, so the transaction id cannot name the owner directly.
+
+**A peer that gives no answer.** A machine that is gone gives no error, and the transport gives up on a request to
+it only after 10 s. So a peer has 2 s (`LocatorTransactionOperations.PeerAnswerLimitMs`) for each question that it
+answers from its memory:
+
+- A registration, a completion, a lease renewal and a working-set query go to the peers directly, each within the
+  limit. All of them can be sent again.
+- A commit, a rollback and a close can take longer on the owner. The leader first asks every peer at the same time
+  whether it holds the session, and stops when one says so. Only that peer gets the call, with the full time of the
+  transport. When none holds it, the call goes to the peers that answered, within the limit. A silent peer is skipped.
+
+A silent peer counts as one that did not answer, never as one that holds no session: a completion, a close and a
+lease renewal then answer `MustRetry`. A commit and a rollback go on to §6.6.1. An owner that is alive and silent for
+2 s, after it also lost the coordinator partition, can therefore have its transaction aborted. The record at the
+anchor decides, so its own commit wins when it is first in the log, and finds the abort when it is not.
 
 All of these calls land on the receiver's routed entry point, on both inter-node transports, so the rule above
 holds for a forwarded request as it does for the caller's own. The inbound completion landing point follows the
@@ -746,8 +762,9 @@ A handle with an anchor and no record gets an abort record from the node that le
 partition (`TransactionCoordinator.PresumeAbortFromAbsence`). That node passes a peer check
 (`LostSessionPeerCheck`) to its coordinator only when it searched for the session itself. A node that
 received the call as an offer from the leader passes none, so only one node concludes that the session is
-lost. The check asks each peer for the working set of the session; one peer that returns a working set stops
-the abort.
+lost. When no peer that answered held the session in that search, the check passes at once: a session is never
+created again. When a peer held it and did not finish the call, the check asks every peer again, and one that
+still holds the session stops the abort.
 
 The abort is an `AbortTransactionCommand` with `OnlyIfAbsent` set, a manifest hash of zero and
 `AbsenceWindowMs` set to the effective minimum retention. `TransactionRecordStateMachine` applies it as
