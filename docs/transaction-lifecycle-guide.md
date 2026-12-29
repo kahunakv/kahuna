@@ -196,6 +196,24 @@ fastest clock about one heartbeat behind (500 ms by default in `kahuna-server`, 
 A lead past the maximum clock offset (`--raft-max-clock-offset`, 15 s by default) is not carried: Raft refuses
 the message, and Kahuna refuses the request that holds the timestamp. A commit that must land above such a
 timestamp is refused with the class `ClockOffset` (§12), so the rules below hold for every commit that succeeds.
+
+The wall clock of a coordinator can also jump after the last statement of the transaction. So the leader of each
+written partition checks the commit timestamp before it proposes a prepare or a one-phase bundle:
+
+- A lead over the wall clock of the leader up to the limit is accepted. The leader first moves its own HLC to the
+  timestamp, so a snapshot read at the clock of that leader, after the client has the answer, sees the write.
+- A larger lead is refused, and nothing goes into the log. The coordinator records the abort through the record CAS
+  and does not try again, because a retry carries the same timestamp. When an earlier copy of the attempt
+  committed, the record says so and the answer is `Committed`.
+
+The leader does not check a decision, a settlement, the copy of a range move, or a prepare that the partition
+already has. Those belong to a transaction that can be committed. A leader whose HLC is already above the timestamp
+accepts it at any lead.
+
+A coordinator of an older version does not read this refusal. A refused prepare then ends in the
+abort of the retry loop (`PrepareExhausted`). A refused anchor or one-phase bundle answers `MustRetry`, and
+a retry after the decision deadline aborts the transaction.
+
 These rules state which conflicts between two transactions T1 and T2 the commit timestamps put in order.
 
 **Write-write on one key.** Each mutation of a key has a later commit timestamp than the mutation before it. See
@@ -1285,7 +1303,8 @@ fields of the gRPC and REST commit replies) also names **which arm refused** thr
 node answered for the session, and the transaction was aborted at its record anchor, §6.6.1),
 `SessionExpired` (the session was older than its maximum lifespan when the commit minted its timestamp) or
 `ClockOffset` (a timestamp that the commit must land above leads the wall clock of the coordinator by more than
-the maximum clock offset; nothing was proposed, and a script answers `MustRetry` with the same class) or
+the maximum clock offset, or the commit timestamp leads the wall clock of the leader of a written partition by more
+than that, §6.1.1; nothing was committed, and a script answers `MustRetry` with the same class) or
 `RangeQuiesced` (the move of a key range started while the transaction was in its commit, and the commit was
 aborted so that the move can continue; a script answers `MustRetry` with the same class) on an `Aborted`;
 `SettlementLag`, `Unresolved`, `AdmissionCapacity` or `RangeQuiesced` (a written key or the record anchor lies in

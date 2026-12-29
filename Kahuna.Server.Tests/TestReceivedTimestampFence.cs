@@ -3,8 +3,10 @@ using System.Text;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Replication;
 using Kahuna.Server.Time;
 using Kahuna.Shared.Communication.Rest;
 using Kahuna.Shared.KeyValue;
@@ -314,6 +316,224 @@ public sealed class TestReceivedTimestampFence
         Assert.Equal(CommitRefusalClass.ClockOffset, result.Refusal);
         Assert.Null(await ReadAsync(kahuna, written, KeyValueDurability.Persistent, ct));
         fenced.AssertClockWithinLimit();
+    }
+
+    // ── the leader of a written partition ────────────────────────────────────────────────
+
+    /// <summary>
+    /// Every way in which a prepare reaches the leader of its partition: from a coordinator on this node, and from one
+    /// on another node over the typed operations.
+    /// </summary>
+    public enum PrepareRoute { Prepare, RePrepare, Bundle, OnePhase, StagedAnchor, WirePrepare, WireBundle, WireOnePhase, WireStagedAnchor }
+
+    public static TheoryData<PrepareRoute> PrepareRoutes => [.. Enum.GetValues<PrepareRoute>()];
+
+    [Theory]
+    [MemberData(nameof(PrepareRoutes))]
+    public async Task PrepareWithACommitTimestampPastTheLimit_IsNotProposed(PrepareRoute route)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using FencedNode fenced = await FencedNode.StartAsync(loggerFactory, ct);
+        RawCommit commit = RawCommit.Of(fenced, NewKey(), FarMs);
+        long appended = fenced.Node.Raft.WalAdapter.GetMaxLog(commit.PartitionId);
+
+        using RefusalCounter refusals = new(ReceivedTimestampFence.PreparedCommit);
+        (bool committed, bool acknowledged, PrepareRejectionKind rejection) = await commit.SendAsync(route, ct);
+
+        Assert.False(committed);
+        Assert.False(acknowledged);
+        Assert.Equal(PrepareRejectionKind.ClockOffset, rejection);
+        Assert.True(refusals.Count > 0);
+        fenced.AssertClockWithinLimit();
+
+        // No part of the submission is in the log.
+        Assert.Null(commit.Manager.DurableTransactionRecordStore.Get(commit.TransactionId, 1));
+        Assert.Null(commit.Manager.DurablePreparedIntentStore.Get(commit.Key));
+        Assert.Equal(appended, fenced.Node.Raft.WalAdapter.GetMaxLog(commit.PartitionId));
+    }
+
+    /// <summary>The merge puts the clock of the leader above the timestamp before the entry gets its time.</summary>
+    [Theory]
+    [MemberData(nameof(PrepareRoutes))]
+    public async Task PrepareWithACommitTimestampBelowTheLimit_MovesTheClockOfTheLeaderAboveIt(PrepareRoute route)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using FencedNode fenced = await FencedNode.StartAsync(loggerFactory, ct);
+        RawCommit commit = RawCommit.Of(fenced, NewKey(), leadMs: 10_000);
+
+        (bool committed, bool acknowledged, PrepareRejectionKind rejection) = await commit.SendAsync(route, ct);
+
+        Assert.True(committed);
+        Assert.True(acknowledged);
+        Assert.Equal(PrepareRejectionKind.None, rejection);
+        Assert.Equal(commit.CommitTimestamp, commit.Manager.DurablePreparedIntentStore.Get(commit.Key)!.CommitTimestamp);
+        Assert.True(fenced.Node.Raft.HybridLogicalClock.TrySendOrLocalEvent(1) > commit.CommitTimestamp);
+        fenced.AssertClockWithinLimit();
+    }
+
+    /// <summary>
+    /// The entries that carry the timestamp of a commit that can be durable already pass at any lead: the copy of a range
+    /// move, the settlement and the decision. A prepare that the partition already has keeps its answer, before and after
+    /// its settlement.
+    /// </summary>
+    [Fact]
+    public async Task EntriesOfACommitThatExists_PassAtAnyLead()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using FencedNode fenced = await FencedNode.StartAsync(loggerFactory, ct);
+        RawCommit commit = RawCommit.Of(fenced, NewKey(), FarMs);
+        KeyValuesManager keyValues = commit.Manager.KeyValues;
+
+        using RefusalCounter refusals = new(ReceivedTimestampFence.PreparedCommit);
+
+        // The copy of a range move names no stage. An older node names none either.
+        Assert.True(await keyValues.ReplicateDurableThroughScheduler(
+            commit.PartitionId, ReplicationTypes.PreparedIntent, commit.Prepare, WriteAdmissionClass.Terminal, WriteSubmissionStage.Other, ct));
+        PreparedIntent copied = commit.Manager.DurablePreparedIntentStore.Get(commit.Key)!;
+        Assert.Equal(commit.CommitTimestamp, copied.CommitTimestamp);
+
+        (bool committed, bool acknowledged, _) = await commit.SendAsync(PrepareRoute.WirePrepare, ct);
+        Assert.True(committed);
+        Assert.True(acknowledged);
+
+        // A new prepare of another transaction with the same lead is refused, so the pass above is not a gap in the check.
+        RawCommit other = RawCommit.Of(fenced, commit.Key + "/other", FarMs);
+        Assert.Equal(PrepareRejectionKind.ClockOffset, (await other.SendAsync(PrepareRoute.WirePrepare, ct)).Rejection);
+
+        Assert.True(await keyValues.ReplicateDurableThroughScheduler(
+            commit.PartitionId, ReplicationTypes.TransactionRecord,
+            TransactionRecordStore.SerializeDelta([new AbortTransactionCommand(
+                commit.TransactionId, 1, 0, TransactionAbortClass.RetryableFailure, commit.CommitTimestamp, commit.CommitTimestamp,
+                commit.Key, commit.CommitTimestamp, commit.CommitTimestamp + 5_000, commit.CommitTimestamp)]),
+            WriteAdmissionClass.Terminal, WriteSubmissionStage.Decision, ct));
+        Assert.Equal(TransactionDecision.Abort, commit.Manager.DurableTransactionRecordStore.Get(commit.TransactionId, 1)!.Decision);
+
+        Assert.True(await keyValues.ReplicateDurableThroughScheduler(
+            commit.PartitionId, ReplicationTypes.PreparedIntent,
+            PreparedIntentStore.SerializeDelta(DurableTransactionFinalizer.BuildSettleCommands([copied], commit: false, materializeOnResolve: false)),
+            WriteAdmissionClass.Terminal, WriteSubmissionStage.Settle, ct));
+        Assert.Null(commit.Manager.DurablePreparedIntentStore.Get(commit.Key));
+
+        (committed, acknowledged, PrepareRejectionKind replayed) = await commit.SendAsync(PrepareRoute.WirePrepare, ct);
+        Assert.True(committed);
+        Assert.False(acknowledged);
+        Assert.Equal(PrepareRejectionKind.Settled, replayed);
+
+        fenced.AssertClockWithinLimit();
+    }
+
+    /// <summary>The warning names what an operator needs: the coordinator (the node of the timestamp), the transaction
+    /// and the partition.</summary>
+    [Fact]
+    public async Task RefusedPrepare_IsNamedInTheLog()
+    {
+        const long wall = 1_000_000;
+        ProposeOutcomeStubRaft raft = new() { HybridLogicalClock = new HybridLogicalClock(() => wall) };
+        HLCTimestamp commitTimestamp = new(7, wall + FarMs, 3);
+        HLCTimestamp transactionId = new(7, wall - 5, 0);
+        LineLogger logger = new();
+
+        // The warning is written at most once per second in the process, and other tests of the process write it too.
+        for (int attempt = 0; attempt < 20 && logger.Lines.Count == 0; attempt++)
+        {
+            ReceivedTimestampFence.ReportRefusedPrepare(raft, logger, commitTimestamp, transactionId, partitionId: 42);
+
+            if (logger.Lines.Count == 0)
+                await Task.Delay(300, TestContext.Current.CancellationToken);
+        }
+
+        string line = Assert.Single(logger.Lines);
+        Assert.Contains($"({ReceivedTimestampFence.PreparedCommit}) of transaction {transactionId} on partition 42", line);
+        Assert.Contains(commitTimestamp.ToString(), line);
+        Assert.Contains($"{FarMs} ms", line);
+        Assert.Contains($"{LimitMs} ms", line);
+    }
+
+    private sealed class LineLogger : ILogger<IKahuna>
+    {
+        public readonly List<string> Lines = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Lines.Add(formatter(state, exception));
+    }
+
+    /// <summary>The deltas of one transaction with one write, minted by a coordinator whose clock leads by a given time.</summary>
+    private sealed record RawCommit(
+        KahunaManager Manager, int PartitionId, string Key, HLCTimestamp TransactionId, HLCTimestamp CommitTimestamp, byte[] Init, byte[] Prepare, byte[] Decision)
+    {
+        public static RawCommit Of(FencedNode fenced, string key, long leadMs)
+        {
+            KahunaManager manager = (KahunaManager)fenced.Node.Kahuna;
+            HLCTimestamp transactionId = fenced.WallPlus(-5);
+            HLCTimestamp commitTimestamp = fenced.WallPlus(leadMs);
+            HLCTimestamp deadline = commitTimestamp + 5_000;
+
+            return new RawCommit(
+                manager, manager.KeyValues.LocateDurablePartition(key).PartitionId, key, transactionId, commitTimestamp,
+                TransactionRecordStore.SerializeDelta([new InitializeTransactionCommand(
+                    transactionId, 1, key, key, commitTimestamp, deadline, 0, [new TransactionParticipantRef(key, KeyValueDurability.Persistent)], commitTimestamp, transactionId)]),
+                PreparedIntentStore.SerializeDelta([new PrepareIntentCommand(new PreparedIntent(
+                    transactionId, 1, key, 0, key, commitTimestamp, KeyValueState.Set, "raw"u8.ToArray(), null, 0, HLCTimestamp.Zero, false,
+                    PreparedIntent.UnknownBaseRevision, KeyValueState.Undefined, deadline, PreparedIntentResolution.Pending))]),
+                TransactionRecordStore.SerializeDelta([new CommitTransactionCommand(transactionId, 1, 0, commitTimestamp, commitTimestamp, [key])]));
+        }
+
+        /// <summary>Sends the prepare, and gives the answer that the coordinator reads.</summary>
+        public async Task<(bool Committed, bool Acknowledged, PrepareRejectionKind Rejection)> SendAsync(PrepareRoute route, CancellationToken ct)
+        {
+            KeyValuesManager keyValues = Manager.KeyValues;
+
+            switch (route)
+            {
+                case PrepareRoute.Prepare:
+                case PrepareRoute.RePrepare:
+                {
+                    bool prepared = await keyValues.ReplicateDurableThroughSchedulerFenced(
+                        PartitionId, ReplicationTypes.PreparedIntent, Prepare, [], WriteAdmissionClass.Ordinary,
+                        route == PrepareRoute.Prepare ? WriteSubmissionStage.Prepare : WriteSubmissionStage.RePrepare, ct);
+                    return (prepared, prepared, TakeRejection());
+                }
+
+                case PrepareRoute.Bundle:
+                {
+                    (bool committed, bool acknowledged) = await keyValues.ReplicateDurableBundleThroughSchedulerFenced(PartitionId, Init, Prepare, [], ct);
+                    return (committed, acknowledged, TakeRejection());
+                }
+
+                case PrepareRoute.OnePhase:
+                case PrepareRoute.StagedAnchor:
+                {
+                    DurableOnePhaseReply reply = (await keyValues.ReplicateDurableOnePhaseBundleThroughSchedulerFenced(
+                        PartitionId, null, Init, Prepare, route == PrepareRoute.OnePhase ? Decision : [], TransactionId, 1, CommitTimestamp, [], 0, ct))!.Value;
+                    return (reply.BatchCommitted, reply.PrepareAcknowledged, reply.Rejection);
+                }
+
+                case PrepareRoute.WireOnePhase:
+                case PrepareRoute.WireStagedAnchor:
+                {
+                    DurableOnePhaseWireReply reply = (await Manager.DurableOnePhaseLocal(
+                        PartitionId, Init, Prepare, route == PrepareRoute.WireOnePhase ? Decision : [], TransactionId, 1, CommitTimestamp, [], 0, ct))!.Value;
+                    return (reply.BatchCommitted, reply.PrepareAcknowledged, (PrepareRejectionKind)reply.PrepareRejection);
+                }
+
+                default:
+                {
+                    (string, byte[])[] entries = route == PrepareRoute.WireBundle
+                        ? [(ReplicationTypes.TransactionRecord, Init), (ReplicationTypes.PreparedIntent, Prepare)]
+                        : [(ReplicationTypes.PreparedIntent, Prepare)];
+                    DurableBundleWireReply reply = (await Manager.DurableBundleLocal(
+                        PartitionId, entries, terminal: false, (int)WriteSubmissionStage.Prepare, [], ct))!.Value;
+                    return (reply.BatchCommitted, reply.PrepareAcknowledged, (PrepareRejectionKind)reply.PrepareRejection);
+                }
+            }
+        }
+
+        private PrepareRejectionKind TakeRejection() =>
+            Manager.DurablePreparedIntentStore.TryTakePrepareRejection(TransactionId, 1, Key, out PrepareRejectionKind kind) ? kind : PrepareRejectionKind.None;
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────────────────

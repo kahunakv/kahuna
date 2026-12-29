@@ -43,7 +43,10 @@ public sealed class TestStagedCommitProtocol
         AnswerLost,
 
         /// <summary>It is in no log yet. The test appends it later with <see cref="Group.ReleaseHeld"/>.</summary>
-        Held
+        Held,
+
+        /// <summary>It is in no log: the leader refused the commit timestamp of its prepare and says so.</summary>
+        ClockRefused
     }
 
     /// <summary>One append, as a test sees it before it happens.</summary>
@@ -97,6 +100,12 @@ public sealed class TestStagedCommitProtocol
 
                     case Fate.Held:
                         held.Enqueue((partition, batch));
+                        return (false, false);
+
+                    case Fate.ClockRefused:
+                        foreach ((string type, byte[] data) in batch)
+                            if (type == ReplicationTypes.PreparedIntent)
+                                Intents.RecordPrepareRejectionsForDelta(data, PrepareRejectionKind.ClockOffset);
                         return (false, false);
 
                     case Fate.AnswerLost:
@@ -432,6 +441,54 @@ public sealed class TestStagedCommitProtocol
 
         await node.AfterAnswer!(CancellationToken.None);
         node.AssertEnded(TransactionDecision.Abort);
+    }
+
+    /// <summary>
+    /// A leader does not propose its part because of the commit timestamp, and the other participant accepted. Nothing
+    /// in a log proves the refusal, so the participants are asked when the staged record exists, and the abort then
+    /// removes what the other participant accepted.
+    /// </summary>
+    [Theory]
+    [InlineData(AnchorPartition)]
+    [InlineData(OtherPartition)]
+    public async Task ACommitTimestampThatALeaderRefuses_AbortsAtOnce(int partition)
+    {
+        using Node node = new();
+        node.Group.Fault = append =>
+            append.Partition == partition && append.Stage is (WriteSubmissionStage.Prepare or WriteSubmissionStage.RePrepare) ? Fate.ClockRefused : Fate.Applied;
+
+        DurableFinalizeOutcome outcome = await node.Commit(Input());
+
+        Assert.Equal(DurableFinalizeResult.Aborted, outcome.Result);
+        Assert.Equal(CommitRefusalClass.ClockOffset, outcome.Refusal);
+        Assert.Contains(CommitTimestamp.ToString(), outcome.Reason);
+        Assert.Equal(0, node.Group.CountOf(WriteSubmissionStage.RePrepare));
+        Assert.Equal(partition == OtherPartition, node.Group.CountOf(WriteSubmissionStage.ClosePrepare) > 0);
+
+        await node.AfterAnswer!(CancellationToken.None);
+        node.AssertEnded(TransactionDecision.Abort);
+    }
+
+    /// <summary>
+    /// The first copy of a prepare is in the log and its answer is lost, and the next leader refuses the commit
+    /// timestamp of the second copy. The transaction is committed, and the refusal does not report it as aborted.
+    /// </summary>
+    [Fact]
+    public async Task ACommitTimestampRefusedAfterAnAcceptedCopy_ReportsTheCommit()
+    {
+        using Node node = new();
+        node.Group.Fault = static append =>
+            !IsOtherPrepare(append) ? Fate.Applied
+            : append.Stage == WriteSubmissionStage.Prepare ? Fate.AnswerLost
+            : Fate.ClockRefused;
+
+        DurableFinalizeOutcome outcome = await node.Commit(Input());
+
+        Assert.Equal(DurableFinalizeResult.Committed, outcome.Result);
+        Assert.Equal(1, node.Group.CountOf(WriteSubmissionStage.RePrepare));
+
+        await node.AfterAnswer!(CancellationToken.None);
+        node.AssertEnded(TransactionDecision.Commit);
     }
 
     /// <summary>Another transaction commits a new value of the written key, or of a key that was only read, after

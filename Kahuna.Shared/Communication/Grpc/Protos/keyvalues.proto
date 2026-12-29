@@ -1932,7 +1932,11 @@ message GrpcDurableBundleRequest {
 
 // The two signals of a bundle stay separate: BatchCommitted (the proposal reached Raft; the record is durable)
 // and PrepareAcknowledged (every prepare in it took ownership of its key). PrepareRejection names why an
-// acknowledgement was refused: 0 none, 1 a foreign intent holds the key, 2 the validated base moved.
+// acknowledgement was refused (Kahuna's PrepareRejectionKind values): 0 none, 1 a foreign intent holds the key,
+// 2 the validated base moved, 4 the transaction already settled, 5 the commit timestamp is outside the admission
+// window, 7 the exclusion of a staged prepare is gone, 8 the prepare is closed, 9 the leader did not propose the batch
+// because the commit timestamp leads its wall clock by more than the maximum clock offset. Only 9 goes with a batch
+// that did not commit.
 message GrpcDurableBundleResponse {
   bool BatchCommitted = 1;
   bool PrepareAcknowledged = 2;

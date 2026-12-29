@@ -364,7 +364,9 @@ moving the HLC of the other nodes. It needs Kommander 1.17.1 or later. It applie
 - Raft refuses a peer message whose timestamp leads the wall clock of the receiver by more than the limit.
 - Kahuna refuses a request, a snapshot read or a commit that carries such a timestamp. The request answers
   `MustRetry`. A commit answers as described in the
-  [outcome contract](transaction-lifecycle-guide.md#12-outcome-contract), with the class `ClockOffset`.
+  [outcome contract](transaction-lifecycle-guide.md#12-outcome-contract), with the class `ClockOffset`. The
+  coordinator checks the timestamps that the commit must land above, and the leader of each written partition
+  checks the commit timestamp.
 
 Set the same value on every node. A limit must be above 10000 ms, and a lower one fails the start of the node.
 Embedded hosts set `EmbeddedKahunaOptions.RaftMaxClockOffset` and
@@ -389,11 +391,22 @@ The `source` tag of `kahuna.clock.refusals_total` has these values:
 | `snapshot_read` | The timestamp of a snapshot read |
 | `replaced_head` | The stamp of the value that a write replaces |
 | `commit_floor` | The highest snapshot read that was served over a staged write |
-| `commit` | The highest timestamp that a commit must land above |
+| `commit` | The highest timestamp that a commit must land above, on the coordinator |
+| `prepared_commit` | The commit timestamp of a prepare, on the leader of the written partition |
 
 **A node with a wrong wall clock.** Find the peer that stands out in `raft.clock.peer_offset_ms` on the other
 nodes, and correct its wall clock. Its HLC stays ahead until real time is within the limit of it. Until then
 the node follows but does not lead.
+
+**A coordinator with a fast clock.** Its commits abort with the class `ClockOffset`, and the source
+`prepared_commit` counts on the leaders of the written partitions. The warning of such a leader names the
+transaction, the partition, the commit timestamp, its lead and the limit. The first number of the timestamp is the
+node id of the coordinator: correct the wall clock of that node. A node writes at most one such warning each
+second, and the counter counts every refusal.
+
+A coordinator that also leads the written partition does not refuse its own timestamp, because the limit compares a
+timestamp with the wall clock of the same node. The other replicas refuse its Raft messages, so it cannot commit
+there, and they elect another leader.
 
 **A key that refuses its writes.** The value of the key has a stamp past the limit, so a write to it answers
 `MustRetry` with the source `replaced_head`. Reads of the key continue. The key accepts writes again when real

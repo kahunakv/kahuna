@@ -91,9 +91,10 @@ public enum CommitRefusalClass
     /// starts a new transaction.</summary>
     SessionExpired = 19,
 
-    /// <summary>A timestamp that the commit must land above (the transaction id, the stamp of a staged write, or the
-    /// commit timestamp of a value it read) leads the wall clock of the coordinator by more than the maximum clock
-    /// offset: one of the two nodes has a wrong wall clock. Nothing was proposed or committed. A script answers
+    /// <summary>One of two nodes has a wrong wall clock. Either a timestamp that the commit must land above (the
+    /// transaction id, the stamp of a staged write, or the commit timestamp of a value it read) leads the wall clock of
+    /// the coordinator by more than the maximum clock offset, or the commit timestamp leads the wall clock of the leader
+    /// of a written partition by more than that. Nothing was committed. A script answers
     /// <see cref="KeyValueResponseType.MustRetry"/> and can run again. An interactive session answers
     /// <see cref="KeyValueResponseType.Aborted"/>, and the caller starts a new transaction.</summary>
     ClockOffset = 20

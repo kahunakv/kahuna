@@ -44,13 +44,19 @@ internal enum PrepareRejectionKind
 
     /// <summary>No prepare of the transaction is on the partition, and every replica refuses each later copy (see
     /// <see cref="ClosePrepareCommand"/>). Final.</summary>
-    PrepareClosed = 8
+    PrepareClosed = 8,
+
+    /// <summary>The leader did not propose the prepare: its commit timestamp leads the wall clock of the leader by more
+    /// than the maximum clock offset. It is the only kind that a leader answers for a batch that did not commit. A
+    /// re-drive carries the same timestamp, so the attempt ends in an abort through the record. It proves nothing about
+    /// the log: a copy that an earlier leader proposed can be there. An older origin does not read it, and retries.</summary>
+    ClockOffset = 9
 }
 
 internal static class PrepareRejectionKindExtensions
 {
     /// <summary>Whether <paramref name="kind"/> takes precedence over <paramref name="other"/> when several prepares
-    /// of one attempt were refused for different reasons. The order is None, KeyHeld, AdmissionRefused, ExclusionLost,
+    /// of one attempt were refused for different reasons. The order is None, KeyHeld, ClockOffset, AdmissionRefused, ExclusionLost,
     /// StaleBase, RangeQuiesced, RangeMoved, PrepareClosed, Settled: a settled identity means the transaction already decided, so it outranks
     /// every refusal that would drive an abort.</summary>
     public static bool Outranks(this PrepareRejectionKind kind, PrepareRejectionKind other) => Rank(kind) > Rank(other);
@@ -58,6 +64,7 @@ internal static class PrepareRejectionKindExtensions
     private static int Rank(PrepareRejectionKind kind) => kind switch
     {
         PrepareRejectionKind.KeyHeld => 10,
+        PrepareRejectionKind.ClockOffset => 12,
         PrepareRejectionKind.AdmissionRefused => 15,
         PrepareRejectionKind.ExclusionLost => 17,
         PrepareRejectionKind.StaleBase => 20,
@@ -71,9 +78,14 @@ internal static class PrepareRejectionKindExtensions
 
 /// <summary>A remote partition leader's answer to a forwarded durable bundle. The two signals stay separate:
 /// a committed batch whose prepare was refused must drive a truthful abort (the record exists), while a batch
-/// that never committed is a clean retry with nothing durable. <paramref name="Rejection"/> names the refusal.</summary>
+/// that never committed is a clean retry with nothing durable. <paramref name="Rejection"/> names the refusal. The one
+/// refusal that goes with a batch that did not commit is <see cref="PrepareRejectionKind.ClockOffset"/>.</summary>
 internal readonly record struct DurableBundleReply(bool BatchCommitted, bool PrepareAcknowledged, PrepareRejectionKind Rejection)
 {
+    /// <summary>Whether <see cref="Rejection"/> is an answer about the prepare, which the origin keeps for the finalizer
+    /// that sent it.</summary>
+    public bool NamesRefusal => !PrepareAcknowledged && (BatchCommitted || Rejection == PrepareRejectionKind.ClockOffset);
+
     public DurableBundleWireReply ToWire() => new(BatchCommitted, PrepareAcknowledged, (int)Rejection);
 
     public static DurableBundleReply FromWire(DurableBundleWireReply wire) =>
@@ -124,7 +136,8 @@ internal readonly record struct DurableOnePhaseReply(
 }
 
 /// <summary>The public wire shape of <see cref="DurableBundleReply"/>, for the node and transport contracts:
-/// <paramref name="PrepareRejection"/> is 0 none, 1 a foreign intent holds the key, 2 the validated base moved.</summary>
+/// <paramref name="PrepareRejection"/> carries the internal enum value: 0 none, 1 a foreign intent holds the key, 2 the
+/// validated base moved, 9 the leader did not propose the prepare because of its commit timestamp.</summary>
 public readonly record struct DurableBundleWireReply(bool BatchCommitted, bool PrepareAcknowledged, int PrepareRejection);
 
 /// <summary>The public wire shape of <see cref="DurableOnePhaseReply"/>, for the node and transport contracts:

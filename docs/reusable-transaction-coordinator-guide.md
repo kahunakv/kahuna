@@ -1204,7 +1204,8 @@ Durable-path health is also exposed as metrics: `late_commit_rejections` (a comm
 its decision deadline), `deadline_expiry_aborts` (recovery presume-aborting an undecided record whose
 deadline passed), `deadline_extensions{outcome}` (lease renewals by live finalizes),
 `prepare_retry_loops{outcome}` (how each contended prepare loop ended, including `deadline_lapsed` for a
-settlement-lag wait that answered `MustRetry` without an abort), and the `decision_deadline_margin_ms`
+settlement-lag wait that answered `MustRetry` without an abort, and `clock_offset` for a commit timestamp that a
+partition leader refused), and the `decision_deadline_margin_ms`
 histogram (the adaptive margin being chosen). A rising rejection/expiry rate is the signal to widen the
 deadline configuration; a rising `extended` rate shows the healthy commits the frozen deadline alone
 would have presumed aborted.

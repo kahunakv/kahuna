@@ -563,6 +563,19 @@ internal sealed partial class PreparedIntentStore
         return false;
     }
 
+    /// <summary>
+    /// Whether this node already applied a prepare of the transaction of <paramref name="intent"/> on its key: the
+    /// intent is present, or its leg settled. A re-driven copy of it installs nothing new.
+    /// </summary>
+    internal bool HasAppliedPrepare(int partitionId, PreparedIntent intent)
+    {
+        if (GetByIdentity(intent.TransactionId, intent.Epoch, intent.Key) is not null)
+            return true;
+
+        lock (applyGate)
+            return IsSettledIdentityOnThisNode(partitionId, intent, out _);
+    }
+
     private static bool IsSettledWithinRetention(HLCTimestamp settledAt, HLCTimestamp watermark) =>
         settledAt.L >= watermark.L - SettledIdentityRetentionMs;
 

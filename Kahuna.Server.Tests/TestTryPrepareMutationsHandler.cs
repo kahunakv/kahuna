@@ -91,10 +91,44 @@ public sealed class TestTryPrepareMutationsHandler : RaftTrackingTest
         Assert.Null(entry.WriteIntent!.RecordAnchorKey);
     }
 
+    /// <summary>
+    /// A prefix lock of another transaction ends on the clock of the actor that holds it. A commit id from a coordinator
+    /// whose clock leads does not end it, and a commit id from one that lags does not extend it.
+    /// </summary>
+    [Theory]
+    [InlineData(30_000, 60_000, true)]
+    [InlineData(30_000, 0, true)]
+    [InlineData(-1, 0, false)]
+    [InlineData(-1, -5_000, false)]
+    public async Task Prepare_JudgesTheForeignPrefixLockAtTheClockOfTheActor(int leaseLeftMs, int commitIdLeadMs, bool held)
+    {
+        (TryPrepareMutationsHandler handler, KeyValueContext context, RaftManager raft) = CreateHandler();
+        int node = raft.GetLocalNodeId();
+
+        HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(node);
+        HLCTimestamp txId = new(node, now.L - 10_000, 0);
+        HLCTimestamp commitId = new(node + 1, now.L + commitIdLeadMs, now.C);
+
+        KeyValueEntry entry = SeedPreparableEntry(context, "locked/key", txId, revision: 5, lastModified: txId, bucket: "locked");
+        context.LocksByPrefix["locked"] = new()
+        {
+            TransactionId = new(node, now.L - 5_000, 0),
+            AcquiredAt = new(node, now.L - 5_000, 0),
+            Expires = new(node, now.L + leaseLeftMs, 0)
+        };
+
+        KeyValueResponse resp = await handler.Execute(
+            MakePrepare("locked/key", txId, commitId, KeyValueDurability.Ephemeral, recordAnchorKey: null));
+
+        Assert.Equal(held ? KeyValueResponseType.MustRetry : KeyValueResponseType.Prepared, resp.Type);
+        Assert.Equal(held, context.LocksByPrefix.ContainsKey("locked"));
+        Assert.Equal(held, entry.WriteIntent is null);
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────────────────
 
     private static KeyValueEntry SeedPreparableEntry(
-        KeyValueContext context, string key, HLCTimestamp txId, long revision, HLCTimestamp lastModified)
+        KeyValueContext context, string key, HLCTimestamp txId, long revision, HLCTimestamp lastModified, string? bucket = null)
     {
         KeyValueMvccEntry mvcc = new()
         {
@@ -107,7 +141,7 @@ public sealed class TestTryPrepareMutationsHandler : RaftTrackingTest
 
         KeyValueEntry entry = new()
         {
-            Bucket = null,
+            Bucket = bucket,
             Value = [1, 2, 3],
             Revision = revision,
             FlushedRevision = revision,

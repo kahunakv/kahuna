@@ -95,7 +95,10 @@ nothing on any replica, and its writer gets a retryable answer:
   interactive session answers `Aborted` with that class, and the client starts a new transaction.
 
 A transaction is refused when its commit takes longer than L to reach a participant's log, or when its
-coordinator's clock runs more than L behind (or more than 5 s ahead of) the participant's leader. A larger L
+coordinator's clock runs more than L behind the participant's leader. A coordinator whose clock leads is not
+refused by the 5 s bound: the leader moves its clock to the commit timestamp before it proposes the entry, and
+refuses a lead past the maximum clock offset with the class `ClockOffset` (see
+[Commit timestamp order](transaction-lifecycle-guide.md#611-commit-timestamp-order)). A larger L
 refuses fewer commits and holds the watermark further behind: W trails the newest entry by about L. On an idle
 partition the leader proposes an empty tick entry about every L/2 (between 100 ms and 1 s), so the watermark
 keeps moving with no writes. A pending durable intent holds W below its commit timestamp until it settles.

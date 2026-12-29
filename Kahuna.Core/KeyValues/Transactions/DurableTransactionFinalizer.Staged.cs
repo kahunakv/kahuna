@@ -93,6 +93,10 @@ internal sealed partial class DurableTransactionFinalizer
             input.AnchorPartitionId, null, initDelta, prepareDelta, [],
             input.TransactionId, input.Epoch, opId, anchor.Fences, 0, cancellationToken).ConfigureAwait(false);
 
+        // The prepare loop reads this refusal from the store of this node too, although no batch committed.
+        if (reply is { BatchCommitted: false, Rejection: Writes.PrepareRejectionKind.ClockOffset })
+            intentStore.RecordPrepareRejectionsForDelta(prepareDelta, Writes.PrepareRejectionKind.ClockOffset);
+
         if (reply is not { BatchCommitted: true } applied)
             return (false, false, null);
 

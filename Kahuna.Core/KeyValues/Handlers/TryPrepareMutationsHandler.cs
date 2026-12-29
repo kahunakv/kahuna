@@ -81,10 +81,12 @@ internal sealed class TryPrepareMutationsHandler : BaseHandler
         {
             if (intent.TransactionId != message.TransactionId)
             {
-                // Liveness is evaluated at the commit id rather than at a fresh clock read. The coordinator
-                // mints that timestamp at prepare, so it tracks this actor's clock closely enough for both
-                // the deadline comparison and the age the session-owned ceiling measures.
-                if (KeyValueWriteIntentLease.IsLive(context, entry.Bucket, intent, message.CommitId))
+                // The clock of this actor gave the lock its lease, so the same clock judges it. The commit id
+                // comes from the clock of the coordinator: one that leads would end the lock of another
+                // transaction before its time.
+                HLCTimestamp now = context.Raft.HybridLogicalClock.TrySendOrLocalEvent(context.Raft.GetLocalNodeId());
+
+                if (KeyValueWriteIntentLease.IsLive(context, entry.Bucket, intent, now))
                     return new(KeyValueResponseType.MustRetry, 0);
 
                 context.LocksByPrefix.Remove(entry.Bucket);

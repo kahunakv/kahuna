@@ -181,6 +181,27 @@ internal sealed partial class DurableTransactionFinalizer
         return Writes.PrepareRejectionKind.None;
     }
 
+    /// <summary>
+    /// Whether the leader of a participant that did not acknowledge its prepare refused to propose it because of the
+    /// frozen commit timestamp. Takes the recorded refusals of these participants.
+    /// </summary>
+    private bool AnyLeaderRefusedCommitTimestamp(DurableFinalizeInput input, bool[] acknowledged)
+    {
+        bool refused = false;
+
+        for (int i = 0; i < input.Partitions.Count; i++)
+        {
+            if (!acknowledged[i] && ClassifyPrepareRefusal(input, input.Partitions[i]) == Writes.PrepareRejectionKind.ClockOffset)
+                refused = true;
+        }
+
+        return refused;
+    }
+
+    /// <summary>The reason of an abort for <see cref="Writes.PrepareRejectionKind.ClockOffset"/>.</summary>
+    private static string ClockOffsetReason(DurableFinalizeInput input) =>
+        $"The commit timestamp {input.CommitTimestamp} leads the wall clock of the leader of a written partition by more than the maximum clock offset, so the leader did not propose the prepare";
+
     private bool IsKeyQuiescedSafe(string key)
     {
         try

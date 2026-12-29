@@ -9,6 +9,7 @@ using Kahuna.Server.Communication.Internode;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Replication;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Writes;
@@ -160,7 +161,7 @@ internal sealed class DurableReplicationGateway
 
         if (typed is { } reply)
         {
-            if (reply.BatchCommitted && !reply.PrepareAcknowledged && logType == ReplicationTypes.PreparedIntent)
+            if (reply.NamesRefusal && logType == ReplicationTypes.PreparedIntent)
                 preparedIntentStore.RecordPrepareRejectionsForDelta(data, reply.Rejection);
 
             return reply.BatchCommitted && reply.PrepareAcknowledged;
@@ -351,8 +352,62 @@ internal sealed class DurableReplicationGateway
         return await ReplicateDurableLocal(partitionId, logType, data, admissionClass, stage, fences, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Whether this leader can propose <paramref name="prepareDelta"/>: no prepare that is new to the partition carries a
+    /// commit timestamp that leads the wall clock of this node by more than the maximum clock offset. An accepted
+    /// timestamp is merged into the clock of this node.
+    ///
+    /// <para>The coordinator mints the commit timestamp on its own clock, and the row keeps it. A stamp ahead of the clock
+    /// of the leader is invisible to each snapshot read at that clock, although the client got the acknowledgement. The
+    /// merge puts the clock of the leader, and with it the time of the log entry, above the stamp.</para>
+    ///
+    /// <para>Only a stage that creates a commit is judged. A decision, a settlement or the copy of a range move carries
+    /// the timestamp of a commit that can be durable already, and a refusal would strand it. For the same reason a
+    /// prepare that this node already applied passes, and its apply answers it. The untyped forward of an older node
+    /// names no stage, so it is not judged.</para>
+    /// </summary>
+    private bool AcceptsCommitTimestamp(int partitionId, WriteSubmissionStage stage, byte[] prepareDelta)
+    {
+        if (stage is not (WriteSubmissionStage.Prepare or WriteSubmissionStage.RePrepare or WriteSubmissionStage.OnePhase))
+            return true;
+
+        // Bytes that are not a delta carry no timestamp to judge. The proposal and the apply handle them as before.
+        if (!PreparedIntentStore.TryGetCommandsToPropose(prepareDelta, out PreparedIntentCommand[]? commands))
+            return true;
+
+        HLCTimestamp highest = HLCTimestamp.Zero;
+        foreach (PreparedIntentCommand command in commands)
+        {
+            if (command is PrepareIntentCommand prepare && prepare.Intent.CommitTimestamp > highest)
+                highest = prepare.Intent.CommitTimestamp;
+        }
+
+        if (highest.L == 0 || ReceivedTimestampFence.TryMergePreparedCommit(raft, highest))
+            return true;
+
+        foreach (PreparedIntentCommand command in commands)
+        {
+            if (command is not PrepareIntentCommand { Intent: { } intent }
+                || intent.CommitTimestamp.L == 0
+                || preparedIntentStore.HasAppliedPrepare(partitionId, intent)
+                || ReceivedTimestampFence.TryMergePreparedCommit(raft, intent.CommitTimestamp))
+                continue;
+
+            ReceivedTimestampFence.ReportRefusedPrepare(raft, logger, intent.CommitTimestamp, intent.TransactionId, partitionId);
+            return false;
+        }
+
+        return true;
+    }
+
     private async Task<bool> ReplicateDurableLocal(int partitionId, string logType, byte[] data, Writes.WriteAdmissionClass admissionClass, WriteSubmissionStage stage, IReadOnlyList<RangeFence> fences, CancellationToken cancellationToken)
     {
+        if (logType == ReplicationTypes.PreparedIntent && !AcceptsCommitTimestamp(partitionId, stage, data))
+        {
+            preparedIntentStore.RecordPrepareRejectionsForDelta(data, PrepareRejectionKind.ClockOffset);
+            return false;
+        }
+
         TaskCompletionSource<bool> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // Term fence: the term read here, under the leadership that admitted this write, is compared by
@@ -386,7 +441,9 @@ internal sealed class DurableReplicationGateway
     /// <para>Returns two independent signals the caller cannot fold into one: <c>BatchCommitted</c> — the proposal
     /// reached Raft, so the record is durably initialized (Undecided); and <c>PrepareAcknowledged</c> — the anchor
     /// prepare took ownership of its key. A committed batch with a rejected prepare must drive a truthful abort
-    /// (the record exists), whereas a batch that never committed is a clean retry with nothing durable.</para>
+    /// (the record exists), whereas a batch that never committed is a clean retry with nothing durable. A leader that
+    /// did not propose the bundle because of its commit timestamp also answers "not committed", and the intent store of
+    /// this node then holds <see cref="PrepareRejectionKind.ClockOffset"/> for each prepare.</para>
     /// </summary>
     internal async Task<(bool BatchCommitted, bool PrepareAcknowledged)> ReplicateDurableBundleThroughSchedulerFenced(
         int partitionId, byte[] recordInitDelta, byte[] anchorPrepareDelta, IReadOnlyList<RangeFence> fences, CancellationToken cancellationToken)
@@ -410,7 +467,7 @@ internal sealed class DurableReplicationGateway
                 if (reply.BatchCommitted)
                     transactionRecordStore.Project(partitionId, recordInitDelta);
 
-                if (reply.BatchCommitted && !reply.PrepareAcknowledged)
+                if (reply.NamesRefusal)
                     preparedIntentStore.RecordPrepareRejectionsForDelta(anchorPrepareDelta, reply.Rejection);
 
                 return (reply.BatchCommitted, reply.PrepareAcknowledged);
@@ -509,6 +566,12 @@ internal sealed class DurableReplicationGateway
 
             if (actualLeader is null)
                 return new DurableBundleWireReply(false, false, 0);
+        }
+
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if (entries[i].LogType == ReplicationTypes.PreparedIntent && !AcceptsCommitTimestamp(partitionId, submissionStage, entries[i].Payload))
+                return new DurableBundleReply(false, false, PrepareRejectionKind.ClockOffset).ToWire();
         }
 
         // Term fence, see ReplicateDurableLocal.
@@ -871,6 +934,11 @@ internal sealed class DurableReplicationGateway
 
         long expectedTerm = exclusionTerm != 0 ? exclusionTerm : currentTerm;
 
+        WriteSubmissionStage stage = decisionDelta.Length == 0 ? WriteSubmissionStage.Prepare : WriteSubmissionStage.OnePhase;
+
+        if (!AcceptsCommitTimestamp(partitionId, stage, anchorPrepareDelta))
+            return NotCommittedOnePhaseReply with { Rejection = PrepareRejectionKind.ClockOffset };
+
         TaskCompletionSource<bool> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         RaftProposalEntry[] commit;
@@ -913,7 +981,7 @@ internal sealed class DurableReplicationGateway
             // capacity rejection here is a clean retry — the Terminal reserve stays dedicated to finishing
             // transactions that already hold durable intents.
             Writes.WriteAdmissionClass.Ordinary,
-            decisionDelta.Length == 0 ? WriteSubmissionStage.Prepare : WriteSubmissionStage.OnePhase,
+            stage,
             (batchPartitionId, batchEntries, entryLogIndices) => AwaitDurableEntriesAppliedAsync(batchPartitionId, batchEntries, entryLogIndices, cancellationToken),
             fences);
 
@@ -962,6 +1030,12 @@ internal sealed class DurableReplicationGateway
     private async Task<(bool BatchCommitted, bool PrepareAcknowledged)> ReplicateDurableBundleLocal(
         int partitionId, byte[] recordInitDelta, byte[] anchorPrepareDelta, IReadOnlyList<RangeFence> fences, CancellationToken cancellationToken)
     {
+        if (!AcceptsCommitTimestamp(partitionId, WriteSubmissionStage.Prepare, anchorPrepareDelta))
+        {
+            preparedIntentStore.RecordPrepareRejectionsForDelta(anchorPrepareDelta, PrepareRejectionKind.ClockOffset);
+            return (false, false);
+        }
+
         TaskCompletionSource<bool> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // Term fence, see ReplicateDurableLocal.

@@ -44,7 +44,11 @@ internal enum PrepareRetryLoopOutcome
 
     /// <summary>A staged prepare reached the log in another term than the one in which its leader confirmed the
     /// write intents of the transaction: they were lost with that leader, and the finalize aborted.</summary>
-    ExclusionLost
+    ExclusionLost,
+
+    /// <summary>A leader did not propose a prepare because the frozen commit timestamp leads its wall clock by more
+    /// than the maximum clock offset, and the finalize aborted the attempt retryably.</summary>
+    ClockOffset
 }
 
 /// <summary>What a decision-deadline renewal attempt did; the tag of <see cref="DurableTransactionMetrics.DeadlineExtensions"/>.</summary>
@@ -2169,6 +2173,7 @@ internal static class DurableTransactionMetrics
     private static readonly KeyValuePair<string, object?> LoopOutcomeRecordDecided = new("outcome", "record_decided");
     private static readonly KeyValuePair<string, object?> LoopOutcomeAdmissionRefused = new("outcome", "admission_refused");
     private static readonly KeyValuePair<string, object?> LoopOutcomeExclusionLost = new("outcome", "exclusion_lost");
+    private static readonly KeyValuePair<string, object?> LoopOutcomeClockOffset = new("outcome", "clock_offset");
     private static readonly KeyValuePair<string, object?> LoopOutcomeRangeQuiesced = new("outcome", "range_quiesced");
 
     internal static void PrepareRetryLoopEnded(PrepareRetryLoopOutcome outcome) =>
@@ -2184,6 +2189,7 @@ internal static class DurableTransactionMetrics
             PrepareRetryLoopOutcome.AdmissionRefused => LoopOutcomeAdmissionRefused,
             PrepareRetryLoopOutcome.ExclusionLost => LoopOutcomeExclusionLost,
             PrepareRetryLoopOutcome.RangeQuiesced => LoopOutcomeRangeQuiesced,
+            PrepareRetryLoopOutcome.ClockOffset => LoopOutcomeClockOffset,
             _ => LoopOutcomeExhausted
         });
 

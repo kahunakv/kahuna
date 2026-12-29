@@ -230,6 +230,15 @@ internal sealed partial class DurableTransactionFinalizer
 
         Writes.DurableOnePhaseReply reply = proposed.Value;
 
+        // The leader did not propose the bundle because of its commit timestamp, and a retry carries the same one. The
+        // abort goes through the record: an earlier copy of the bundle can be in the log, and its commit then wins.
+        if (reply is { BatchCommitted: false, Rejection: Writes.PrepareRejectionKind.ClockOffset })
+        {
+            timeline?.Enter(CommitCallStage.Decision);
+            return (await DecideAsync(input, commit: false, TransactionAbortClass.RetryableFailure, opId, cancellationToken,
+                CommitRefusalClass.ClockOffset, ClockOffsetReason(input)).ConfigureAwait(false), OnePhaseFallbackReason.None);
+        }
+
         // Nothing durable — a clean retry, exactly as a failed 2PC record init.
         if (!reply.BatchCommitted)
             return (Retry(), OnePhaseFallbackReason.None);

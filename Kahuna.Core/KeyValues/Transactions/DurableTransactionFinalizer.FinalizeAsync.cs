@@ -320,6 +320,9 @@ internal sealed partial class DurableTransactionFinalizer
         // with its prepares: an attempt that finds another state never answers a commit from the prepares.
         TransactionDecision? stagedRecord = null;
 
+        // The leader of a participant did not propose its prepare because of the frozen commit timestamp.
+        bool clockRefused = false;
+
         if (anchorIndex >= 0)
         {
             Task<(bool BatchCommitted, bool PrepareAcknowledged)> anchorBundleTask;
@@ -359,20 +362,26 @@ internal sealed partial class DurableTransactionFinalizer
             ((bool BatchCommitted, bool PrepareAcknowledged) anchorResult, bool[] otherResults) =
                 await AwaitRenewingLeaseAsync(AwaitFirstPrepareAsync(anchorBundleTask, otherPrepareTasks), input, lease, opId, cancellationToken).ConfigureAwait(false);
 
-            // The record init and anchor prepare committed atomically. If the batch never committed, nothing is
-            // durable — a clean retry, exactly as a standalone init failure was. A decision must NOT be written here:
-            // an abort against an absent record creates a tombstone that would poison a same-identity retry.
-            if (!anchorResult.BatchCommitted)
-                return Retry();
-
-            // The record is durably initialized. Fold the anchor prepare's own acknowledgement in with the others;
-            // a rejected anchor prepare (another transaction owns the anchor key) drops allPrepared and drives the
-            // truthful abort below, exactly as a rejected non-anchor prepare does.
+            // Fold the anchor prepare's own acknowledgement in with the others; a rejected anchor prepare (another
+            // transaction owns the anchor key) drops allPrepared and drives the truthful abort below, exactly as a
+            // rejected non-anchor prepare does.
             acknowledged[anchorIndex] = anchorResult.PrepareAcknowledged;
             for (int i = 0, other = 0; i < input.Partitions.Count; i++)
             {
                 if (i != anchorIndex)
                     acknowledged[i] = otherResults[other++];
+            }
+
+            // The record init and anchor prepare committed atomically. If the batch never committed, the record is not
+            // durable — a clean retry, exactly as a standalone init failure was. A decision must NOT be written here:
+            // an abort against an absent record creates a tombstone that would poison a same-identity retry. A refused
+            // commit timestamp is the exception: every retry of the identity carries it, and the tombstone lets the
+            // resolution below remove the prepares that other participants already accepted.
+            if (!anchorResult.BatchCommitted)
+            {
+                clockRefused = AnyLeaderRefusedCommitTimestamp(input, acknowledged);
+                if (!clockRefused)
+                    return Retry();
             }
 
             allPrepared = AllAcknowledged(acknowledged);
@@ -460,7 +469,7 @@ internal sealed partial class DurableTransactionFinalizer
         BlockerHelpResult lastHelp = BlockerHelpResult.NotInspected;
         List<int> unacknowledged = new(input.Partitions.Count);
 
-        while (!allPrepared && !recordDecided && !stagedRecordMissing && !cancellationToken.IsCancellationRequested)
+        while (!allPrepared && !recordDecided && !stagedRecordMissing && !clockRefused && !cancellationToken.IsCancellationRequested)
         {
             unacknowledged.Clear();
             for (int i = 0; i < input.Partitions.Count; i++)
@@ -496,12 +505,16 @@ internal sealed partial class DurableTransactionFinalizer
                     case Writes.PrepareRejectionKind.AdmissionRefused:
                         admissionRefused = true;
                         break;
+
+                    case Writes.PrepareRejectionKind.ClockOffset:
+                        clockRefused = true;
+                        break;
                 }
 
                 unacknowledged.Add(i);
             }
 
-            if (staleBase || rangeMoved || rangeQuiesced || identitySettled || admissionRefused || exclusionLost)
+            if (staleBase || rangeMoved || rangeQuiesced || identitySettled || admissionRefused || exclusionLost || clockRefused)
                 break;
 
             // The round budget of a live or unclassified conflict is spent: give up before another helping pass.
@@ -629,6 +642,7 @@ internal sealed partial class DurableTransactionFinalizer
                 : recordDecided ? PrepareRetryLoopOutcome.RecordDecided
                 : staleBase ? PrepareRetryLoopOutcome.StaleBase
                 : exclusionLost ? PrepareRetryLoopOutcome.ExclusionLost
+                : clockRefused && !admissionRefused ? PrepareRetryLoopOutcome.ClockOffset
                 : admissionRefused || stagedRecordMissing ? PrepareRetryLoopOutcome.AdmissionRefused
                 : rangeMoved ? PrepareRetryLoopOutcome.RangeMoved
                 : rangeQuiesced ? PrepareRetryLoopOutcome.RangeQuiesced
@@ -772,6 +786,12 @@ internal sealed partial class DurableTransactionFinalizer
                 refusal = CommitRefusalClass.LostLock;
                 reason = "A participant changed leader after the commit-time checks, and the write intents and locks there were lost with it";
             }
+            else if (!allPrepared && clockRefused && !admissionRefused)
+            {
+                // The abort is retryable: the client's retry mints a new commit timestamp.
+                refusal = CommitRefusalClass.ClockOffset;
+                reason = ClockOffsetReason(input);
+            }
             else if (!allPrepared && (admissionRefused || stagedRecordMissing))
             {
                 // Every replica applied the prepare as a no-op, and a re-drive carries the same frozen commit
@@ -815,7 +835,8 @@ internal sealed partial class DurableTransactionFinalizer
                 refusal = validation == TransactionAbortClass.LostExclusion ? CommitRefusalClass.LostLock : CommitRefusalClass.Conflict;
 
             // These refusals of a staged prepare are final on every replica, so the abort carries the proof. Any other
-            // end of a staged attempt asks the participants.
+            // end of a staged attempt asks the participants. That includes a refused commit timestamp: the leader wrote
+            // nothing to the log, where an earlier copy of the prepare can be.
             outcome = await DecideAsync(input, commit: false, abortClass, opId, cancellationToken, refusal, reason,
                 prepareRefused: stagedTerms is not null && !allPrepared && (staleBase || exclusionLost || admissionRefused)).ConfigureAwait(false);
         }

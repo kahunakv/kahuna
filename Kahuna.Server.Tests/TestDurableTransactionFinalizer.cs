@@ -3228,6 +3228,118 @@ public sealed class TestDurableTransactionFinalizer
     }
 
     /// <summary>
+    /// The leader of one of two partitions refuses the commit timestamp before it proposes the prepare, and the other
+    /// prepare is durable. The attempt records an abort at once: a retry carries the same timestamp. The abort removes
+    /// the durable prepare. It also ends the case where the anchor refused, whose record did not exist before.
+    /// </summary>
+    [Theory]
+    [InlineData(5, true)]
+    [InlineData(6, true)]
+    [InlineData(5, false)]
+    [InlineData(6, false)]
+    public async Task CommitTimestampRefusedByOneLeader_AbortsAtOnce_AndRemovesTheDurablePrepare(int refusing, bool bundled)
+    {
+        Seam seam = new();
+        (DurableTransactionFinalizer finalizer, TransactionRecordStore records, PreparedIntentStore intents) = bundled ? BuildBundled(seam) : Build(seam);
+        HLCTimestamp txId = Ts(1000);
+        string refusedKey = refusing == 5 ? "acct/1" : "acct/2";
+        int prepares = 0;
+
+        bool Refuse(int partition)
+        {
+            if (partition != refusing || Interlocked.Increment(ref prepares) > 1)
+                return false;
+
+            intents.RecordPrepareRejection(txId, 1, refusedKey, PrepareRejectionKind.ClockOffset);
+            return true;
+        }
+
+        seam.FailBundleBatch = Refuse;
+        seam.Fail = (partition, type) => type == ReplicationTypes.PreparedIntent && Refuse(partition);
+
+        using MetricCapture capture = MetricCapture.OfThisFlow("outcome", "kahuna.durable_tx.prepare_retry_loops", "kahuna.durable_tx.finalize_prepare_retries");
+
+        DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(
+            Input(txId, 1, (5, "acct/1"), (6, "acct/2")), Validate(true), opId: Ts(2000), CancellationToken.None);
+
+        Assert.Equal(DurableFinalizeResult.Aborted, outcome.Result);
+        Assert.Equal(TransactionAbortClass.RetryableFailure, outcome.AbortClass);
+        Assert.Equal(CommitRefusalClass.ClockOffset, outcome.Refusal);
+        Assert.Equal(TransactionDecision.Abort, records.Get(txId, 1)!.Decision);
+        Assert.Equal(0, intents.Count);
+        Assert.Equal([0], capture.Samples("kahuna.durable_tx.finalize_prepare_retries"));
+        Assert.Equal(1, capture.Total("kahuna.durable_tx.prepare_retry_loops", "clock_offset"));
+    }
+
+    /// <summary>
+    /// A leader that names no refusal (it answers an origin that cannot read it) gives the old behavior: the anchor's
+    /// refusal is a clean retry with no decision, and a refusal elsewhere ends in an abort when the rounds are spent.
+    /// </summary>
+    [Theory]
+    [InlineData(5)]
+    [InlineData(6)]
+    public async Task CommitTimestampRefusal_ThatTheOriginCannotRead_IsNeverReportedAsACommit(int refusing)
+    {
+        Seam seam = new();
+        (DurableTransactionFinalizer finalizer, TransactionRecordStore records, PreparedIntentStore intents) = BuildBundled(seam);
+        HLCTimestamp txId = Ts(1000);
+        DurableFinalizeInput input = Input(txId, 1, (5, "acct/1"), (6, "acct/2"));
+
+        bool deciding = false;
+        seam.FailBundleBatch = partition => partition == refusing;
+        seam.Fail = (partition, type) => !deciding && partition == refusing && type == ReplicationTypes.PreparedIntent;
+        seam.OnDelta = _ => deciding |= records.Get(txId, 1)?.Decision == TransactionDecision.Abort;
+
+        DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(input, Validate(true), opId: Ts(2000), CancellationToken.None);
+
+        if (refusing == 5)
+        {
+            Assert.Equal(DurableFinalizeResult.MustRetry, outcome.Result);
+            Assert.Null(records.Get(txId, 1));
+
+            // What the coordinator does with a retry past the decision deadline.
+            outcome = await finalizer.FenceAbandonedAsync(input, Ts(9001), CancellationToken.None);
+        }
+
+        Assert.Equal(DurableFinalizeResult.Aborted, outcome.Result);
+        Assert.Equal(TransactionDecision.Abort, records.Get(txId, 1)!.Decision);
+        Assert.Equal(0, intents.Count);
+    }
+
+    /// <summary>
+    /// The leader refuses the commit timestamp of a one-phase bundle. With nothing in the log the attempt records an
+    /// abort. When an earlier copy of the bundle is in the log, its commit is the outcome.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnePhase_CommitTimestampRefused_AbortsUnlessAnEarlierCopyCommitted(bool earlierCopyCommitted)
+    {
+        (TransactionRecordStore records, PreparedIntentStore intents) = StoresWithProbe();
+        Seam seam = new() { Records = records, Intents = intents };
+        DurableTransactionFinalizer.ReplicateOnePhaseBundleDelegate apply = OnePhase(records, intents);
+
+        DurableTransactionFinalizer finalizer = new(NodeClock.System, records, intents, seam.Replicate,
+            replicateOnePhaseBundle: async (partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct) =>
+            {
+                if (earlierCopyCommitted)
+                    await apply(partitionId, settleDelta, initDelta, prepareDelta, decisionDelta, transactionId, epoch, opId, fences, expectedTerm, ct);
+
+                return new DurableOnePhaseReply(
+                    false, false, PrepareRejectionKind.ClockOffset, false, TransactionDecision.Undecided, TransactionAbortClass.None, BundledCommitVerdict.Admit);
+            });
+
+        HLCTimestamp txId = Ts(1000);
+        DurableFinalizeOutcome outcome = await finalizer.FinalizeAsync(
+            Input(txId, 1, (5, "acct/1")), Validate(true), opId: Ts(2000), CancellationToken.None);
+
+        Assert.Equal(earlierCopyCommitted ? DurableFinalizeResult.Committed : DurableFinalizeResult.Aborted, outcome.Result);
+        Assert.Equal(earlierCopyCommitted ? TransactionDecision.Commit : TransactionDecision.Abort, records.Get(txId, 1)!.Decision);
+        Assert.Equal(earlierCopyCommitted ? CommitRefusalClass.None : CommitRefusalClass.ClockOffset, outcome.Refusal);
+        Assert.Equal(0, intents.Count);
+    }
+
+    /// <summary>
     /// A refused participant whose range no longer routes the key to the frozen partition can never accept this
     /// frozen input: the loop ends with a clean retry (nothing decided is durable; the record stays Undecided for
     /// the abandoned-attempt fence or a fresh freeze) instead of eight futile rounds and a retryable abort.

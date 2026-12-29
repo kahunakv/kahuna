@@ -408,26 +408,31 @@ internal sealed partial class PreparedIntentStore
     internal static void ForgetProposedCommands(byte[] delta) => locallyProposedDeltas.Forget(delta);
 
     /// <summary>
+    /// The decoded commands of <paramref name="delta"/>, for the node that is about to propose it. False when the bytes
+    /// are not a delta. A delta that this node serialized answers from its commands. One that another node sent is
+    /// decoded here, and each later call and the apply of these same bytes on this node reuse the decoded commands.
+    /// </summary>
+    internal static bool TryGetCommandsToPropose(byte[] delta, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out PreparedIntentCommand[]? commands)
+    {
+        if (locallyProposedDeltas.TryPeek(delta, out commands))
+            return true;
+
+        if (!TryGetProposedCommands(delta, out commands))
+            return false;
+
+        locallyProposedDeltas.Register(delta, commands);
+        return true;
+    }
+
+    /// <summary>
     /// Adds the key of every intent that <paramref name="delta"/> prepares, resolves or removes to
-    /// <paramref name="keys"/>, for the node that proposes it. False when the bytes are not a delta. A delta that this
-    /// node serialized answers from its commands. One that another node sent is decoded here, and the apply of these
-    /// same bytes on this node reuses the decoded commands.
+    /// <paramref name="keys"/>, for the node that proposes it. False when the bytes are not a delta. See
+    /// <see cref="TryGetCommandsToPropose"/> for the decode.
     /// </summary>
     internal static bool TryCollectKeys(byte[] delta, List<string> keys)
     {
-        if (!locallyProposedDeltas.TryPeek(delta, out PreparedIntentCommand[]? commands))
-        {
-            try
-            {
-                commands = DecodeDelta(delta);
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                return false;
-            }
-
-            locallyProposedDeltas.Register(delta, commands);
-        }
+        if (!TryGetCommandsToPropose(delta, out PreparedIntentCommand[]? commands))
+            return false;
 
         string? last = null;
 
