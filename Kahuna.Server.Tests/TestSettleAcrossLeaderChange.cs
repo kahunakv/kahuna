@@ -546,7 +546,9 @@ public sealed class TestSettleAcrossLeaderChange : BaseCluster
         Blocked blocked = await BlockKey(cluster, ct);
 
         await WaitUntilAsync(() => Task.FromResult(cluster.IntentGoneEverywhere(blocked.Key)), timeoutMs: 5_000);
-        Assert.True(metrics.Total("kahuna.durable_tx.settled_intents", "decided_sweep") >= 1);
+
+        // The settlement removes the intent before its call returns, and the pass counts it only then.
+        await WaitUntilAsync(() => metrics.Total("kahuna.durable_tx.settled_intents", "decided_sweep") >= 1, timeoutMs: 5_000);
 
         foreach (KahunaManager reader in cluster.Managers)
             Assert.Equal("w", await Read(reader, blocked.Key, ct));
@@ -718,7 +720,9 @@ public sealed class TestSettleAcrossLeaderChange : BaseCluster
 
         Assert.Equal(1, cluster.Taps[leader].Proposals);
         Assert.True(cluster.Taps[successor].Proposals >= 1);
-        Assert.True(metrics.Total("kahuna.durable_tx.settle_resends", "settled") >= 1);
+
+        // The settlement removes the intent before its call returns, and the sender counts it only then.
+        await WaitUntilAsync(() => metrics.Total("kahuna.durable_tx.settle_resends", "settled") >= 1, timeoutMs: 5_000);
 
         foreach (KahunaManager reader in cluster.Managers)
             Assert.Equal("w", await Read(reader, key, ct));
