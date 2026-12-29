@@ -553,7 +553,7 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
 
         using MetricCapture blocked = new("rule", "kahuna.scan.pages_blocked_total");
 
-        (_, KahunaManager[] kahunas, KahunaManager driver, _) = await Setup(ct);
+        (_, KahunaManager[] kahunas, KahunaManager driver, KahunaManager upperLeader) = await Setup(ct);
 
         IReadOnlyList<RangeDescriptor> ranges = driver.RangeMapStore.Current.FindAll(Space);
         TransactionHandle handle = await Stage(driver, [MovingKey], "held", ct);
@@ -564,7 +564,11 @@ public sealed class TestRangeMoveCaughtCommit : BaseCluster
         Task<List<TransactionCommitAnswer>> commit = Task.Run(() => CommitAsClient(driver, handle, ct), ct);
         await held.Claimed.WaitAsync(TimeSpan.FromSeconds(30), ct);
 
-        HLCTimestamp snapshot = driver.Raft.HybridLogicalClock.TrySendOrLocalEvent(driver.Raft.GetLocalNodeId());
+        // The copy waits only for a write that can commit inside its snapshot. The leader of the range stamped the
+        // staged write with its own clock, so the driver observes that clock first. Without it, a write staged in the
+        // same millisecond can lie above the snapshot, and the copy is right not to wait.
+        HLCTimestamp stagedBefore = upperLeader.Raft.HybridLogicalClock.TrySendOrLocalEvent(upperLeader.Raft.GetLocalNodeId());
+        HLCTimestamp snapshot = driver.Raft.HybridLogicalClock.ReceiveEvent(driver.Raft.GetLocalNodeId(), stagedBefore);
 
         bool copied = await driver.KeyValues.CopyRangeToPartitionAsync(
             Space, SplitKey, null, snapshot, ranges[1].PartitionId, ranges[0].PartitionId,
