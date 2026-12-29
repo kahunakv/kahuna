@@ -203,6 +203,18 @@ internal sealed class LocatorTransactionOperations
     /// </summary>
     private bool OwnsSession(HLCTimestamp transactionId) => manager?.Coordinator?.HasSession(transactionId) == true;
 
+    /// <summary>
+    /// True when this node answers a commit or a rollback of <paramref name="transactionId"/> itself, whoever leads
+    /// the coordinator partition: it holds the session, or the session ended here and the node still keeps how. A
+    /// caller that lost the answer sends the call again, and the leadership can have moved since. A transaction
+    /// without a record (only ephemeral writes, or no writes) has its outcome on this node only, so sending the call
+    /// on would answer that the transaction is unknown.
+    ///
+    /// <para>The outcome is kept before the session is removed, so a session that ends between the two reads is found
+    /// by the second one.</para>
+    /// </summary>
+    private bool AnswersFinalize(HLCTimestamp transactionId) =>
+        manager?.Coordinator is { } coordinator && (coordinator.HasSession(transactionId) || coordinator.HasKnownRetainedOutcome(transactionId));
 
     /// <summary>
     /// Whether this leader may look for a session it does not hold on its peers: for every request that is not
@@ -329,10 +341,10 @@ internal sealed class LocatorTransactionOperations
     /// only on the rare leader-but-not-owner path, never on a steady-state commit.
     ///
     /// <para>The holder does the work of the call, so it gets the time that the transport allows. When no peer holds
-    /// the session, the call goes to each peer that was not silent, in turn: a peer that also takes itself for the
-    /// leader answers from the outcome it kept or from the record. That is no work for a session, so it is limited
-    /// like the question. A silent peer is not offered the call. The caller falls back to its local answer when no
-    /// peer served it.</para>
+    /// the session, the call goes to each peer that was not silent, in turn: the peer where the session ended answers
+    /// a commit or a rollback from the outcome it kept, and a peer that also takes itself for the leader can answer
+    /// from the record. That is no work for a session, so it is limited like the question. A silent peer is not
+    /// offered the call. The caller falls back to its local answer when no peer served it.</para>
     /// </summary>
     private async Task<SessionOffer<T>> OfferToSessionHolderAsync<T>(
         string coordinatorKey, HLCTimestamp transactionId, Func<string, CancellationToken, Task<T>> offer, T unanswered,
@@ -438,8 +450,8 @@ internal sealed class LocatorTransactionOperations
 
         CommitCallTimeline? timeline = BeginCommitCall();
 
-        // The session's owner serves it, whoever leads the coordinator partition now.
-        if (OwnsSession(handle.TransactionId))
+        // The session's owner serves it, also after the session ended, whoever leads the coordinator partition now.
+        if (AnswersFinalize(handle.TransactionId))
             return await manager.CommitTransaction(handle, timeline);
 
         // A commit of a session this node does not own is not taken on while the node stops: the sender
@@ -452,8 +464,8 @@ internal sealed class LocatorTransactionOperations
         if (!raft.Joined || await routing.AmILeaderIfHosted(partitionId, cancellationToken))
         {
             // This node leads the coordinator partition but did not begin the session: leadership moved after
-            // the session began. Offer the commit to the peer that owns it; if none does, the local answer (a
-            // retained outcome, the canonical record, or unknown) stands.
+            // the session began. Offer the commit to the peer that owns it, or that kept how it ended; if none does,
+            // the local answer (the canonical record, or unknown) stands.
             //
             // The node that looked for the session, or a node in no cluster, is the one that may conclude that the
             // session is lost. A commit that arrives as such an offer is answered from this node's own state.
@@ -512,7 +524,7 @@ internal sealed class LocatorTransactionOperations
         if (handle.IsEmpty)
             return KeyValueResponseType.Errored;
 
-        if (OwnsSession(handle.TransactionId))
+        if (AnswersFinalize(handle.TransactionId))
             return await manager.RollbackTransaction(handle);
 
         int partitionId = LocateCoordinator(handle.CoordinatorKey);

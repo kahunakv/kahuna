@@ -469,9 +469,10 @@ times. If those retries are exhausted, it throws `KahunaException`. Inspect
 `KahunaException.KeyValueErrorCode` rather than matching message text.
 
 Terminal outcomes for live best-effort sessions are retained in memory so duplicate commit/rollback
-requests can return the same answer. This is a bounded idempotency window, not permanent history.
-Once an outcome ages out or is evicted, a duplicate returns unknown `Errored`, never a fabricated
-conflict.
+requests can return the same answer, also through another node after the coordinator partition changed leader. This
+is a bounded idempotency window in the memory of the node where the session ended, not permanent history. Once an
+outcome ages out or is evicted, or that node restarts or gives no answer, a duplicate of a transaction without a
+record returns unknown `Errored`, never a fabricated conflict.
 
 ---
 
@@ -638,9 +639,10 @@ that wins increments `deadline_expiry_aborts`.
 ### Resolving a commit after the session is gone
 
 A `Commit` or a `Rollback` can arrive for a transaction whose session is gone: the session was reclaimed, or
-it lived on a node that failed. The coordinator first checks the retained terminal-outcome window. Then it
-reads the canonical record through the `RecordAnchorKey` of the handle. A transaction with a persistent write
-commits only through that record, so the record is the outcome.
+it lived on a node that failed. The node where the session ended answers from its retained terminal-outcome window,
+also when it no longer leads the coordinator partition. Otherwise the coordinator reads the canonical record through
+the `RecordAnchorKey` of the handle. A transaction with a persistent write commits only through that record, so the
+record is the outcome.
 
 | State at the anchor | `Commit` answers | `Rollback` answers |
 |---|---|---|
@@ -653,7 +655,7 @@ commits only through that record, so the record is the outcome.
 | Staged record past its decision deadline | The node asks each participant for its prepare, records the commit or the abort that the answers prove, then answers from the record | The same |
 | No record | The presumed abort below | The same |
 | The leader of the anchor partition is not known | `MustRetry`, class `Unresolved` | `MustRetry` |
-| The handle has no anchor | `Errored`, class `UnknownTransaction` | `Errored` |
+| The handle has no anchor, and no node that answered retains the outcome | `Errored`, class `UnknownTransaction` | `Errored` |
 
 A rollback that answers `Committed` reports that the transaction committed: a commit request preceded the
 rollback, and its decision was first in the log. The gRPC client throws `KahunaException` with

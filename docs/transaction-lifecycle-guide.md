@@ -730,6 +730,14 @@ lease renewal then answer `MustRetry`. A commit and a rollback go on to §6.6.1.
 2 s, after it also lost the coordinator partition, can therefore have its transaction aborted. The record at the
 anchor decides, so its own commit wins when it is first in the log, and finds the abort when it is not.
 
+**A finalize that is sent again.** A caller that did not get the answer of its commit or rollback sends it again,
+and the coordinator partition can have a new leader by then. The node where the session ended keeps the outcome for a
+bounded time ([idempotency window](reusable-transaction-coordinator-guide.md#resolving-a-commit-after-the-session-is-gone))
+and answers from it, whoever leads the partition: to the caller directly, or to the leader, which offers the call to
+its peers. For a transaction without a record (only ephemeral writes, or no writes) no other node knows the outcome.
+One outcome is not used this way: `Errored`, which the reaper keeps for a session with an operation that never
+resolved. It does not say how the transaction ended, so the call goes on to §6.6.1.
+
 All of these calls land on the receiver's routed entry point, on both inter-node transports, so the rule above
 holds for a forwarded request as it does for the caller's own. The inbound completion landing point follows the
 same ownership rule: a node that holds the session folds the completion whatever the current leader is, so the
@@ -755,8 +763,8 @@ The handle of a commit or a rollback must carry it. The registered write runs on
 call (`RoutedWriteOperations`): that node registers the operation with the coordinator, sends the write to
 the leader of the key, and sends the completion to the coordinator. The coordinator answers the completion
 with the anchor after the fold (`TransactionContext.CompleteOperation`), and the node puts it on the write
-answer. A handle with no anchor has no route to a record, and its commit answers `Errored` with the class
-`UnknownTransaction` after the session is lost.
+answer. A handle with no anchor has no route to a record. Its commit answers `Errored` with the class
+`UnknownTransaction` when no node holds the session and no node that answered keeps its outcome.
 
 A handle with an anchor and no record gets an abort record from the node that leads the coordinator
 partition (`TransactionCoordinator.PresumeAbortFromAbsence`). That node passes a peer check

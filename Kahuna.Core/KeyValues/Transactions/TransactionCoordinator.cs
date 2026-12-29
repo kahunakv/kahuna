@@ -308,6 +308,14 @@ internal sealed partial class TransactionCoordinator : IDisposable
     internal bool HasRetainedOutcome(HLCTimestamp transactionId) => terminalOutcomes.TryGet(transactionId, out _);
 
     /// <summary>
+    /// True when the retained outcome of <paramref name="transactionId"/> says how the transaction ended. The reaper
+    /// retains <see cref="KeyValueResponseType.Errored"/> for a session with an operation that never resolved. That
+    /// is final for the session and says nothing about the transaction, whose record can still decide.
+    /// </summary>
+    internal bool HasKnownRetainedOutcome(HLCTimestamp transactionId) =>
+        terminalOutcomes.TryGet(transactionId, out TerminalOutcomeWindow.RetainedOutcome retained) && retained.Outcome.Type != KeyValueResponseType.Errored;
+
+    /// <summary>
     /// A snapshot of the interactive sessions this node holds (see <see cref="TransactionSessionInfo"/>). Walks the
     /// session table once without stopping it; a session that starts or ends during the walk may be missing.
     /// </summary>

@@ -165,6 +165,37 @@ public sealed class TestSessionOnSilentNode : BaseCluster
     }
 
     /// <summary>
+    /// The transaction ended before the leadership moved, and its caller did not get the answer. It wrote nothing
+    /// persistent, so only the node where its session ended knows the outcome. The new leader waits once for the
+    /// silent third node, which could hold the session, and then gets the outcome from that node.
+    /// </summary>
+    [Fact]
+    public async Task CommitSentAgainAfterTheSessionEnded_GetsTheOutcomeThatItsNodeKept()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Silence silence = new();
+        await using TransportTestCluster cluster = await StartAsync(silence, Third, ct);
+        using Silence ends = silence;
+
+        (TransactionHandle handle, _) = await OpenAsync(cluster, dataLeader: Owner, ct, KeyValueDurability.Ephemeral);
+        Assert.Null(handle.RecordAnchorKey);
+
+        Assert.Equal(KeyValueResponseType.Committed, (await cluster.Kahunas[Owner].LocateAndCommitTransaction(handle, ct)).Type);
+        Assert.False(Manager(cluster, Owner).TransactionCoordinator.HasSession(handle.TransactionId));
+
+        await MoveCoordinatorAsync(cluster, ct);
+        silence.Begin();
+
+        Stopwatch elapsed = Stopwatch.StartNew();
+        TransactionCommitAnswer answer = await cluster.Kahunas[Successor].LocateAndCommitTransaction(handle, ct);
+        output.WriteLine($"{answer.Type} {answer.Refusal} after {elapsed.ElapsedMilliseconds} ms");
+
+        Assert.Equal(KeyValueResponseType.Committed, answer.Type);
+        Assert.True(elapsed.Elapsed < OneWait, $"the commit took {elapsed.ElapsedMilliseconds} ms");
+        Assert.Equal([Question], SessionCalls(silence));
+    }
+
+    /// <summary>
     /// Every other call for the session of a silent node comes back after one wait for that node. No answer says
     /// that the session is gone where its caller would act on it.
     /// </summary>
@@ -254,10 +285,10 @@ public sealed class TestSessionOnSilentNode : BaseCluster
 
     /// <summary>
     /// Starts a session on <see cref="Owner"/> that wrote one key, whose partition <paramref name="dataLeader"/>
-    /// leads. The handle carries the record anchor.
+    /// leads. The handle carries the record anchor, which a persistent write has.
     /// </summary>
     private static async Task<(TransactionHandle Handle, string Key)> OpenAsync(
-        TransportTestCluster cluster, int dataLeader, CancellationToken ct)
+        TransportTestCluster cluster, int dataLeader, CancellationToken ct, KeyValueDurability durability = KeyValueDurability.Persistent)
     {
         await TestForwardsToFormerLeader.MoveLeader(cluster, DataPartition, dataLeader, ct);
         await TestForwardsToFormerLeader.MoveLeader(cluster, CoordinatorPartition, Owner, ct);
@@ -279,16 +310,19 @@ public sealed class TestSessionOnSilentNode : BaseCluster
 
         KeyValueWriteAnswer written = await RetryOnMustRetryAsync(
             () => owner.LocateAndTrySetKeyValue(
-                handle.TransactionId, key, "from-the-session"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, ct,
+                handle.TransactionId, key, "from-the-session"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, durability, ct,
                 coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
             static answer => answer.Type, timeoutMs: 30_000);
 
         Assert.Equal(KeyValueResponseType.Set, written.Type);
 
         TransactionWorkingSet? workingSet = await owner.LocateAndGetTransactionWorkingSet(handle.CoordinatorKey, handle.TransactionId, ct);
-        Assert.Equal(key, workingSet?.RecordAnchorKey);
+        Assert.NotNull(workingSet);
 
-        return (handle with { RecordAnchorKey = key }, key);
+        string? anchor = durability == KeyValueDurability.Persistent ? key : null;
+        Assert.Equal(anchor, workingSet.RecordAnchorKey);
+
+        return (handle with { RecordAnchorKey = anchor }, key);
     }
 
     /// <summary>The leadership of the coordinator partition moves. The session stays on <see cref="Owner"/>.</summary>

@@ -192,11 +192,12 @@ public sealed class TestSessionOwnerRouting : BaseCluster
         return (handle, partition, owner, dataKey, dataLeader, third);
     }
 
-    private static async Task Write(KahunaManager session, TransactionHandle handle, string key, string value, CancellationToken ct)
+    private static async Task Write(
+        KahunaManager session, TransactionHandle handle, string key, string value, CancellationToken ct, KeyValueDurability durability = KeyValueDurability.Persistent)
     {
         (KeyValueResponseType writeType, _, _) = await session.LocateAndTrySetKeyValue(
             handle.TransactionId, key, System.Text.Encoding.UTF8.GetBytes(value), null, -1,
-            KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct,
+            KeyValueFlags.None, 0, durability, ct,
             coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom());
 
         Assert.Equal(KeyValueResponseType.Set, writeType);
@@ -397,6 +398,178 @@ public sealed class TestSessionOwnerRouting : BaseCluster
             (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await managers[successor].LocateAndTryGetValue(
                 HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct);
             Assert.True(type == KeyValueResponseType.DoesNotExist || entry?.Value is null);
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>What a transaction did before its commit. Only the persistent write leaves a record of the outcome.</summary>
+    public enum Work
+    {
+        PersistentWrite,
+        EphemeralWrite,
+        Read
+    }
+
+    /// <summary>
+    /// A commit was answered, its caller did not get the answer, and the leadership moved before the caller sent the
+    /// commit again. No node holds the session any more. The node where it ended keeps the outcome, and without a
+    /// record it is the only one that knows it. So the commit gets the first answer again through every node: that
+    /// node, the new leader, and a node that is neither. A rollback that is sent later cannot undo the commit and
+    /// says so.
+    /// </summary>
+    [Theory]
+    [InlineData(Work.PersistentWrite)]
+    [InlineData(Work.EphemeralWrite)]
+    [InlineData(Work.Read)]
+    public async Task ACommitSentAgain_AfterTheSessionEndedAndTheLeadershipMoved_GetsTheFirstAnswer(Work work)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            string key = "owner-again/" + Guid.NewGuid().ToString("N")[..8];
+            (TransactionHandle handle, int partition, int owner) = await BeginOnItsCoordinator(rafts, managers, key, ct);
+            string dataKey = DataKeyOffPartition(managers[owner], "owner-again-data", partition);
+
+            if (work == Work.Read)
+            {
+                (KeyValueResponseType read, _) = await managers[owner].LocateAndTryGetValue(
+                    handle.TransactionId, dataKey, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct,
+                    coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom());
+
+                Assert.Equal(KeyValueResponseType.DoesNotExist, read);
+            }
+            else
+                await Write(managers[owner], handle, dataKey, "sent-again", ct, work == Work.PersistentWrite ? KeyValueDurability.Persistent : KeyValueDurability.Ephemeral);
+
+            TransactionCommitAnswer first = await RetryOnMustRetryAsync(
+                () => managers[owner].LocateAndCommitTransaction(handle, ct), r => r.Type);
+
+            Assert.Equal(KeyValueResponseType.Committed, first.Type);
+            Assert.Equal(work == Work.PersistentWrite ? dataKey : null, first.RecordAnchorKey);
+            Assert.False(managers[owner].TransactionCoordinator.HasSession(handle.TransactionId));
+
+            int successor = (owner + 1) % Nodes;
+            int third = (owner + 2) % Nodes;
+            await MoveLeadershipSeenBy(rafts, partition, owner, successor, observer: third, ct);
+
+            foreach (int node in new[] { owner, successor, third })
+            {
+                TransactionCommitAnswer again = await RetryOnMustRetryAsync(
+                    () => managers[node].LocateAndCommitTransaction(handle, ct), r => r.Type);
+
+                Assert.Equal(first, again);
+
+                Assert.Equal(KeyValueResponseType.Committed, await RetryOnMustRetryAsync(
+                    () => managers[node].LocateAndRollbackTransaction(handle, ct), r => r));
+            }
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>The same for a rollback of a transaction without a record.</summary>
+    [Fact]
+    public async Task ARollbackSentAgain_AfterTheSessionEndedAndTheLeadershipMoved_GetsTheFirstAnswer()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            string key = "owner-again-rb/" + Guid.NewGuid().ToString("N")[..8];
+            (TransactionHandle handle, int partition, int owner) = await BeginOnItsCoordinator(rafts, managers, key, ct);
+
+            await Write(managers[owner], handle, DataKeyOffPartition(managers[owner], "owner-again-rb-data", partition), "undone", ct, KeyValueDurability.Ephemeral);
+
+            Assert.Equal(KeyValueResponseType.RolledBack, await RetryOnMustRetryAsync(
+                () => managers[owner].LocateAndRollbackTransaction(handle, ct), r => r));
+
+            int successor = (owner + 1) % Nodes;
+            int third = (owner + 2) % Nodes;
+            await MoveLeadershipSeenBy(rafts, partition, owner, successor, observer: third, ct);
+
+            foreach (int node in new[] { owner, successor, third })
+            {
+                Assert.Equal(KeyValueResponseType.RolledBack, await RetryOnMustRetryAsync(
+                    () => managers[node].LocateAndRollbackTransaction(handle, ct), r => r));
+            }
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// The reaper gave up on a session with an operation that never resolved, and keeps for it that the outcome is
+    /// not known. The node does not answer a commit from that: the new leader ends the transaction through the record
+    /// at its anchor, so the caller learns that it did not commit.
+    /// </summary>
+    [Fact]
+    public async Task ACommitOfAReapedSessionWithNoKnownOutcome_IsAnsweredFromTheRecord()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, IKahuna[] kahunas) = await AssembleCluster(Nodes, "memory", Partitions, raftLogger, kahunaLogger);
+        KahunaManager[] managers = [.. kahunas.Cast<KahunaManager>()];
+
+        try
+        {
+            const int timeoutMs = 1_000;
+
+            string key = "owner-reaped/" + Guid.NewGuid().ToString("N")[..8];
+            (TransactionHandle handle, int partition, int owner) = await BeginOnItsCoordinator(rafts, managers, key, ct, timeoutMs: timeoutMs);
+            string dataKey = DataKeyOffPartition(managers[owner], "owner-reaped-data", partition);
+
+            await Write(managers[owner], handle, dataKey, "never-committed", ct);
+            handle = handle with { RecordAnchorKey = dataKey };
+
+            // An operation that is registered and never completed.
+            (OperationRegistrationOutcome registered, _, _, _, _, _) = await managers[owner].LocateAndBeginOperation(
+                handle.CoordinatorKey, handle.TransactionId, TransactionOperationId.NewRandom(), OperationKind.Set, null, ct);
+            Assert.Equal(OperationRegistrationOutcome.New, registered);
+
+            // Every clock moves past the time that the reaper gives such a session.
+            foreach (IRaft raft in rafts)
+            {
+                HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+                raft.HybridLogicalClock.ReceiveEvent(
+                    raft.GetLocalNodeId(), now + (timeoutMs + TransactionCoordinator.ReapGraceMs + TransactionCoordinator.MaxParticipantEffectTtlMs + 1_000));
+            }
+
+            TransactionCoordinator coordinator = managers[owner].TransactionCoordinator;
+
+            await WaitUntilAsync(async () =>
+            {
+                await managers[owner].ReapAbandonedSessions();
+                return !coordinator.HasSession(handle.TransactionId);
+            }, timeoutMs: 30_000);
+
+            Assert.True(coordinator.HasRetainedOutcome(handle.TransactionId));
+            Assert.False(coordinator.HasKnownRetainedOutcome(handle.TransactionId));
+
+            int successor = (owner + 1) % Nodes;
+            int third = (owner + 2) % Nodes;
+            await MoveLeadershipSeenBy(rafts, partition, owner, successor, observer: third, ct);
+
+            foreach (int node in new[] { owner, successor, third })
+            {
+                TransactionCommitAnswer answer = await RetryOnMustRetryAsync(
+                    () => managers[node].LocateAndCommitTransaction(handle, ct), r => r.Type);
+
+                Assert.Equal((KeyValueResponseType.Aborted, CommitRefusalClass.SessionLost), (answer.Type, answer.Refusal));
+            }
         }
         finally
         {
