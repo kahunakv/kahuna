@@ -80,6 +80,8 @@ internal static class UnansweredResults
 
     public static (KeyValueResponseType, ReadOnlyKeyValueEntry?) TryExistsValue => (KeyValueResponseType.MustRetry, null);
 
+    public static RegisteredReadAnswer TryRegisteredRead => new(KeyValueResponseType.MustRetry, null, 0);
+
     /// <summary>Adds a <see cref="KeyValueResponseType.MustRetry"/> answer with no entry for each requested key.</summary>
     public static void TryGetManyNodeValues(
         List<(string key, long revision, KeyValueDurability durability)> keys,

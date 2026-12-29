@@ -441,6 +441,22 @@ public interface IKahuna
     public Task<(KeyValueResponseType outcome, string? anchor)> CompleteOperationInbound(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload);
 
     /// <summary>
+    /// Inbound landing point used by both transports for a registered read that another node sent here whole, because
+    /// it believes that this node leads the coordinator partition and the key. Registers the read, runs it, records what
+    /// it observed, and holds it to a read floor of this node when the sender asks for that.
+    /// <para>An implementation that does not override it serves the read and answers no floor state, so the sender
+    /// judges the read itself.</para>
+    /// </summary>
+    public async Task<RegisteredReadAnswer> RegisteredReadInbound(RegisteredRead read, CancellationToken cancellationToken)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = read.Kind == OperationKind.Exists
+            ? await LocateAndTryExistsValue(read.TransactionId, read.Key, read.Revision, read.ReadTimestamp, read.Durability, cancellationToken, read.CoordinatorKey, read.OperationId)
+            : await LocateAndTryGetValue(read.TransactionId, read.Key, read.Revision, read.ReadTimestamp, read.Durability, cancellationToken, read.CoordinatorKey, read.OperationId, read.ReadMode, read.IntentWait);
+
+        return new(type, entry, 0);
+    }
+
+    /// <summary>
     /// Returns a snapshot of the coordinator-owned working set (modified keys, held locks, read
     /// observations, pending count) for the transaction, routed by <paramref name="coordinatorKey"/>.
     /// Null when no session exists. This is a live query and does not close the session.

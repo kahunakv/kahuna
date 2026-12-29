@@ -208,6 +208,11 @@ public sealed partial class KahunaManager
         return keyValues.CompleteOperationInbound(coordinatorKey, transactionId, operationId, payload);
     }
 
+    public Task<RegisteredReadAnswer> RegisteredReadInbound(RegisteredRead read, CancellationToken cancellationToken)
+    {
+        return keyValues.RegisteredReadInbound(read, cancellationToken);
+    }
+
     public Task<TransactionWorkingSet?> LocateAndGetTransactionWorkingSet(string coordinatorKey, HLCTimestamp transactionId, CancellationToken cancellationToken)
     {
         return keyValues.LocateAndGetTransactionWorkingSet(coordinatorKey, transactionId, cancellationToken);

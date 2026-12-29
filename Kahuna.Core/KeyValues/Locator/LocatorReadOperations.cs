@@ -120,6 +120,27 @@ internal sealed class LocatorReadOperations
     }
     
     /// <summary>
+    /// Sends a registered read whole to <paramref name="leader"/>, the node that leads the coordinator partition and
+    /// the partition of the key, <paramref name="partitionId"/>, by the belief of this node.
+    /// </summary>
+    internal async Task<RegisteredReadAnswer> SendRegisteredRead(string leader, int partitionId, RegisteredRead read, CancellationToken cancellationToken)
+    {
+        routing.RecordForwardedKeyRoute(read.Key, partitionId, leader);
+
+        ValueStopwatch stopwatch = ValueStopwatch.StartNew();
+
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
+        RegisteredReadAnswer answer = await interNodeCommunication.TryRegisteredRead(leader, read, cancellationToken);
+
+        KeyValueReadMetrics.RegisteredReadSent(read.Floor.Requested, answer.FloorStateId != 0);
+
+        if (logger.IsEnabled(LogLevel.Debug))
+            logger.LogRegisteredReadRedirected(read.Key, partitionId, leader, stopwatch.GetElapsedMilliseconds());
+
+        return answer;
+    }
+
+    /// <summary>
     /// A non-transactional read of the latest value, served on this node only. When this node cannot confirm that it
     /// leads the key's partition the answer is <see cref="KeyValueResponseType.MustRetry"/> and nothing is sent to
     /// another node. See <see cref="LocatorWriteOperations.TrySetKeyValueOnLocalLeader"/> for the subsystems that use

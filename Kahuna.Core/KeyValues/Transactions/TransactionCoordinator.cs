@@ -267,6 +267,12 @@ internal sealed partial class TransactionCoordinator : IDisposable
     }
 
     /// <summary>
+    /// Called with the id of each session that ends on this node, so what this node keeps for its reads can be dropped.
+    /// Set while the node is built, before a session can start.
+    /// </summary>
+    internal Action<HLCTimestamp>? SessionEnded { private get; set; }
+
+    /// <summary>
     /// Removes a finalized session and returns its admission slot. Commit, rollback and the reaper all end
     /// sessions here, so capacity recovers even when the client never returns. Releasing the lease is
     /// idempotent, so a racing second finalize is harmless.
@@ -274,6 +280,7 @@ internal sealed partial class TransactionCoordinator : IDisposable
     private void FinalizeSession(HLCTimestamp transactionId)
     {
         liveTransactions.Closed(transactionId);
+        SessionEnded?.Invoke(transactionId);
 
         if (sessions.TryRemove(transactionId, out TransactionContext? context))
             context.AdmissionLease?.Dispose();

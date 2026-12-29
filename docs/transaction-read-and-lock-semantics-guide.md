@@ -45,6 +45,27 @@ not a shared read timestamp. Transactional scans also record observations, but c
 infer predicate stability from per-key pins alone: range locking and finalize validation govern
 scan dependencies.
 
+### Read floor
+
+A transaction started with `KeyValueTransactionOptions.ReadFloor` holds its registered latest reads to one
+point in time. A read of a new key is answered only when every key that the transaction read before still
+has the revision it read. Otherwise the read answers `Aborted`, and so does every later read of the
+transaction. The option is experimental, and it exists for embedded callers.
+
+One node holds the floor at a time, because the floor is a tick of one clock:
+
+- When one other node leads the coordinator partition and the key, that node answers the whole read and
+  holds the floor. It knows since when each of its keys has its revision, so most reads need no check of the
+  earlier keys. The node of the transaction keeps the list of the keys and their revisions.
+- The first read that this owner does not judge moves the floor to the node of the transaction. That node
+  checks its whole list together with the new key, and holds the floor until the transaction ends. The floor
+  does not move back.
+- An owner that has no state for the transaction says so, for example after a restart. A node of an older
+  version answers the same way. The floor then moves as in the previous case.
+
+The owner drops its state when the session ends on it. A sweep removes a state that nobody used for ten
+minutes.
+
 ## Committed intents and newer heads
 
 A canonical commit makes a prepared value visible before background settlement installs it in the
@@ -172,4 +193,6 @@ identity; see the coordinator guide for session and operation deduplication limi
 The edge cases above are exercised by `TestEarlyWriteConflictAbort`, `TestSupersededIntentReads`,
 `TestSnapshotReadRepeatability`, `TestSnapshotCommitClockFence`,
 `TestPointLockOverCommittedUnsettledWrite`, `TestRangeLockOverDecidedIntent`,
-`TestLeaderChangeLostStaging`, and `TestRangeLockLeaseHandoff` in `Kahuna.Server.Tests`.
+`TestLeaderChangeLostStaging`, and `TestRangeLockLeaseHandoff` in `Kahuna.Server.Tests`. The read floor
+is exercised by `TestTransactionalReadFloor`, `TestReadFloorRefresh`, `TestReadFloorRefreshCluster` and
+`TestWholeRegisteredReadCluster`.

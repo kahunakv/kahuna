@@ -401,7 +401,8 @@ public sealed class TestNativeMessages
                 "ReadTimestampNode", "ReadTimestampPhysical", "ReadTimestampCounter", "CoordinatorKey",
                 "OperationIdHigh", "OperationIdLow", "ReadMode", "IntentWaitMs", "IntentWaitHoldsLocks"
             ],
-            notCarried: []);
+            // Only a node sets the read floor fields, on a read that it sends whole to another node.
+            notCarried: ["HoldToReadFloor", "ReadFloorStateId"]);
     }
 
     [Fact]
@@ -431,9 +432,10 @@ public sealed class TestNativeMessages
                 "Route"
             ],
             // The client API of a get returns none of these, so the binary reply leaves them out. A caller that needs
-            // them uses the key/value envelope, which carries the protobuf response unchanged.
+            // them uses the key/value envelope, which carries the protobuf response unchanged. The read floor state goes
+            // to a node only.
             notCarried: ["ServedFrom", "ExpiresNode", "ExpiresPhysical", "ExpiresCounter", "LastUsedNode", "LastUsedPhysical",
-                "LastUsedCounter", "State", "OwnStagedWrite", "AbsentRevision"]);
+                "LastUsedCounter", "State", "OwnStagedWrite", "AbsentRevision", "ReadFloorStateId"]);
     }
 
     private static void AssertFieldParity(Google.Protobuf.Reflection.MessageDescriptor descriptor, string[] carried, string[] notCarried)

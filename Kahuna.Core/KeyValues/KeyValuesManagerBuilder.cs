@@ -739,6 +739,7 @@ internal sealed class KeyValuesManagerBuilder
         operationRegistrar = new(runtime, txCoordinator);
         routedWrites = new(runtime, operationRegistrar);
         routedReads = new(runtime, operationRegistrar);
+        txCoordinator.SessionEnded = routedReads.ForgetReadFloor;
         routedLocks = new(runtime, operationRegistrar);
         routedScans = new(runtime, operationRegistrar);
         transactionSessions = new(runtime, txCoordinator, scriptExecutor);

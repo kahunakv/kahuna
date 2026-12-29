@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Transactions;
+using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
@@ -52,6 +53,23 @@ public sealed class TestReadFloorRefresh
 
         public ValueTask<bool> Read(KeyValueDurability durability, CancellationToken ct, params string[] keys) =>
             floors.Admit(transactionId, [.. keys.Select(key => Observe(key, durability))], ct);
+
+        /// <summary>
+        /// Another node answered the key whole, at the revision of the table, and named the floor state that judged it.
+        /// </summary>
+        public ValueTask<bool> ReadAt(string owner, long stateId, string key, CancellationToken ct) =>
+            floors.AdmitFromOwner(transactionId, owner, stateId, Observe(key, KeyValueDurability.Persistent), ct);
+
+        /// <summary>The floor a read would ask of a node, or null when the read must be judged here.</summary>
+        public ReadFloorClaim? ClaimFor(string owner) => floors.MaySendTo(transactionId, owner, out ReadFloorClaim claim) ? claim : null;
+
+        /// <summary>This node judges a key that another node sent here whole.</summary>
+        public ValueTask<(bool Admitted, long StateId)> ReadForSender(HLCTimestamp transaction, long stateId, string key, CancellationToken ct) =>
+            floors.AdmitForSender(transaction, new(true, stateId), [Observe(key, KeyValueDurability.Persistent)], ct);
+
+        public void Refuse() => floors.Refuse(transactionId);
+
+        public void Forget(HLCTimestamp transaction) => floors.Forget(transaction);
 
         /// <summary>Forgets the reads recorded so far.</summary>
         public void ClearLog()
@@ -345,5 +363,110 @@ public sealed class TestReadFloorRefresh
 
         heads.Revisions["s/a"] = 2;
         Assert.False(await heads.Read(ct, "s/d"));
+    }
+
+    /// <summary>
+    /// The keys that one owner judged under one state are taken without a check. The first read that is judged here
+    /// checks them all, and the floor does not go back.
+    /// </summary>
+    [Fact]
+    public async Task KeysTheOwnerJudged_AreCheckedTogether_WhenTheFloorComesHere()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Heads heads = new();
+
+        foreach (string key in (string[])["s/a", "s/b", "s/c", "s/d"])
+            heads.Revisions[key] = 1;
+
+        Assert.Equal(new ReadFloorClaim(true, 0), heads.ClaimFor("one"));
+        Assert.True(await heads.ReadAt("one", 7, "s/a", ct));
+        Assert.True(await heads.ReadAt("one", 7, "s/b", ct));
+        Assert.Empty(heads.Probes);
+        Assert.Empty(heads.Singles);
+        Assert.Equal(new ReadFloorClaim(true, 7), heads.ClaimFor("one"));
+        Assert.Null(heads.ClaimFor("two"));
+
+        Assert.True(await heads.Read(ct, "s/c"));
+        Assert.Equal(["s/a", "s/b", "s/c"], Assert.Single(heads.Probes).Keys);
+        Assert.Null(heads.ClaimFor("one"));
+
+        // An answer that the owner judged and that arrives after the switch is judged here too.
+        heads.ClearLog();
+        Assert.True(await heads.ReadAt("one", 7, "s/d", ct));
+        Assert.Equal(["s/a", "s/b", "s/c", "s/d"], Assert.Single(heads.Probes).Keys);
+    }
+
+    /// <summary>An answer that names no state, another state or another node proves nothing about the earlier keys.</summary>
+    [Theory]
+    [InlineData("one", 0, false)]
+    [InlineData("one", 8, false)]
+    [InlineData("two", 7, false)]
+    [InlineData("one", 0, true)]
+    [InlineData("one", 8, true)]
+    [InlineData("two", 7, true)]
+    public async Task AnswerOfAnotherState_IsJudgedHere(string owner, long stateId, bool changed)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Heads heads = new();
+        heads.Revisions["s/a"] = 1;
+        heads.Revisions["s/b"] = 1;
+
+        Assert.True(await heads.ReadAt("one", 7, "s/a", ct));
+
+        if (changed)
+            heads.Revisions["s/a"] = 2;
+
+        Assert.Equal(!changed, await heads.ReadAt(owner, stateId, "s/b", ct));
+        Assert.Single(heads.Probes);
+        Assert.Null(heads.ClaimFor("one"));
+    }
+
+    [Fact]
+    public async Task RefusalByTheOwner_RefusesEveryLaterRead()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Heads heads = new();
+        heads.Revisions["s/a"] = 1;
+        heads.Revisions["s/b"] = 1;
+
+        Assert.True(await heads.ReadAt("one", 7, "s/a", ct));
+        heads.Refuse();
+
+        Assert.False(await heads.ReadAt("one", 7, "s/b", ct));
+        Assert.False(await heads.Read(ct, "s/b"));
+        Assert.Empty(heads.Probes);
+    }
+
+    /// <summary>
+    /// A state judges the reads of a sender that names it, or that has no judged read yet. A state that replaces a
+    /// dropped one has another id, so a sender that names the dropped one gets no judgement.
+    /// </summary>
+    [Fact]
+    public async Task StateOfAnOwner_AnswersOnlyTheSenderThatNamesIt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        HLCTimestamp sent = new(0, 200, 0);
+        Heads heads = new();
+
+        foreach (string key in (string[])["s/a", "s/b", "s/c"])
+            heads.Revisions[key] = 1;
+
+        Assert.Equal((true, 0), await heads.ReadForSender(sent, 5, "s/a", ct));
+        Assert.Empty(heads.Singles);
+
+        (bool admitted, long first) = await heads.ReadForSender(sent, 0, "s/a", ct);
+        Assert.True(admitted);
+        Assert.NotEqual(0, first);
+        Assert.Equal((true, first), await heads.ReadForSender(sent, first, "s/b", ct));
+
+        heads.Forget(sent);
+        Assert.Equal((true, 0), await heads.ReadForSender(sent, first, "s/c", ct));
+
+        (_, long second) = await heads.ReadForSender(sent, 0, "s/a", ct);
+        Assert.NotEqual(first, second);
+
+        heads.Revisions["s/a"] = 2;
+        Assert.Equal((false, second), await heads.ReadForSender(sent, second, "s/b", ct));
+        Assert.Equal((false, second), await heads.ReadForSender(sent, second, "s/c", ct));
     }
 }

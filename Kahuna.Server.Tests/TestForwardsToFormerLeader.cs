@@ -77,6 +77,8 @@ public sealed class TestForwardsToFormerLeader : BaseCluster
         ["get many"] = Call(async (k, t, ct) => (await k.LocateAndTryGetManyValues(HLCTimestamp.Zero, HLCTimestamp.Zero, ReadKeys(t), ct)).Select(static r => r.Item1).Distinct().Single()),
         ["exists"] = Call(async (k, t, ct) => (await k.LocateAndTryExistsValue(HLCTimestamp.Zero, t.Key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct)).Item1),
         ["exists many"] = Call(async (k, t, ct) => (await k.LocateAndTryExistsManyValues(HLCTimestamp.Zero, HLCTimestamp.Zero, ReadKeys(t), ct)).Select(static r => r.Item1).Distinct().Single()),
+        ["registered get"] = Call(async (k, t, ct) => (await k.LocateAndTryGetValue(TransactionId, t.Key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct, t.Coordinator, new TransactionOperationId(7, 13))).Item1),
+        ["registered exists"] = Call(async (k, t, ct) => (await k.LocateAndTryExistsValue(TransactionId, t.Key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct, t.Coordinator, new TransactionOperationId(7, 14))).Item1),
         ["probe many"] = Call(async (k, t, ct) => (await k.LocateAndTryProbeMany(HLCTimestamp.Zero, HLCTimestamp.Zero, [t.Key, t.OtherKey], KeyValueProbeLock.None, 0, KeyValueDurability.Persistent, ct)).Select(static r => r.Type).Distinct().Single()),
         ["probe many ranges"] = Call(async (k, t, ct) => (await k.LocateAndTryProbeManyRanges(HLCTimestamp.Zero, HLCTimestamp.Zero, t.Space, [new(t.Key, true, null, false, 10)], KeyValueProbeLock.None, 0, KeyValueDurability.Persistent, ct)).Select(static r => r.Type).Distinct().Single()),
         ["bucket"] = Call(async (k, t, ct) => (await k.LocateAndGetByBucket(HLCTimestamp.Zero, t.Space, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct)).Type),
@@ -175,6 +177,9 @@ public sealed class TestForwardsToFormerLeader : BaseCluster
 
         Assert.Empty(Finished(forwards));
         Assert.Empty(Finished(others));
+
+        // The registered reads went out whole, two for each partition, and not as a registration.
+        Assert.Equal(4, silence.Unanswered.Count(static call => call == nameof(IKahuna.RegisteredReadInbound)));
 
         foreach (int partition in (int[])[RangeMapStore.MetaPartitionId, moved.Partition])
             await MoveLeader(cluster, partition, Successor, ct);

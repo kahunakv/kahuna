@@ -93,6 +93,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
     private int checkManyWriteIntentsCallCount;
     private int existsManyCallCount;
     private int sequenceForwardCallCount;
+    private int registeredReadCallCount;
 
     /// <summary>Number of <c>GetByRange</c> RPCs dispatched to a remote node. Used by multi-range fan-out tests.</summary>
     public int GetByRangeCallCount => Volatile.Read(ref getByRangeCallCount);
@@ -114,6 +115,9 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
 
     /// <summary>Number of register-remote <c>BeginOperation</c> RPCs dispatched to a remote coordinator node.</summary>
     public int BeginOperationCallCount => Volatile.Read(ref beginOperationCallCount);
+
+    /// <summary>Number of registered reads sent whole to the node that leads the coordinator partition and the key.</summary>
+    public int RegisteredReadCallCount => Volatile.Read(ref registeredReadCallCount);
 
     /// <summary>Number of register-remote <c>CompleteOperation</c> RPCs dispatched to a remote coordinator node.</summary>
     public int CompleteOperationCallCount => Volatile.Read(ref completeOperationCallCount);
@@ -914,6 +918,20 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         }
 
         return UnansweredResults.TryExistsValue;
+    }
+
+    public async Task<RegisteredReadAnswer> TryRegisteredRead(string node, RegisteredRead read, CancellationToken cancellationToken)
+    {
+        if (TryGetNode(node, out IKahuna? kahunaNode))
+        {
+            Interlocked.Increment(ref registeredReadCallCount);
+
+            using ForwardedRequestScope.Scope forwardedScope = ForwardedRequestScope.Enter();
+
+            return await DispatchAsync(node, nameof(TryRegisteredRead), kahunaNode, target => target.RegisteredReadInbound(read, cancellationToken), static () => UnansweredResults.TryRegisteredRead, cancellationToken);
+        }
+
+        return UnansweredResults.TryRegisteredRead;
     }
 
     public async Task TryGetManyNodeValues(

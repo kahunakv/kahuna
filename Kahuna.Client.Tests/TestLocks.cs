@@ -291,7 +291,9 @@ public class TestLocks
         Assert.NotNull(lockInfo);
         
         Assert.Equal(lockInfo.Owner, kLock.Owner);
-        Assert.True(lockInfo.Expires - expires > TimeSpan.Zero);
+        // Both extensions ask for the same time and can occur in the same millisecond. The counter of the timestamp
+        // then puts them in order, and a difference in milliseconds is zero.
+        Assert.True(lockInfo.Expires > expires, $"the second extension must move the expiry: {expires} -> {lockInfo.Expires}");
         
         //Assert.Equal(lockInfo.Expires > DateTime.UtcNow, true);
     }

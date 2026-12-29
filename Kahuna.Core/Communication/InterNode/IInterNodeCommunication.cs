@@ -58,6 +58,13 @@ public interface IInterNodeCommunication
 
     public Task<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> TryExistsValue(string node, HLCTimestamp transactionId, string key, long revision, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Sends a transaction-scoped read whole to <paramref name="node"/>, which registers it, runs it and records what it
+    /// observed (see <see cref="RegisteredRead"/>). An unanswered call answers <c>MustRetry</c>: the read can have run
+    /// and completed on the target.
+    /// </summary>
+    public Task<RegisteredReadAnswer> TryRegisteredRead(string node, RegisteredRead read, CancellationToken cancellationToken);
+
     public Task TryGetManyNodeValues(string node, HLCTimestamp transactionId, HLCTimestamp readTimestamp, List<(string key, long revision, KeyValueDurability durability)> keys, Lock lockSync, List<(KeyValueResponseType type, string key, KeyValueDurability durability, ReadOnlyKeyValueEntry? entry)> responses, CancellationToken cancellationToken);
 
     /// <summary>

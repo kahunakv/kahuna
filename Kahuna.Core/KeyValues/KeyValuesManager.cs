@@ -194,6 +194,13 @@ internal sealed partial class KeyValuesManager : IDisposable
     public Task<(KeyValueResponseType outcome, string? anchor)> CompleteOperationInbound(string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationCompletionPayload payload) =>
         operationRegistrar.CompleteOperationInbound(coordinatorKey, transactionId, operationId, payload);
 
+    /// <summary>The transactions this node keeps read floor state for.</summary>
+    internal int HeldReadFloors => routedReads.HeldReadFloors;
+
+    /// <summary>Serves a registered read that another node sent here whole (see <see cref="RoutedReadOperations.RegisteredReadInbound"/>).</summary>
+    public Task<RegisteredReadAnswer> RegisteredReadInbound(RegisteredRead read, CancellationToken cancellationToken) =>
+        routedReads.RegisteredReadInbound(read, cancellationToken);
+
     // Foreign-decision resolution belongs to the local execution path; the lock and scan paths still
     // reach it here until they move too.
     private Task<bool> TryRouteForeignDecision(KeyValueRequest request, string key, HLCTimestamp transactionId, KeyValueDurability durability, bool alreadyAttempted) =>

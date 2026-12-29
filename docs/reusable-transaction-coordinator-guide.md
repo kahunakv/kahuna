@@ -286,6 +286,30 @@ The .NET session creates an operation ID for each SDK call. The communication la
 call with the same request. A custom protocol client that retries a logical operation must retain and
 reuse its operation ID; creating a new ID describes new work.
 
+### Reads sent whole to one leader
+
+A registered `GET` or `EXISTS` of one key has three steps: the registration, the read and the completion.
+On a node that leads neither the coordinator partition nor the key, each step is a call to another node.
+
+When one other node leads both, the first node sends the whole read there in one call. That node registers
+the read, runs it and completes it. The path applies when all of these are true:
+
+- the node does not hold the session;
+- the request came from a client or an embedded caller, and not from another node;
+- this node knows the leader of both partitions, and it is the same other node;
+- this node does not keep the result of an earlier attempt with the same operation ID;
+- the read floor of the transaction permits it (see the
+  [read floor](transaction-read-and-lock-semantics-guide.md#read-floor)).
+
+The receiver finds the leaders again and confirms its own leadership, so a wrong belief of the sender costs
+more calls and does not change the answer. The receiver is the participant and the only node that completes
+the operation. When its answer is lost, the sender answers `MustRetry` and has nothing to release. A retry
+with the same operation ID finds a completed operation, reads again and records nothing new.
+
+Batched reads and probes of a session use the three steps. The counter `kahuna.kv.read.registered_sent`
+counts the reads sent whole. Its tag `floor` is `none` for a read without a read floor, `owner` when the
+receiver judged the read, and `sender` when it did not.
+
 ### Confirmed effects
 
 Only observable, confirmed effects enter the working set:
@@ -1232,6 +1256,7 @@ The focused server tests are organized around the same boundaries:
 | Concurrent commit/rollback/finalize attempts | `TestFinalizeSlot.cs` |
 | Public SDK session behavior | `TestClientTransactionRegisterRemote.cs` |
 | Reaper/finalize-slot interaction | `TestSessionReaping.cs` |
+| Reads sent whole to one leader | `TestWholeRegisteredReadCluster.cs` |
 | Completions that are not acknowledged | `TestReadCompletionNotAcknowledged.cs`, `TestUnacknowledgedCompletionRetry.cs`, `TestUnacknowledgedCompletionRetryCluster.cs` |
 | Completion receipt persistence and movement | `TestCompletionReceiptDurability.cs`, `TestCompletionReceiptTransfer.cs`, `TestReceiptReleaseReplication.cs` |
 | Canonical record state machine and store | `TestTransactionRecordStateMachine.cs`, `TestPreparedIntentStore.cs` |
@@ -1272,6 +1297,7 @@ the server project does not.
 | `Kahuna.Core/KeyValues/Transactions/Data/TransactionContext.cs` | Lifecycle lock, operation registry, working-set folding, anchor assignment, drain signal, and snapshots. |
 | `Kahuna.Core/KeyValues/Transactions/Data/OperationDigest.cs` | Stable structured request digests. |
 | `Kahuna.Core/KeyValues/Transactions/Data/OperationCompletionPayload.cs` | Transport-neutral confirmed effects and cached response data. |
+| `Kahuna.Core/KeyValues/Transactions/Data/RegisteredRead.cs` | A registered read that one node sends whole to another, and its answer. |
 | `Kahuna.Core/KeyValues/Transactions/Data/ParticipantOperationCache.cs` | Node-local recovery for an applied operation whose coordinator completion was not acknowledged. |
 | `Kahuna.Core/KeyValues/KeyValuesManager.cs` | Register-remote wrappers, completion folding, operation-result recovery, durable-record/intent replication seam, and the prepared-intent recovery sweep. |
 | `Kahuna.Core/KeyValues/KeyValueLocator.cs` | Coordinator-key, participant-key, and anchor-key routing. |

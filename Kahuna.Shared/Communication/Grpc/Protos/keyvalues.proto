@@ -270,6 +270,11 @@ message GrpcTryGetKeyValueRequest {
   // Whether the reading transaction already holds a write intent or a lock: a younger such reader does not wait
   // for an older holder.
   bool IntentWaitHoldsLocks = 15;
+  // Set only between nodes, on a read that is sent whole to the leader of the coordinator partition and the key.
+  // Whether the receiver must hold the read to a read floor of its own. A client request is served without it.
+  bool HoldToReadFloor = 16;
+  // The floor state of the receiver that judged the earlier reads of the transaction. Zero: no read was judged yet.
+  int64 ReadFloorStateId = 17;
 }
 
 message GrpcTryGetKeyValueResponse {
@@ -298,6 +303,9 @@ message GrpcTryGetKeyValueResponse {
   // of that entry (a tombstone, or a value whose time to live had elapsed). Revision and State keep the
   // values of an absent answer. An older peer leaves it unset, and the read then records no revision.
   optional int64 AbsentRevision = 18;
+  // The floor state of the answering node that judged the read (see HoldToReadFloor). Zero when none did, and from
+  // an older peer: the sender then judges the read.
+  int64 ReadFloorStateId = 19;
 }
 
 message GrpcTryExistsKeyValueRequest {
@@ -313,6 +321,10 @@ message GrpcTryExistsKeyValueRequest {
   string CoordinatorKey = 10;
   uint64 OperationIdHigh = 11;
   uint64 OperationIdLow = 12;
+  // As in GrpcTryGetKeyValueRequest.
+  bool HoldToReadFloor = 13;
+  // As in GrpcTryGetKeyValueRequest.
+  int64 ReadFloorStateId = 14;
 }
 
 message GrpcTryExistsKeyValueResponse {
@@ -337,6 +349,8 @@ message GrpcTryExistsKeyValueResponse {
   bool OwnStagedWrite = 16;
   // As in GrpcTryGetKeyValueResponse.
   optional int64 AbsentRevision = 17;
+  // As in GrpcTryGetKeyValueResponse.
+  int64 ReadFloorStateId = 18;
 }
 
 message GrpcTryManyValuesRequestItem {

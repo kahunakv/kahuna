@@ -124,6 +124,21 @@ public sealed partial class KeyValuesService
     internal Task<GrpcTryGetKeyValueResponse> TryGetKeyValueInternal(GrpcTryGetKeyValueRequest request, ServerCallContext context)
         => Guard(request, context, static (s, r, c) => s.reads.TryGetKeyValueCore(r, c), static _ => KeyValueMustRetry.TryGetKeyValue());
 
+    /// <summary>
+    /// A get that another node forwarded. With a coordinator key it is a registered read sent whole, which is the only
+    /// form that may ask for a read floor: the client endpoints serve a request without looking at those fields.
+    /// </summary>
+    internal Task<GrpcTryGetKeyValueResponse> TryGetKeyValueForwarded(GrpcTryGetKeyValueRequest request, ServerCallContext context)
+        => request.CoordinatorKey.Length == 0
+            ? TryGetKeyValueInternal(request, context)
+            : Guard(request, context, static (s, r, c) => s.reads.RegisteredGetCore(r, c), static _ => KeyValueMustRetry.TryGetKeyValue());
+
+    /// <summary>An existence check that another node forwarded. See <see cref="TryGetKeyValueForwarded"/>.</summary>
+    internal Task<GrpcTryExistsKeyValueResponse> TryExistsKeyValueForwarded(GrpcTryExistsKeyValueRequest request, ServerCallContext context)
+        => request.CoordinatorKey.Length == 0
+            ? TryExistsKeyValueInternal(request, context)
+            : Guard(request, context, static (s, r, c) => s.reads.RegisteredExistsCore(r, c), static _ => KeyValueMustRetry.TryExistsKeyValue());
+
     internal Task<GrpcTryGetManyValuesResponse> TryGetManyValuesInternal(GrpcTryGetManyValuesRequest request, ServerCallContext context)
         => Guard(request, context, static (s, r, c) => s.reads.TryGetManyValuesCore(r, c), static r => KeyValueMustRetry.TryGetManyValues(r));
 
