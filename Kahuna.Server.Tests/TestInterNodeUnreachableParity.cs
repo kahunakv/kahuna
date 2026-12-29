@@ -85,6 +85,10 @@ public sealed class TestInterNodeUnreachableParity
             t.TryGetValue(n, TransactionId, "kv/a", -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct)),
         [nameof(IInterNodeCommunication.TryExistsValue)] = Call((t, n, ct) =>
             t.TryExistsValue(n, TransactionId, "kv/a", -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct)),
+        [nameof(IInterNodeCommunication.TryRegisteredRead)] = Call((t, n, ct) =>
+            t.TryRegisteredRead(n, new(
+                OperationKind.Get, TransactionId, "tx/a", new TransactionOperationId(1, 2), "kv/a", -1, HLCTimestamp.Zero,
+                KeyValueDurability.Persistent, KeyValueReadMode.Default, default, new(true, 3)), ct)),
         [nameof(IInterNodeCommunication.TryGetManyNodeValues)] = async (t, n, ct) =>
         {
             List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)> responses = [];

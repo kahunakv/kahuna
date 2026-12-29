@@ -55,6 +55,19 @@ internal static class KeyValueReadMetrics
     internal static readonly Counter<long> UndeliveredKeyReads =
         Meter.CreateCounter<long>("kahuna.kv.read.undelivered_key", description: "Reads of named keys that kept the wait for the applied frontier because an undelivered log entry can change one of their keys.");
 
+    /// <summary>
+    /// The transaction-scoped point reads that went whole to the node that leads the coordinator partition and the key,
+    /// one call each, tagged by <c>floor</c>: <c>none</c> (the read is not held to a read floor), <c>owner</c> (the
+    /// receiver judged the read), <c>sender</c> (the receiver did not, so this node judges the answer that needs it).
+    /// Counted on the node that sends. The tag set is fixed.
+    /// </summary>
+    internal static readonly Counter<long> RegisteredReadsSent =
+        Meter.CreateCounter<long>("kahuna.kv.read.registered_sent", description: "Transaction-scoped point reads sent whole to the node that leads the coordinator partition and the key, by the node that judged them against the read floor.");
+
+    private static readonly KeyValuePair<string, object?> FloorNone = new("floor", "none");
+    private static readonly KeyValuePair<string, object?> FloorOwner = new("floor", "owner");
+    private static readonly KeyValuePair<string, object?> FloorSender = new("floor", "sender");
+
     private static readonly KeyValuePair<string, object?> StageRegister = new("stage", "register");
     private static readonly KeyValuePair<string, object?> StageConfirm = new("stage", "confirm");
     private static readonly KeyValuePair<string, object?> StageActor = new("stage", "actor");
@@ -113,6 +126,10 @@ internal static class KeyValueReadMetrics
 
     /// <summary>One read of named keys that kept the wait for the applied frontier.</summary>
     internal static void UndeliveredKey() => UndeliveredKeyReads.Add(1);
+
+    /// <summary>One registered read that went whole to another node.</summary>
+    internal static void RegisteredReadSent(bool held, bool judged) =>
+        RegisteredReadsSent.Add(1, !held ? FloorNone : judged ? FloorOwner : FloorSender);
 
     /// <summary>The coordinator registration of a transaction-scoped read, local or forwarded.</summary>
     internal static void RecordRegister(long start, long end) => StageMs.Record(ElapsedMs(start, end), StageRegister);

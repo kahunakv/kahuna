@@ -205,6 +205,13 @@ internal sealed class OperationRegistrar
         (await TryRecoverRegisteredWrite(coordinatorKey, transactionId, operationId)).Response;
 
     /// <summary>
+    /// Whether this node keeps the result of an operation whose completion the coordinator did not acknowledge. Only
+    /// this node can complete that operation.
+    /// </summary>
+    internal bool HoldsUnacknowledgedResult(HLCTimestamp transactionId, TransactionOperationId operationId) =>
+        participantOperationCache.TryGet(transactionId, operationId, out _, out _);
+
+    /// <summary>
     /// As <see cref="TryRecoverRegisteredOperation"/>, and also returns the record anchor that the coordinator
     /// answered with the recovered completion. The cached response was built before the completion was
     /// acknowledged, so it carries no anchor of its own.

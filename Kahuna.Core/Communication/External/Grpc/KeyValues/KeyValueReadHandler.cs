@@ -352,50 +352,94 @@ internal sealed class KeyValueReadHandler
             new TransactionOperationId(request.OperationIdHigh, request.OperationIdLow)
         );
         
-        if (keyValueContext is not null)
-        {
-            long absentRevision = AbsentRevisionOf(type, keyValueContext);
+        GrpcTryExistsKeyValueResponse response = ToGrpcExists(type, keyValueContext, (int)stopwatch.GetElapsedMilliseconds());
 
-            GrpcTryExistsKeyValueResponse response = new()
+        GrpcRouteHint? route = RouteHintWriter.Grpc(capture, KahunaRoutingDomain.KeyValue, request.Key);
+        if (route is not null)
+            response.Route = route;
+
+        return response;
+    }
+
+    /// <summary>The gRPC answer of an existence check, without its route hint.</summary>
+    private static GrpcTryExistsKeyValueResponse ToGrpcExists(KeyValueResponseType type, ReadOnlyKeyValueEntry? entry, int elapsedMs)
+    {
+        if (entry is null)
+            return new()
             {
-                ServedFrom = "",
                 Type = (GrpcKeyValueResponseType)type,
-                Revision = absentRevision >= 0 ? 0 : keyValueContext.Revision,
-                ExpiresNode = keyValueContext.Expires.N,
-                ExpiresPhysical = keyValueContext.Expires.L,
-                ExpiresCounter = keyValueContext.Expires.C,
-                LastUsedNode = keyValueContext.LastUsed.N,
-                LastUsedPhysical = keyValueContext.LastUsed.L,
-                LastUsedCounter = keyValueContext.LastUsed.C,
-                LastModifiedNode = keyValueContext.LastModified.N,
-                LastModifiedPhysical = keyValueContext.LastModified.L,
-                LastModifiedCounter = keyValueContext.LastModified.C,
-                State = (GrpcKeyValueState)(absentRevision >= 0 ? KeyValueState.Undefined : keyValueContext.State),
-                OwnStagedWrite = keyValueContext.IsOwnStagedWrite,
-                TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
+                TimeElapsedMs = elapsedMs
             };
 
-            if (absentRevision >= 0)
-                response.AbsentRevision = absentRevision;
+        long absentRevision = AbsentRevisionOf(type, entry);
 
-            GrpcRouteHint? presentRoute = RouteHintWriter.Grpc(capture, KahunaRoutingDomain.KeyValue, request.Key);
-            if (presentRoute is not null)
-                response.Route = presentRoute;
-
-            return response;
-        }
-
-        GrpcTryExistsKeyValueResponse absent = new()
+        GrpcTryExistsKeyValueResponse response = new()
         {
+            ServedFrom = "",
             Type = (GrpcKeyValueResponseType)type,
-            TimeElapsedMs = (int)stopwatch.GetElapsedMilliseconds()
+            Revision = absentRevision >= 0 ? 0 : entry.Revision,
+            ExpiresNode = entry.Expires.N,
+            ExpiresPhysical = entry.Expires.L,
+            ExpiresCounter = entry.Expires.C,
+            LastUsedNode = entry.LastUsed.N,
+            LastUsedPhysical = entry.LastUsed.L,
+            LastUsedCounter = entry.LastUsed.C,
+            LastModifiedNode = entry.LastModified.N,
+            LastModifiedPhysical = entry.LastModified.L,
+            LastModifiedCounter = entry.LastModified.C,
+            State = (GrpcKeyValueState)(absentRevision >= 0 ? KeyValueState.Undefined : entry.State),
+            OwnStagedWrite = entry.IsOwnStagedWrite,
+            TimeElapsedMs = elapsedMs
         };
 
-        GrpcRouteHint? absentRoute = RouteHintWriter.Grpc(capture, KahunaRoutingDomain.KeyValue, request.Key);
-        if (absentRoute is not null)
-            absent.Route = absentRoute;
+        if (absentRevision >= 0)
+            response.AbsentRevision = absentRevision;
 
-        return absent;
+        return response;
+    }
+
+    /// <summary>
+    /// A get that another node sent here whole: it carries the registration of the read, and what the sender asks of
+    /// the read floor of this node.
+    /// </summary>
+    internal async Task<GrpcTryGetKeyValueResponse> RegisteredGetCore(GrpcTryGetKeyValueRequest request, ServerCallContext context)
+    {
+        KeyValueGetCall call = ToCall(request);
+        ValueStopwatch stopwatch = ValueStopwatch.StartNew();
+
+        RegisteredReadAnswer answer = await keyValues.RegisteredReadInbound(
+            new(OperationKind.Get, call.TransactionId, call.CoordinatorKey, call.OperationId, call.Key, call.Revision, call.ReadTimestamp,
+                call.Durability, call.ReadMode, call.IntentWait, new(request.HoldToReadFloor, request.ReadFloorStateId)),
+            context.CancellationToken);
+
+        KeyValueGetResult result = new(answer.Type, answer.Entry, (int)stopwatch.GetElapsedMilliseconds(), null);
+        GrpcTryGetKeyValueResponse response = ToGrpc(in result);
+        response.ReadFloorStateId = answer.FloorStateId;
+        return response;
+    }
+
+    /// <summary>An existence check that another node sent here whole. See <see cref="RegisteredGetCore"/>.</summary>
+    internal async Task<GrpcTryExistsKeyValueResponse> RegisteredExistsCore(GrpcTryExistsKeyValueRequest request, ServerCallContext context)
+    {
+        ValueStopwatch stopwatch = ValueStopwatch.StartNew();
+
+        RegisteredReadAnswer answer = await keyValues.RegisteredReadInbound(
+            new(OperationKind.Exists,
+                new(request.TransactionIdNode, request.TransactionIdPhysical, request.TransactionIdCounter),
+                request.CoordinatorKey,
+                new(request.OperationIdHigh, request.OperationIdLow),
+                request.Key,
+                request.Revision,
+                new(request.ReadTimestampNode, request.ReadTimestampPhysical, request.ReadTimestampCounter),
+                (KeyValueDurability)request.Durability,
+                KeyValueReadMode.Default,
+                default,
+                new(request.HoldToReadFloor, request.ReadFloorStateId)),
+            context.CancellationToken);
+
+        GrpcTryExistsKeyValueResponse response = ToGrpcExists(answer.Type, answer.Entry, (int)stopwatch.GetElapsedMilliseconds());
+        response.ReadFloorStateId = answer.FloorStateId;
+        return response;
     }
 
     /// <summary>

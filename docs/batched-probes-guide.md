@@ -121,6 +121,8 @@ settings are not exposed as CLI flags or properties on `EmbeddedKahunaOptions`.
 A transaction started with `KeyValueTransactionOptions.ReadFloor` checks its earlier reads with point
 probes, one for each key space and durability. It splits a check at `MaxProbeBatchSize`. The probes
 it sends to another node ask for no values, so the answer carries the type and the revision of each key.
+The [read floor](transaction-read-and-lock-semantics-guide.md#read-floor) section says which node makes the
+check.
 
 Resident reads can finish inline. Backend misses and range pages are grouped to reduce scheduler
 hand-offs and resume messages; a range probe still performs the individual backend seeks. See the

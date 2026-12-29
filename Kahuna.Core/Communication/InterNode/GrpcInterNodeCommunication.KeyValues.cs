@@ -376,12 +376,77 @@ public partial class GrpcInterNodeCommunication
         GrpcServerBatcher batcher = GetSharedBatcher(node);               
         
         GrpcServerBatcherResponse response = await ForwardAsync(batcher.Enqueue(request).WaitAsync(cancellationToken), "TryGetValue", node).ConfigureAwait(false);
-        if (!response.IsAnswered)
-            return UnansweredResults.TryGetValue;
+        return response.IsAnswered ? FromWire(response.TryGetKeyValue!) : UnansweredResults.TryGetValue;
+    }
 
-        GrpcTryGetKeyValueResponse remoteResponse = response.TryGetKeyValue!;
-        
-        
+    /// <summary>
+    /// Sends a registered read whole. It uses the messages of a forwarded get and a forwarded existence check: with a
+    /// coordinator key set, the receiver registers the read. A receiver of a version that does not know the read floor
+    /// fields answers no floor state.
+    /// </summary>
+    public async Task<RegisteredReadAnswer> TryRegisteredRead(string node, RegisteredRead read, CancellationToken cancellationToken)
+    {
+        GrpcServerBatcher batcher = GetSharedBatcher(node);
+
+        if (read.Kind == OperationKind.Exists)
+        {
+            GrpcTryExistsKeyValueRequest exists = new()
+            {
+                TransactionIdNode     = read.TransactionId.N,
+                TransactionIdPhysical = read.TransactionId.L,
+                TransactionIdCounter  = read.TransactionId.C,
+                Key                   = read.Key,
+                Revision              = read.Revision,
+                Durability            = (GrpcKeyValueDurability)read.Durability,
+                ReadTimestampNode     = read.ReadTimestamp.N,
+                ReadTimestampPhysical = read.ReadTimestamp.L,
+                ReadTimestampCounter  = read.ReadTimestamp.C,
+                CoordinatorKey        = read.CoordinatorKey,
+                OperationIdHigh       = read.OperationId.High,
+                OperationIdLow        = read.OperationId.Low,
+                HoldToReadFloor       = read.Floor.Requested,
+                ReadFloorStateId      = read.Floor.StateId,
+            };
+
+            GrpcServerBatcherResponse answer = await ForwardAsync(batcher.Enqueue(exists).WaitAsync(cancellationToken), "TryRegisteredRead", node).ConfigureAwait(false);
+            if (!answer.IsAnswered)
+                return UnansweredResults.TryRegisteredRead;
+
+            (KeyValueResponseType existsType, ReadOnlyKeyValueEntry? existsEntry) = FromWire(answer.TryExistsKeyValue!);
+            return new(existsType, existsEntry, answer.TryExistsKeyValue!.ReadFloorStateId);
+        }
+
+        GrpcTryGetKeyValueRequest request = new()
+        {
+            TransactionIdNode     = read.TransactionId.N,
+            TransactionIdPhysical = read.TransactionId.L,
+            TransactionIdCounter  = read.TransactionId.C,
+            Key                   = read.Key,
+            Revision              = read.Revision,
+            Durability            = (GrpcKeyValueDurability)read.Durability,
+            ReadTimestampNode     = read.ReadTimestamp.N,
+            ReadTimestampPhysical = read.ReadTimestamp.L,
+            ReadTimestampCounter  = read.ReadTimestamp.C,
+            CoordinatorKey        = read.CoordinatorKey,
+            OperationIdHigh       = read.OperationId.High,
+            OperationIdLow        = read.OperationId.Low,
+            ReadMode              = (GrpcKeyValueReadMode)read.ReadMode,
+            IntentWaitMs          = read.IntentWait.LimitMs,
+            IntentWaitHoldsLocks  = read.IntentWait.HoldsLocks,
+            HoldToReadFloor       = read.Floor.Requested,
+            ReadFloorStateId      = read.Floor.StateId,
+        };
+
+        GrpcServerBatcherResponse response = await ForwardAsync(batcher.Enqueue(request).WaitAsync(cancellationToken), "TryRegisteredRead", node).ConfigureAwait(false);
+        if (!response.IsAnswered)
+            return UnansweredResults.TryRegisteredRead;
+
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = FromWire(response.TryGetKeyValue!);
+        return new(type, entry, response.TryGetKeyValue!.ReadFloorStateId);
+    }
+
+    private static (KeyValueResponseType, ReadOnlyKeyValueEntry?) FromWire(GrpcTryGetKeyValueResponse remoteResponse)
+    {
         // An absence the remote leader found at a revision is rebuilt as the local read answers it, so the read
         // observation records the revision (see ReadObservationRevision).
         if (remoteResponse.Type == GrpcKeyValueResponseType.TypeDoesNotExist && remoteResponse.HasAbsentRevision)
@@ -440,11 +505,11 @@ public partial class GrpcInterNodeCommunication
         GrpcServerBatcher batcher = GetSharedBatcher(node);
         
         GrpcServerBatcherResponse response = await ForwardAsync(batcher.Enqueue(request).WaitAsync(cancellationToken), "TryExistsValue", node).ConfigureAwait(false);
-        if (!response.IsAnswered)
-            return UnansweredResults.TryExistsValue;
+        return response.IsAnswered ? FromWire(response.TryExistsKeyValue!) : UnansweredResults.TryExistsValue;
+    }
 
-        GrpcTryExistsKeyValueResponse remoteResponse = response.TryExistsKeyValue!;
-
+    private static (KeyValueResponseType, ReadOnlyKeyValueEntry?) FromWire(GrpcTryExistsKeyValueResponse remoteResponse)
+    {
         if (remoteResponse.Type == GrpcKeyValueResponseType.TypeDoesNotExist && remoteResponse.HasAbsentRevision)
             return (KeyValueResponseType.DoesNotExist, ReadObservationRevision.AbsentEntry(remoteResponse.AbsentRevision));
         

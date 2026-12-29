@@ -701,6 +701,36 @@ internal sealed class LocatorTransactionOperations
         return UnansweredResults.UnroutedRegistration;
     }
 
+    /// <summary>
+    /// The other node that leads both the coordinator partition for <paramref name="coordinatorKey"/> and the partition
+    /// of <paramref name="key"/>, by the belief of this node, or null. An operation on the key can then go there whole.
+    /// Null also when this node holds the session, when a leader is not known, and for a request that another node sent
+    /// here: the receiver resolves each step of it.
+    ///
+    /// <para>Reads what this node knows and never waits for a leader. A belief that is wrong costs calls and not
+    /// correctness, because the receiver resolves the leaders again and confirms its own leadership.</para>
+    /// </summary>
+    internal string? FindSharedLeader(string coordinatorKey, HLCTimestamp transactionId, string key, out int keyPartition)
+    {
+        keyPartition = 0;
+
+        if (!raft.Joined || string.IsNullOrEmpty(key) || OwnsSession(transactionId) || ForwardedRequestScope.IsActive)
+            return null;
+
+        int coordinatorPartition = LocateCoordinator(coordinatorKey);
+        string? leader = raft.GetPartitionLeaderHint(coordinatorPartition);
+
+        if (string.IsNullOrEmpty(leader) || string.Equals(leader, raft.GetLocalEndpoint(), StringComparison.Ordinal))
+            return null;
+
+        if (!routing.TryLocateRange(key, out keyPartition))
+            return null;
+
+        return keyPartition == coordinatorPartition || string.Equals(raft.GetPartitionLeaderHint(keyPartition), leader, StringComparison.Ordinal)
+            ? leader
+            : null;
+    }
+
     /// <summary>Returns the partition id that owns the coordinator session for <paramref name="coordinatorKey"/>.</summary>
     public int LocatePartition(string coordinatorKey) => LocateCoordinator(coordinatorKey);
 

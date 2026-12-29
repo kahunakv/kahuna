@@ -81,6 +81,9 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Debug, Message = "GET-KEYVALUE Redirected {KeyValueName} to leader partition {Partition} at {Leader} Time={Elapsed}ms")]
     public static partial void LogGetKeyValueRedirected(this ILogger<IKahuna> logger, string keyValueName, int partition, string leader, long elapsed);
 
+    [LoggerMessage(Level = LogLevel.Debug, Message = "REGISTERED-READ Redirected {KeyValueName} to leader partition {Partition} at {Leader} Time={Elapsed}ms")]
+    public static partial void LogRegisteredReadRedirected(this ILogger<IKahuna> logger, string keyValueName, int partition, string leader, long elapsed);
+
     [LoggerMessage(Level = LogLevel.Debug, Message = "EXISTS-KEYVALUE Redirect {KeyValueName} to leader partition {Partition} at {Leader}")]
     public static partial void LogExistsKeyValueRedirect(this ILogger<IKahuna> logger, string keyValueName, int partition, string leader);
 

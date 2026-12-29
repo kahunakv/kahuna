@@ -153,7 +153,9 @@ wait), `actor` (the step that reads the value, tagged
 `path=published` when the owning actor's published head record answered it on the caller's thread and
 `path=actor` when a mailbox round trip did; see the caching guide for what makes a read eligible),
 `complete` (the fold of the observation into the working set), and `total` (the whole get, tagged
-`path=registered` for a session read and `path=direct` for a plain `get`). A read that took the actor
+`path=registered` for a session read and `path=direct` for a plain `get`). A session read that goes whole
+to another node, because that node leads the coordinator partition and the key, records `total` on the node
+that sent it and the other stages on the node that served it. A read that took the actor
 path is also recorded in the `kahuna.kv.read.fallback` histogram (unit milliseconds, tag `reason`)
 under the guard that kept the published record from answering, with the time of the `actor` step as
 its value. The caching guide lists the reasons. The confirmation of the other operations of a

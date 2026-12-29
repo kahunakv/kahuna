@@ -99,6 +99,16 @@ internal sealed class KeyValueLocator
     public ValueTask<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> LocateAndTryGetValue(HLCTimestamp transactionId, string key, long revision, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken, KeyValueReadMode readMode = KeyValueReadMode.Default, KeyValueIntentWait intentWait = default) =>
         reads.LocateAndTryGetValue(transactionId, key, revision, readTimestamp, durability, cancellationToken, readMode, intentWait);
 
+    /// <summary>
+    /// The other node that leads both the coordinator partition of a session and <paramref name="key"/>, or null.
+    /// See <see cref="LocatorTransactionOperations.FindSharedLeader"/>.
+    /// </summary>
+    internal string? FindSharedLeader(string coordinatorKey, HLCTimestamp transactionId, string key, out int keyPartition) =>
+        transactions.FindSharedLeader(coordinatorKey, transactionId, key, out keyPartition);
+
+    internal Task<RegisteredReadAnswer> SendRegisteredRead(string leader, int partitionId, RegisteredRead read, CancellationToken cancellationToken) =>
+        reads.SendRegisteredRead(leader, partitionId, read, cancellationToken);
+
     public Task<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> LocateAndTryExistsValue(HLCTimestamp transactionId, string key, long revision, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken) =>
         reads.LocateAndTryExistsValue(transactionId, key, revision, readTimestamp, durability, cancellationToken);
 

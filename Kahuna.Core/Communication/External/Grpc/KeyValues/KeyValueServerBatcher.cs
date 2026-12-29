@@ -525,7 +525,7 @@ internal sealed class KeyValueServerBatcher
     {
         try
         {
-            GrpcTryGetKeyValueResponse tryGetResponse = await service.TryGetKeyValueInternal(request.TryGetKeyValue, context);
+            GrpcTryGetKeyValueResponse tryGetResponse = await service.TryGetKeyValueForwarded(request.TryGetKeyValue, context);
 
             GrpcBatchServerKeyValueResponse response = new()
             {
@@ -705,7 +705,7 @@ internal sealed class KeyValueServerBatcher
     {
         try
         {
-            GrpcTryExistsKeyValueResponse tryExistsResponse = await service.TryExistsKeyValueInternal(request.TryExistsKeyValue, context);
+            GrpcTryExistsKeyValueResponse tryExistsResponse = await service.TryExistsKeyValueForwarded(request.TryExistsKeyValue, context);
 
             GrpcBatchServerKeyValueResponse response = new()
             {

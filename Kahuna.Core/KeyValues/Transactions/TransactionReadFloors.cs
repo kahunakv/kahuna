@@ -3,14 +3,15 @@ using System.Diagnostics.Metrics;
 
 using Kommander.Time;
 
+using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 
 namespace Kahuna.Server.KeyValues.Transactions;
 
 /// <summary>
-/// Holds the registered latest reads of each transaction to one point in time, on the node the transaction
-/// issues its reads through.
+/// Holds the registered latest reads of each transaction to one point in time. The node the transaction issues its
+/// reads through holds the floor, or the node that answers all of them.
 ///
 /// <para><b>The problem.</b> The first read of a key by a transaction pins the committed head of that key at the
 /// moment of the read. Nothing ties the pins of different keys together. A transaction that reads key A, and then
@@ -59,10 +60,26 @@ namespace Kahuna.Server.KeyValues.Transactions;
 /// is still the one below that write, so it would count as a change of the key. An absent key the transaction
 /// staged nothing on is judged like any other.</para>
 ///
+/// <para><b>Which node holds the floor.</b> A floor is a tick of one clock, and floors on two clocks give no common
+/// moment, so one node holds it at a time. When another node leads the coordinator partition and the key, the issuing
+/// node sends the whole read there (see <see cref="RegisteredRead"/>), and that node, the owner, judges it: it has
+/// the times of its own actors, so most reads need no refresh. While every judged read went to one owner, the issuing
+/// node holds no floor. It keeps the list of the keys and their revisions from the answers. The first read that the
+/// owner did not judge ends this: the issuing node refreshes its whole list with the new key, which gives it a floor
+/// of its own, and it keeps the floor for the rest of the transaction.</para>
+///
+/// <para><b>How the issuing node knows that the owner still has the floor.</b> Each state has an id. An answer names
+/// the state that judged the read, and a later read names the state it expects. The state with that id judged every
+/// key on the list, because the list only takes keys from answers that name it. An owner that restarted, dropped the
+/// state or never had it names no state, or another one, and so does a node of a version that does not know the
+/// floor. The issuing node then judges the read itself. An owner can hold more keys than the list, from answers that
+/// were lost. Their observations are in the read set of the transaction, so a change of one refuses its commit
+/// too.</para>
+///
 /// <para>A transaction asks for the floor when it starts (<c>KeyValueTransactionOptions.ReadFloor</c>). Its state
 /// lives in memory on the node that started it and issues its reads, and is dropped when that node commits or
-/// rolls the transaction back. A state nobody dropped is removed after
-/// <see cref="StaleAfter"/>.</para>
+/// rolls the transaction back. The state of an owner is dropped when the session of the transaction ends there. A
+/// state nobody dropped is removed after <see cref="StaleAfter"/>.</para>
 /// </summary>
 internal sealed class TransactionReadFloors
 {
@@ -142,13 +159,31 @@ internal sealed class TransactionReadFloors
         private static ReadOnlySpan<char> KeySpace(string key, int separator) => separator < 0 ? key : key.AsSpan(0, separator);
     }
 
+    /// <summary>The node that holds the floor of a transaction: another node with the id of its state, or this one.</summary>
+    private sealed record Holder(string Node, long StateId)
+    {
+        /// <summary>This node holds the floor.</summary>
+        public static readonly Holder Here = new("", 0);
+    }
+
     private sealed class State : IDisposable
     {
+        /// <summary>Names this state to other nodes. Random, so a state that replaces it after a restart has another id.</summary>
+        public readonly long Id = Random.Shared.NextInt64(1, long.MaxValue);
+
         public readonly SemaphoreSlim Gate = new(1, 1);
         public readonly Dictionary<(string, KeyValueDurability), (bool Exists, long Revision)> Keys = [];
         public long FloorTicks;
         public long TouchedTicks;
-        public bool Refused;
+
+        /// <summary>Set once and never cleared.</summary>
+        public volatile bool Refused;
+
+        /// <summary>
+        /// Null until a read is judged. Written under <see cref="Gate"/>. The choice of the route of a read looks at it
+        /// without the gate: a value that is late there costs a refresh when the answer arrives.
+        /// </summary>
+        public volatile Holder? HeldBy;
 
         // The gate is disposed once, after the state left the table and the last read that had already found it
         // is done with it. Disposing it under a read would fault that read's release, and would leave a read that
@@ -256,8 +291,7 @@ internal sealed class TransactionReadFloors
         if (observed.Count == 0)
             return true;
 
-        if (Interlocked.Increment(ref admissions) % SweepEvery == 0)
-            Sweep();
+        SweepSometimes();
 
         // A transaction that did not ask, or that this node already ended, is not held.
         if (!states.TryGetValue(transactionId, out State? state) || !state.TryEnter())
@@ -271,6 +305,109 @@ internal sealed class TransactionReadFloors
         {
             state.Leave();
         }
+    }
+
+    /// <summary>
+    /// Whether a latest read may be sent whole to <paramref name="owner"/>, and the floor to ask it for. False when the
+    /// floor is on this node or on another owner: the read must then be judged here.
+    /// </summary>
+    internal bool MaySendTo(HLCTimestamp transactionId, string owner, out ReadFloorClaim claim)
+    {
+        claim = default;
+
+        if (!states.TryGetValue(transactionId, out State? state))
+            return true;
+
+        Holder? holder = state.HeldBy;
+
+        if (holder is not null && !string.Equals(holder.Node, owner, StringComparison.Ordinal))
+            return false;
+
+        claim = new(true, holder?.StateId ?? 0);
+        return true;
+    }
+
+    /// <summary>
+    /// Judges a read that another node sent here whole, and returns the id of the state that judged it. Zero when this
+    /// node has no such state: the sender then judges the read. A claim with no id comes from a sender that has no
+    /// judged read yet, and starts the state.
+    /// </summary>
+    internal async ValueTask<(bool Admitted, long StateId)> AdmitForSender(
+        HLCTimestamp transactionId, ReadFloorClaim claim, IReadOnlyList<Observation> observed, CancellationToken cancellationToken)
+    {
+        SweepSometimes();
+
+        State? state;
+
+        if (claim.StateId == 0)
+            state = states.GetOrAdd(transactionId, static (_, clock) => new State { TouchedTicks = clock.GetTimestamp() }, clock);
+        else if (!states.TryGetValue(transactionId, out state) || state.Id != claim.StateId)
+            return (true, 0);
+
+        if (!state.TryEnter())
+            return (true, 0);
+
+        try
+        {
+            return (await AdmitHeld(state, observed, cancellationToken).ConfigureAwait(false), state.Id);
+        }
+        finally
+        {
+            state.Leave();
+        }
+    }
+
+    /// <summary>
+    /// Takes the answer of a read that <paramref name="owner"/> served whole. The verdict of the owner stands when the
+    /// state it names judged every earlier read of the transaction. Otherwise the read is judged here, as one whose
+    /// times are not known.
+    /// </summary>
+    internal async ValueTask<bool> AdmitFromOwner(
+        HLCTimestamp transactionId, string owner, long stateId, Observation observed, CancellationToken cancellationToken)
+    {
+        SweepSometimes();
+
+        if (!states.TryGetValue(transactionId, out State? state) || !state.TryEnter())
+            return true;
+
+        try
+        {
+            await state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+            try
+            {
+                Holder? holder = state.HeldBy;
+
+                if (stateId != 0 && !state.Refused
+                    && (holder is null || (holder.StateId == stateId && string.Equals(holder.Node, owner, StringComparison.Ordinal))))
+                {
+                    if (holder is null)
+                        state.HeldBy = new(owner, stateId);
+
+                    state.TouchedTicks = clock.GetTimestamp();
+                    state.Keys.TryAdd((observed.Key, observed.Durability), (observed.Exists, observed.Revision));
+                    return true;
+                }
+            }
+            finally
+            {
+                state.Gate.Release();
+            }
+
+            // The times are ticks of the clock of the owner.
+            return await AdmitHeld(state, [observed with { HeadSeenTicks = 0, ServedTicks = 0 }], cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            state.Leave();
+        }
+    }
+
+    /// <summary>Records that the owner refused a read of the transaction, so every later read is refused too.</summary>
+    internal void Refuse(HLCTimestamp transactionId)
+    {
+        if (states.TryGetValue(transactionId, out State? state))
+            state.Refused = true;
     }
 
     /// <summary>Judges one read under the transaction's gate, so two reads of one transaction are judged in turn.</summary>
@@ -304,6 +441,10 @@ internal sealed class TransactionReadFloors
 
             if (fresh is null)
                 return true;
+
+            // A floor that another node held ends here. This state has no floor tick yet, so the keys on its list are
+            // checked with the new one below.
+            state.HeldBy = Holder.Here;
 
             // Each new key held its revision from the tick its head was first seen, or earlier, to a moment in the
             // tick it was answered. One key held it at that moment. Several keys held theirs together at the start
@@ -518,6 +659,12 @@ internal sealed class TransactionReadFloors
         KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication => null,
         _ => false
     };
+
+    private void SweepSometimes()
+    {
+        if (Interlocked.Increment(ref admissions) % SweepEvery == 0)
+            Sweep();
+    }
 
     private void Sweep()
     {
