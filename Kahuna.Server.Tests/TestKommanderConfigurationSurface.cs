@@ -63,6 +63,7 @@ public sealed class TestKommanderConfigurationSurface
         [nameof(RaftConfiguration.BackfillNoProgressPauseCap)] = nameof(KahunaCommandLineOptions.RaftBackfillNoProgressPauseCap),
         [nameof(RaftConfiguration.BackfillSeededCatchUpGraceCap)] = nameof(KahunaCommandLineOptions.RaftBackfillSeededCatchUpGraceCap),
         [nameof(RaftConfiguration.BackfillNoProgressAnchorFallbackShips)] = nameof(KahunaCommandLineOptions.RaftBackfillNoProgressAnchorFallbackShips),
+        [nameof(RaftConfiguration.BackfillNoProgressMinAge)] = nameof(KahunaCommandLineOptions.RaftBackfillNoProgressMinAge),
         [nameof(RaftConfiguration.LearnerPromotionLag)] = nameof(KahunaCommandLineOptions.RaftLearnerPromotionLag),
         [nameof(RaftConfiguration.LearnerPromotionStableWindow)] = nameof(KahunaCommandLineOptions.RaftLearnerPromotionStableWindow),
         [nameof(RaftConfiguration.LearnerPromotionStallWarningAfter)] = nameof(KahunaCommandLineOptions.RaftLearnerPromotionStallWarningAfter),
@@ -289,6 +290,27 @@ public sealed class TestKommanderConfigurationSurface
 
         if (value is null)
             Assert.Equal(new RaftConfiguration().TransportSendTimeout, TimeSpan.FromMilliseconds(result.Value.RaftTransportSendTimeout));
+    }
+
+    /// <summary>
+    /// The minimum age of a backfill streak without progress parses from the command line in milliseconds, accepts 0
+    /// to turn the minimum off, and has the default that Kommander has.
+    /// </summary>
+    [Theory]
+    [InlineData(null, 3_000)]
+    [InlineData("0", 0)]
+    [InlineData("10000", 10_000)]
+    public void TestBackfillNoProgressMinAgeOptionParsesFromTheCommandLine(string? value, int expectedMilliseconds)
+    {
+        string[] args = value is null ? [] : ["--raft-backfill-no-progress-min-age", value];
+
+        ParserResult<KahunaCommandLineOptions> result = Parser.Default.ParseArguments<KahunaCommandLineOptions>(args);
+
+        Assert.Equal(ParserResultType.Parsed, result.Tag);
+        Assert.Equal(expectedMilliseconds, result.Value.RaftBackfillNoProgressMinAge);
+
+        if (value is null)
+            Assert.Equal(new RaftConfiguration().BackfillNoProgressMinAge, TimeSpan.FromMilliseconds(result.Value.RaftBackfillNoProgressMinAge));
     }
 
     /// <summary>

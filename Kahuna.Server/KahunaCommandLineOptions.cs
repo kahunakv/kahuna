@@ -473,6 +473,9 @@ public sealed class KahunaCommandLineOptions
     [Option("raft-backfill-no-progress-anchor-fallback-ships", Required = false, HelpText = "Consecutive fruitless backfill ships after which the leader re-anchors the next batch at the follower's reported commit frontier instead of nextIndex. Values <= 0 disable the fallback", Default = 2)]
     public int RaftBackfillNoProgressAnchorFallbackShips { get; set; } = 2;
 
+    [Option("raft-backfill-no-progress-min-age", Required = false, HelpText = "How long, in milliseconds, a follower must answer backfill batches without progress before the leader offers it a snapshot. Zero disables the minimum, so the count of fruitless batches alone decides", Default = 3000)]
+    public int RaftBackfillNoProgressMinAge { get; set; } = 3000;
+
     [Option("raft-learner-promotion-lag", Required = false, HelpText = "Maximum entries a learner may trail the leader and still be eligible for promotion", Default = 10)]
     public int RaftLearnerPromotionLag { get; set; } = 10;
 
