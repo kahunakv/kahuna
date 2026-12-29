@@ -190,6 +190,130 @@ public sealed class TestGrpcServerBatcherLiveness
         }
     }
 
+    // ── writes to a peer that no write has reached since its streams failed ──
+
+    /// <summary>
+    /// The peer's streams failed and no write has reached it since, so the write that waits for the new
+    /// connection gets the short bound. It holds the peer's dispatch loop, so the request behind it must
+    /// be answered as soon as the write is given up, and not at the write timeout.
+    /// </summary>
+    [Fact]
+    public async Task HangingWrite_WhileTheFailureEpisodeIsOpen_FailsItsRequestAndTheQueuedOneAtTheReconnectBound()
+    {
+        const string url = "test://reconnect-write-hang";
+        const long streamId = 9_800_030;
+
+        (GrpcServerSharedStreaming streaming, DisposeCounter disposes) = MakeSharedStreaming(streamId, new HangingClientStreamWriter<GrpcBatchServerKeyValueRequest>());
+        GrpcServerBatcher batcher = new(url, new RaftTransportSecurityOptions(), NullLogger.Instance);
+        PeerStreamEpisode episode = Episodes()[url];
+
+        try
+        {
+            episode.NoteEviction("streams torn down: a write failed or timed out", new RpcException(new(StatusCode.Unavailable, "Error connecting to subchannel.")));
+            Streamings()[url] = CreatedLazy(streaming);
+
+            long started = Environment.TickCount64;
+            Task<GrpcServerBatcherResponse> written = batcher.Enqueue(new GrpcLookupTransactionRecordRequest());
+            Task<GrpcServerBatcherResponse> queued = batcher.Enqueue(new GrpcLookupTransactionRecordRequest());
+
+            RpcException writtenFailure = await Assert.ThrowsAsync<RpcException>(() => written);
+            RpcException queuedFailure = await Assert.ThrowsAsync<RpcException>(() => queued);
+            long elapsedMs = Environment.TickCount64 - started;
+
+            Assert.Equal(StatusCode.Unavailable, writtenFailure.StatusCode);
+            Assert.Equal(StatusCode.Unavailable, queuedFailure.StatusCode);
+            Assert.InRange(elapsedMs, GrpcServerBatcher.ReconnectWriteTimeout.TotalMilliseconds - 50, GrpcServerBatcher.WriteTimeout.TotalMilliseconds - 1_000);
+
+            Assert.False(Streamings().ContainsKey(url));
+            Assert.True(disposes.Count > 0);
+            Assert.True(episode.IsOpen);
+        }
+        finally
+        {
+            Streamings().TryRemove(url, out _);
+            Episodes().TryRemove(url, out _);
+        }
+    }
+
+    /// <summary>
+    /// A peer with no open failure episode keeps the full write timeout: a connected peer that pauses for
+    /// longer than the reconnect bound must not lose its streams.
+    /// </summary>
+    [Fact]
+    public async Task SlowWrite_WithNoFailureEpisode_IsNotCutOffAtTheReconnectBound()
+    {
+        const string url = "test://connected-slow-write";
+        const long streamId = 9_800_031;
+
+        GatedRecordingClientStreamWriter<GrpcBatchServerKeyValueRequest> writer = new();
+        (GrpcServerSharedStreaming streaming, DisposeCounter disposes) = MakeSharedStreaming(streamId, writer);
+        Streamings()[url] = CreatedLazy(streaming);
+
+        try
+        {
+            Task write = InvokeWriteBounded(url, streaming, new GrpcBatchServerKeyValueRequest());
+
+            await Task.Delay(GrpcServerBatcher.ReconnectWriteTimeout + TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+            Assert.False(write.IsCompleted);
+
+            writer.Release();
+            await write;
+
+            Assert.Single(writer.Written);
+            Assert.Equal(0, disposes.Count);
+            Assert.True(Streamings().ContainsKey(url));
+        }
+        finally
+        {
+            writer.Release();
+            Streamings().TryRemove(url, out _);
+            Episodes().TryRemove(url, out _);
+        }
+    }
+
+    /// <summary>
+    /// Another stream reaches the peer while this write waits, which closes the episode. The peer is there,
+    /// so the write gets the rest of the write timeout: to give it up would tear down the whole set, with
+    /// the stream that works.
+    /// </summary>
+    [Fact]
+    public async Task SlowWrite_WhoseEpisodeClosesWhileItWaits_GetsTheRestOfTheWriteTimeout()
+    {
+        const string url = "test://reconnect-sibling-recovers";
+        const long streamId = 9_800_032;
+
+        GatedRecordingClientStreamWriter<GrpcBatchServerKeyValueRequest> writer = new();
+        (GrpcServerSharedStreaming streaming, DisposeCounter disposes) = MakeSharedStreaming(streamId, writer);
+        PeerStreamEpisode episode = Episodes().GetOrAdd(url, static u => new PeerStreamEpisode(NullLogger.Instance, u));
+
+        try
+        {
+            episode.NoteEviction("streams torn down: a write failed or timed out", new RpcException(new(StatusCode.Unavailable, "Error connecting to subchannel.")));
+            Streamings()[url] = CreatedLazy(streaming);
+
+            Task write = InvokeWriteBounded(url, streaming, new GrpcBatchServerKeyValueRequest());
+            await writer.FirstWriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            episode.NoteSuccess();
+
+            await Task.Delay(GrpcServerBatcher.ReconnectWriteTimeout + TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+            Assert.False(write.IsCompleted);
+
+            writer.Release();
+            await write;
+
+            Assert.Single(writer.Written);
+            Assert.Equal(0, disposes.Count);
+            Assert.False(episode.IsOpen);
+            Assert.True(Streamings().ContainsKey(url));
+        }
+        finally
+        {
+            writer.Release();
+            Streamings().TryRemove(url, out _);
+            Episodes().TryRemove(url, out _);
+        }
+    }
+
     // ── read-loop eviction ───────────────────────────────────────────────────
 
     /// <summary>

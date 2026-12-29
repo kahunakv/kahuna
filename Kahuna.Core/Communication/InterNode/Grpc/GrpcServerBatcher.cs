@@ -90,6 +90,18 @@ internal sealed class GrpcServerBatcher
     /// </summary>
     internal static TimeSpan WriteTimeout = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// Upper bound on a single <c>RequestStream.WriteAsync</c> while the peer's failure episode is open,
+    /// that is, while no write has reached the peer since its streams were torn down. Such a write waits
+    /// for a connection, and a peer whose machine is gone never answers the attempt. The write holds the
+    /// peer's dispatch loop, so every request to that peer waits with it, also after another node took
+    /// over the peer's partitions; <see cref="WriteTimeout"/> would hold them all for longer than an
+    /// election takes. A peer that is only slow to connect loses one stream set to this bound: the
+    /// connection attempt outlives the stream that started it, and a later open uses the connection.
+    /// Mutable only so tests can shrink it.
+    /// </summary>
+    internal static TimeSpan ReconnectWriteTimeout = TimeSpan.FromSeconds(1);
+
     /// <summary>Sweep cadence of the deadline reaper. Mutable only so tests can shrink it.</summary>
     internal static TimeSpan ReaperInterval = TimeSpan.FromSeconds(1);
 
@@ -1252,7 +1264,8 @@ internal sealed class GrpcServerBatcher
     /// HTTP/2 window fills and the write never completes, holding the semaphore forever): the
     /// stream is evicted and disposed, its pending requests fail retryably, and the thrown
     /// <see cref="RpcException"/> makes the caller's write group fail the same way instead of
-    /// wedging.
+    /// wedging. A write to a peer that no write has reached since its streams failed gets the shorter
+    /// bound of <see cref="WaitForWriteAsync"/>.
     /// <para>
     /// Returns false, and changes nothing else, when this node's own send limit refused the envelope
     /// (see <see cref="IsOwnSendLimitRefusal{TRequest, TResponse}"/>): nothing was written and the
@@ -1274,7 +1287,7 @@ internal sealed class GrpcServerBatcher
 
         try
         {
-            await call.RequestStream.WriteAsync(batchRequest).WaitAsync(WriteTimeout).ConfigureAwait(false);
+            await WaitForWriteAsync(call.RequestStream.WriteAsync(batchRequest)).ConfigureAwait(false);
         }
         catch (RpcException ex) when (IsOwnSendLimitRefusal(ex, call))
         {
@@ -1299,6 +1312,35 @@ internal sealed class GrpcServerBatcher
         episode.NoteSuccess();
 
         return true;
+    }
+
+    /// <summary>
+    /// Bounds one stream write: by <see cref="WriteTimeout"/>, or by <see cref="ReconnectWriteTimeout"/>
+    /// while the peer's failure episode is open. Throws <see cref="TimeoutException"/> at the bound.
+    /// </summary>
+    private Task WaitForWriteAsync(Task write) =>
+        episode.IsOpen && ReconnectWriteTimeout < WriteTimeout
+            ? WaitForReconnectWriteAsync(write)
+            : write.WaitAsync(WriteTimeout);
+
+    /// <summary>
+    /// Gives a write <see cref="ReconnectWriteTimeout"/> to reach a peer whose failure episode is open. When
+    /// the episode closed in that time, another stream reached the peer, so the peer is there and this
+    /// write gets the rest of <see cref="WriteTimeout"/>: a failure here would tear down the whole stream
+    /// set, with the stream that works and the requests that wait on it.
+    /// </summary>
+    private async Task WaitForReconnectWriteAsync(Task write)
+    {
+        try
+        {
+            await write.WaitAsync(ReconnectWriteTimeout).ConfigureAwait(false);
+            return;
+        }
+        catch (TimeoutException) when (!episode.IsOpen)
+        {
+        }
+
+        await write.WaitAsync(WriteTimeout - ReconnectWriteTimeout).ConfigureAwait(false);
     }
 
     /// <summary>

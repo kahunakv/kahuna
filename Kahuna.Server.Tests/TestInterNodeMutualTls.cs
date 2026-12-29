@@ -1,4 +1,5 @@
 
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -8,6 +9,7 @@ using Grpc.Net.Client;
 using Kahuna.Communication.External.Grpc;
 using Kahuna.Server.Communication;
 using Kahuna.Server.Communication.Internode;
+using Kahuna.Server.Communication.Internode.Grpc;
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.Routing;
@@ -216,6 +218,90 @@ public sealed class TestInterNodeMutualTls : IDisposable
         Assert.Equal(["LocateAndGet"], node.Kahuna.Calls);
     }
 
+    /// <summary>
+    /// The peer refuses connections, and then its address accepts them and never answers, so the handshake
+    /// of the next open hangs. The forward must be answered MustRetry near the reconnect bound: at the full
+    /// write timeout it would still wait long after another node could have taken over.
+    /// </summary>
+    [Fact]
+    public async Task ForwardToAFailedPeerThatStopsAnswering_IsReleasedNearTheReconnectBound()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        X509Certificate2 certificate = CreateCertificate("node");
+        int port = FreePort();
+        string peer = $"localhost:{port}";
+        GrpcInterNodeCommunication client = InterNodeClient(MutualTlsOptions(certificate, [Thumbprint(certificate)]));
+
+        // Nothing listens: the forward fails at once and opens the peer's failure episode.
+        (LockResponseType refused, _) = await client.TryLock(peer, "resource", [1], 1000, LockDurability.Ephemeral, ct);
+        Assert.Equal(LockResponseType.MustRetry, refused);
+
+        // The kernel completes the connections from here on; no one reads them.
+        using TcpListener silent = new(IPAddress.Loopback, port);
+        silent.Start();
+
+        TimeSpan hung = TimeSpan.Zero;
+
+        for (long deadline = Environment.TickCount64 + 15_000; hung < TimeSpan.FromMilliseconds(500);)
+        {
+            Assert.True(Environment.TickCount64 < deadline, "No forward waited on the silent peer.");
+
+            long started = Stopwatch.GetTimestamp();
+            (LockResponseType type, _) = await client.TryLock(peer, "resource", [1], 1000, LockDurability.Ephemeral, ct);
+            hung = Stopwatch.GetElapsedTime(started);
+
+            Assert.Equal(LockResponseType.MustRetry, type);
+            await Task.Delay(20, ct);
+        }
+
+        Assert.InRange(hung, TimeSpan.FromMilliseconds(500), GrpcServerBatcher.WriteTimeout - TimeSpan.FromSeconds(1));
+    }
+
+    /// <summary>
+    /// The peer comes back behind a link whose handshake takes longer than the reconnect bound. The forwards
+    /// that wait for it are given up, but the connection attempt goes on without them, so a later open finds
+    /// it ready. If each open started over, the peer would never be reached again.
+    /// </summary>
+    [Fact]
+    public async Task PeerWhoseHandshakeOutlastsTheReconnectBound_IsReachedByALaterOpen()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        X509Certificate2 certificate = CreateCertificate("node");
+        int port = FreePort();
+
+        await using MutualTlsNode node = await MutualTlsNode.StartAsync(
+            certificate, [Thumbprint(certificate)], port, [new RaftNode($"localhost:{port}")], loggerFactory, ct);
+
+        int slowPort = FreePort();
+        string slowPeer = $"localhost:{slowPort}";
+        GrpcInterNodeCommunication client = InterNodeClient(MutualTlsOptions(certificate, [Thumbprint(certificate)]));
+
+        // Nothing listens on the slow address yet: the forward fails at once and opens the failure episode.
+        (LockResponseType type, _) = await client.TryLock(slowPeer, "resource", [1], 1000, LockDurability.Ephemeral, ct);
+        Assert.Equal(LockResponseType.MustRetry, type);
+
+        await using DelayingProxy proxy = new(slowPort, port, GrpcServerBatcher.ReconnectWriteTimeout * 2);
+        int givenUp = 0;
+
+        for (long deadline = Environment.TickCount64 + 30_000; type != LockResponseType.Locked;)
+        {
+            Assert.True(Environment.TickCount64 < deadline, "The slow peer was never reached.");
+
+            long started = Stopwatch.GetTimestamp();
+            (type, _) = await client.TryLock(slowPeer, "resource", [1], 1000, LockDurability.Ephemeral, ct);
+
+            if (type == LockResponseType.MustRetry && Stopwatch.GetElapsedTime(started) > TimeSpan.FromMilliseconds(500))
+                givenUp++;
+
+            await Task.Delay(20, ct);
+        }
+
+        Assert.True(givenUp > 0, "No forward was given up, so the reconnect bound was not exercised.");
+        Assert.Equal(["LocateAndTryLock"], node.Kahuna.Calls);
+    }
+
     [Fact]
     public void EveryInterNodeChannelIsBuiltWithTheNodeOptions()
     {
@@ -294,6 +380,70 @@ public sealed class TestInterNodeMutualTls : IDisposable
         using TcpListener listener = new(IPAddress.Loopback, 0);
         listener.Start();
         return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    /// <summary>
+    /// Relays each connection to a local port, but holds its first bytes back for a fixed delay, so the
+    /// connection is accepted at once and its handshake completes late.
+    /// </summary>
+    private sealed class DelayingProxy : IAsyncDisposable
+    {
+        private readonly TcpListener listener;
+
+        private readonly CancellationTokenSource stop = new();
+
+        private readonly Task accepting;
+
+        public DelayingProxy(int listenPort, int targetPort, TimeSpan delay)
+        {
+            listener = new(IPAddress.Loopback, listenPort);
+            listener.Start();
+            accepting = AcceptAsync(targetPort, delay);
+        }
+
+        private async Task AcceptAsync(int targetPort, TimeSpan delay)
+        {
+            List<Task> relays = [];
+
+            try
+            {
+                while (true)
+                    relays.Add(RelayAsync(await listener.AcceptTcpClientAsync(stop.Token), targetPort, delay));
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            await Task.WhenAll(relays);
+        }
+
+        private async Task RelayAsync(TcpClient inbound, int targetPort, TimeSpan delay)
+        {
+            using (inbound)
+            using (TcpClient outbound = new())
+            {
+                try
+                {
+                    await Task.Delay(delay, stop.Token);
+                    await outbound.ConnectAsync(IPAddress.Loopback, targetPort, stop.Token);
+
+                    NetworkStream near = inbound.GetStream(), far = outbound.GetStream();
+                    await Task.WhenAny(near.CopyToAsync(far, stop.Token), far.CopyToAsync(near, stop.Token));
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or SocketException)
+                {
+                    // The caller gave the connection up, or the test is over.
+                }
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await stop.CancelAsync();
+            listener.Stop();
+            await accepting;
+            stop.Dispose();
+        }
     }
 
     /// <summary>
