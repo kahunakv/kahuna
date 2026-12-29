@@ -118,6 +118,7 @@ internal sealed class LocatorScanOperations
 
             logger.LogGetPrefixKeyValueRedirected(prefixedKey, singlePartitionId, singleLeader);
 
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, singleLeader, singlePartitionId);
             return await interNodeCommunication.GetByBucket(singleLeader, transactionId, prefixedKey, readTimestamp, durability, cancellationToken);
         }
 
@@ -286,6 +287,7 @@ internal sealed class LocatorScanOperations
 
             logger.LogGetRangeKeyValueRedirected(prefix, singlePartitionId, singleLeader);
 
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, singleLeader, singlePartitionId);
             return MarkServedRemotely(await interNodeCommunication.GetByRange(singleLeader, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, cancellationToken, snapshotAtLeader, readMode));
         }
 
@@ -584,6 +586,7 @@ internal sealed class LocatorScanOperations
         if (leader is null || leader == raft.GetLocalEndpoint())
             return new(KeyValueResponseType.MustRetry, [], null, false);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return MarkServedRemotely(await interNodeCommunication.GetByRange(leader, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, cancellationToken, snapshotAtLeader, readMode));
     }
 

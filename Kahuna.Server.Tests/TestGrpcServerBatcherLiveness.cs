@@ -22,6 +22,7 @@ namespace Kahuna.Server.Tests;
 ///         streams so the next enqueue rebuilds them instead of writing to dead calls.</item>
 /// </list>
 /// </summary>
+[Collection(PendingForwardsCollection.Name)]
 public sealed class TestGrpcServerBatcherLiveness
 {
     private static readonly Type BatcherType = typeof(GrpcServerBatcher);
@@ -107,6 +108,165 @@ public sealed class TestGrpcServerBatcherLiveness
             RequestStreamRefs().TryRemove(freshRequest, out _);
             old.TrySetCanceled(TestContext.Current.CancellationToken);
             fresh.TrySetCanceled(TestContext.Current.CancellationToken);
+        }
+    }
+
+    // ── change of leader ─────────────────────────────────────────────────────
+
+    private const string FormerLeader = "node2:2070";
+
+    private const string NewLeader = "node3:2070";
+
+    /// <summary>Seeds a request that waits for the leader of a partition, or for a node when no marker is given.</summary>
+    private static TaskCompletionSource<GrpcServerBatcherResponse> SeedForward(int requestId, Func<LeaderForwardScope.Scope> marker)
+    {
+        using LeaderForwardScope.Scope _ = marker();
+        return SeedPending(requestId, streamId: 9_600_101);
+    }
+
+    private static void ReleaseAfterTheWait() =>
+        GrpcServerBatcher.ReleaseForwardsToFormerLeaders(Environment.TickCount64 + (long)GrpcServerBatcher.FormerLeaderWait.TotalMilliseconds, NullLogger.Instance);
+
+    private static void Forget(int requestId, TaskCompletionSource<GrpcServerBatcherResponse> promise)
+    {
+        GrpcServerBatcher.TryTakeRequest(requestId, out _);
+        RequestStreamRefs().TryRemove(requestId, out _);
+        promise.TrySetCanceled(TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// A request that waits for the leader of a partition fails retryably once the partition has another leader and
+    /// the former one had its time to answer, and not before: not while the node still leads, not while no leader is
+    /// known, and not when the request is young.
+    /// </summary>
+    [Fact]
+    public void ReleaseForwards_FailsTheRequestOnceThePartitionHasAnotherLeader()
+    {
+        const int requestId = 9_700_101;
+
+        LeadershipStubRaft raft = new() { LeaderHint = FormerLeader };
+        TaskCompletionSource<GrpcServerBatcherResponse> forward = SeedForward(requestId, () => LeaderForwardScope.Enter(raft, FormerLeader, 7));
+
+        try
+        {
+            ReleaseAfterTheWait();
+            Assert.False(forward.Task.IsCompleted);
+
+            raft.LeaderHint = string.Empty;
+            ReleaseAfterTheWait();
+            Assert.False(forward.Task.IsCompleted);
+
+            raft.LeaderHint = null;
+            ReleaseAfterTheWait();
+            Assert.False(forward.Task.IsCompleted);
+
+            raft.LeaderHint = NewLeader;
+            GrpcServerBatcher.ReleaseForwardsToFormerLeaders(RequestRefs()[requestId].EnqueuedAtTicks, NullLogger.Instance);
+            Assert.False(forward.Task.IsCompleted);
+
+            ReleaseAfterTheWait();
+
+            Assert.True(forward.Task.IsFaulted);
+            Assert.Equal(StatusCode.Unavailable, Assert.IsType<RpcException>(forward.Task.Exception!.InnerException).StatusCode);
+            Assert.False(RequestRefs().ContainsKey(requestId));
+            Assert.False(RequestStreamRefs().ContainsKey(requestId));
+        }
+        finally
+        {
+            Forget(requestId, forward);
+        }
+    }
+
+    /// <summary>
+    /// A request that carries no marker is meant for the node itself, whoever leads. Once the scope of a marker
+    /// ended, the next requests of the same flow carry none.
+    /// </summary>
+    [Fact]
+    public void ReleaseForwards_LeavesARequestMeantForTheNodeItself()
+    {
+        const int marked = 9_700_111;
+        const int unmarked = 9_700_112;
+
+        LeadershipStubRaft raft = new() { LeaderHint = NewLeader };
+        TaskCompletionSource<GrpcServerBatcherResponse> forward = SeedForward(marked, () => LeaderForwardScope.Enter(raft, FormerLeader, 7));
+        TaskCompletionSource<GrpcServerBatcherResponse> question = SeedForward(unmarked, static () => default);
+
+        try
+        {
+            ReleaseAfterTheWait();
+
+            Assert.True(forward.Task.IsFaulted);
+            Assert.False(question.Task.IsCompleted);
+            Assert.True(RequestRefs().ContainsKey(unmarked));
+        }
+        finally
+        {
+            Forget(marked, forward);
+            Forget(unmarked, question);
+        }
+    }
+
+    /// <summary>
+    /// Two nodes in one process share the table of pending requests. Each request follows what its own node knows.
+    /// </summary>
+    [Fact]
+    public void ReleaseForwards_AsksTheNodeThatSentTheRequest()
+    {
+        const int behind = 9_700_121;
+        const int current = 9_700_122;
+
+        LeadershipStubRaft knowsTheFormer = new() { LeaderHint = FormerLeader };
+        LeadershipStubRaft knowsTheNew = new() { LeaderHint = NewLeader };
+        TaskCompletionSource<GrpcServerBatcherResponse> stays = SeedForward(behind, () => LeaderForwardScope.Enter(knowsTheFormer, FormerLeader, 7));
+        TaskCompletionSource<GrpcServerBatcherResponse> released = SeedForward(current, () => LeaderForwardScope.Enter(knowsTheNew, FormerLeader, 7));
+
+        try
+        {
+            ReleaseAfterTheWait();
+
+            Assert.False(stays.Task.IsCompleted);
+            Assert.True(released.Task.IsFaulted);
+        }
+        finally
+        {
+            Forget(behind, stays);
+            Forget(current, released);
+        }
+    }
+
+    /// <summary>
+    /// A request for several partitions carries those that its node leads. It comes back when one of them has another
+    /// leader, and a partition of another node in the same plan has no part in it.
+    /// </summary>
+    [Fact]
+    public void ReleaseForwards_FollowsEveryPartitionTheNodeLed()
+    {
+        const int spanning = 9_700_131;
+        const int elsewhere = 9_700_132;
+
+        Dictionary<int, string> plan = new() { [3] = "node4:2070", [7] = FormerLeader, [8] = FormerLeader };
+        LeadershipStubRaft raft = new() { LeaderHints = new(plan) };
+
+        TaskCompletionSource<GrpcServerBatcherResponse> forward = SeedForward(spanning, () => LeaderForwardScope.Enter(raft, FormerLeader, plan));
+        TaskCompletionSource<GrpcServerBatcherResponse> none = SeedForward(elsewhere, () => LeaderForwardScope.Enter(raft, "node9:2070", plan));
+
+        try
+        {
+            Assert.Null(RequestRefs()[elsewhere].LeaderForward);
+
+            raft.LeaderHints[3] = NewLeader;
+            ReleaseAfterTheWait();
+            Assert.False(forward.Task.IsCompleted);
+
+            raft.LeaderHints[8] = NewLeader;
+            ReleaseAfterTheWait();
+            Assert.True(forward.Task.IsFaulted);
+            Assert.False(none.Task.IsCompleted);
+        }
+        finally
+        {
+            Forget(spanning, forward);
+            Forget(elsewhere, none);
         }
     }
 

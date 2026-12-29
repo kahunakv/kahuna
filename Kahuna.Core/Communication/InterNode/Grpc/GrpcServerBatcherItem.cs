@@ -46,6 +46,12 @@ internal readonly struct GrpcServerBatcherItem
     public int ForwardHops { get; }
 
     /// <summary>
+    /// The leader the request waits for, or null for a request that is meant for the node itself. Captured in the
+    /// constructor for the reason given on <see cref="ForwardHops"/>.
+    /// </summary>
+    public LeaderForward? LeaderForward { get; }
+
+    /// <summary>
     /// Serialized size of the request payload, in bytes. Computed once at enqueue time and held
     /// here so the batcher can release the same amount from its byte admission accounting when
     /// the request settles, without a second size computation.
@@ -73,6 +79,7 @@ internal readonly struct GrpcServerBatcherItem
         // Process clock: the process-wide reaper of the gRPC transport compares it, and a simulated node never runs that transport.
         EnqueuedAtTicks = ProcessClock.TickCount64;
         ForwardHops = ForwardedRequestScope.ChainedHops;
+        LeaderForward = LeaderForwardScope.Current;
         PayloadBytes = request.PayloadSize;
     }
 }

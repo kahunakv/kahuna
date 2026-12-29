@@ -49,6 +49,7 @@ internal sealed class SnapshotHoldService
         if (leader == raft.GetLocalEndpoint())
             return await snapshotFloorStore.AcquireAsync(holderId, timestamp, leaseMs, ct).ConfigureAwait(false);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, RangeMapStore.MetaPartitionId);
         return await interNodeCommunication.AcquireSnapshotHold(leader, holderId, timestamp, leaseMs, ct).ConfigureAwait(false);
     }
 
@@ -72,6 +73,7 @@ internal sealed class SnapshotHoldService
         if (leader == raft.GetLocalEndpoint())
             return await snapshotFloorStore.RenewAsync(holdId, leaseMs, ct).ConfigureAwait(false);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, RangeMapStore.MetaPartitionId);
         return await interNodeCommunication.RenewSnapshotHold(leader, holdId, leaseMs, ct).ConfigureAwait(false);
     }
 
@@ -93,6 +95,7 @@ internal sealed class SnapshotHoldService
         if (leader == raft.GetLocalEndpoint())
             return await snapshotFloorStore.ReleaseAsync(holdId, ct).ConfigureAwait(false);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, RangeMapStore.MetaPartitionId);
         return await interNodeCommunication.ReleaseSnapshotHold(leader, holdId, ct).ConfigureAwait(false);
     }
 
@@ -138,6 +141,7 @@ internal sealed class SnapshotHoldService
             return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero, 0);
         }
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, RangeMapStore.MetaPartitionId);
         return await interNodeCommunication.GetSnapshotFloor(leader, ct).ConfigureAwait(false);
     }
 

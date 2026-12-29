@@ -89,6 +89,7 @@ internal sealed class LocatorMutationTicketOperations
 
         logger.LogPrepareKeyValueRedirected(key, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryPrepareMutations(leader, transactionId, commitId, key, durability, routedGeneration, cancelationToken, recordAnchorKey);
     }
     
@@ -183,6 +184,7 @@ internal sealed class LocatorMutationTicketOperations
             return;
         }
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
         await interNodeCommunication.TryPrepareNodeMutations(leader, transactionId, commitId, xkeys, lockSync, responses, cancellationToken, recordAnchorKey);
     }
     
@@ -260,6 +262,7 @@ internal sealed class LocatorMutationTicketOperations
         
         logger.LogCommitKeyValueRedirected(key, partitionId, leader);
         
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryCommitMutations(leader, transactionId, key, ticketId, durability, cancelationToken);
     }
     
@@ -349,6 +352,7 @@ internal sealed class LocatorMutationTicketOperations
             return;
         }
             
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
         await interNodeCommunication.TryCommitNodeMutations(leader, transactionId, xkeys, lockSync, responses, cancelationToken);
     }
     
@@ -377,6 +381,7 @@ internal sealed class LocatorMutationTicketOperations
 
         logger.LogRollbackKeyValueRedirected(key, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryRollbackMutations(leader, transactionId, key, ticketId, durability, cancelationToken);
     }
     
@@ -466,6 +471,7 @@ internal sealed class LocatorMutationTicketOperations
             return;
         }
             
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
         await interNodeCommunication.TryRollbackNodeMutations(leader, transactionId, xkeys, lockSync, responses, cancelationToken);
     }
 }

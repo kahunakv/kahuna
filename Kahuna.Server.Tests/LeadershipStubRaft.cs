@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 using Kommander;
 using Kommander.Communication;
 using Kommander.Data;
@@ -30,6 +32,9 @@ internal sealed class LeadershipStubRaft : IRaft
     public string LocalEndpoint { get; set; } = "node1:2070";
 
     public string? LeaderHint { get; set; }
+
+    /// <summary>The hint per partition; replaces <see cref="LeaderHint"/> when it is set.</summary>
+    public ConcurrentDictionary<int, string>? LeaderHints { get; set; }
 
     public List<RaftReplica> Replicas { get; set; } = [];
 
@@ -121,7 +126,7 @@ internal sealed class LeadershipStubRaft : IRaft
 
     public IReadOnlyList<RaftBackfillStatus> GetBackfillStatuses(int partitionId) => throw new NotImplementedException();
 
-    public string? GetPartitionLeaderHint(int partitionId) => LeaderHint;
+    public string? GetPartitionLeaderHint(int partitionId) => LeaderHints is null ? LeaderHint : LeaderHints.GetValueOrDefault(partitionId);
     public long GetCommitIndex(int partitionId) => throw new NotImplementedException();
     public IReadOnlyList<RaftPartitionRange> GetPartitionMap() => throw new NotImplementedException();
     public int GetPartitionKey(string partitionKey) => throw new NotImplementedException();

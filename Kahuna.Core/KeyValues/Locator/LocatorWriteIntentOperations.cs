@@ -75,6 +75,7 @@ internal sealed class LocatorWriteIntentOperations
 
         logger.LogCheckWriteIntentRedirect(key, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryCheckWriteIntentValue(leader, transactionId, key, durability, cancellationToken);
     }
 
@@ -153,9 +154,11 @@ internal sealed class LocatorWriteIntentOperations
         {
             logger.LogCheckManyWriteIntentsRedirect(keys.Count, onlyLeader!);
 
-            return onlyLeader == localNode
-                ? await TryCheckManyWriteIntentsConfirmedLocally(transactionId, keys, cancellationToken)
-                : await interNodeCommunication.TryCheckManyWriteIntents(onlyLeader!, transactionId, keys, cancellationToken);
+            if (onlyLeader == localNode)
+                return await TryCheckManyWriteIntentsConfirmedLocally(transactionId, keys, cancellationToken);
+
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, onlyLeader!, leaderByPartition);
+            return await interNodeCommunication.TryCheckManyWriteIntents(onlyLeader!, transactionId, keys, cancellationToken);
         }
 
         List<(KeyValueResponseType type, string key, KeyValueDurability durability)> responses = malformed ?? new(keys.Count);
@@ -164,7 +167,7 @@ internal sealed class LocatorWriteIntentOperations
         List<Task> tasks = new(probePlan.Count);
 
         foreach ((string leader, List<KeyValueConflictProbe> xkeys) in probePlan)
-            tasks.Add(TryCheckManyWriteIntentsOnNode(transactionId, leader, localNode, xkeys, lockSync, responses, cancellationToken));
+            tasks.Add(TryCheckManyWriteIntentsOnNode(transactionId, leader, localNode, leaderByPartition, xkeys, lockSync, responses, cancellationToken));
 
         await Task.WhenAll(tasks);
 
@@ -348,7 +351,9 @@ internal sealed class LocatorWriteIntentOperations
     )
     {
         string localNode = raft.GetLocalEndpoint();
-        Dictionary<int, string?> leaderByPartition = [];
+
+        // An empty name: no other node to send the keys of the partition to.
+        Dictionary<int, string> leaderByPartition = [];
         Dictionary<string, List<KeyValueConflictProbe>>? forwardPlan = null;
         HashSet<int>? refusedUnconfirmed = null;
 
@@ -357,13 +362,13 @@ internal sealed class LocatorWriteIntentOperations
             if (!leaderByPartition.TryGetValue(partitionId, out string? leader))
             {
                 leader = await routing.TryWaitForLeader(partitionId, cancellationToken);
-                if (string.Equals(leader, localNode, StringComparison.Ordinal))
-                    leader = null;
+                if (leader is null || string.Equals(leader, localNode, StringComparison.Ordinal))
+                    leader = string.Empty;
 
                 leaderByPartition[partitionId] = leader;
             }
 
-            if (leader is null)
+            if (leader.Length == 0)
             {
                 responses.Add((KeyValueResponseType.MustRetry, probe.Key, probe.Durability));
 
@@ -393,7 +398,7 @@ internal sealed class LocatorWriteIntentOperations
         List<Task> tasks = new(forwardPlan.Count);
 
         foreach ((string leader, List<KeyValueConflictProbe> group) in forwardPlan)
-            tasks.Add(TryCheckManyWriteIntentsOnNode(transactionId, leader, localNode, group, lockSync, responses, cancellationToken));
+            tasks.Add(TryCheckManyWriteIntentsOnNode(transactionId, leader, localNode, leaderByPartition, group, lockSync, responses, cancellationToken));
 
         await Task.WhenAll(tasks);
     }
@@ -455,6 +460,7 @@ internal sealed class LocatorWriteIntentOperations
         HLCTimestamp transactionId,
         string leader,
         string localNode,
+        Dictionary<int, string> leaderByPartition,
         List<KeyValueConflictProbe> xkeys,
         Lock lockSync,
         List<(KeyValueResponseType type, string key, KeyValueDurability durability)> responses,
@@ -468,7 +474,10 @@ internal sealed class LocatorWriteIntentOperations
         if (leader == localNode)
             nodeResponses = await TryCheckManyWriteIntentsConfirmedLocally(transactionId, xkeys, cancellationToken);
         else
+        {
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
             nodeResponses = await interNodeCommunication.TryCheckManyWriteIntents(leader, transactionId, xkeys, cancellationToken);
+        }
 
         lock (lockSync)
         {

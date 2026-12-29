@@ -118,6 +118,7 @@ internal sealed class LockLocator
 
         RecordForwardedRoute(resource, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryLock(leader, resource, owner, expiresMs, durability, cancellationToken);
     }
 
@@ -180,6 +181,7 @@ internal sealed class LockLocator
 
         RecordForwardedRoute(resource, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryExtendLock(leader, resource, owner, expiresMs, durability, cancellationToken);
     }
 
@@ -242,6 +244,7 @@ internal sealed class LockLocator
 
         RecordForwardedRoute(resource, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryUnlock(leader, resource, owner, durability, cancellationToken);
     }
 
@@ -303,6 +306,7 @@ internal sealed class LockLocator
 
         RecordForwardedRoute(resource, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.GetLock(leader, resource, durability, cancellationToken);
     }
 }

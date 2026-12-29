@@ -92,6 +92,7 @@ internal sealed class LocatorLockOperations
 
         logger.LogAcquireLockKeyValueRedirected(key, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryAcquireExclusiveLock(leader, transactionId, key, expiresMs, durability, cancelationToken);
     }
 
@@ -153,6 +154,7 @@ internal sealed class LocatorLockOperations
 
         logger.LogAcquirePrefixLockKeyValueRedirected(prefixKey, partitionId, leader);
         
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryAcquireExclusivePrefixLock(leader, transactionId, prefixKey, expiresMs, durability, cancellationToken);
     }
     
@@ -269,6 +271,7 @@ internal sealed class LocatorLockOperations
             return;
         }
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
         await interNodeCommunication.TryAcquireNodeExclusiveLocks(leader, transactionId, xkeys, lockSync, responses, cancellationToken);
     }
 
@@ -316,6 +319,7 @@ internal sealed class LocatorLockOperations
         
         logger.LogReleaseLockKeyValueRedirected(key, partitionId, leader);
         
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryReleaseExclusiveLock(leader, transactionId, key, durability, cancellationToken);
     }
     
@@ -377,6 +381,7 @@ internal sealed class LocatorLockOperations
         
         logger.LogReleasePrefixLockKeyValueRedirected(prefixKey, partitionId, leader);
         
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryReleaseExclusivePrefixLock(leader, transactionId, prefixKey, durability, cancellationToken);
     }
     
@@ -668,6 +673,7 @@ internal sealed class LocatorLockOperations
 
         logger.LogAcquireRangeLockKeyValueRedirected(prefix, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryAcquireRangeLock(leader, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken);
     }
 
@@ -731,6 +737,7 @@ internal sealed class LocatorLockOperations
 
         logger.LogReleaseRangeLockKeyValueRedirected(prefix, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryReleaseExclusiveRangeLock(leader, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, durability, cancellationToken);
     }
 
@@ -864,6 +871,7 @@ internal sealed class LocatorLockOperations
             return;
         }
             
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
         await interNodeCommunication.TryReleaseNodeExclusiveLocks(leader, transactionId, xkeys, lockSync, responses, cancelationToken);
     }
     private async Task<(KeyValueResponseType, string, KeyValueDurability)> CarryPointReleaseToVoters(

@@ -143,6 +143,7 @@ internal sealed class LocatorWriteOperations
 
         ValueStopwatch stopwatch = ValueStopwatch.StartNew();
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         (KeyValueResponseType, long, HLCTimestamp) response = await interNodeCommunication.TrySetKeyValue(
             leader,
             transactionId,
@@ -346,6 +347,7 @@ internal sealed class LocatorWriteOperations
             return;
         }
             
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
         await interNodeCommunication.TrySetManyNodeKeyValue(leader, items, checkOnly, lockSync, responses, cancellationToken);
     }
 
@@ -437,6 +439,7 @@ internal sealed class LocatorWriteOperations
             return;
         }
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
         await interNodeCommunication.TryDeleteManyNodeKeyValue(leader, items, lockSync, responses, cancellationToken);
     }
 
@@ -494,6 +497,7 @@ internal sealed class LocatorWriteOperations
 
         routing.RecordForwardedKeyRoute(key, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryDeleteKeyValue(leader, transactionId, key, durability, cancellationToken);
     }
 
@@ -613,6 +617,7 @@ internal sealed class LocatorWriteOperations
 
         routing.RecordForwardedKeyRoute(key, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryExtendKeyValue(leader, transactionId, key, expiresMs, durability, cancellationToken);
     }
 }

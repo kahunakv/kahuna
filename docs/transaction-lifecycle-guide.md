@@ -976,6 +976,7 @@ stay under `sent` commits on nodes that do not lead those keys.
 A lock with no lease belongs to its session and ends with it: the commit or the rollback of the session
 releases it (§6.9). A lock request can be granted after that release has run. A node that forwards a lock
 request to the leader of the key stops waiting for the answer at its request deadline and answers `MustRetry`.
+It stops earlier, after 1 s or more, when it knows another leader for the partition of the key.
 The request stays in the connection, and when the link is cut it reaches the leader later, after the session
 has committed or rolled back. The leader grants it. No session remains to release the lock, so it holds the
 key until the partition changes leader or until the session liveness ceiling.

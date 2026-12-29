@@ -92,6 +92,7 @@ internal sealed class LocatorTransactionOperations
 
         logger.LogStartTransactionRedirected(options.CoordinatorKey, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.StartTransaction(leader, options, cancellationToken);
     }
 
@@ -327,6 +328,7 @@ internal sealed class LocatorTransactionOperations
 
         logger.LogCommitTransactionRedirected(handle.CoordinatorKey, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return Answered(timeline, CommitCallPath.Forwarded, await interNodeCommunication.CommitTransaction(leader, handle, cancellationToken));
     }
 
@@ -387,6 +389,7 @@ internal sealed class LocatorTransactionOperations
 
         logger.LogRollbackTransactionRedirected(handle.CoordinatorKey, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.RollbackTransaction(leader, handle, cancellationToken);
     }
 
@@ -646,7 +649,7 @@ internal sealed class LocatorTransactionOperations
         try
         {
             (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy) forwarded =
-                await SendRegistration(leader, coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken);
+                await SendRegistration(leader, partitionId, coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken);
 
             forward.Answered(IsRegistrationAccepted(forwarded.outcome));
             return forwarded;
@@ -665,7 +668,7 @@ internal sealed class LocatorTransactionOperations
         string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationKind kind, byte[]? payloadDigest, int itemCount, CancellationToken cancellationToken) =>
         ProbePeersForRegistrationAsync(
             SessionRegistrationOp.Begin,
-            peer => SendRegistration(peer, coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken),
+            peer => SendRegistration(peer, null, coordinatorKey, transactionId, operationId, kind, payloadDigest, itemCount, cancellationToken),
             r => RegistrationProbeStatus(r.outcome, r.cachedType),
             cancellationToken);
 
@@ -678,14 +681,19 @@ internal sealed class LocatorTransactionOperations
     /// the record (<see cref="OperationRegistrar.ReleaseUnansweredRegistration"/>) and answers as for a
     /// registration that could not be routed. Only the node that sent the registration does this: the node above
     /// it gets an answer, and a registration that found no leader was never sent.
+    ///
+    /// <para><paramref name="ledPartitionId"/> is the coordinator partition when the node was chosen as its leader,
+    /// and null when the node is a peer that is asked for itself.</para>
     /// </summary>
     private async Task<(OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy)> SendRegistration(
-        string node, string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationKind kind, byte[]? payloadDigest, int itemCount, CancellationToken cancellationToken)
+        string node, int? ledPartitionId, string coordinatorKey, HLCTimestamp transactionId, TransactionOperationId operationId, OperationKind kind, byte[]? payloadDigest, int itemCount, CancellationToken cancellationToken)
     {
         (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, long cachedRevision, HLCTimestamp cachedTimestamp, string? recordAnchorKey, TransactionConflictPolicy conflictPolicy) answer;
 
         try
         {
+            // Around the send only: the release started below outlives this call and asks the peers one by one.
+            using LeaderForwardScope.Scope waiting = ledPartitionId is { } led ? LeaderForwardScope.Enter(raft, node, led) : default;
             answer = await interNodeCommunication.BeginOperation(node, coordinatorKey, transactionId, operationId, kind, payloadDigest, cancellationToken, itemCount);
         }
         catch
@@ -769,6 +777,7 @@ internal sealed class LocatorTransactionOperations
             return (KeyValueResponseType.MustRetry, null);
         }
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         SessionRegistrationForward forward = sessionRegistration.BeginForward(SessionRegistrationOp.Complete);
 
         try
@@ -837,6 +846,7 @@ internal sealed class LocatorTransactionOperations
             return null;
         }
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         SessionRegistrationForward forward = sessionRegistration.BeginForward(SessionRegistrationOp.WorkingSet);
 
         try
@@ -916,6 +926,7 @@ internal sealed class LocatorTransactionOperations
         if (leader is null || leader == raft.GetLocalEndpoint())
             return (KeyValueResponseType.MustRetry, null);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.CloseTransaction(leader, coordinatorKey, transactionId, cancellationToken);
     }
 

@@ -110,6 +110,7 @@ internal sealed class DurableReplicationGateway
         DurableBundleReply? reply;
         try
         {
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, node, partitionId);
             DurableBundleWireReply? wire = await interNodeCommunication.DurableBundle(
                 node, partitionId, entries, admissionClass == WriteAdmissionClass.Terminal, (int)stage, fences, cancellationToken).ConfigureAwait(false);
             reply = wire is { } answeredWire ? DurableBundleReply.FromWire(answeredWire) : null;
@@ -179,6 +180,7 @@ internal sealed class DurableReplicationGateway
         DurableDecisionReply? reply;
         try
         {
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, node, partitionId);
             DurableDecisionWireReply? wire = await interNodeCommunication.DurableDecision(
                 node, partitionId, decisionDelta, transactionId, epoch, fences, cancellationToken).ConfigureAwait(false);
             reply = wire is { } answeredWire ? DurableDecisionReply.FromWire(answeredWire) : null;
@@ -215,6 +217,7 @@ internal sealed class DurableReplicationGateway
         bool ok;
         try
         {
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, node, partitionId);
             ok = await interNodeCommunication.DurableOperation(node, partitionId, kind, logType, payload, cancellationToken).ConfigureAwait(false);
         }
         catch
@@ -235,6 +238,7 @@ internal sealed class DurableReplicationGateway
         byte[]? serialized;
         try
         {
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, node, partitionId);
             serialized = await interNodeCommunication
                 .LookupTransactionRecord(node, partitionId, transactionId, epoch, anchorKey, cancellationToken)
                 .ConfigureAwait(false);
@@ -834,6 +838,7 @@ internal sealed class DurableReplicationGateway
         DurableOnePhaseReply? reply;
         try
         {
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, node, partitionId);
             DurableOnePhaseWireReply? wire = await interNodeCommunication.DurableOnePhase(
                 node, partitionId, recordInitDelta, anchorPrepareDelta, decisionDelta,
                 transactionId, epoch, opId, fences, expectedTerm, cancellationToken).ConfigureAwait(false);

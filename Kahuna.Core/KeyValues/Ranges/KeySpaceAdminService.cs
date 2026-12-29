@@ -150,7 +150,10 @@ internal sealed class KeySpaceAdminService
             }
             else
             {
-                bool forwarded = await interNodeCommunication.EnsureKeyRangeSeeded(leader, keySpace, cancellationToken).ConfigureAwait(false);
+                bool forwarded;
+                using (LeaderForwardScope.Enter(raft, leader, RangeMapStore.MetaPartitionId))
+                    forwarded = await interNodeCommunication.EnsureKeyRangeSeeded(leader, keySpace, cancellationToken).ConfigureAwait(false);
+
                 // Wait for the descriptor to replicate to this node (the calling node registered the space
                 // mode-flip but doesn't have the descriptor yet).
                 if (rangeMapStore.Current.FindAll(keySpace).Count == 0)
@@ -238,7 +241,10 @@ internal sealed class KeySpaceAdminService
             if (leader != raft.GetLocalEndpoint())
             {
                 // Forward to the meta-partition leader and wait for the removal to replicate here.
-                bool forwarded = await interNodeCommunication.EnsureKeyRangeRemoved(leader, keySpace, cancellationToken).ConfigureAwait(false);
+                bool forwarded;
+                using (LeaderForwardScope.Enter(raft, leader, RangeMapStore.MetaPartitionId))
+                    forwarded = await interNodeCommunication.EnsureKeyRangeRemoved(leader, keySpace, cancellationToken).ConfigureAwait(false);
+
                 long deadline = configuration.Clock.TickCount64 + 10_000;
                 while (configuration.Clock.TickCount64 < deadline && rangeMapStore.Current.FindAll(keySpace).Count > 0)
                 {

@@ -110,6 +110,7 @@ internal sealed class LocatorReadOperations
 
         ValueStopwatch stopwatch = ValueStopwatch.StartNew();
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         (KeyValueResponseType, ReadOnlyKeyValueEntry?) response = await interNodeCommunication.TryGetValue(leader, transactionId, key, revision, readTimestamp, durability, cancellationToken, readMode, intentWait);
 
         if (logger.IsEnabled(LogLevel.Debug))
@@ -195,6 +196,7 @@ internal sealed class LocatorReadOperations
 
         routing.RecordForwardedKeyRoute(key, partitionId, leader);
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
         return await interNodeCommunication.TryExistsValue(leader, transactionId, key, revision, readTimestamp, durability, cancellationToken);
     }
 
@@ -432,6 +434,7 @@ internal sealed class LocatorReadOperations
             return;
         }
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
         await interNodeCommunication.TryExistsManyNodeValues(leader, transactionId, readTimestamp, xkeys, lockSync, responses, cancellationToken, lockOwnerId);
     }
 
@@ -474,6 +477,7 @@ internal sealed class LocatorReadOperations
             return;
         }
 
+        using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
         await interNodeCommunication.TryGetManyNodeValues(leader, transactionId, readTimestamp, xkeys, lockSync, responses, cancellationToken);
     }
 }

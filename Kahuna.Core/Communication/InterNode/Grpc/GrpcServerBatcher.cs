@@ -27,6 +27,11 @@ namespace Kahuna.Server.Communication.Internode.Grpc;
 /// evicted from the process-wide registry so the next enqueue rebuilds fresh streams instead of
 /// writing to dead call objects for the rest of the process lifetime.</para>
 ///
+/// <para><b>Change of leader.</b> The deadline is long for a request to a peer whose machine disappeared: the
+/// partition has another leader after a few seconds, and nobody has to wait for the peer any more. A request that
+/// was sent to the peer because it led a partition carries that fact (<see cref="LeaderForwardScope"/>), and the
+/// reaper releases it once this node knows another leader (<see cref="ReleaseForwardsToFormerLeaders"/>).</para>
+///
 /// <para><b>Queue coverage and admission.</b> A request is registered for the deadline the moment
 /// it is admitted, before it enters the inbox, so the reaper also covers requests that still wait
 /// in the queue or behind a blocked write — not only requests already sent. Enqueue refuses new
@@ -102,8 +107,20 @@ internal sealed class GrpcServerBatcher
     /// </summary>
     internal static TimeSpan ReconnectWriteTimeout = TimeSpan.FromSeconds(1);
 
-    /// <summary>Sweep cadence of the deadline reaper. Mutable only so tests can shrink it.</summary>
-    internal static TimeSpan ReaperInterval = TimeSpan.FromSeconds(1);
+    /// <summary>
+    /// Shortest time a request waits for the leader it was sent to before another leader of the partition releases
+    /// it. A leader that hands a partition over is alive and answers what it already has, normally within
+    /// milliseconds; a request released before that answer runs a second time on the new leader. A peer that is gone
+    /// was silent for longer than this when its partitions get another leader, because an election waits longer.
+    /// Mutable only so tests can shrink it.
+    /// </summary>
+    internal static TimeSpan FormerLeaderWait = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Sweep cadence of the reaper. It adds to the time a request waits after its partition got another leader, so
+    /// it is short; a pass over the pending requests costs little. Mutable only so tests can shrink it.
+    /// </summary>
+    internal static TimeSpan ReaperInterval = TimeSpan.FromMilliseconds(250);
 
     /// <summary>
     /// Upper bound on requests admitted and not yet settled (queued plus in-flight), across every
@@ -805,22 +822,27 @@ internal sealed class GrpcServerBatcher
         if (Interlocked.Exchange(ref reaperStarted, 1) == 1)
             return;
 
-        _ = Task.Run(async () =>
+        // Queued without the execution context: the loop outlives the request that starts it, and must not keep the
+        // ambient markers of that request alive.
+        ThreadPool.UnsafeQueueUserWorkItem(static state => _ = RunReaper(state), logger, preferLocal: false);
+    }
+
+    private static async Task RunReaper(ILogger logger)
+    {
+        while (true)
         {
-            while (true)
+            try
             {
-                try
-                {
-                    // Process clock: one reaper serves every batcher in the process, and a simulated node never runs the gRPC transport.
-                    await ProcessClock.Delay(ReaperInterval).ConfigureAwait(false);
-                    SweepExpiredRequests(ProcessClock.TickCount64, logger);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(ex, "GrpcServerBatcher reaper sweep failed: {ExType}: {Message}", ex.GetType().Name, ex.Message);
-                }
+                // Process clock: one reaper serves every batcher in the process, and a simulated node never runs the gRPC transport.
+                await ProcessClock.Delay(ReaperInterval).ConfigureAwait(false);
+                SweepExpiredRequests(ProcessClock.TickCount64, logger);
+                ReleaseForwardsToFormerLeaders(ProcessClock.TickCount64, logger);
             }
-        });
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "GrpcServerBatcher reaper sweep failed: {ExType}: {Message}", ex.GetType().Name, ex.Message);
+            }
+        }
     }
 
     /// <summary>
@@ -852,6 +874,44 @@ internal sealed class GrpcServerBatcher
 
         if (expired > 0)
             logger.LogWarning("GrpcServerBatcher reaper expired {Count} request(s) past the {Deadline} deadline — the peer stream is quiet; requests fail retryably instead of hanging.", expired, RequestDeadline);
+    }
+
+    /// <summary>
+    /// Fails every request that waits for the leader of a partition while this node knows another leader for it
+    /// (<see cref="LeaderForward.HasOtherLeader"/>), with the retryable <see cref="StatusCode.Unavailable"/> of an
+    /// expired request. As after an expiry, the operation can have run on the former leader: the caller answers
+    /// <c>MustRetry</c>, and the retry goes to the new one.
+    ///
+    /// <para>The leader is looked up in each pass, not taken from the notification of the change. A request that was
+    /// routed just before the change and queued just after it would miss the notification.</para>
+    ///
+    /// <para>Exposed with an explicit clock input so tests can drive it deterministically.</para>
+    /// </summary>
+    internal static void ReleaseForwardsToFormerLeaders(long nowTicks, ILogger logger)
+    {
+        double waitMs = FormerLeaderWait.TotalMilliseconds;
+        int released = 0;
+        Dictionary<(IRaft Raft, int PartitionId), string?>? leaders = null;
+
+        foreach (KeyValuePair<int, GrpcServerBatcherItem> entry in requestRefs)
+        {
+            if (entry.Value.LeaderForward is not { } forward || nowTicks - entry.Value.EnqueuedAtTicks < waitMs)
+                continue;
+
+            if (!forward.HasOtherLeader(leaders ??= []))
+                continue;
+
+            if (!TryTakeRequest(entry.Key, out GrpcServerBatcherItem item))
+                continue;
+
+            requestStreamRefs.TryRemove(entry.Key, out _);
+            item.Promise.TrySetException(new RpcException(new(
+                StatusCode.Unavailable, "The partition got another leader while the remote node did not answer.")));
+            released++;
+        }
+
+        if (released > 0 && logger.IsEnabled(LogLevel.Information))
+            logger.LogInformation("GrpcServerBatcher released {Count} request(s) that waited for a node that no longer leads their partition; they fail retryably and go to the new leader.", released);
     }
 
     /// <summary>

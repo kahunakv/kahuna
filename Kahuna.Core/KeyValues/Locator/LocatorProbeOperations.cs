@@ -232,6 +232,7 @@ internal sealed class LocatorProbeOperations
             if (logger.IsEnabled(LogLevel.Debug))
                 logger.LogDebug("PROBE-MANY {Count} keys redirected to {Leader}", positions.Count, leader);
 
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
             KeyValueProbeResult[] answers = await interNodeCommunication.TryProbeMany(
                 leader, transactionId, readTimestamp, Subset(keys, positions), lockMode, expiresMs, durability, cancellationToken, readMode, intentWait, omitRemoteValues);
 
@@ -525,6 +526,7 @@ internal sealed class LocatorProbeOperations
             if (logger.IsEnabled(LogLevel.Debug))
                 logger.LogDebug("PROBE-MANY-RANGES {Count} seeks under {Prefix} redirected to {Leader}", positions.Count, prefix, leader);
 
+            using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, leaderByPartition);
             KeyValueProbeRangeResult[] answers = await interNodeCommunication.TryProbeManyRanges(
                 leader, transactionId, readTimestamp, prefix, Subset(seeks, positions), lockMode, expiresMs, durability, cancellationToken, readMode);
 
