@@ -1359,48 +1359,32 @@ public class RestCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(request, KahunaJsonContext.Default.KeyValueTransactionRequest);
 
-        int retries = 0;
-        KeyValueTransactionResponse? response;
-        
-        do
-        {
-            if (cancellationToken.IsCancellationRequested)
-                throw new KahunaException("Operation cancelled", LockResponseType.Errored);
-            
-            response = await Send(url, () =>
-                url
-                    .WithOAuthBearerToken("xxx")
-                    .AppendPathSegments("v1/kv/try-execute-tx-script")
-                    .WithHeader("Accept", "application/json")
-                    .WithHeader("Content-Type", "application/json")
-                    .WithSettings(KahunaRestJson.Http2Settings)
-                    .PostAsync(new Utf8JsonContent(payload), cancellationToken: cancellationToken)
-                    .ReceiveJson<KeyValueTransactionResponse>())
-                    .ConfigureAwait(false);
+        if (cancellationToken.IsCancellationRequested)
+            throw new KahunaException("Operation cancelled", LockResponseType.Errored);
 
-            if (response is null)
-                throw new KahunaException("Response is null", KeyValueResponseType.Errored);
-            
-            if (response.Type is < KeyValueResponseType.Errored or KeyValueResponseType.DoesNotExist)
-                return new()
-                {
-                    Type = response.Type,
-                    Values = GetTransactionValues(response.Values)
-                };
-            
-            if (response.Type == KeyValueResponseType.MustRetry)
-                logger?.LogDebug("Server asked to retry transaction");
-            
-            if (++retries >= 5)
-                throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
+        // One attempt. A refusal goes to the retry layer of the client, which owns the waits of a script and knows
+        // whether the caller accepts any. The refusal keeps the reason of the server, which names the key.
+        KeyValueTransactionResponse? response = await Send(url, () =>
+            url
+                .WithOAuthBearerToken("xxx")
+                .AppendPathSegments("v1/kv/try-execute-tx-script")
+                .WithHeader("Accept", "application/json")
+                .WithHeader("Content-Type", "application/json")
+                .WithSettings(KahunaRestJson.Http2Settings)
+                .PostAsync(new Utf8JsonContent(payload), cancellationToken: cancellationToken)
+                .ReceiveJson<KeyValueTransactionResponse>())
+                .ConfigureAwait(false);
 
-            if (response.Type == KeyValueResponseType.MustRetry)
-                await WaitBeforeMustRetry(retries - 1, cancellationToken).ConfigureAwait(false);
+        if (response is null)
+            throw new KahunaException("Response is null", KeyValueResponseType.Errored);
 
-        } while (response.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication);
-            
-        //throw new KahunaException("Failed to extend key/value: " + response.Type, response.Type);
-        
+        if (response.Type is < KeyValueResponseType.Errored or KeyValueResponseType.DoesNotExist)
+            return new()
+            {
+                Type = response.Type,
+                Values = GetTransactionValues(response.Values)
+            };
+
         if (!string.IsNullOrEmpty(response.Reason))
             throw new KahunaException(response.Reason, response.Type);
 

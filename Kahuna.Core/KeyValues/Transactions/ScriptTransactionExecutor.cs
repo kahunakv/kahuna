@@ -722,6 +722,12 @@ internal sealed class ScriptTransactionExecutor
 
             return new() { Type = KeyValueResponseType.Errored, Reason = DescribeScriptError(ex) };
         }
+        catch (KahunaRetryableException ex)
+        {
+            logger.LogKahunaRetryableException(ex);
+
+            return new() { Type = KeyValueResponseType.MustRetry, Reason = ex.Message };
+        }
         catch (KahunaAbortedException ex)
         {
             logger.LogKahunaAbortedException(ex);
@@ -920,7 +926,7 @@ internal sealed class ScriptTransactionExecutor
     /// does not remove it entirely: the point-lock batch fans out to one request per leader in parallel, so
     /// two transactions can still each win a different leader's share. Making that impossible would mean
     /// acquiring leader by leader in sequence, which costs a round trip per partition on every transaction
-    /// start, and the failure it would prevent is already a clean immediate abort.</para>
+    /// start, and the failure it would prevent already ends the script at once with a retryable answer.</para>
     /// </summary>
     private async Task AcquireLocksPessimistically(
         ScriptTransactionContext context,
@@ -976,7 +982,7 @@ internal sealed class ScriptTransactionExecutor
                     );
 
                     if (acquireResponse != KeyValueResponseType.Locked)
-                        throw new KahunaAbortedException("Failed to acquire lock: " + keyName + " " + durability);
+                        throw ScriptLockRefusal.ForKey(keyName, durability, acquireResponse);
 
                     context.LocksAcquired.Add((keyName, durability));
                     RecordLockBase(context, keyName, durability, baseRevision);
@@ -989,7 +995,7 @@ internal sealed class ScriptTransactionExecutor
                         await manager.LocateAndTryAcquireExclusiveLockObserved(context.TransactionId, OnlyKey(persistentLocksToAcquire), timeout + ExtraLockingDelay, KeyValueDurability.Persistent, ctsToken);
 
                     if (acquireResponse != KeyValueResponseType.Locked)
-                        throw new KahunaAbortedException("Failed to acquire lock: " + keyName + " " + durability);
+                        throw ScriptLockRefusal.ForKey(keyName, durability, acquireResponse);
 
                     context.LocksAcquired.Add((keyName, durability));
                     RecordLockBase(context, keyName, durability, baseRevision);
@@ -1029,7 +1035,7 @@ internal sealed class ScriptTransactionExecutor
             foreach ((KeyValueResponseType response, string keyName, KeyValueDurability durability, _, _) in lockResponses)
             {
                 if (response != KeyValueResponseType.Locked)
-                    throw new KahunaAbortedException("Failed to acquire lock: " + keyName + " " + durability);
+                    throw ScriptLockRefusal.ForKey(keyName, durability, response);
             }
         }
     }
@@ -1083,7 +1089,7 @@ internal sealed class ScriptTransactionExecutor
             );
 
             if (acquirePrefixResponse != KeyValueResponseType.Locked)
-                throw new KahunaAbortedException("Failed to acquire prefix lock: " + prefixKey + " " + durability);
+                throw ScriptLockRefusal.ForPrefix(prefixKey, durability, acquirePrefixResponse);
 
             context.PrefixLocksAcquired!.Add((prefixKey, durability));
         }

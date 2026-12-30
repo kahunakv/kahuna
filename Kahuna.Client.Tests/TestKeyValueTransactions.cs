@@ -227,8 +227,6 @@ public class TestKeyValueTransactions
     {
         KahunaClient client = GetClientByType(communicationType, clientType);
 
-        int oneFailed = 0;
-        
         string keyNameA = GetRandomKeyName();
 
         const string script1 = """
@@ -247,33 +245,30 @@ public class TestKeyValueTransactions
         END 
         """;
 
-        try
-        {
-            await Task.WhenAll(
-                client.ExecuteKeyValueTransactionScript(
-                    script1,
-                    null, 
-                    [new() { Key = "@keyA", Value = keyNameA }], 
-                    cancellationToken: TestContext.Current.CancellationToken
-                ),
-                client.ExecuteKeyValueTransactionScript(
-                    script2,
-                    null, 
-                    [new() { Key = "@keyA", Value = keyNameA }], 
-                    cancellationToken: TestContext.Current.CancellationToken
-                )
-            );
-            
-            Assert.False(true);
-        }
-        catch (KahunaException e)
-        {
-            oneFailed++;
-            
-            Assert.Equal(KeyValueResponseType.Aborted, e.KeyValueErrorCode);
-        }
-        
-        Assert.Equal(1, oneFailed);
+        // One script takes the lock and the other is refused. The client runs the refused script again, so
+        // both commit, one after the other.
+        KahunaKeyValueTransactionResult[] results = await Task.WhenAll(
+            client.ExecuteKeyValueTransactionScript(
+                script1,
+                null, 
+                [new() { Key = "@keyA", Value = keyNameA }], 
+                cancellationToken: TestContext.Current.CancellationToken
+            ),
+            client.ExecuteKeyValueTransactionScript(
+                script2,
+                null, 
+                [new() { Key = "@keyA", Value = keyNameA }], 
+                cancellationToken: TestContext.Current.CancellationToken
+            )
+        );
+
+        Assert.All(results, static result => Assert.Equal(KeyValueResponseType.Set, result.Type));
+        Assert.Equal([0L, 1L], results.Select(static result => result.FirstRevision).Order());
+
+        KahunaKeyValue final = await client.GetKeyValue(keyNameA, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, final.Revision);
+        Assert.Equal(results[0].FirstRevision == 1 ? "30" : "20", final.ValueAsString());
     }
     
     [Theory, CombinatorialData]
@@ -300,7 +295,7 @@ public class TestKeyValueTransactions
 
         const string script1 = """
            let oncall = get by bucket 'doctors'
-           if count(oncall) = 2 then
+           if to_bool(oncall[0]) && to_bool(oncall[1]) then
               set 'doctors/alice' false ex 10000
            else
               throw 'no both doctors on call'
@@ -309,7 +304,7 @@ public class TestKeyValueTransactions
         
         const string script2 = """
            let oncall = get by bucket 'doctors'
-           if count(oncall) = 2 then
+           if to_bool(oncall[0]) && to_bool(oncall[1]) then
               set @doctor false ex 10000
            else
               throw 'no both doctors on call'
@@ -338,8 +333,10 @@ public class TestKeyValueTransactions
         catch (KahunaException e)
         {
             oneFailed++;
-            
-            Assert.Equal(KeyValueResponseType.Aborted, e.KeyValueErrorCode);
+
+            // The script that lost the lock ran again, saw the committed change, and ended with its own error.
+            Assert.Equal(KeyValueResponseType.Errored, e.KeyValueErrorCode);
+            Assert.Contains("no both doctors on call", e.Message);
         }
         
         Assert.Equal(1, oneFailed);

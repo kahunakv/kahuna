@@ -101,9 +101,10 @@ Two things to know before reading the numbers:
 - A refused request is a **miss**, not an error, and misses are excluded from `req/s` and from the
   latency percentiles (§5). In a heavily refused run `req/s` therefore reports the admitted rate,
   which is the budget the flags asked for — add the miss count to get requests served per second.
-- Concentrating many workers on few subjects makes concurrent transactions collide on the same
-  counter. The loser is answered `Aborted`, which the report counts as an **error** because it is a
-  genuine conflict. Raise `--key-space` or lower `--concurrency` to reduce it.
+- Concentrating many workers on few subjects makes concurrent scripts collide on the same counter.
+  The loser is answered `MustRetry`, and the client runs it again. A collision therefore shows as a
+  higher latency. It becomes an **error** only when the counter stays locked for the whole
+  `RetryTimeout`. Raise `--key-space` or lower `--concurrency` to reduce the collisions.
 
 The warmup spends budget like any other traffic. A fixed window recovers on the next boundary, so
 this rarely matters; a sliding counter does not, so start the measurement of a sliding run with a

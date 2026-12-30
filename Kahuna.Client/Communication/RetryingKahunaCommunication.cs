@@ -56,6 +56,10 @@ internal sealed class RetryingKahunaCommunication : IKahunaCommunication
 
     private const int FirstDelayMs = 25;
 
+    /// <summary>The first wait of a script. The usual cause of its refusal is another script that holds a key for a few
+    /// milliseconds, and not an election.</summary>
+    private const int ScriptFirstDelayMs = 3;
+
     private const int MaxDelayMs = 500;
 
     /// <summary>When an operation may run again.</summary>
@@ -117,16 +121,18 @@ internal sealed class RetryingKahunaCommunication : IKahunaCommunication
     /// <param name="refused">Whether a result says that the operation must be retried. Null when the transport throws
     /// for that answer</param>
     /// <param name="cancellationToken">Ends the operation and its waits</param>
+    /// <param name="firstDelayMs">The longest first wait. Each later wait can be twice as long as the one before</param>
     private async Task<TResult> Run<TState, TResult>(
         string url,
         TState state,
         Repeat repeat,
         Func<IKahunaCommunication, string, TState, CancellationToken, Task<TResult>> call,
         Func<TResult, bool>? refused,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int firstDelayMs = FirstDelayMs)
     {
         string node = endpoints.Prefer(url);
-        RetryBudget budget = default;
+        RetryBudget budget = new(firstDelayMs);
 
         while (true)
         {
@@ -172,7 +178,7 @@ internal sealed class RetryingKahunaCommunication : IKahunaCommunication
 
     /// <summary>The time and the attempts one operation used. It starts at the first failure, so an operation that
     /// succeeds reads no clock.</summary>
-    private struct RetryBudget
+    private struct RetryBudget(int firstDelayMs)
     {
         private long started;
 
@@ -217,7 +223,7 @@ internal sealed class RetryingKahunaCommunication : IKahunaCommunication
             if (left <= TimeSpan.Zero)
                 return false;
 
-            int ceiling = Math.Min(MaxDelayMs, FirstDelayMs << Math.Min(waits++, 5));
+            int ceiling = Math.Min(MaxDelayMs, firstDelayMs << Math.Min(waits++, 8));
 
             // A random part keeps the callers that failed together from coming back together.
             DelayMs = (int)Math.Min(Random.Shared.Next(ceiling / 2, ceiling + 1), Math.Ceiling(left.TotalMilliseconds));
@@ -284,7 +290,7 @@ internal sealed class RetryingKahunaCommunication : IKahunaCommunication
     public Task<KahunaKeyValueTransactionResult> TryExecuteKeyValueTransactionScript(string url, byte[] script, string? hash, List<KeyValueParameter>? parameters, CancellationToken cancellationToken, TransactionPriority priority = TransactionPriority.Normal) =>
         Run(url, (script, hash, parameters, priority), Repeat.Refusals,
             static (inner, node, s, ct) => inner.TryExecuteKeyValueTransactionScript(node, s.script, s.hash, s.parameters, ct, s.priority),
-            null, cancellationToken);
+            null, cancellationToken, ScriptFirstDelayMs);
 
     public Task<bool> TryAcquireExclusiveKeyValueLock(string url, HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) =>
         Run(url, (transactionId, key, expiresMs, durability, coordinatorKey, operationId), Repeat.NotSent,
@@ -507,7 +513,7 @@ internal sealed class RetryingKahunaCommunication : IKahunaCommunication
             return (answers, elapsedMs);
 
         List<TAnswer> settled = answers.FindAll(answer => !IsRefusal(answerType(answer)));
-        RetryBudget budget = default;
+        RetryBudget budget = new(FirstDelayMs);
 
         while (refused.Count > 0)
         {
@@ -549,7 +555,7 @@ internal sealed class RetryingKahunaCommunication : IKahunaCommunication
     {
         Repeat repeat = ForRead(transactionId);
         string node = endpoints.Prefer(url);
-        RetryBudget budget = default;
+        RetryBudget budget = new(FirstDelayMs);
 
         while (true)
         {

@@ -168,7 +168,7 @@ PartitionedRateLimiter<string> perTenant = PartitionedRateLimiter.Create<string,
 | `QueueLimit` | 0 | How many permits may wait in this process for the budget to free up. |
 | `QueueProcessingOrder` | `OldestFirst` | `NewestFirst` also refuses the oldest waiters when the queue is full. |
 | `FailureMode` | `Throw` | What to do when no decision is possible: `Throw`, `Allow` (admit) or `Deny` (refuse). |
-| `MaxRetries` | 8 | How many times a decision that aborted on a contended key runs again. |
+| `MaxRetries` | 8 | How many times a decision that lost the race for a contended key runs again. The limiter does this itself, and `RetryTimeout` of the client does not apply. |
 
 Give every replica that names one key the same limits. Each replica judges the shared state by its
 own settings, so two replicas with different limits do not agree on anything.

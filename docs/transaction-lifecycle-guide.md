@@ -1319,7 +1319,7 @@ Every path maps onto three outcomes:
 |---|---|---|
 | `Committed` / `Set` / `Get` … | Succeeded | Proceed |
 | **`Aborted`** | A conflict, a lost lock or staging on an interactive session, or a terminal durable abort (including `PresumedAbort`) | Start a new transaction; this transaction cannot commit |
-| **`MustRetry`** | This attempt did not establish a terminal outcome; or a script whose lock or staging was dropped by a leader change (its run was durably aborted, and a re-run is a new transaction) | Interactive finalize: retry with the same identity; a script: re-run the script |
+| **`MustRetry`** | This attempt did not establish a terminal outcome; or a script that could not take its locks because another transaction holds one (nothing ran); or a script whose lock or staging was dropped by a leader change (its run was durably aborted, and a re-run is a new transaction) | Interactive finalize: retry with the same identity; a script: re-run the script |
 | `Errored` / `InvalidInput` | Malformed input or an internal error | Fix the request |
 
 The commit answer (`TransactionCommitAnswer` from `LocateAndCommitTransaction`, and the `Refusal` / `Reason`
@@ -1354,7 +1354,15 @@ A script transaction reports the same outcomes. A statement ran only if it answe
 `Extended`, `Get`, `Exists` or `DoesNotExist`. Every other answer stops the script before commit, and the
 script reports that answer as its own. The reason names the statement, the key and the durability, for example
 `SET orders/1 (Persistent) returned MustRetry`. Nothing durable happened at that point, so a `MustRetry` from a
-statement is safe to re-run as a whole script. A script that ends by its own control flow (`ROLLBACK`,
+statement is safe to re-run as a whole script.
+
+A pessimistic script takes its key locks and prefix locks before the first statement. A lock step that answers
+`AlreadyLocked`, `WaitingForReplication` or `MustRetry` ends the script with `MustRetry`, and the script releases
+the locks it got. The reason names the lock: `Failed to acquire lock: orders/1 Persistent`, or `Failed to acquire
+prefix lock: orders Persistent`. A lock step that gives any other answer, such as `InvalidInput` for an empty key,
+ends the script with `Aborted` and the same reason, because a new run gives the same answer.
+
+A script that ends by its own control flow (`ROLLBACK`,
 `RETURN`, or no `COMMIT`) answers `Aborted` with the reason `Transaction aborted`.
 
 One answer changes on the way out. A write that meets a commit of another transaction with no decision yet

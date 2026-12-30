@@ -23,7 +23,7 @@ namespace Kahuna.Server.Tests;
 /// an HTTP/1.1 port, with the admin gate registered the way the server registers it. The REST routes read their
 /// bounds from the configuration given to <see cref="StartAsync"/>, as the server reads them from its own. With
 /// <c>nativeListener</c> the node also serves the native protocol on a cleartext port and advertises it in its
-/// membership answer.
+/// membership answer. <c>expose</c> puts a wrapper, such as a counter of requests, between the listeners and the node.
 /// </summary>
 internal sealed class KahunaTestHost : IAsyncDisposable
 {
@@ -54,7 +54,7 @@ internal sealed class KahunaTestHost : IAsyncDisposable
     public IKahuna Kahuna => node.Kahuna;
 
     public static async Task<KahunaTestHost> StartAsync(
-    ILoggerFactory loggerFactory, CancellationToken ct, IReadOnlyList<string>? adminKeys = null, KahunaConfiguration? configuration = null, bool nativeListener = false)
+    ILoggerFactory loggerFactory, CancellationToken ct, IReadOnlyList<string>? adminKeys = null, KahunaConfiguration? configuration = null, bool nativeListener = false, Func<IKahuna, IKahuna>? expose = null)
     {
         EmbeddedKahunaNode node = new(new() { Storage = "memory", WalStorage = "memory", InitialPartitions = 2 }, loggerFactory);
         await node.StartAsync(ct);
@@ -70,7 +70,7 @@ internal sealed class KahunaTestHost : IAsyncDisposable
 
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
-        builder.Services.AddSingleton(node.Kahuna);
+        builder.Services.AddSingleton(expose is null ? node.Kahuna : expose(node.Kahuna));
         builder.Services.AddSingleton(node.Raft);
         builder.Services.AddSingleton(configuration);
         builder.Services.AddSingleton<NativeConnectionRegistry>();

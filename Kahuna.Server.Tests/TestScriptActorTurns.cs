@@ -335,7 +335,7 @@ public sealed class TestScriptActorTurns : BaseCluster
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task KeyLockedByAnotherTransaction_AbortsWithTheLockReason(bool turns)
+    public async Task KeyLockedByAnotherTransaction_AsksForARetryWithTheLockReason(bool turns)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using EmbeddedKahunaNode node = await StartNode(loggerFactory, turns, ct);
@@ -350,7 +350,7 @@ public sealed class TestScriptActorTurns : BaseCluster
 
         KeyValueTransactionResult refused = await Run(node.Kahuna, "ESET @k 'mine'\nRETURN 1", KeyParameter(key));
 
-        Assert.Equal(KeyValueResponseType.Aborted, refused.Type);
+        Assert.Equal(KeyValueResponseType.MustRetry, refused.Type);
         Assert.Equal($"Failed to acquire lock: {key} Ephemeral", refused.Reason);
 
         (KeyValueResponseType released, _) = await node.Kahuna.LocateAndTryReleaseExclusiveLock(holder, key, KeyValueDurability.Ephemeral, ct);

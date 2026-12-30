@@ -274,7 +274,8 @@ A write over a bound does not wait and gets its refusal.
 
 `Aborted` is terminal for that transaction and requires a new transaction. `MustRetry` is an
 unestablished outcome, not proof of rollback. Retry an unresolved durable finalize with the same
-identity; see the coordinator guide for session and operation deduplication limits.
+identity; see the coordinator guide for session and operation deduplication limits. A script that cannot
+take its locks answers `MustRetry` before its first statement; run the whole script again.
 
 The edge cases above are exercised by `TestEarlyWriteConflictAbort`, `TestSupersededIntentReads`,
 `TestSnapshotReadRepeatability`, `TestSnapshotCommitClockFence`,

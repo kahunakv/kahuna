@@ -181,6 +181,9 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Debug, Message = "KahunaAbortedException")]
     public static partial void LogKahunaAbortedException(this ILogger<IKahuna> logger, Exception exception);
 
+    [LoggerMessage(Level = LogLevel.Debug, Message = "KahunaRetryableException")]
+    public static partial void LogKahunaRetryableException(this ILogger<IKahuna> logger, Exception exception);
+
     [LoggerMessage(Level = LogLevel.Debug, Message = "TaskCanceledException")]
     public static partial void LogTaskCanceledException(this ILogger<IKahuna> logger, Exception exception);
 

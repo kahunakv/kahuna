@@ -1465,58 +1465,26 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
         if (parameters is not null)
             AddTransactionParameters(request.Parameters, parameters);
 
-        int retries = 0;
-        GrpcTryExecuteTransactionScriptResponse? response;
+        if (cancellationToken.IsCancellationRequested)
+            throw new KahunaException("Operation cancelled", KeyValueResponseType.Aborted);
 
-        IClientBatchSender batcher = GetBatchSender(url);
+        // One attempt. A refusal goes to the retry layer of the client, which owns the waits of a script and knows
+        // whether the caller accepts any. The refusal keeps the reason of the server, which names the key.
+        GrpcBatcherResponse batchResponse = await GetBatchSender(url).Enqueue(request, cancellationToken).ConfigureAwait(false);
 
-        // A script's MustRetry is a transient the server already classified — a leader change that dropped the
-        // locks the script ran under, a foreign intent still settling, a fenced route — and a re-run is a new
-        // transaction. None of those clear within an immediate re-issue, so the attempts are spaced like a
-        // transaction-session call's (see MustRetryBackoff). Allocated only once a MustRetry is observed.
-        MustRetryBackoff? mustRetryBackoff = null;
+        GrpcTryExecuteTransactionScriptResponse? response = batchResponse.TryExecuteTransactionScript;
 
-        try
-        {
-            do
+        if (response is null)
+            throw new KahunaException("Response is null", KeyValueResponseType.Errored);
+
+        if (response.Type is < GrpcKeyValueResponseType.TypeErrored or GrpcKeyValueResponseType.TypeDoesNotExist)
+            return new()
             {
-                if (cancellationToken.IsCancellationRequested)
-                    throw new KahunaException("Operation cancelled", KeyValueResponseType.Aborted);
+                Type = (KeyValueResponseType)response.Type,
+                Values = GetTransactionValues(response.Values),
+                TimeElapsedMs = response.TimeElapsedMs
+            };
 
-                GrpcBatcherResponse batchResponse;
-
-                batchResponse = await batcher.Enqueue(request, cancellationToken).ConfigureAwait(false);
-
-                response = batchResponse.TryExecuteTransactionScript;
-
-                if (response is null)
-                    throw new KahunaException("Response is null", KeyValueResponseType.Errored);
-
-                if (response.Type is < GrpcKeyValueResponseType.TypeErrored or GrpcKeyValueResponseType.TypeDoesNotExist)
-                    return new()
-                    {
-                        Type = (KeyValueResponseType)response.Type,
-                        Values = GetTransactionValues(response.Values),
-                        TimeElapsedMs = response.TimeElapsedMs
-                    };
-
-                if (response.Type != GrpcKeyValueResponseType.TypeMustRetry)
-                    break;
-
-                logger?.LogDebug("Server asked to retry transaction");
-
-                if (++retries >= 5)
-                    throw new KahunaException("Retries exhausted.", KeyValueResponseType.MustRetry);
-
-                mustRetryBackoff ??= new MustRetryBackoff();
-                await mustRetryBackoff.WaitAsync(cancellationToken).ConfigureAwait(false);
-            } while (true);
-        }
-        finally
-        {
-            mustRetryBackoff?.Dispose();
-        }
-        
         if (!string.IsNullOrEmpty(response.Reason))
             throw new KahunaException(response.Reason, (KeyValueResponseType)response.Type);
 

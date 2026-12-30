@@ -118,7 +118,7 @@ internal sealed class ScriptActorTurn : IKeyValueActorTurn, IActorTurnFinalizer
             (KeyValueResponseType acquired, string keyName, KeyValueDurability durability, _) = await AcquireLock();
 
             if (acquired != KeyValueResponseType.Locked)
-                throw new KahunaAbortedException("Failed to acquire lock: " + keyName + " " + durability);
+                throw ScriptLockRefusal.ForKey(keyName, durability, acquired);
 
             context.LocksAcquired.Add((key, Durability));
             context.ActorTurn = this;
