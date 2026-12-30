@@ -236,18 +236,34 @@ is `scripts/run-server.sh`.
 
 ---
 
-## Jepsen Tests
+## Tested with Jepsen tools
 
-Kahuna is tested with [Jepsen](https://jepsen.io/). Jepsen is a framework that verifies
-correctness of distributed systems under real-world failures: network partitions, process crashes,
-and clock skew.
+Kahuna is tested with the open-source tools of the [Jepsen](https://jepsen.io/) project. The test
+suite lives at [kahunakv/kahuna-jepsen](https://github.com/kahunakv/kahuna-jepsen). It runs client
+operations against a cluster of five or six nodes, injects faults, and checks the recorded history
+of the operations.
 
-The test suite lives at [kahunakv/kahuna-jepsen](https://github.com/kahunakv/kahuna-jepsen). It
-exercises transactional guarantees, lock semantics, and replication behavior. The suite injects
-faults into a cluster and checks that the observed history stays consistent.
+The suite uses these tools:
 
-These tests verify that Kahuna upholds its safety properties — serializability, linearizability,
-and durability — under adversarial conditions, not only on the happy path.
+- **[Jepsen](https://github.com/jepsen-io/jepsen):** the test framework. It installs Kahuna on the
+  nodes, generates the client operations, injects the faults, and records the history.
+- **[Knossos](https://github.com/jepsen-io/knossos):** the linearizability checker. It checks
+  compare-and-set registers on the key/value store.
+- **[Elle](https://github.com/jepsen-io/elle):** the transaction isolation checker. It checks the
+  serializability of interactive transactions with list appends.
+
+The suite adds its own Jepsen checkers for the other guarantees:
+
+- **Locks:** mutual exclusion, and fencing tokens that never go back and that increase when a lock
+  changes owner.
+- **Sequences:** no value is handed out twice.
+- **Snapshots:** a pinned snapshot always returns the same data.
+
+The faults are network partitions, process kills, process pauses, membership changes, replica moves,
+and range splits and merges. The suite can also inject clock skew. That fault is off by default,
+because it changes the clock of the host.
+
+A GitHub Actions workflow in that repository runs the suite each night.
 
 ## Deterministic Simulation Testing (DST)
 
