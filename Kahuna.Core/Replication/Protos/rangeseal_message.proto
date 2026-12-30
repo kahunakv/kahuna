@@ -30,4 +30,5 @@ message RangeSealPartitionMessage {
 // The durable copy of every seal a node holds.
 message RangeSealStateMessage {
   repeated RangeSealPartitionMessage partitions = 1;
+  bool incomplete = 2;   // an earlier copy could not be read, so seals can be missing until the map is confirmed
 }

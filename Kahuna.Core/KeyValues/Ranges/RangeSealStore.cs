@@ -30,7 +30,8 @@ namespace Kahuna.Server.KeyValues.Ranges;
 ///
 /// <para><b>A file that cannot be read</b> loses seals of entries that are no longer in the log. <see cref="Unreadable"/>
 /// is then true until the node confirmed its range map with the meta partition: such a map contains each move whose
-/// seal was lost.</para>
+/// seal was lost. A file that is written before the confirmation carries the same fact, so a restart does not lose
+/// it.</para>
 /// </summary>
 internal sealed class RangeSealStore
 {
@@ -54,8 +55,8 @@ internal sealed class RangeSealStore
         Load();
     }
 
-    /// <summary>Whether the durable copy could not be read, so seals can be missing. See
-    /// <see cref="MarkMapConfirmed"/>.</summary>
+    /// <summary>Whether the durable copy could not be read, in this process or before a restart, so seals can be missing.
+    /// See <see cref="MarkMapConfirmed"/>.</summary>
     public bool Unreadable => unreadable;
 
     /// <summary>The seals of <paramref name="partitionId"/>, oldest first. The caller must not change the array.</summary>
@@ -235,7 +236,7 @@ internal sealed class RangeSealStore
         if (path is null)
             return;
 
-        RangeSealStateMessage state = new();
+        RangeSealStateMessage state = new() { Incomplete = unreadable };
 
         foreach ((int partitionId, RangeSeal[] seals) in partitions)
             state.Partitions.Add(ToMessage(partitionId, seals));
@@ -260,14 +261,21 @@ internal sealed class RangeSealStore
         try
         {
             Dictionary<int, RangeSeal[]> loaded = [];
+            RangeSealStateMessage state = ReplicationSerializer.UnserializeRangeSealStateMessage(File.ReadAllBytes(path));
 
-            foreach (RangeSealPartitionMessage partition in ReplicationSerializer.UnserializeRangeSealStateMessage(File.ReadAllBytes(path)).Partitions)
+            foreach (RangeSealPartitionMessage partition in state.Partitions)
             {
                 if (partition.Seals.Count > 0)
                     loaded[partition.PartitionId] = [.. partition.Seals.Select(FromMessage)];
             }
 
             partitions = loaded;
+
+            if (state.Incomplete)
+            {
+                unreadable = true;
+                logger.LogWarning("The range-seal file {Path} was written after an earlier copy could not be read; this node serves no key until it confirmed its range map with the meta partition", path);
+            }
         }
         catch (Exception ex) when (ex is Google.Protobuf.InvalidProtocolBufferException or IOException or UnauthorizedAccessException)
         {

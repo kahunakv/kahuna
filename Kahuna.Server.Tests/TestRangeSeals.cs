@@ -179,6 +179,74 @@ public sealed class TestRangeSeals : BaseCluster, IDisposable
         Assert.False(Store(durable: true).Unreadable);
     }
 
+    public enum FileWriter
+    {
+        Entry,
+
+        Snapshot,
+
+        ForgottenPartition
+    }
+
+    /// <summary>
+    /// A replay, a snapshot or a lost partition writes the file again before the map is confirmed. The new file can be
+    /// read, but the lost seals are not in it, so a restart must still refuse each key. The seals that arrived after the
+    /// loss are kept.
+    /// </summary>
+    [Theory]
+    [InlineData(FileWriter.Entry)]
+    [InlineData(FileWriter.Snapshot)]
+    [InlineData(FileWriter.ForgottenPartition)]
+    public async Task AFileWrittenAfterTheLoss_StillRefusesEachKeyAfterARestart_UntilTheMapIsConfirmed(FileWriter writer)
+    {
+        await File.WriteAllBytesAsync(StoreFile, [0xFF, 0xFF, 0xFF], TestContext.Current.CancellationToken);
+
+        RangeSeal kept = Seal("m", null, 2);
+        RangeSealStore store = Store(durable: true);
+
+        switch (writer)
+        {
+            case FileWriter.Entry:
+                Assert.True(store.Apply(Source, Entry([kept])));
+                break;
+
+            case FileWriter.Snapshot:
+                RangeSealStore sender = Store();
+                Assert.True(sender.Apply(Source, Entry([kept])));
+                store.Install(Source, sender.Export(Source));
+                break;
+
+            case FileWriter.ForgottenPartition:
+                Assert.True(store.Apply(Source, Entry([kept])));
+                Assert.True(store.Apply(Destination, Entry([Seal("a", "c", 1)])));
+                store.Forget(Destination);
+                break;
+        }
+
+        Assert.True(store.Unreadable);
+
+        // Two restarts, because the second one reads a file that a node with the loss wrote.
+        for (int restart = 0; restart < 2; restart++)
+        {
+            store = Store(durable: true);
+            RangeSealGate gate = new(store, await Maps(Range(null, null, Source, 1)));
+
+            Assert.True(store.Unreadable);
+            Assert.Equal([kept], store.Of(Source));
+            Assert.Empty(store.Of(Destination));
+            Assert.True(gate.RefusesKey(Source, $"{Space}/a"));
+            Assert.True(gate.RefusesKey(Destination, $"{Space}/a"));
+
+            Assert.True(store.Apply(Source, Entry([kept])));
+        }
+
+        store.MarkMapConfirmed();
+
+        RangeSealStore confirmed = Store(durable: true);
+        Assert.False(confirmed.Unreadable);
+        Assert.Equal([kept], confirmed.Of(Source));
+    }
+
     [Fact]
     public void ASnapshot_ReplacesTheSealsOfItsPartition_AndOfNoOther()
     {

@@ -588,7 +588,8 @@ Step by step:
    **Storage.** Each node keeps the seals of its partitions in memory and in one file
    (`{StoragePath}/rangeseals_{revision}.snapshot`), because P's log is compacted. A whole-partition
    snapshot carries the seals of its partition. When the file cannot be read, the node refuses every key
-   on the partitions it leads until it confirmed its map with P0.
+   on the partitions it leads until it confirmed its map with P0. A file that the node writes before that
+   confirmation is marked as incomplete, so the rule also applies after a restart.
 
    **Failure and older versions.** A source leader that does not seal within 5 s, or that is in another
    term, refuses the attempt (`QuiesceFailed`), counted under
