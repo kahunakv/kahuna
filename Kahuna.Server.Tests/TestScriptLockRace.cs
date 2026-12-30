@@ -248,12 +248,14 @@ public sealed class TestScriptLockRace
 
     /// <summary>
     /// A limiter has its own retry limit. A key that stays held costs one attempt plus <c>MaxRetries</c>, and the
-    /// client adds none.
+    /// client adds none. Without a value the limit is 24.
     /// </summary>
     [Theory]
-    [InlineData("grpc")]
-    [InlineData("rest")]
-    public async Task Limiter_KeepsItsOwnRetryLimit(string transport)
+    [InlineData("grpc", 2, 3)]
+    [InlineData("rest", 2, 3)]
+    [InlineData("grpc", null, 25)]
+    [InlineData("rest", null, 25)]
+    public async Task Limiter_KeepsItsOwnRetryLimit(string transport, int? maxRetries, int attempts)
     {
         (KahunaTestHost host, Func<int> arrived) = await StartCountingHost();
         await using KahunaTestHost _ = host;
@@ -262,20 +264,24 @@ public sealed class TestScriptLockRace
         string key = NewKey("limiter");
         await HoldKey(host.Kahuna, key, KeyValueDurability.Persistent);
 
-        await using KahunaFixedWindowRateLimiter limiter = new(client, new()
+        KahunaFixedWindowRateLimiterOptions options = new()
         {
             Key = key,
             Durability = KeyValueDurability.Persistent,
             PermitLimit = 1,
             Window = TimeSpan.FromMinutes(1),
-            MaxRetries = 2,
             FailureMode = KahunaRateLimiterFailureMode.Throw
-        });
+        };
+
+        if (maxRetries is { } limit)
+            options.MaxRetries = limit;
+
+        await using KahunaFixedWindowRateLimiter limiter = new(client, options);
 
         KahunaException error = await Assert.ThrowsAsync<KahunaException>(async () => await limiter.AcquireAsync(1, Token));
 
         Assert.Equal(KeyValueResponseType.MustRetry, error.KeyValueErrorCode);
-        Assert.Equal(3, arrived());
+        Assert.Equal(attempts, arrived());
     }
 
     // ── the answer of the node ───────────────────────────────────────────────

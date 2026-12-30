@@ -246,8 +246,8 @@ public abstract class KahunaRateLimiter : RateLimiter
 
     /// <summary>
     /// Runs one script, and runs it again while the cluster answers that the transaction aborted or
-    /// must be retried. Neither outcome changed the state, so a retry cannot spend permits twice. Two
-    /// callers that race for one counter are what makes a transaction abort.
+    /// must be retried. Neither outcome changed the state, so a retry cannot spend permits twice. A
+    /// script that finds its counter locked by another caller must be retried.
     ///
     /// <para>The result is returned as the cluster gave it. A script that returns no decision, such as
     /// a lease renewal or a release, reads the outcome of its last statement from
