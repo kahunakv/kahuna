@@ -71,6 +71,8 @@ internal sealed class TryReleaseExclusiveRangeLockHandler : BaseHandler
         if (locks.Count == 0)
             context.LocksByRange.Remove(keySpace);
 
+        context.WriteWaits.ScopedLocksReleased();
+
         ReleaseExistingLocksInRange(message);
 
         // The coordinator releases a range lock after the decision of its transaction is durable, or after it
@@ -120,6 +122,8 @@ internal sealed class TryReleaseExclusiveRangeLockHandler : BaseHandler
 
         if (locks.Count == 0)
             context.LocksByRange.Remove(keySpace);
+
+        context.WriteWaits.ScopedLocksReleased();
 
         return KeyValueStaticResponses.UnlockedResponse;
     }

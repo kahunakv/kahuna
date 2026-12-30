@@ -215,6 +215,8 @@ public partial class GrpcInterNodeCommunication
                 Durability = (GrpcKeyValueDurability) item.Durability,
                 RoutedGeneration = item.RoutedGeneration,
                 ConflictPolicy = TransactionConflictPolicyWire.ToGrpc(item.ConflictPolicy),
+                IntentWaitMs = item.IntentWaitMs,
+                IntentWaitHoldsLocks = item.IntentWaitHoldsLocks,
             };
 
             if (item.Value is not null)
@@ -241,7 +243,9 @@ public partial class GrpcInterNodeCommunication
                 Key = item.Key,
                 Durability = (GrpcKeyValueDurability)item.Durability,
                 ConflictPolicy = TransactionConflictPolicyWire.ToGrpc(item.ConflictPolicy),
-                Flags = (GrpcKeyValueFlags)item.Flags
+                Flags = (GrpcKeyValueFlags)item.Flags,
+                IntentWaitMs = item.IntentWaitMs,
+                IntentWaitHoldsLocks = item.IntentWaitHoldsLocks
             });
         }
     }

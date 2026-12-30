@@ -710,7 +710,7 @@ internal abstract class BaseHandler
             if (pin.StagedUnder is not null || reader.CompareTo(writer) >= 0 || reader == intentOwner)
                 continue;
 
-            if (context.LiveTransactions.IsOpen(reader) && !context.WasCommittedHere(reader) && !context.WasRolledBackHere(reader))
+            if (context.IsRunning(reader))
             {
                 olderReader = reader;
                 return true;

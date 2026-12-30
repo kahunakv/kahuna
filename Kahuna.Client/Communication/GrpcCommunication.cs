@@ -909,7 +909,9 @@ public class GrpcCommunication : IKahunaCommunication, IKahunaRouteSinkReceiver,
                 // setter would reject a null outright.
                 Key = item.Key ?? "",
                 Durability = (GrpcKeyValueDurability)item.Durability,
-                Flags = (GrpcKeyValueFlags)item.Flags
+                Flags = (GrpcKeyValueFlags)item.Flags,
+                IntentWaitMs = item.IntentWaitMs,
+                IntentWaitHoldsLocks = item.IntentWaitHoldsLocks
             });
         }
     }

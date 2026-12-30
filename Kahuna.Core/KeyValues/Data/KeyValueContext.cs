@@ -202,6 +202,9 @@ internal sealed class KeyValueContext
     /// <summary>The transactional reads parked on this actor behind live write intents of other transactions.</summary>
     internal Handlers.IntentWaitRegistry IntentWaits { get; }
 
+    /// <summary>The checks of refused transactional writes parked on this actor until their keys are free.</summary>
+    internal Handlers.WriteWaitRegistry WriteWaits { get; }
+
     // Resident entries whose head or intents changed during the current actor turn, each queued once (see
     // KeyValueEntry.PublishQueued). Drained by FlushHeadPublications at the end of the turn.
     private readonly List<KeyValueEntry> headChanges = new();
@@ -259,6 +262,7 @@ internal sealed class KeyValueContext
         ActorContext = actorContext;
         PublishedHeads = publishedHeads ?? new PublishedHeadTable();
         IntentWaits = new Handlers.IntentWaitRegistry(this);
+        WriteWaits = new Handlers.WriteWaitRegistry(this);
         Store = store;
         LocksByPrefix = locksByPrefix;
         LocksByRange = locksByRange;
@@ -438,6 +442,10 @@ internal sealed class KeyValueContext
         // A read parked on the entry runs again: it loads the key anew, or answers MustRetry when this node no
         // longer leads the key.
         IntentWaits.WakeAll(entry);
+
+        if (WriteWaits.Any)
+            WriteWaits.KeyChanged(key);
+
         return true;
     }
 
@@ -487,6 +495,7 @@ internal sealed class KeyValueContext
         if (headChanges.Count > 0)
         {
             bool enabled = Configuration.PublishedHeadReads;
+            bool writesWait = WriteWaits.Any;
 
             for (int i = 0; i < headChanges.Count; i++)
             {
@@ -501,6 +510,9 @@ internal sealed class KeyValueContext
                 // an intent that went away is woken, whichever path cleared or replaced it.
                 if (entry.ParkedReads is not null)
                     IntentWaits.WakeIfIntentGone(entry);
+
+                if (writesWait)
+                    WriteWaits.KeyChanged(key);
 
                 if (entry.Published is not null)
                     continue;
@@ -553,6 +565,8 @@ internal sealed class KeyValueContext
 
             headChanges.Clear();
         }
+
+        WriteWaits.FlushScopedLocks();
 
         PublishedHeads.SetPrefixLocksHeld(LocksByPrefix.Count > 0);
     }
@@ -650,6 +664,14 @@ internal sealed class KeyValueContext
     }
 
     public bool WasCommittedHere(HLCTimestamp txId) => recentCommittedTxns.Contains(txId);
+
+    /// <summary>
+    /// Whether <paramref name="txId"/> is still running, as far as this actor can tell: its session is open on this
+    /// node and this actor recorded no outcome for it. A transaction with its session on another node is answered as
+    /// not running (see <see cref="Transactions.LiveTransactions"/>).
+    /// </summary>
+    internal bool IsRunning(HLCTimestamp txId) =>
+        LiveTransactions.IsOpen(txId) && !WasCommittedHere(txId) && !WasRolledBackHere(txId);
 
     public void RecordRolledBack(HLCTimestamp txId)
     {

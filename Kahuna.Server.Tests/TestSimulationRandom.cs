@@ -17,6 +17,7 @@ namespace Kahuna.Server.Tests;
 /// <c>KAHUNA_DST_SWARM=1</c>, each seed also draws its mix (<see cref="KahunaPlanMix.Swarm"/>) in place of the default
 /// mix of the seed (<see cref="KahunaPlanMix.ForSeed"/>), which has every workload and every fault on.
 /// <c>KAHUNA_DST_STAGED</c> set to 1 or 0 turns the staged commits of every seed on or off.
+/// <c>KAHUNA_DST_WAITING_TRANSFERS_ONLY=1</c> gives every seed the mix <see cref="KahunaPlanMix.WaitingTransfersOnly"/>.
 /// </para>
 /// <para>
 /// <c>KAHUNA_DST_STALL_MINUTES</c> sets how long a run can go without a step or an action before the search cancels
@@ -58,16 +59,18 @@ public sealed class TestSimulationRandom
         bool swarm = Setting("KAHUNA_DST_SWARM", 0) == 1;
         bool keepPlans = Setting("KAHUNA_DST_KEEP_PLANS", 0) == 1;
         int staged = Setting("KAHUNA_DST_STAGED", -1);
+        bool waitingOnly = Setting("KAHUNA_DST_WAITING_TRANSFERS_ONLY", 0) == 1;
         List<string> failures = [];
 
         // The instruments are those of the process. The search is the only test of its run, so they show its work.
         using MetricCapture stagedGate = new("verdict", StagedGateInstrument);
         using MetricCapture stagedEnds = new("outcome", StagedDecisionsInstrument, StagedConclusionsInstrument);
         using MetricCapture stagedRefusals = new("reason", StagedRefusalsInstrument);
+        using MetricCapture writeWaits = new("exit", WriteWaitExitsInstrument);
 
         for (int seed = firstSeed; seed < firstSeed + seeds; seed++)
         {
-            KahunaPlanMix mix = swarm ? KahunaPlanMix.Swarm(seed) : KahunaPlanMix.ForSeed(seed);
+            KahunaPlanMix mix = waitingOnly ? KahunaPlanMix.WaitingTransfersOnly : swarm ? KahunaPlanMix.Swarm(seed) : KahunaPlanMix.ForSeed(seed);
 
             if (staged >= 0)
                 mix = mix with { StagedCommits = staged == 1 };
@@ -155,6 +158,7 @@ public sealed class TestSimulationRandom
         output.WriteLine($"  decisions after the answer: {stagedEnds.Describe(StagedDecisionsInstrument)}");
         output.WriteLine($"  concluded from the participants: {stagedEnds.Describe(StagedConclusionsInstrument)}");
         output.WriteLine($"  prepares refused for good, on each replica: {stagedRefusals.Describe(StagedRefusalsInstrument)}");
+        output.WriteLine($"waiting writes, by the end of the wait: {writeWaits.Describe(WriteWaitExitsInstrument)}");
 
         Assert.True(failures.Count == 0, "Failed seeds:\n" + string.Join('\n', failures));
     }
@@ -166,6 +170,8 @@ public sealed class TestSimulationRandom
     private const string StagedConclusionsInstrument = "kahuna.durable_tx.staged_conclusions";
 
     private const string StagedRefusalsInstrument = "kahuna.durable_tx.staged_prepare_refusals";
+
+    private const string WriteWaitExitsInstrument = "kahuna.kv.write_wait.exits";
 
     /// <summary>Writes the plan of a run and, beside it, its error, its calls, its histories and its journal.</summary>
     private static (string PlanPath, string JournalPath) WritePlanAndJournal(int seed, KahunaPlanMix mix, KahunaPlanResult result, string name)

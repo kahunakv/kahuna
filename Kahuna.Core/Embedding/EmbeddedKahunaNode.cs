@@ -754,6 +754,8 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
             MaxIntentWaitMs = options.MaxIntentWaitMs,
             MaxParkedReadsPerKey = options.MaxParkedReadsPerKey,
             MaxParkedReadsPerActor = options.MaxParkedReadsPerActor,
+            MaxParkedWritesPerKey = options.MaxParkedWritesPerKey,
+            MaxParkedWritesPerActor = options.MaxParkedWritesPerActor,
             ScanPageRetryBudgetMs = options.ScanPageRetryBudgetMs,
             SessionOwnedIntentCeilingMs = options.SessionOwnedIntentCeilingMs,
             PublishedHeadReads = options.PublishedHeadReads,

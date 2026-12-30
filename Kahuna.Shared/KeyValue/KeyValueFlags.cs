@@ -54,5 +54,13 @@ public enum KeyValueFlags
     /// <para>The reader counts only while its coordinator session is open on the node that leads the key. Ignored
     /// outside a transaction. Experimental.</para>
     /// </summary>
-    YieldToOlderReaders = 1 << 9     // 512
+    YieldToOlderReaders = 1 << 9,    // 512
+
+    /// <summary>
+    /// Internal signal on the only item of a check round: the server may hold the check until the key is free,
+    /// for at most the wait limit of the item. The node that started a transactional write sends such a check after
+    /// the write was refused, and sends the write again when the check passes. The check stages nothing. Ignored on
+    /// every request that is not a check round.
+    /// </summary>
+    HoldCheckUntilFree = 1 << 10     // 1024
 }

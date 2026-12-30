@@ -23,7 +23,7 @@ namespace Kahuna.Server.KeyValues;
 /// <summary>
 /// Set, delete and extend operations: routes each write to the partition leader, batching many-key writes per node.
 /// </summary>
-internal sealed class LocatorWriteOperations
+internal sealed partial class LocatorWriteOperations
 {
     private readonly KeyValuesManager manager;
 
@@ -180,16 +180,28 @@ internal sealed class LocatorWriteOperations
     /// <see cref="KeyValueResponseType.Set"/>, so the caller can see that the batch is partially staged and roll the
     /// transaction back. Under pessimistic locking the caller holds exclusive locks on every key since its lock
     /// round, so the stage round sees what the check round saw.</para>
+    ///
+    /// <para>A transactional batch that asked for it waits when a key refuses it (see
+    /// <see cref="SetManyAndWait"/>).</para>
     /// </summary>
     /// <param name="checkOnly">
     /// Run only the check round and stage nothing anywhere: the forwarded check of a batch another node coordinates.
     /// </param>
-    public async Task<List<KahunaSetKeyValueResponseItem>> LocateAndTrySetManyKeyValue(
-        List<KahunaSetKeyValueRequestItem> setManyItems, 
+    public Task<List<KahunaSetKeyValueResponseItem>> LocateAndTrySetManyKeyValue(
+        List<KahunaSetKeyValueRequestItem> setManyItems,
         CancellationToken cancellationToken,
         bool checkOnly = false
+    ) =>
+        !checkOnly && MayWait(setManyItems)
+            ? SetManyAndWait(setManyItems, cancellationToken)
+            : RunSetMany(setManyItems, checkOnly, cancellationToken);
+
+    private async Task<List<KahunaSetKeyValueResponseItem>> RunSetMany(
+        List<KahunaSetKeyValueRequestItem> setManyItems,
+        bool checkOnly,
+        CancellationToken cancellationToken
     )
-    {                
+    {
         string localNode = raft.GetLocalEndpoint();
 
         bool transactional = LocatorRouting.AnyTransactional(setManyItems);
@@ -351,7 +363,20 @@ internal sealed class LocatorWriteOperations
         await interNodeCommunication.TrySetManyNodeKeyValue(leader, items, checkOnly, lockSync, responses, cancellationToken);
     }
 
-    public async Task<List<KahunaDeleteKeyValueResponseItem>> LocateAndTryDeleteManyKeyValue(
+    /// <summary>
+    /// Routes a delete-many batch to the leaders of its keys' partitions and runs it there. The deletes are
+    /// independent of each other. A transactional batch that asked for it waits when a key refuses its delete (see
+    /// <see cref="DeleteManyAndWait"/>).
+    /// </summary>
+    public Task<List<KahunaDeleteKeyValueResponseItem>> LocateAndTryDeleteManyKeyValue(
+        List<KahunaDeleteKeyValueRequestItem> deleteManyItems,
+        CancellationToken cancellationToken
+    ) =>
+        MayWait(deleteManyItems)
+            ? DeleteManyAndWait(deleteManyItems, cancellationToken)
+            : RunDeleteMany(deleteManyItems, cancellationToken);
+
+    private async Task<List<KahunaDeleteKeyValueResponseItem>> RunDeleteMany(
         List<KahunaDeleteKeyValueRequestItem> deleteManyItems,
         CancellationToken cancellationToken
     )

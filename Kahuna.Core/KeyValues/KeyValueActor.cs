@@ -276,6 +276,9 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
     /// <summary>Runs a read that parked behind a live write intent of another transaction again when it wakes.</summary>
     private readonly ResumeIntentWaitHandler resumeIntentWaitHandler;
 
+    /// <summary>Holds the check of a refused transactional write until its key is free, and runs it again.</summary>
+    private readonly WriteWaitHandler writeWaitHandler;
+
     private readonly KeyValueContext? kvContext;
 
     internal long ApproximateStoreBytes => kvContext?.ApproximateStoreBytes ?? 0L;
@@ -285,6 +288,8 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
     internal int PendingSnapshotReadsCount => kvContext?.PendingSnapshotReads.Count ?? 0;
 
     internal int ParkedIntentReadsCount => kvContext?.IntentWaits.ParkedCount ?? 0;
+
+    internal int ParkedWriteChecksCount => kvContext?.WriteWaits.WaitingCount ?? 0;
 
     /// <summary>
     /// Constructor
@@ -500,7 +505,8 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
         recordReadPinHandler = new(context);
         tryProbeManyHandler = new(context, tryGetHandler, tryAcquireExclusiveRangeLockHandler);
         tryProbeManyRangesHandler = new(context, tryGetByRangeHandler, tryAcquireExclusiveRangeLockHandler);
-        trySetManyHandler = new(context, trySetHandler);
+        writeWaitHandler = new(context, trySetHandler);
+        trySetManyHandler = new(context, trySetHandler, writeWaitHandler);
         resumeIntentWaitHandler = new(context, tryGetHandler, tryProbeManyHandler);
     }
 
@@ -565,6 +571,7 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
             KeyValueRequestType.Collect => CollectMessage(),
             KeyValueRequestType.RunActorTurn => await RunActorTurn(message),
             KeyValueRequestType.RecordReadPin => recordReadPinHandler.Execute(message),
+            KeyValueRequestType.ResumeIntentWait when message.WriteWaitSignal != WriteWaitSignal.None => await writeWaitHandler.Resume(message),
             KeyValueRequestType.ResumeIntentWait => await resumeIntentWaitHandler.Execute(message),
             _ => KeyValueStaticResponses.ErroredResponse
         };

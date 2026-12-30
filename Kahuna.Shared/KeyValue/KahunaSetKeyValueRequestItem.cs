@@ -42,4 +42,23 @@ public sealed class KahunaSetKeyValueRequestItem
     /// </summary>
     [JsonPropertyName("conflictPolicy")]
     public TransactionConflictPolicy ConflictPolicy { get; set; }
+
+    /// <summary>
+    /// Most milliseconds the batch may wait on the server for this key when a transactional set of it is refused for a
+    /// reason that ends: a live lock or write intent of another transaction, a commit that still replicates, or an
+    /// older reader the set gives way to (<see cref="KeyValueFlags.YieldToOlderReaders"/>). The server runs the set
+    /// again when the key is free. At the limit, which the server also caps, the caller gets the refusal it gets
+    /// without the wait. Zero or less turns the wait off. Ignored outside a transaction, and by an older server.
+    /// </summary>
+    [JsonPropertyName("intentWaitMs")]
+    public int IntentWaitMs { get; set; }
+
+    /// <summary>
+    /// Whether the transaction already holds a write intent or a lock anywhere. Such a transaction does not wait for
+    /// an older one, which could wait for it in turn: it gets its refusal at once. The server cannot see the
+    /// transaction's other keys, so the caller states it. A wrong false can make two transactions wait for each other
+    /// until the limit.
+    /// </summary>
+    [JsonPropertyName("intentWaitHoldsLocks")]
+    public bool IntentWaitHoldsLocks { get; set; }
 }

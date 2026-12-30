@@ -1124,8 +1124,9 @@ public sealed class EmbeddedKahunaOptions
     public int StagedWriteIntentLeaseMs { get; set; } = 15_000;
 
     /// <summary>
-    /// Most milliseconds a transactional read may wait behind a live write intent of another transaction; a
-    /// caller's larger limit is cut to it, and zero turns every such wait off. See
+    /// Most milliseconds a transactional read may wait behind a live write intent of another transaction, and a
+    /// batched transactional write may wait for a key that refuses it; a caller's larger limit is cut to it, and zero
+    /// turns every such wait off. See
     /// <see cref="Server.Configuration.KahunaConfiguration.MaxIntentWaitMs"/>.
     /// </summary>
     public int MaxIntentWaitMs { get; set; } = 1_000;
@@ -1141,6 +1142,18 @@ public sealed class EmbeddedKahunaOptions
     /// <see cref="Server.Configuration.KahunaConfiguration.MaxParkedReadsPerActor"/>.
     /// </summary>
     public int MaxParkedReadsPerActor { get; set; } = 4_096;
+
+    /// <summary>
+    /// Most batched transactional writes that may wait on one key. See
+    /// <see cref="Server.Configuration.KahunaConfiguration.MaxParkedWritesPerKey"/>.
+    /// </summary>
+    public int MaxParkedWritesPerKey { get; set; } = 64;
+
+    /// <summary>
+    /// Most batched transactional writes that may wait on one key-value actor. See
+    /// <see cref="Server.Configuration.KahunaConfiguration.MaxParkedWritesPerActor"/>.
+    /// </summary>
+    public int MaxParkedWritesPerActor { get; set; } = 4_096;
 
     /// <summary>
     /// Milliseconds one range-scan page may keep answering transient before the scan fails loudly with

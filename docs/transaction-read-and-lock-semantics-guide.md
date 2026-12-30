@@ -184,6 +184,92 @@ before it releases any lock, so a renewal queued before commit or rollback canno
 again afterwards. Durable prepares and the canonical decision, once replicated, are recovered
 separately from these in-memory locks.
 
+## Writes that wait for their key
+
+A transactional write can meet a key that another transaction holds. By default the write is refused at once, and the
+caller sends it again after a pause. A batched set or a batched delete can wait on the server instead. The items carry
+the wait:
+
+| Field | Meaning |
+|---|---|
+| `IntentWaitMs` | Most milliseconds the batch may wait for this key. Zero: no wait. |
+| `IntentWaitHoldsLocks` | The transaction already holds a write intent or a lock on some key. |
+
+The server cuts a larger limit to `MaxIntentWaitMs` (1,000 ms by default), which also caps the waits of reads. The wait
+needs a transaction id. A write outside a transaction ignores the fields.
+
+### Reasons to wait
+
+A write waits for a refusal that ends without a change of the write itself:
+
+- A live write intent or point lock of another transaction.
+- A commit of the key that still replicates, or a prepared transaction that is not decided.
+- A prefix lock or a range lock of another transaction that covers the key.
+- An older reader of the key, for a write with `YieldToOlderReaders`.
+
+Every other refusal is answered at once. Examples are a failed condition (`NotSet`), a transaction that can no longer
+commit (`Aborted`), and a range that a split or a merge has closed.
+
+### Answers
+
+- When the key is free, the server runs the write again and answers its result. The conditions of the write are
+  compared at that time. A write that compares a revision gets `NotSet` when the holder committed a new one.
+- When the limit passes, the answer is the refusal that the write gets without a wait, with the holder of that moment.
+- When the leader of the key changes during the wait, the answer is `MustRetry` without a holder. The caller sends the
+  write again, and it goes to the new leader.
+
+### Batches
+
+- A batched set waits only while none of its items is staged. It waits for one refused key at a time. Then it runs the
+  whole batch again.
+- The items of a batched delete are independent. The items that are not refused are staged at once, and only the
+  refused ones run again. A delete that waits after another item was staged counts as one that holds locks.
+
+### Order
+
+The leader of a key serves the waiting writes of that key in the order in which they arrived. It wakes one of them at a
+time. The next one runs when the first one released the key, or 20 ms after a wake that no write followed. A new write
+that finds the key free takes it and does not queue. A write that reached its limit goes to the end of the queue when
+the caller sends it again.
+
+### Deadlocks
+
+Two transactions can each hold a key that the other one wants. A transaction that holds locks therefore does not wait
+for an older one: it is refused at once and must roll back or release what it holds. An older transaction can wait for
+a younger one. A holder that only decides or settles waits for nobody, so every transaction can wait for it.
+
+The server does not know the other keys of a transaction, so the caller must set `IntentWaitHoldsLocks` correctly. With a
+wrong `false`, two transactions can wait for each other until the limit.
+
+### Cancellation and the end of the transaction
+
+A waiting write has nothing staged. The leader of the key holds only a check of the key, and the node that started the
+write stages it after the check passed. A caller that cancels during the wait therefore leaves no staged write. The
+check stays on the leader until the key is free or the limit passes.
+
+A commit or a rollback waits for the registered operations of its transaction, so it waits for a waiting write too, at
+most for the limit.
+
+### Settings and metrics
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MaxIntentWaitMs` | 1,000 | Cap of every wait. Zero turns the waits of reads and writes off. |
+| `MaxParkedWritesPerKey` | 64 | Most writes that wait on one key. |
+| `MaxParkedWritesPerActor` | 4,096 | Most writes that wait on one key-value actor. |
+
+A write over a bound does not wait and gets its refusal.
+
+| Metric | Meaning |
+|---|---|
+| `kahuna.kv.write_wait.parked` | Checks that were parked. A check that runs and waits again counts again. |
+| `kahuna.kv.write_wait.waiting` | Checks that wait now. It returns to zero when the load stops. |
+| `kahuna.kv.write_wait.exits` | Ends of the waits, in the tag `exit`: `free`, `refused`, `limit`, `bound`, `wait_die`, `moved`. |
+| `kahuna.kv.write_wait.duration` | Time from the park of a check to its answer, in milliseconds. |
+
+`refused` is a final answer, such as `NotSet`. `wait_die` is a transaction that holds locks and met an older holder.
+`moved` is a check whose node no longer leads the key.
+
 ## Failure and regression coverage
 
 `Aborted` is terminal for that transaction and requires a new transaction. `MustRetry` is an
@@ -195,4 +281,5 @@ The edge cases above are exercised by `TestEarlyWriteConflictAbort`, `TestSupers
 `TestPointLockOverCommittedUnsettledWrite`, `TestRangeLockOverDecidedIntent`,
 `TestLeaderChangeLostStaging`, and `TestRangeLockLeaseHandoff` in `Kahuna.Server.Tests`. The read floor
 is exercised by `TestTransactionalReadFloor`, `TestReadFloorRefresh`, `TestReadFloorRefreshCluster` and
-`TestWholeRegisteredReadCluster`.
+`TestWholeRegisteredReadCluster`. Waiting writes are exercised by `TestWriteWait`, `TestWriteWaitCluster`,
+`TestWriteWaitRegistry`, and the simulation plans with waiting transfers in `TestSimulationPlans`.

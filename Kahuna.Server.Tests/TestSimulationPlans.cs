@@ -139,6 +139,37 @@ public sealed class TestSimulationPlans
     }
 
     /// <summary>
+    /// Transfers over three accounts write with a wait limit, so their writes wait for each other on the leaders. The
+    /// plan crashes, pauses and isolates nodes, moves leaders, splits and merges the range of the accounts, and loses
+    /// and repeats calls between the nodes. The balances then add up, every call that a client abandoned ended, and no
+    /// node holds a write that waits.
+    /// </summary>
+    [Theory]
+    [InlineData(201, false)]
+    [InlineData(202, true)]
+    public async Task GeneratedPlan_WithWaitingTransfers_PassesEveryCheck_AndLeavesNoWriteThatWaits(int seed, bool rangeMoves)
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        KahunaPlanMix mix = KahunaPlanMix.WaitingTransfersOnly with { RangeMoves = rangeMoves };
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunGeneratedAsync(seed, 80, mix, null, deadline.Token);
+        Report(output, seed, mix, result, real.Elapsed);
+
+        string? waits = result.Journal.FirstOrDefault(line => line.Contains("waiting writes: ", StringComparison.Ordinal));
+        output.WriteLine(waits ?? "no count of the waiting writes");
+
+        if (!result.Passed)
+            Assert.Fail($"Seed {seed} failed with {result.Signature}: {result.Error}\nPlan: {WritePlan(seed, mix, result, "smoke-waiting")}");
+
+        // A run in which no write waited checks nothing about them.
+        Assert.NotNull(waits);
+        Assert.DoesNotContain("at most 0 at once", waits, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Nodes 1 and 2 lead the two data partitions. Node 1 is armed to crash after the claim of the next two-phase
     /// transaction that it finalizes. The crashed transaction leaves claimed intents, which ignore their lease, on the
     /// keys of node 2, and no node holds its session. Without a release the claims last to the session ceiling (330 s),

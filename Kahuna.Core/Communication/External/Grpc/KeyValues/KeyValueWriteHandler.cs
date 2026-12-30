@@ -202,6 +202,8 @@ internal sealed class KeyValueWriteHandler
                 Durability = (KeyValueDurability)item.Durability,
                 RoutedGeneration = item.RoutedGeneration,
                 ConflictPolicy = TransactionConflictPolicyWire.FromGrpc(item.ConflictPolicy),
+                IntentWaitMs = item.IntentWaitMs,
+                IntentWaitHoldsLocks = item.IntentWaitHoldsLocks
             });
         }
 
@@ -280,7 +282,9 @@ internal sealed class KeyValueWriteHandler
                 Key = item.Key,
                 Durability = (KeyValueDurability)item.Durability,
                 ConflictPolicy = TransactionConflictPolicyWire.FromGrpc(item.ConflictPolicy),
-                Flags = (KeyValueFlags)item.Flags
+                Flags = (KeyValueFlags)item.Flags,
+                IntentWaitMs = item.IntentWaitMs,
+                IntentWaitHoldsLocks = item.IntentWaitHoldsLocks
             });
         }
 

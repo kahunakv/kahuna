@@ -17,7 +17,8 @@ namespace Kahuna.Server.KeyValues.Handlers;
 /// a transient item its transient type with the holder, and every item that passed <see cref="KeyValueResponseType.NotApplied"/>.
 /// A request marked <see cref="KeyValueRequest.CheckOnly"/> stops after the check pass, so a batch that spans several
 /// actors or several partition leaders can check everywhere before it stages anywhere; its passed items answer
-/// <see cref="KeyValueResponseType.NotApplied"/> too.</para>
+/// <see cref="KeyValueResponseType.NotApplied"/> too. A check request of one item that may wait for its key
+/// (<see cref="KeyValueFlags.HoldCheckUntilFree"/>) is served by <see cref="WriteWaitHandler"/>.</para>
 ///
 /// <para>Persistent items whose heads are not resident are loaded with one batched backend read before the check
 /// pass, so a large batch does not park the actor on one awaited read per item.</para>
@@ -26,9 +27,12 @@ internal sealed class TrySetManyHandler : BaseHandler
 {
     private readonly TrySetHandler setHandler;
 
-    public TrySetManyHandler(KeyValueContext context, TrySetHandler setHandler) : base(context)
+    private readonly WriteWaitHandler waitHandler;
+
+    public TrySetManyHandler(KeyValueContext context, TrySetHandler setHandler, WriteWaitHandler waitHandler) : base(context)
     {
         this.setHandler = setHandler;
+        this.waitHandler = waitHandler;
     }
 
     public async ValueTask<KeyValueResponse> Execute(KeyValueRequest message)
@@ -37,6 +41,9 @@ internal sealed class TrySetManyHandler : BaseHandler
 
         if (items is null || items.Length == 0 || message.TransactionId == HLCTimestamp.Zero)
             return KeyValueStaticResponses.InvalidInputResponse;
+
+        if (WriteWaitHandler.MayHold(message, items))
+            return await waitHandler.Execute(message, items[0]);
 
         // One stamp for the whole turn: every item is checked, and then staged, at the same time, so an expiry that
         // the check evaluated one way cannot evaluate the other way in the stage that follows.

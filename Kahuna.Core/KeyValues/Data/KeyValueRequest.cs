@@ -112,6 +112,16 @@ public sealed class KeyValueRequest : IConsistentHashable
     internal Handlers.ParkedIntentRead? ParkedRead { get; set; }
 
     /// <summary>
+    /// What a <see cref="KeyValueRequestType.ResumeIntentWait"/> message says about the write checks parked on
+    /// <see cref="Key"/>. <see cref="Handlers.WriteWaitSignal.None"/> when the message wakes a parked read, and on
+    /// every other type.
+    /// </summary>
+    internal Handlers.WriteWaitSignal WriteWaitSignal { get; set; }
+
+    /// <summary>The parked write check that <see cref="WriteWaitSignal"/> is about; null for a look at the queue.</summary>
+    internal Handlers.ParkedWriteCheck? ParkedWrite { get; set; }
+
+    /// <summary>
     /// Prefix scans: when set, entries whose newest visible state is <see cref="KeyValueState.Deleted"/>
     /// are returned with that state instead of being filtered out. The cluster-wide scan union needs
     /// tombstones to travel so a node that has applied a committed delete can suppress a stale live
@@ -412,6 +422,8 @@ public sealed class KeyValueRequest : IConsistentHashable
         ReadMode = KeyValueReadMode.Default;
         IntentWait = KeyValueIntentWait.None;
         ParkedRead = null;
+        WriteWaitSignal = Handlers.WriteWaitSignal.None;
+        ParkedWrite = null;
         IncludeTombstones = false;
         ForeignDecisionHint = default;
         ForeignScanDecisions = null;

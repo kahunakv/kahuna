@@ -61,6 +61,12 @@ internal sealed record KahunaPlanMix
     /// </summary>
     public bool StagedCommits { get; init; }
 
+    /// <summary>
+    /// The transfers of the bank write with a wait limit (<see cref="SimulationClient.WaitingTransferAsync"/>), so a
+    /// write waits on the leader of an account while a fault reaches that leader or the node that sent the write.
+    /// </summary>
+    public bool WaitingTransfers { get; init; }
+
     /// <summary>Register keys, list keys and lock owners.</summary>
     public int Keys { get; init; } = 3;
 
@@ -68,6 +74,24 @@ internal sealed record KahunaPlanMix
     public int Accounts { get; init; } = 4;
 
     public static KahunaPlanMix Default { get; } = new();
+
+    /// <summary>
+    /// Waiting transfers over three accounts and no other workload, with the node, call and range faults. Most of its
+    /// transfers meet on an account, so a write waits in many steps of the run.
+    /// </summary>
+    public static KahunaPlanMix WaitingTransfersOnly { get; } = new()
+    {
+        WaitingTransfers = true,
+        Accounts = 3,
+        Registers = false,
+        Appends = false,
+        LockedAppends = false,
+        Snapshots = false,
+        Locks = false,
+        Sequences = false,
+        StorageFaults = false,
+        ReplicaMoves = false
+    };
 
     /// <summary>
     /// The default mix of a seed: every workload and every fault, with staged commits for an even seed. Such a run has
@@ -111,6 +135,7 @@ internal sealed record KahunaPlanMix
         mix = mix with { ReplicaMoves = On("swarm-replica-moves") };
         mix = mix with { LockedAppends = On("swarm-locked-appends") };
         mix = mix with { StagedCommits = On("swarm-staged-commits") };
+        mix = mix with { WaitingTransfers = On("swarm-waiting-transfers") };
 
         if (!mix.Registers && !mix.Appends && !mix.Bank && !mix.Snapshots && !mix.Locks && !mix.Sequences)
             mix = mix with { Registers = true };
@@ -151,14 +176,15 @@ internal sealed record KahunaPlanMix
         yield return new("replica-moves", ReplicaMoves.ToString());
         yield return new("locked-appends", LockedAppends.ToString());
         yield return new("staged-commits", StagedCommits.ToString());
+        yield return new("waiting-transfers", WaitingTransfers.ToString());
         yield return new("keys", Keys.ToString(System.Globalization.CultureInfo.InvariantCulture));
         yield return new("accounts", Accounts.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 
     /// <summary>
     /// Reads the mix back from plan header lines. A missing line keeps its default, apart from range moves, replica
-    /// moves, locked appends and staged commits: a plan written before they were features has no line for them and ran
-    /// without them.
+    /// moves, locked appends, staged commits and waiting transfers: a plan written before they were features has no line
+    /// for them and ran without them.
     /// </summary>
     public static KahunaPlanMix FromHeader(IReadOnlyDictionary<string, string> header)
     {
@@ -183,6 +209,7 @@ internal sealed record KahunaPlanMix
             ReplicaMoves = Flag("replica-moves", false),
             LockedAppends = Flag("locked-appends", false),
             StagedCommits = Flag("staged-commits", false),
+            WaitingTransfers = Flag("waiting-transfers", false),
             Keys = Number("keys", mix.Keys),
             Accounts = Number("accounts", mix.Accounts),
         };

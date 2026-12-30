@@ -39,6 +39,7 @@ internal sealed class TryReleaseExclusivePrefixLockHandler : BaseHandler
             ReleaseExistingLocksByPrefix(currentTime, message);
 
             context.LocksByPrefix.Remove(keySpace);
+            context.WriteWaits.ScopedLocksReleased();
 
             return KeyValueStaticResponses.UnlockedResponse;
         }

@@ -300,6 +300,11 @@ internal static class KahunaPlanRunner
             if (mix.Bank)
                 await client.SetUpBankAsync(mix.Accounts, 100, cancellationToken).ConfigureAwait(false);
 
+            WaitingWrites waitingWrites = new();
+
+            if (mix.WaitingTransfers)
+                cluster.AddStepCheck(waitingWrites.CountAsync);
+
             if (mix is { RangeMoves: true, StagedCommits: true })
                 await SpreadRangedKeySpaceAsync(cluster, client, mix, cancellationToken).ConfigureAwait(false);
 
@@ -324,6 +329,9 @@ internal static class KahunaPlanRunner
             // 40 s of simulated time: a transaction timeout, a decision deadline and a maintenance tick fit in it.
             await cluster.WaitForConvergenceAsync(ConvergenceSteps, cancellationToken).ConfigureAwait(false);
             state.CheckCrashedTransactions(cluster);
+
+            if (mix.WaitingTransfers)
+                waitingWrites.CheckNoneLeft(cluster);
 
             if (beforeFinalReads is not null)
                 await beforeFinalReads(cluster, started, cancellationToken).ConfigureAwait(false);
@@ -616,6 +624,21 @@ internal static class KahunaPlanRunner
     }
 
     /// <summary>
+    /// Starts three transfers that meet, each through another node. Two of them move money between the same accounts in
+    /// opposite directions, so each can hold the account that the other one waits for. The third one starts from the
+    /// account of the first. The first two hold what they wrote for some simulated time, so the others wait in that time.
+    /// </summary>
+    private static void StartWaitingTransfers(KahunaSimulationCluster cluster, SimulationClient client, int target, int from, int to)
+    {
+        int accounts = client.Accounts.Count;
+        int nodes = cluster.NodeCount;
+
+        client.Start(() => client.WaitingTransferAsync(target, from, to, 10, 200));
+        client.Start(() => client.WaitingTransferAsync((target + 1) % nodes, to, from, 10, 100));
+        client.Start(() => client.WaitingTransferAsync((target + 2) % nodes, from, (to + 1) % accounts, 10, 0));
+    }
+
+    /// <summary>
     /// Seeds <paramref name="keySpace"/> as a key space that routes by key range, through node 0, and steps until every
     /// node routes it by key range. The workloads write to it only after that, so no node ever writes one of its keys
     /// by hash.
@@ -750,12 +773,21 @@ internal static class KahunaPlanRunner
 
             case KahunaActionKind.Transfer:
                 if (client.Accounts.Count > 0)
-                    client.Start(() => client.TransferAsync(target, (value / 16) % client.Accounts.Count, (value % 16) % client.Accounts.Count, 10));
+                {
+                    int from = (value / 16) % client.Accounts.Count;
+                    int to = (value % 16) % client.Accounts.Count;
+
+                    if (!mix.WaitingTransfers)
+                        client.Start(() => client.TransferAsync(target, from, to, 10));
+                    else
+                        StartWaitingTransfers(cluster, client, target, from, to);
+                }
+
                 break;
 
             case KahunaActionKind.BankRead:
                 if (client.Accounts.Count > 0)
-                    client.Start(() => client.BankReadAsync(target));
+                    client.Start(() => client.BankReadAsync(target, mix.WaitingTransfers ? 200 : 0));
                 break;
 
             case KahunaActionKind.SnapshotWrite:

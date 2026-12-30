@@ -642,11 +642,130 @@ internal sealed class SimulationClient
             Transfers.Add(new BankTransfer(id, nodeIndex, Accounts[from], Accounts[to], amount, invoke, complete, outcome));
     }
 
+    /// <summary>The wait limit of a write of <see cref="WaitingTransferAsync"/>, in simulated milliseconds.</summary>
+    private const int TransferWaitMilliseconds = 800;
+
+    /// <summary>
+    /// Does the work of <see cref="TransferAsync"/> as a client that waits for its keys on the server: it reads the
+    /// accounts outside the transaction and writes them in batches that compare the revisions it read and carry a wait
+    /// limit. A batch that finds a changed account makes the client read again. A transfer with an even id writes both
+    /// accounts in one batch. One with an odd id writes them in two batches, so its second write waits while the
+    /// transaction holds an account. The transaction holds its first batch for <paramref name="holdMilliseconds"/> of
+    /// simulated time before it goes on.
+    /// </summary>
+    public async Task WaitingTransferAsync(int nodeIndex, int from, int to, long amount, int holdMilliseconds)
+    {
+        if (from == to)
+            return;
+
+        int id = NextId();
+        long invoke = Tick();
+
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "waiting transfer", KeyValueTransactionLocking.Optimistic, async (connection, handle, ct) =>
+        {
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                (string? fromText, long fromRevision) = await CommittedReadAsync(connection, Accounts[from], ct).ConfigureAwait(false);
+                (string? toText, long toRevision) = await CommittedReadAsync(connection, Accounts[to], ct).ConfigureAwait(false);
+
+                if (fromText is null || toText is null)
+                    continue;
+
+                long fromBalance = long.Parse(fromText, CultureInfo.InvariantCulture);
+
+                if (fromBalance < amount)
+                    return false;
+
+                KahunaSetKeyValueRequestItem first = WaitingItem(handle, Accounts[from], fromBalance - amount, fromRevision, holdsLocks: false);
+                KahunaSetKeyValueRequestItem second = WaitingItem(
+                    handle, Accounts[to], long.Parse(toText, CultureInfo.InvariantCulture) + amount, toRevision, holdsLocks: id % 2 == 1);
+
+                bool? staged = id % 2 == 0
+                    ? await WaitingWriteAsync(connection, handle, [first, second], ct).ConfigureAwait(false)
+                    : await WaitingWriteAsync(connection, handle, [first], ct).ConfigureAwait(false);
+
+                if (staged is null)
+                    continue;
+
+                if (staged.Value && holdMilliseconds > 0)
+                    await Task.Delay(TimeSpan.FromMilliseconds(holdMilliseconds), cluster.GetNode(nodeIndex).Clock.TimeProvider, ct).ConfigureAwait(false);
+
+                // The first account is held now, so a second one that changed ends the transfer.
+                return staged.Value && (id % 2 == 0 || await WaitingWriteAsync(connection, handle, [second], ct).ConfigureAwait(false) == true);
+            }
+
+            return false;
+        }).ConfigureAwait(false);
+
+        long complete = outcome == OpOutcome.Unknown ? long.MaxValue : Tick();
+
+        lock (gate)
+            Transfers.Add(new BankTransfer(id, nodeIndex, Accounts[from], Accounts[to], amount, invoke, complete, outcome));
+    }
+
+    private static KahunaSetKeyValueRequestItem WaitingItem(TransactionHandle handle, string key, long balance, long revision, bool holdsLocks) => new()
+    {
+        TransactionId = handle.TransactionId,
+        Key = key,
+        Value = Encode(balance.ToString(CultureInfo.InvariantCulture)),
+        CompareRevision = revision,
+        Flags = KeyValueFlags.SetIfEqualToRevision | KeyValueFlags.YieldToOlderReaders | KeyValueFlags.AbortWhenDoomed,
+        Durability = KeyValueDurability.Persistent,
+        IntentWaitMs = TransferWaitMilliseconds,
+        IntentWaitHoldsLocks = holdsLocks
+    };
+
+    /// <summary>
+    /// Sends one batch, again while every refusal in it is transient. True when it is staged, null when nothing is
+    /// staged and an account changed since the client read it, and false when the transaction must roll back.
+    /// </summary>
+    private async Task<bool?> WaitingWriteAsync(
+        SimulatedNodeConnection connection, TransactionHandle handle, List<KahunaSetKeyValueRequestItem> items, CancellationToken ct)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            List<KahunaSetKeyValueResponseItem> answers = await connection.CallAsync(
+                nameof(IKahuna.LocateAndTrySetManyKeyValue),
+                kahuna => kahuna.LocateAndTrySetManyKeyValue(items, ct, handle.CoordinatorKey, TransactionOperationId.NewRandom()),
+                ct).ConfigureAwait(false);
+
+            foreach (KahunaSetKeyValueResponseItem answer in answers)
+            {
+                if (answer.RecordAnchorKey is { } recordAnchorKey)
+                    recordAnchors.TryAdd(handle.TransactionId, recordAnchorKey);
+            }
+
+            if (answers.Count == items.Count && answers.All(static answer => answer.Type == KeyValueResponseType.Set))
+                return true;
+
+            cluster.Record($"waiting write in {handle.TransactionId} answered {string.Join(", ", answers.Select(static answer => $"{answer.Key}: {answer.Type}"))}");
+
+            if (answers.Any(static answer => answer.Type is KeyValueResponseType.Set or KeyValueResponseType.Aborted))
+                return false;
+
+            if (answers.Any(static answer => answer.Type == KeyValueResponseType.NotSet))
+                return null;
+        }
+
+        return false;
+    }
+
+    private static async Task<(string? Value, long Revision)> CommittedReadAsync(SimulatedNodeConnection connection, string key, CancellationToken ct)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await connection.CallAsync(
+            nameof(IKahuna.LocateAndTryGetValue),
+            kahuna => kahuna.LocateAndTryGetValue(HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct),
+            ct).ConfigureAwait(false);
+
+        return type == KeyValueResponseType.Get ? (Decode(entry), entry!.Revision) : (null, -1);
+    }
+
     /// <summary>
     /// Reads every account in one transaction. The read counts only when the transaction commits. True when it
-    /// committed.
+    /// committed. The transaction waits <paramref name="holdMilliseconds"/> of simulated time after the first account,
+    /// so a later writer of that account meets an older reader.
     /// </summary>
-    public async Task<bool> BankReadAsync(int nodeIndex)
+    public async Task<bool> BankReadAsync(int nodeIndex, int holdMilliseconds = 0)
     {
         int id = NextId();
         Dictionary<string, long> balances = new(StringComparer.Ordinal);
@@ -660,6 +779,9 @@ internal sealed class SimulationClient
                     return false;
 
                 balances[account] = long.Parse(text ?? "0", CultureInfo.InvariantCulture);
+
+                if (holdMilliseconds > 0 && balances.Count == 1)
+                    await Task.Delay(TimeSpan.FromMilliseconds(holdMilliseconds), cluster.GetNode(nodeIndex).Clock.TimeProvider, ct).ConfigureAwait(false);
             }
 
             return true;

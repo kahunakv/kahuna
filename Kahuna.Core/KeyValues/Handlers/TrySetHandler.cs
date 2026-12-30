@@ -292,11 +292,7 @@ internal sealed class TrySetHandler : BaseHandler
     {
         KeyValueWriteIntent holder = entry.WriteIntent!;
 
-        if ((message.Flags & KeyValueFlags.AbortWhenDoomed) != 0
-            && message.TransactionId != HLCTimestamp.Zero
-            && entry.MvccEntries is not null
-            && entry.MvccEntries.TryGetValue(message.TransactionId, out KeyValueMvccEntry? own)
-            && own.StagedUnder is null)
+        if (IsDoomedBehindIntent(message.Flags, message.TransactionId, entry))
         {
             IntentWaitMetrics.DoomedSetAborts.Add(1);
             return KeyValueStaticResponses.AbortedResponse;
@@ -304,6 +300,17 @@ internal sealed class TrySetHandler : BaseHandler
 
         return KeyValueResponse.Denied(KeyValueResponseType.MustRetry, holder.TransactionId);
     }
+
+    /// <summary>
+    /// Whether a write that asked for <see cref="KeyValueFlags.AbortWhenDoomed"/> can no longer commit behind the live
+    /// write intent of another transaction: its own transaction read the key and staged nothing there.
+    /// </summary>
+    internal static bool IsDoomedBehindIntent(KeyValueFlags flags, HLCTimestamp transactionId, KeyValueEntry entry) =>
+        (flags & KeyValueFlags.AbortWhenDoomed) != 0
+        && transactionId != HLCTimestamp.Zero
+        && entry.MvccEntries is not null
+        && entry.MvccEntries.TryGetValue(transactionId, out KeyValueMvccEntry? own)
+        && own.StagedUnder is null;
 
     /// <summary>
     /// Applies an ephemeral (non-persistent) set inline: no Raft proposal, mutate the in-memory entry and

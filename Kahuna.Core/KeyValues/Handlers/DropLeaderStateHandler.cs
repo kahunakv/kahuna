@@ -91,6 +91,8 @@ internal sealed class DropLeaderStateHandler : BaseHandler
                 context.LocksByRange.Remove(bucket);
         }
 
+        context.WriteWaits.ScopedLocksReleased();
+
         return new(KeyValueResponseType.Set, dropped);
     }
 

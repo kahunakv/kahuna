@@ -427,9 +427,10 @@ public sealed class KahunaConfiguration
 
     /// <summary>
     /// Most milliseconds a transactional read may park behind a live write intent of another transaction (see
-    /// <see cref="Kahuna.Shared.KeyValue.KeyValueIntentWait"/>). A caller's larger limit is cut to this value. Zero
-    /// or less turns every such wait off, and the reads pin the committed head below the intent as they did before
-    /// the wait existed.
+    /// <see cref="Kahuna.Shared.KeyValue.KeyValueIntentWait"/>), and a batched transactional write may wait for a key
+    /// that refuses it (see <see cref="Kahuna.Shared.KeyValue.KahunaSetKeyValueRequestItem.IntentWaitMs"/>). A
+    /// caller's larger limit is cut to this value. Zero or less turns every such wait off: the reads pin the committed
+    /// head below the intent, and the writes answer their refusal at once.
     /// </summary>
     public int MaxIntentWaitMs { get; set; } = 1_000;
 
@@ -445,6 +446,19 @@ public sealed class KahunaConfiguration
     /// A read over the bound does not wait.
     /// </summary>
     public int MaxParkedReadsPerActor { get; set; } = 4_096;
+
+    /// <summary>
+    /// Most batched transactional writes that may wait on one key. A write over the bound does not wait: it answers
+    /// the refusal it met, as a write without a wait limit does.
+    /// </summary>
+    public int MaxParkedWritesPerKey { get; set; } = 64;
+
+    /// <summary>
+    /// Most batched transactional writes that may wait on one key-value actor, over all its keys. A write over the
+    /// bound does not wait. Separate from <see cref="MaxParkedReadsPerActor"/>, so waiting writes do not take the
+    /// room of waiting reads.
+    /// </summary>
+    public int MaxParkedWritesPerActor { get; set; } = 4_096;
 
     /// <summary>
     /// Most entries one batched range probe may ask for: the sum of its seeks' limits. With
