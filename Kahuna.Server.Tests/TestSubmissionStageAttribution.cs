@@ -62,8 +62,10 @@ public sealed class TestSubmissionStageAttribution
         public void Dispose() => listener.Dispose();
     }
 
+    // Every stage there is, also the ones this workload does not reach: the listener sees the submissions of the
+    // whole process, and a range move in a test that runs beside this one hands records over.
     private static readonly HashSet<string> AllowedStages =
-        ["one_phase", "record_init", "prepare", "re_prepare", "decision", "materialize", "settle", "other"];
+        ["one_phase", "record_init", "prepare", "re_prepare", "decision", "materialize", "settle", "close_prepare", "record_hand_off", "other"];
 
     [Fact]
     public async Task BothCommitPaths_AttributeQueueDelayPerStage()
