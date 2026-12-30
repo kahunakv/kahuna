@@ -258,6 +258,9 @@ public sealed class TestRangeMoveRecovery : BaseCluster
 
             Assert.True(gate.RefusesKey(Source, $"{Space}/n"));
             await WaitUntilAsync(() => !gate.RefusesKey(Source, $"{Space}/n"));
+
+            // The keys are served before the file is written again. The write must end before the directory is deleted.
+            await WaitUntilAsync(() => !new RangeSealStore(storagePath, "n1", NullLogger<IKahuna>.Instance).Unreadable);
         }
         finally
         {
