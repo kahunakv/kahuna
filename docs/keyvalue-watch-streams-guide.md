@@ -185,14 +185,25 @@ covered as possibly changed.
 | Terminal frame | Reason | Cause |
 |---|---|---|
 | `Lagged` | `Overflow` | The consumer fell a full capacity behind, or past the watch's byte budget, or the node's watch buffers together reached the node budget and this watch held the most. The node dropped the buffered frames instead of buffering without limit. |
-| `Lagged` | `PartitionStateReplaced` | The serving replica installed a snapshot of the partition, or stopped hosting it. A snapshot carries no per-key events. |
+| `Lagged` | `PartitionStateReplaced` | The serving replica installed a snapshot of the partition, which carries no per-key events. Or the replica moved away from the serving node (see "Moved replica"). |
 | `Lagged` | `ApplyDiscontinuity` | The serving replica failed to apply a committed entry, so it cannot prove that it reported every mutation. |
 | `Lagged` | `RangeMapChanged` | A split, a merge, or a key-range registration changed the partitions the scope covers. |
 | `Lagged` | `Shutdown` | The serving node is shutting down. |
-| `Lagged` | `Disconnected` | The connection to the serving node ended without a terminal frame (set by the client). |
+| `Lagged` | `Disconnected` | The connection to the serving node ended without a terminal frame (set by the client, or by a node that reads partitions of another node), or the serving node sent a timestamp past the clock limit. |
 | `Lagged` | `WatermarkViolated` | An event arrived below a watermark already sent: the nodes run the commit admission window with different settings. |
 | `HistoryUnavailable` | — | A resume whose history the node cannot prove complete (see "Resume"). Take a new snapshot. |
 | `Refused` | the refusal | The watch could not be opened. |
+
+**Moved replica.** When the replication factor is below the node count, a partition can move away from a node. A
+watch on that partition ends when the serving node applies the placement map that removes its replica. It does not
+wait for the purge of the partition's data.
+
+- The placement map of a node is behind the cluster, as a follower is. Between the commit of the removal and its
+  apply on the node, the watch is open and gets no new event.
+- A node that is cut off from the meta partition does not learn that its replica moved. Its watch stays open and
+  silent until the node connects again.
+- The node can get the replica back. The new copy can apply the log of the partition from its first entry, so a new
+  watch can get events of older writes again.
 
 The capacity is the number of frames a node buffers for one watch. The request sets it (`Capacity`); zero takes
 the node default of 4096 frames.
@@ -235,8 +246,9 @@ reaches Raft, so there is no replicated event to report. The refusal is permanen
 
 ## In-process
 
-An embedded application calls `IKahuna.WatchKeyValues`. Any replica serves a watch, leader or follower, and this
-node must host every partition the scope covers.
+An embedded application calls `IKahuna.WatchKeyValues`. Any replica serves a watch, leader or follower. By default
+this node must host every partition the scope covers. With `AllowRemote: true` other nodes serve the partitions that
+this node does not host (see "Partitions on other nodes").
 
 ```csharp
 KeyValueWatchOpening opening = await kahuna.WatchKeyValues(
@@ -261,6 +273,44 @@ Refusals: `WatchUnsupportedOnEphemeral`, `DoesNotExist` (this node does not host
 opening's `Routes` name the replicas of each partition), `InvalidInput` (a capacity above the node limit),
 `WatchLimitReached` (the node has its limit of open watches), and `MustRetry` (the range map does not cover the
 scope yet, kept changing while the watch registered, or the node runs its limit of replays).
+
+### Partitions on other nodes
+
+When the replication factor is below the node count, a node does not host every partition. An application that opens
+its watches on its own node sets `AllowRemote`:
+
+```csharp
+KeyValueWatchOpening opening = await kahuna.WatchKeyValues(
+    new KeyValueWatchRequest(KeyValueWatchScope.ForPrefix("db:t|"), KeysOnly: true, AllowRemote: true), ct);
+```
+
+- **Placement.** The node serves the partitions it hosts. It opens the others at their replicas through the
+  inter-node transport, with one stream for each group of partitions that one replica can serve. It asks the leader
+  first when it knows the leader. When a replica refuses, or does not answer in 5 seconds, it asks the next one. A
+  node that hosts the whole scope makes no call.
+- **One watch.** The caller reads one `KeyValueWatch` with the events and the watermarks of every partition. The first
+  terminal frame of any part ends the watch and closes the other parts.
+- **Opening.** The call completes with `Get` when every part is open. From then on each write that commits in the
+  scope gives an event, or the watch ends.
+- **Clock.** When the call completes, the clock (HLC) of this node is above the commit timestamp of every write that
+  the watch does not report. A snapshot timestamp taken from this node after the call therefore covers those writes.
+  The clock is also above the commit timestamp of each event before the reader gets the event.
+  `KeyValueWatchOpening.OpenedAt` is that time.
+- **Lost node.** When the stream to a replica is lost, the watch ends with `Lagged(Disconnected)`. A replica that stops
+  answers with a closed connection, and the watch ends at once. A replica that goes silent is found by the keep-alive
+  of the connection in about 40 seconds. Open a new watch: it goes to another replica.
+- **Refusals.** `MustRetry` replaces `DoesNotExist`: a partition has no replica that serves the watch now.
+  `WatchLimitReached` also means that every replica of a partition has its limit of open watches.
+- **Limits.** The watch counts as one open watch on this node, and as one on each node that serves a part of it. Each
+  node buffers its own frames. The watches that this node opens on another one share gRPC calls, up to
+  `WatchMaxPerCall` watches for each call. Give every node the same value.
+- **Resume.** Each replica replays its own partitions. A watch that resumes uses a gRPC call of its own, so a replay
+  larger than the buffer waits for the reader.
+- **Rolling upgrade.** A node of a version without this feature does not send its opening time. Such a node is not
+  used as a replica for `AllowRemote`, and the caller gets `MustRetry` until a replica has the new version.
+
+`AllowRemote` exists for in-process callers only. It is not part of the gRPC or the REST request, so a node serves a
+request of another node from its own partitions and never forwards it.
 
 ## Client
 
@@ -291,14 +341,15 @@ received (the frames between those and the reader are still buffered), on its no
 node replays what was missed: the consumer sees no lagged frame, but can see events again. A stream is resumed only when every one of its partitions has a watermark. `HistoryUnavailable`, a
 refusal, a range-map change and a watermark violation still end the watch.
 
-**Replica placement.** When the replication factor is below the node count, one node can host only some
-partitions of a scope. The node the client asks then refuses with `DoesNotExist` and names the replicas of each
-partition. The client opens the watch on those replicas, one node for each group of partitions, each limited to
-the partitions that node hosts (`KeyValueWatchRequest.Partitions`). A terminal frame from any of them ends the
-whole watch and closes the others. The client dials a named replica only when it resolves to a configured
-endpoint, through `KahunaOptions.RoutingEndpointMap`, or when `KahunaOptions.AllowUnlistedRoutingEndpoints` is
-on, the same rule that applies to routing hints. A client that cannot reach a replica of every partition gets
-`DoesNotExist`.
+**Replica placement.** An embedded application has no `KahunaClient`; its node does this work with
+`AllowRemote` (see "Partitions on other nodes"). For a client, when the replication factor is below the node
+count, one node can host only some partitions of a scope. The node the client asks then refuses with
+`DoesNotExist` and names the replicas of each partition. The client opens the watch on those replicas, one
+node for each group of partitions, each limited to the partitions that node hosts
+(`KeyValueWatchRequest.Partitions`). A terminal frame from any of them ends the whole watch and closes the
+others. The client dials a named replica only when it resolves to a configured endpoint, through
+`KahunaOptions.RoutingEndpointMap`, or when `KahunaOptions.AllowUnlistedRoutingEndpoints` is on, the same rule
+that applies to routing hints. A client that cannot reach a replica of every partition gets `DoesNotExist`.
 
 ## gRPC
 
@@ -389,7 +440,8 @@ kahuna-cli> watch orders/ keys-only
 | Metric | Meaning |
 |---|---|
 | `kahuna.kv.watch.active` | Open watches on the node, in-process and remote. |
-| `kahuna.kv.watch.remote_streams` | Open remote watch streams, by `transport` (`grpc`, `rest`). One gRPC stream can carry many watches. |
+| `kahuna.kv.watch.remote_streams` | Open watch streams of clients and of other nodes, by `transport` (`grpc`, `rest`). One gRPC stream can carry many watches. |
+| `kahuna.kv.watch.forwarded_parts` | Parts of open watches on this node that other nodes serve. The other node counts each one in `active`. |
 | `kahuna.kv.watch.remote_frames_sent_total` | Frames written to remote streams, by `transport`. |
 | `kahuna.kv.watch.events_delivered_total` | Events handed to watches, one per matched watch. |
 | `kahuna.kv.watch.frames_dropped_total` | Buffered frames dropped when a watch ended with `Lagged`. |
@@ -408,8 +460,9 @@ kahuna-cli> watch orders/ keys-only
 | `kahuna.kv.history_holds.purged_total` | Holds the reaper purged, by `reason` (`expired`, `partition_gone`). |
 
 A steady `streams_lagged_total{reason="Overflow"}` means consumers read too slowly for their capacity. When
-`node_budget_overflows_total` rises with it, slow consumers together hold the node budget. Any other
-reason follows a snapshot install, an apply failure, a range change or a shutdown.
+`node_budget_overflows_total` rises with it, slow consumers together hold the node budget. `Disconnected` means
+that this node lost a node that serves a part of its watches. Any other reason follows a snapshot install, an apply
+failure, a range change or a shutdown.
 
 ## Change-feed consumers
 

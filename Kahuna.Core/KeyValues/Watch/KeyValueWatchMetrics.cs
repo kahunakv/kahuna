@@ -24,6 +24,13 @@ internal static class KeyValueWatchMetrics
             "kahuna.kv.watch.remote_streams",
             description: "Open remote watch streams on the node, by transport.");
 
+    /// <summary>Open parts of this node's watches that another node serves (see <see cref="KeyValueWatchForwarder"/>).
+    /// A watch with parts on two other nodes counts two.</summary>
+    internal static readonly UpDownCounter<long> ForwardedParts =
+        Meter.CreateUpDownCounter<long>(
+            "kahuna.kv.watch.forwarded_parts",
+            description: "Open parts of the node's key-value watches that another node serves.");
+
     /// <summary>Watch frames written to remote streams, tagged by transport.</summary>
     internal static readonly Counter<long> RemoteFramesSent =
         Meter.CreateCounter<long>(

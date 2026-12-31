@@ -1,8 +1,10 @@
 using Kommander;
 using Kommander.System;
+using Kommander.Time;
 
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Routing;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Routing;
 
@@ -26,7 +28,10 @@ namespace Kahuna.Server.KeyValues.Watch;
 /// <para><b>Replica placement.</b> When the replication factor is below the node count, one node can host only
 /// some of a scope's partitions. The service then refuses with <see cref="KeyValueResponseType.DoesNotExist"/>
 /// and names the replicas of every covered partition, and the client opens one watch per node, each limited to
-/// the partitions that node hosts.</para>
+/// the partitions that node hosts. For a request with <see cref="KeyValueWatchRequest.AllowRemote"/> the service does
+/// this itself: it registers the watch on the partitions this node hosts, and has the others served by their replicas
+/// (see <see cref="KeyValueWatchForwarder"/>). A partition that leaves this node ends its watches when the node applies
+/// the placement map (see <see cref="PartitionPlacementCoordinator"/>).</para>
 /// </summary>
 internal sealed class KeyValueWatchService
 {
@@ -50,6 +55,12 @@ internal sealed class KeyValueWatchService
 
     private readonly KeyValueWatchReplayer? replayer;
 
+    private readonly KeyValueWatchForwarder forwarder;
+
+    private readonly PartitionHistoryBounds historyBounds;
+
+    private readonly ILogger<IKahuna> logger;
+
     private readonly int maxCapacity;
 
     public KeyValueWatchService(
@@ -58,6 +69,9 @@ internal sealed class KeyValueWatchService
         RangeMapStore rangeMapStore,
         KeySpaceRegistry keySpaceRegistry,
         ClientEndpointAdvertiser advertiser,
+        KeyValueWatchForwarder forwarder,
+        PartitionHistoryBounds historyBounds,
+        ILogger<IKahuna> logger,
         KeyValueWatchReplayer? replayer = null,
         int maxCapacity = 0)
     {
@@ -66,6 +80,9 @@ internal sealed class KeyValueWatchService
         this.rangeMapStore = rangeMapStore;
         this.keySpaceRegistry = keySpaceRegistry;
         this.advertiser = advertiser;
+        this.forwarder = forwarder;
+        this.historyBounds = historyBounds;
+        this.logger = logger;
         this.replayer = replayer;
         this.maxCapacity = maxCapacity > 0 ? maxCapacity : int.MaxValue;
         dataPartitionRouter = new DataPartitionRouter(raft);
@@ -73,21 +90,69 @@ internal sealed class KeyValueWatchService
 
     /// <summary>
     /// Opens a watch. On <see cref="KeyValueResponseType.Get"/> the watch is registered on every partition the
-    /// request covers before this returns. Refusals:
+    /// request covers before the task completes. The task is complete when this returns, unless other nodes serve some
+    /// of the partitions. Refusals:
     /// <list type="bullet">
     /// <item><see cref="KeyValueResponseType.WatchUnsupportedOnEphemeral"/>: the request names ephemeral keys.</item>
     /// <item><see cref="KeyValueResponseType.InvalidInput"/>: the request asks for a capacity above the node's
     /// limit, or a negative one.</item>
-    /// <item><see cref="KeyValueResponseType.WatchLimitReached"/>: the node already has its limit of open watches.</item>
+    /// <item><see cref="KeyValueResponseType.WatchLimitReached"/>: the node already has its limit of open watches, or
+    /// every replica of a partition on other nodes has.</item>
     /// <item><see cref="KeyValueResponseType.DoesNotExist"/>: this node is not a replica of a partition the request
-    /// covers. The opening's routes name the replicas of each covered partition.</item>
+    /// covers, and the request does not allow remote parts. The opening's routes name the replicas of each covered
+    /// partition.</item>
     /// <item><see cref="KeyValueResponseType.MustRetry"/>: the range map has no descriptor for part of the scope yet,
     /// kept changing during the registration, or no longer covers a partition the request named; or the node runs its
-    /// limit of replays and the request resumes.</item>
+    /// limit of replays and the request resumes; or no replica of a partition on other nodes serves it now.</item>
     /// </list>
     /// </summary>
-    public KeyValueWatchOpening Watch(KeyValueWatchRequest request)
+    public Task<KeyValueWatchOpening> WatchAsync(KeyValueWatchRequest request, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        KeyValueWatchOpening opening = Register(request, out int[] remote);
+
+        return remote.Length == 0
+            ? Task.FromResult(opening)
+            : OpenRemotePartsAsync(opening, request, remote, cancellationToken);
+    }
+
+    /// <summary>
+    /// Opens the parts of a registered watch that other nodes serve. The watch is registered on this node first, so the
+    /// end of any part, a range-map change and a shutdown end it from now on. On a refusal and on a failure the watch
+    /// ends, which closes every part already open.
+    /// </summary>
+    private async Task<KeyValueWatchOpening> OpenRemotePartsAsync(
+        KeyValueWatchOpening registered, KeyValueWatchRequest request, int[] remote, CancellationToken cancellationToken)
+    {
+        KeyValueWatch watch = registered.Watch!;
+
+        try
+        {
+            (KeyValueResponseType type, HLCTimestamp openedAt) =
+                await forwarder.OpenAsync(watch, request, remote, cancellationToken).ConfigureAwait(false);
+
+            if (type == KeyValueResponseType.Get)
+                return registered with { OpenedAt = openedAt > registered.OpenedAt ? openedAt : registered.OpenedAt };
+
+            watch.End(null);
+            return Refuse(type);
+        }
+        catch
+        {
+            watch.End(null);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Registers the watch on the partitions of the request that this node hosts. <paramref name="remote"/> gets the
+    /// others, for a request that allows them; it is empty on a refusal.
+    /// </summary>
+    private KeyValueWatchOpening Register(KeyValueWatchRequest request, out int[] remote)
+    {
+        remote = [];
+
         if (request.Durability != KeyValueDurability.Persistent)
             return Refuse(KeyValueResponseType.WatchUnsupportedOnEphemeral);
 
@@ -109,20 +174,28 @@ internal sealed class KeyValueWatchService
             if (partitions is null)
                 return Refuse(KeyValueResponseType.MustRetry);
 
-            foreach (int partitionId in partitions)
+            int[] hosted = partitions;
+            int[] elsewhere = [];
+
+            if (!HostsAll(partitions))
             {
-                if (!raft.HostsPartition(partitionId))
+                if (!request.AllowRemote)
                     return Refuse(KeyValueResponseType.DoesNotExist, RoutesOf(partitions));
+
+                // Each partition is asked once, so none is left out of both sets when its placement moves meanwhile.
+                ILookup<bool, int> placed = partitions.ToLookup(raft.HostsPartition);
+                hosted = [.. placed[true]];
+                elsewhere = [.. placed[false]];
             }
 
             List<int>? replay = null;
-            Dictionary<int, Kommander.Time.HLCTimestamp>? cursors = null;
+            Dictionary<int, HLCTimestamp>? cursors = null;
             if (request.Resumes)
             {
-                foreach (int partitionId in partitions)
+                foreach (int partitionId in hosted)
                 {
-                    Kommander.Time.HLCTimestamp cursor = request.ResumeCursorOf(partitionId);
-                    if (cursor == Kommander.Time.HLCTimestamp.Zero)
+                    HLCTimestamp cursor = request.ResumeCursorOf(partitionId);
+                    if (cursor == HLCTimestamp.Zero)
                         continue;
 
                     (replay ??= []).Add(partitionId);
@@ -134,7 +207,7 @@ internal sealed class KeyValueWatchService
             if (replay is not null && replayer is not null && !replayer.TryReserveSlots(replay.Count))
                 return Refuse(KeyValueResponseType.MustRetry);
 
-            KeyValueWatch? registered = broker.TryRegister(request.Scope, request.KeysOnly, capacity, partitions, resolved, replay, cursors);
+            KeyValueWatch? registered = broker.TryRegister(request.Scope, request.KeysOnly, capacity, hosted, resolved, replay, cursors, partitions);
             if (registered is not { } watch)
             {
                 if (replay is not null)
@@ -145,9 +218,22 @@ internal sealed class KeyValueWatchService
 
             // A range-map entry applied between the resolution and the registration re-checked every watch
             // except this one. Re-resolve against the map now in force; a watch registered on the old
-            // partition set must not stay open.
-            if (rangeMapStore.MapVersion == mapVersion || SamePartitions(resolved, ResolvePartitions(request.Scope, rangeMapStore.Current)))
+            // partition set must not stay open. In the same way, a partition that left this node in that window ended
+            // every watch except this one, and nothing reaches this one from it.
+            if ((rangeMapStore.MapVersion == mapVersion || SamePartitions(resolved, ResolvePartitions(request.Scope, rangeMapStore.Current)))
+                && HostsAll(hosted))
             {
+                HLCTimestamp openedAt = OpenedAt(hosted);
+
+                // A caller that allows remote parts takes its snapshots from the clock of this node, wherever the
+                // partitions are. A follower can have applied a commit that is above its own clock.
+                if (request.AllowRemote
+                    && !ReceivedTimestampFence.TryMerge(raft, logger, openedAt, ReceivedTimestampFence.WatchFrame, "a watch on this node", out _))
+                {
+                    Discard(watch, replay);
+                    return Refuse(KeyValueResponseType.MustRetry);
+                }
+
                 // The partitions to replay hold their live frames back from the registration on; each replay hands
                 // its partition over to the live stream when it is done.
                 if (replay is not null)
@@ -159,16 +245,55 @@ internal sealed class KeyValueWatchService
                             _ = replayer.Start(watch, partitionId, request.ResumeCursorOf(partitionId));
                 }
 
-                return new(KeyValueResponseType.Get, watch);
+                remote = elsewhere;
+                return new(KeyValueResponseType.Get, watch) { OpenedAt = openedAt };
             }
 
-            watch.End(null);
-
-            if (replay is not null)
-                replayer?.ReleaseSlots(replay.Count);
+            Discard(watch, replay);
         }
 
         return Refuse(KeyValueResponseType.MustRetry);
+    }
+
+    /// <summary>Ends a watch whose registration does not stand, and gives back the replay slots it reserved. No replay
+    /// of it started.</summary>
+    private void Discard(KeyValueWatch watch, List<int>? replay)
+    {
+        watch.End(null);
+
+        if (replay is not null)
+            replayer?.ReleaseSlots(replay.Count);
+    }
+
+    private bool HostsAll(int[] partitions)
+    {
+        foreach (int partitionId in partitions)
+        {
+            if (!raft.HostsPartition(partitionId))
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// A time at or above the commit timestamp of every write that this node applied on <paramref name="partitions"/>
+    /// before now: a new event of the clock, or the highest commit that leads its log entry. The clock alone does not
+    /// cover the second one, because it follows the entry times of the log. Read after the registration, so it covers
+    /// every write that the watch does not report.
+    /// </summary>
+    private HLCTimestamp OpenedAt(int[] partitions)
+    {
+        HLCTimestamp openedAt = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+        foreach (int partitionId in partitions)
+        {
+            HLCTimestamp leading = historyBounds.HighestLeadingCommit(partitionId);
+            if (leading > openedAt)
+                openedAt = leading;
+        }
+
+        return openedAt;
     }
 
     /// <summary>
@@ -250,7 +375,8 @@ internal sealed class KeyValueWatchService
     /// </summary>
     public void OnRangeMapApplied()
     {
-        if (broker.RegistrationCount == 0)
+        // A watch whose partitions are all on other nodes has no registration here, and must be checked too.
+        if (broker.OpenWatchCount == 0)
             return;
 
         RangeMap map = rangeMapStore.Current;
@@ -261,7 +387,7 @@ internal sealed class KeyValueWatchService
             if (partitions is not null && SamePartitions(watch.ResolvedPartitions, partitions))
                 continue;
 
-            watch.End(KeyValueWatchFrame.ForLagged(-1, KeyValueWatchLagReason.RangeMapChanged, Kommander.Time.HLCTimestamp.Zero));
+            watch.End(KeyValueWatchFrame.ForLagged(-1, KeyValueWatchLagReason.RangeMapChanged, HLCTimestamp.Zero));
         }
     }
 

@@ -59,7 +59,7 @@ internal static class KeyValueWatchSseHandler
         {
             await using (watch)
             {
-                await WriteFrame(writer, KeyValueWatchFrame.ForOpened(watch.Partitions), token);
+                await WriteFrame(writer, KeyValueWatchFrame.ForOpened(watch.Partitions, opening.OpenedAt), token);
                 await StreamFrames(watch, writer, keepAlive, token);
             }
         }

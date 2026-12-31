@@ -8,6 +8,7 @@ using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.KeyValues.Data;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.KeyValues.Watch;
 using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Persistence.Pitr;
 using Kahuna.Shared.KeyValue;
@@ -209,6 +210,8 @@ public sealed class TestInterNodeUnreachableParity
         [nameof(IInterNodeCommunication.GetPreparedIntentPresence)] = Call((t, n, ct) => t.GetPreparedIntentPresence(n, 1, TransactionId, 1, "kv/a", ct)),
         [nameof(IInterNodeCommunication.ConfirmRangeQuiesce)] = Call((t, n, ct) => t.ConfirmRangeQuiesce(n, 1, "space", null, null, TransactionId, ct)),
         [nameof(IInterNodeCommunication.GetScanSnapshot)] = Call((t, n, ct) => t.GetScanSnapshot(n, [1, 2], ct)),
+        [nameof(IInterNodeCommunication.OpenWatch)] = Call((t, n, ct) =>
+            t.OpenWatch(n, new KeyValueWatchRequest(KeyValueWatchScope.ForKey("kv/a"), Partitions: [1]), new DiscardingWatchSink(), ct)),
         [nameof(IInterNodeCommunication.SettleDecidedBlockers)] = Call((t, n, ct) => t.SettleDecidedBlockers(n, 1, ["kv/a"], TransactionId, 1, ct)),
     };
 
@@ -449,6 +452,15 @@ public sealed class TestInterNodeUnreachableParity
     }
 
     /// <summary>A backup sink that keeps nothing. No case reaches it: the call fails before a share is captured.</summary>
+    private sealed class DiscardingWatchSink : IKeyValueWatchSink
+    {
+        public CancellationToken Closed => CancellationToken.None;
+
+        public bool Deliver(KeyValueWatchFrame frame) => true;
+
+        public ValueTask<bool> DeliverAsync(KeyValueWatchFrame frame, CancellationToken cancellationToken) => ValueTask.FromResult(true);
+    }
+
     private sealed class DiscardingSink : IBackupPartSink
     {
         public ValueTask<HLCTimestamp> ProposeCutAsync(HLCTimestamp minInFlight, HLCTimestamp maxCommitted, CancellationToken ct) => ValueTask.FromResult(maxCommitted);

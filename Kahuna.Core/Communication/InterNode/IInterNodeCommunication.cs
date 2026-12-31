@@ -7,6 +7,7 @@ using Kahuna.Server.Locks;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence.Pitr;
 using Kahuna.Server.KeyValues.Ranges;
+using Kahuna.Server.KeyValues.Watch;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Locks;
 using Kahuna.Shared.Sequences;
@@ -358,4 +359,20 @@ public interface IInterNodeCommunication
     /// </summary>
     public Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> GetScanSnapshot(
         string node, IReadOnlyList<int> partitionIds, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Opens a watch on <paramref name="node"/>, over the partitions that <paramref name="request"/> names, and sends its
+    /// frames to <paramref name="sink"/> from then on. The node serves the request from its own replicas and never
+    /// forwards it (see <see cref="IKahuna.WatchKeyValues"/> for its refusals).
+    ///
+    /// <para>On <see cref="KeyValueResponseType.Get"/> the watch is registered on the node before the task completes. It
+    /// stays open until its terminal frame, or until the sink closes it with <see cref="IKeyValueWatchSink.Closed"/>;
+    /// <paramref name="cancellationToken"/> bounds the opening only. A stream that is lost, or a node that stops
+    /// answering, gives the sink a terminal frame in a bounded time (see <see cref="IKeyValueWatchSink"/>).</para>
+    ///
+    /// <para><see cref="KeyValueResponseType.MustRetry"/> on a transport failure. After any refusal, failure or
+    /// cancellation no watch stays open on the node, also when its answer was lost.</para>
+    /// </summary>
+    public Task<ForwardedWatchOpening> OpenWatch(
+        string node, KeyValueWatchRequest request, IKeyValueWatchSink sink, CancellationToken cancellationToken);
 }

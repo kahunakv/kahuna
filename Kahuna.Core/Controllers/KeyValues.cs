@@ -619,7 +619,7 @@ public sealed partial class KahunaManager
     }
 
     /// <summary>
-    /// Opens a watch served by this node over a key, a prefix or a key range
+    /// Opens a watch over a key, a prefix or a key range
     /// </summary>
     public Task<KeyValueWatchOpening> WatchKeyValues(KeyValueWatchRequest request, CancellationToken ct)
     {

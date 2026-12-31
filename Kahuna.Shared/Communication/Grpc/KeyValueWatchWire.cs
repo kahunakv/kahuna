@@ -54,7 +54,8 @@ public static class KeyValueWatchWire
         }
     }
 
-    /// <summary>The gRPC open request for <paramref name="request"/> under <paramref name="watchId"/>.</summary>
+    /// <summary>The gRPC open request for <paramref name="request"/> under <paramref name="watchId"/>. It has no field
+    /// for <see cref="KeyValueWatchRequest.AllowRemote"/>: the node that receives it serves its own replicas only.</summary>
     public static GrpcWatchRequest ToGrpcOpen(long watchId, KeyValueWatchRequest request)
     {
         GrpcWatchRequest open = new()
@@ -220,7 +221,7 @@ public static class KeyValueWatchWire
                 return KeyValueWatchFrame.ForHistoryUnavailable(wire.PartitionId);
 
             case GrpcWatchFrameType.WatchFrameOpened:
-                return KeyValueWatchFrame.ForOpened([.. wire.Partitions]);
+                return KeyValueWatchFrame.ForOpened([.. wire.Partitions], timestamp);
 
             default:
                 List<KeyValueWatchRoute> routes = new(wire.Routes.Count);
@@ -297,7 +298,7 @@ public static class KeyValueWatchWire
                 return KeyValueWatchFrame.ForHistoryUnavailable(wire.PartitionId);
 
             case KeyValueWatchFrameType.Opened:
-                return KeyValueWatchFrame.ForOpened(wire.Partitions ?? []);
+                return KeyValueWatchFrame.ForOpened(wire.Partitions ?? [], wire.Timestamp);
 
             default:
                 List<KeyValueWatchRoute> routes = new(wire.Routes?.Count ?? 0);

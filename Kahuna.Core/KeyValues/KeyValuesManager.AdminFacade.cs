@@ -322,10 +322,10 @@ internal sealed partial class KeyValuesManager
     internal Func<IReadOnlyList<string>?>? AppliedLogTypesOverrideForTesting { get; set; }
 
     /// <summary>
-    /// Opens a watch served by this replica (see <see cref="IKahuna.WatchKeyValues"/>).
+    /// Opens a watch on this node (see <see cref="IKahuna.WatchKeyValues"/>).
     /// </summary>
     public Task<KeyValueWatchOpening> WatchKeyValues(KeyValueWatchRequest request, CancellationToken ct) =>
-        Task.FromResult(watchService.Watch(request));
+        watchService.WatchAsync(request, ct);
 
     /// <summary>The node's watch broker. Test access.</summary>
     internal KeyValueWatchBroker WatchBroker => runtime.WatchBroker;

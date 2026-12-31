@@ -626,7 +626,8 @@ internal sealed class KeyValuesManagerBuilder
         partitionStateTransfer.AttachRangeSeals(rangeSeals);
 
         // An install or an un-host purge replaces a partition's state with no per-key entries, and a range-map
-        // change can move a watched scope to other partitions: either way a watch cannot continue as it was.
+        // change can move a watched scope to other partitions: either way a watch cannot continue as it was. The loss
+        // of the replica ends the watches before its purge starts (see PartitionPlacementCoordinator).
         KeyValueWatchBroker watchBroker = runtime.WatchBroker;
         partitionStateTransfer.AddStateReplacedObserver(partitionId => watchBroker.EndPartition(partitionId, KeyValueWatchLagReason.PartitionStateReplaced));
         // A resume replays the retained log. A snapshot install leaves no per-entry history below its boundary, and an
@@ -676,7 +677,11 @@ internal sealed class KeyValuesManagerBuilder
             raft, replicationDispatcher.LiveIndex, historyBounds, configuration.CommitAdmissionLagMs > 0, logger,
             preparedIntentStore, configuration.WatchMaxConcurrentReplays);
 
-        watchService = new(watchBroker, raft, rangeMapStore, keySpaceRegistry, ClientEndpointAdvertiserFactory.Create(raft, configuration), replayer, configuration.WatchMaxCapacity);
+        KeyValueWatchForwarder forwarder = new(raft, interNodeCommunication, configuration.Clock, logger);
+
+        watchService = new(
+            watchBroker, raft, rangeMapStore, keySpaceRegistry, ClientEndpointAdvertiserFactory.Create(raft, configuration),
+            forwarder, historyBounds, logger, replayer, configuration.WatchMaxCapacity);
         replicationDispatcher.RangeMapApplied = watchService.OnRangeMapApplied;
 
         // Progress watermarks exist only under the commit admission window: without it a low commit timestamp can

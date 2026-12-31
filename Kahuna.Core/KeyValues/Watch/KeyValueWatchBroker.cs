@@ -38,8 +38,9 @@ internal sealed class KeyValueWatchBroker
     // Partition registrations on the node (a watch over three partitions counts three). Zero is the fast path.
     private int registrations;
 
-    // The last progress watermark sent on each partition. Written and read by that partition's apply thread only
-    // (progress and events of one partition are published from its ordered apply), so a plain read is current.
+    // The last progress watermark sent on each partition. Set and read by that partition's apply thread only (progress
+    // and events of one partition are published from its ordered apply), so a plain read is current. Set under
+    // registrationLock while the partition has a watch, so the loss of the partition removes it for good.
     private readonly ConcurrentDictionary<int, HLCTimestamp> publishedWatermarks = new();
 
     // Open watches on the node (a watch over three partitions counts once), against maxWatches.
@@ -112,6 +113,9 @@ internal sealed class KeyValueWatchBroker
     /// live frames: those frames are held back from this moment until <see cref="KeyValueWatch.CompleteReplay"/>.
     /// <paramref name="resumeCursors"/> holds the cursor of each resumed partition, which the watch applies to every
     /// frame it delivers there.</para>
+    /// <para><paramref name="coveredPartitions"/> is every partition the watch covers when other nodes serve some of them
+    /// (see <see cref="KeyValueWatch.Partitions"/>). Only <paramref name="partitions"/> are registered here, and it can be
+    /// empty: the watch then counts against the limits of the node and takes no event from its apply path.</para>
     /// </summary>
     public KeyValueWatch? TryRegister(
         KeyValueWatchScope scope,
@@ -120,7 +124,8 @@ internal sealed class KeyValueWatchBroker
         int[] partitions,
         int[]? resolvedPartitions = null,
         IReadOnlyCollection<int>? replayPartitions = null,
-        IReadOnlyDictionary<int, HLCTimestamp>? resumeCursors = null)
+        IReadOnlyDictionary<int, HLCTimestamp>? resumeCursors = null,
+        int[]? coveredPartitions = null)
     {
         if (Interlocked.Increment(ref openWatches) > maxWatches && maxWatches > 0)
         {
@@ -128,7 +133,7 @@ internal sealed class KeyValueWatchBroker
             return null;
         }
 
-        KeyValueWatch watch = new(this, scope, keysOnly, capacity, partitions, resolvedPartitions ?? partitions, replayPartitions, resumeCursors, maxBufferedBytes, TracksTransactionEnds);
+        KeyValueWatch watch = new(this, scope, keysOnly, capacity, coveredPartitions ?? partitions, resolvedPartitions ?? coveredPartitions ?? partitions, replayPartitions, resumeCursors, maxBufferedBytes, TracksTransactionEnds);
         KeyValueWatchMetrics.ActiveWatches.Add(1);
         openSet.TryAdd(watch, 0);
 
@@ -152,7 +157,8 @@ internal sealed class KeyValueWatchBroker
     /// <summary>The number of watches open on the node.</summary>
     public int OpenWatchCount => Volatile.Read(ref openWatches);
 
-    /// <summary>Removes <paramref name="watch"/> from every partition it covers. Called once, by the watch's end.</summary>
+    /// <summary>Removes <paramref name="watch"/> from every partition it is registered on. A partition that another node
+    /// serves has no registration of the watch here. Called once, by the watch's end.</summary>
     internal void Unregister(KeyValueWatch watch)
     {
         Interlocked.Decrement(ref openWatches);
@@ -294,7 +300,14 @@ internal sealed class KeyValueWatchBroker
         if (publishedWatermarks.TryGetValue(partitionId, out HLCTimestamp previous) && watermark <= previous)
             return false;
 
-        publishedWatermarks[partitionId] = watermark;
+        lock (registrationLock)
+        {
+            // The last watch ended since the read above, so nobody gets this watermark.
+            if (!byPartition.ContainsKey(partitionId))
+                return false;
+
+            publishedWatermarks[partitionId] = watermark;
+        }
 
         KeyValueWatchFrame frame = KeyValueWatchFrame.ForProgress(partitionId, watermark);
 
@@ -322,6 +335,19 @@ internal sealed class KeyValueWatchBroker
 
         foreach (KeyValueWatch watch in watches)
             watch.End(frame);
+    }
+
+    /// <summary>
+    /// Ends every watch on a partition that this node stopped hosting, and forgets the last watermark sent on it. Every
+    /// watch that got that watermark ended. A copy that the node gets later applies the log of the partition from its
+    /// first entry, so a new watch can get events that are older than the watermark, and no promise to it is broken.
+    /// </summary>
+    public void EndLostPartition(int partitionId)
+    {
+        EndPartition(partitionId, KeyValueWatchLagReason.PartitionStateReplaced);
+
+        lock (registrationLock)
+            publishedWatermarks.TryRemove(partitionId, out _);
     }
 
     /// <summary>Ends every open watch on the node with <see cref="KeyValueWatchFrameType.Lagged"/>.</summary>

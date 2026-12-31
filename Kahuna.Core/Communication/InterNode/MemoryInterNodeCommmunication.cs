@@ -26,7 +26,7 @@ namespace Kahuna.Server.Communication.Internode;
 /// view checks the link from its own node to the target (see <see cref="BlockLink"/>).
 /// </para>
 /// </summary>
-public class MemoryInterNodeCommmunication : IInterNodeCommunication
+public partial class MemoryInterNodeCommmunication : IInterNodeCommunication
 {
     /// <summary>
     /// The state that an instance and all of its views share: the node table and the blocked links.

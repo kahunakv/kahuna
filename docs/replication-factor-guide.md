@@ -206,7 +206,8 @@ in-flight moves from the committed map.
    **Voter**. Quorum now includes it.
 4. **Remove** — for a move (as opposed to a repair), the outgoing replica is marked **Removing**
    (out of quorum, still serving), then dropped from the set by a second commit.
-5. **Purge** — the dropped node stops hosting the partition: the consensus layer reclaims its
+5. **Purge** — the dropped node stops hosting the partition. The watches on the partition end at once
+   with `Lagged` / `PartitionStateReplaced`. The consensus layer reclaims the partition's
    write-ahead log, and Kahuna purges the partition's key-value rows, resident lock leases,
    transaction bookkeeping, and durability floors. The rows go last. Before the first row goes, the
    purge removes the durability floor, the applied id, the transaction records, the receipts, the

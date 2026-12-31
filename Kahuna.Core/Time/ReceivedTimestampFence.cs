@@ -9,7 +9,8 @@ namespace Kahuna.Server.Time;
 /// <summary>
 /// The limit on how far a timestamp that Kahuna receives can move the hybrid logical clock (HLC) of this node:
 /// the transaction id of a request, the timestamp of a snapshot read, the stamp of the head that a write replaces,
-/// the timestamps that a commit must land above, and the commit timestamp of a prepare. Raft puts the same limit,
+/// the timestamps that a commit must land above, the commit timestamp of a prepare, and the timestamps of a watch that
+/// another node serves. Raft puts the same limit,
 /// <see cref="RaftConfiguration.MaxClockOffset"/>, on the timestamps of its own messages, and it does not see these.
 ///
 /// <para>The HLC never goes back. Without the limit, one timestamp from a node with a fast wall clock, or from a
@@ -32,6 +33,7 @@ internal static class ReceivedTimestampFence
     internal const string ReplacedHead = "replaced_head";
     internal const string CommitFloor = "commit_floor";
     internal const string PreparedCommit = "prepared_commit";
+    internal const string WatchFrame = "watch_frame";
     private const string Commit = "commit";
 
     /// <summary>Spacing of the warning that names a refused timestamp; the counter records every one.</summary>
@@ -42,7 +44,7 @@ internal static class ReceivedTimestampFence
     private static readonly Counter<long> Refusals =
         Meter.CreateCounter<long>(
             "kahuna.clock.refusals_total",
-            description: "Requests and commits refused because a timestamp they carry leads the wall clock of this node by more than the maximum clock offset, by source of the timestamp (transaction_id, snapshot_read, replaced_head, commit_floor, commit, prepared_commit).");
+            description: "Requests, commits and watch frames refused because a timestamp they carry leads the wall clock of this node by more than the maximum clock offset, by source of the timestamp (transaction_id, snapshot_read, replaced_head, commit_floor, commit, prepared_commit, watch_frame).");
 
     /// <summary><see cref="ValueStopwatch"/> timestamp of the last refusal warning in the process. It only spaces a
     /// log line.</summary>

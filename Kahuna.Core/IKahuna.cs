@@ -975,7 +975,17 @@ public interface IKahuna
     /// <summary>
     /// Opens a watch on this node over the keys of <see cref="KeyValueWatchRequest.Scope"/>: a frame for every
     /// committed mutation of a key in the scope that this node applies from now on, on every data partition the
-    /// scope covers. Any replica serves a watch; this node must host every partition the scope covers.
+    /// scope covers. Any replica serves a watch. Without <see cref="KeyValueWatchRequest.AllowRemote"/> this node must
+    /// host every partition the scope covers.
+    ///
+    /// <para>With <see cref="KeyValueWatchRequest.AllowRemote"/> the partitions that this node does not host are served
+    /// by their replicas, through the inter-node transport, and the caller gets one watch with the frames of all. The
+    /// task then completes only when every part is registered, so the guarantee below holds for all of them. The first
+    /// part that ends, ends the whole watch, and a lost stream ends it with
+    /// <see cref="KeyValueWatchLagReason.Disconnected"/>. When the task completes, the clock of this node is above every
+    /// commit that the watch does not report. It is above the commit timestamp of each event from another node before
+    /// the reader gets that event. The watch counts against the watch limits of this node and of each node that serves a
+    /// part.</para>
     ///
     /// <para>On <see cref="KeyValueResponseType.Get"/> the watch is registered before the task completes: every
     /// entry this node applies afterwards is matched against it, so a read made after the call observes, or is
@@ -988,11 +998,13 @@ public interface IKahuna
     /// <para>Refusals: <see cref="KeyValueResponseType.WatchUnsupportedOnEphemeral"/> (permanent),
     /// <see cref="KeyValueResponseType.DoesNotExist"/> (this node hosts no replica of a covered partition; the
     /// opening's routes name the replicas of each covered partition), <see cref="KeyValueResponseType.InvalidInput"/>
-    /// (a capacity above the node's limit), <see cref="KeyValueResponseType.WatchLimitReached"/> (the node has its
-    /// limit of open watches) and <see cref="KeyValueResponseType.MustRetry"/> (the range map does not cover the scope
+    /// (a capacity above the limit of a node that serves the watch),
+    /// <see cref="KeyValueResponseType.WatchLimitReached"/> (the node, or every replica of a remote part, has its limit
+    /// of open watches) and <see cref="KeyValueResponseType.MustRetry"/> (the range map does not cover the scope
     /// yet, kept changing, or no longer covers a partition the request named in
     /// <see cref="KeyValueWatchRequest.Partitions"/>; or the request resumes and the node runs its limit of
-    /// replays).</para>
+    /// replays; or no replica of a remote part serves it now). <see cref="KeyValueResponseType.DoesNotExist"/> never
+    /// answers a request with <see cref="KeyValueWatchRequest.AllowRemote"/>.</para>
     /// </summary>
     public Task<KeyValueWatchOpening> WatchKeyValues(KeyValueWatchRequest request, CancellationToken ct);
 

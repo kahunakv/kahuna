@@ -394,6 +394,7 @@ The `source` tag of `kahuna.clock.refusals_total` has these values:
 | `commit_floor` | The highest snapshot read that was served over a staged write |
 | `commit` | The highest timestamp that a commit must land above, on the coordinator |
 | `prepared_commit` | The commit timestamp of a prepare, on the leader of the written partition |
+| `watch_frame` | A timestamp of a watch: from a node that serves a part of it, or of a local commit at the opening |
 
 **A node with a wrong wall clock.** Find the peer that stands out in `raft.clock.peer_offset_ms` on the other
 nodes, and correct its wall clock. Its HLC stays ahead until real time is within the limit of it. Until then

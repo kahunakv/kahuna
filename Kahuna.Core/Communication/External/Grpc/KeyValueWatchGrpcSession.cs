@@ -184,7 +184,7 @@ internal sealed class KeyValueWatchGrpcSession
         // The answer is queued before the pump starts, so it precedes every frame of the watch.
         try
         {
-            await Send(watchId, KeyValueWatchFrame.ForOpened(watch.Partitions), token).ConfigureAwait(false);
+            await Send(watchId, KeyValueWatchFrame.ForOpened(watch.Partitions, opening.OpenedAt), token).ConfigureAwait(false);
         }
         catch
         {

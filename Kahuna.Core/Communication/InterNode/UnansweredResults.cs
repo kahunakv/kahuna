@@ -5,6 +5,7 @@ using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.KeyValues.Writes;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.KeyValues.Ranges;
+using Kahuna.Server.KeyValues.Watch;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Locks;
 using Kahuna.Shared.Sequences;
@@ -311,6 +312,9 @@ internal static class UnansweredResults
     public static bool ReportFenceWedge => false;
 
     public static (KeyValueResponseType Type, bool Held, long AppliedLogId) GetPreparedIntentPresence => (KeyValueResponseType.MustRetry, false, 0);
+
+    /// <summary>The caller opens the watch at another replica.</summary>
+    public static ForwardedWatchOpening OpenWatch => ForwardedWatchOpening.Refused(KeyValueResponseType.MustRetry);
 
     public static RangeQuiesceAnswer ConfirmRangeQuiesce => new(KeyValueResponseType.MustRetry);
 

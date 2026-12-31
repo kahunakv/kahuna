@@ -1,4 +1,5 @@
 using Kahuna.Shared.KeyValue;
+using Kommander.Time;
 
 namespace Kahuna.Server.KeyValues.Watch;
 
@@ -13,6 +14,13 @@ public readonly record struct KeyValueWatchOpening(KeyValueResponseType Type, Ke
     public KeyValueWatchOpening(KeyValueResponseType type, KeyValueWatch? watch) : this(type, watch, [])
     {
     }
+
+    /// <summary>
+    /// A time at or above the commit timestamp of every write that the watch does not report because it was applied
+    /// before the registration. A watch opened with <see cref="KeyValueWatchRequest.AllowRemote"/> has this time in the
+    /// clock of this node already: each later reading of that clock is above it. Zero on a refusal.
+    /// </summary>
+    public HLCTimestamp OpenedAt { get; init; }
 
     public void Deconstruct(out KeyValueResponseType type, out KeyValueWatch? watch)
     {

@@ -63,7 +63,8 @@ public enum KeyValueWatchLagReason
     Overflow = 1,
 
     /// <summary>The replica replaced the partition's state from a snapshot, a range import or a purge, which
-    /// carries no per-key events.</summary>
+    /// carries no per-key events, or the replica left the node, which then applies no more entries of the
+    /// partition.</summary>
     PartitionStateReplaced = 2,
 
     /// <summary>The replica failed to apply a committed entry, or repaired a key outside the ordered apply, so
@@ -76,8 +77,9 @@ public enum KeyValueWatchLagReason
     /// <summary>The node is shutting down.</summary>
     Shutdown = 5,
 
-    /// <summary>The connection to the node that served the watch ended without a terminal frame. Set by the
-    /// client only.</summary>
+    /// <summary>The stream of the node that served the watch, or a part of it, was lost without a terminal frame. Set
+    /// by the client, and by a node that serves a part of the watch through another node (see
+    /// <see cref="KeyValueWatchRequest.AllowRemote"/>).</summary>
     Disconnected = 6,
 
     /// <summary>An event arrived with a commit timestamp at or below a progress watermark the replica already
@@ -191,7 +193,9 @@ public sealed class KeyValueWatchFrame
 
     /// <summary>The watermark of a <see cref="KeyValueWatchFrameType.Progress"/> frame, or the last watermark a
     /// <see cref="KeyValueWatchFrameType.Lagged"/> frame can vouch for (<see cref="HLCTimestamp.Zero"/> when
-    /// none was sent).</summary>
+    /// none was sent). On an <see cref="KeyValueWatchFrameType.Opened"/> frame it is a time at or above the commit
+    /// timestamp of every write that the node applied before it registered the watch, which the watch does not report
+    /// (<see cref="HLCTimestamp.Zero"/> from a node of an older version).</summary>
     public HLCTimestamp Timestamp { get; }
 
     /// <summary>Set for <see cref="KeyValueWatchFrameType.TransactionEnd"/>.</summary>
@@ -254,8 +258,8 @@ public sealed class KeyValueWatchFrame
     public static KeyValueWatchFrame ForRefused(int partitionId, KeyValueResponseType refusal, IReadOnlyList<KeyValueWatchRoute>? routes = null) =>
         new(KeyValueWatchFrameType.Refused, partitionId, null, HLCTimestamp.Zero, HLCTimestamp.Zero, KeyValueWatchLagReason.None, refusal, null, routes);
 
-    public static KeyValueWatchFrame ForOpened(IReadOnlyList<int> partitions) =>
-        new(KeyValueWatchFrameType.Opened, -1, null, HLCTimestamp.Zero, HLCTimestamp.Zero, KeyValueWatchLagReason.None, KeyValueResponseType.Get, partitions);
+    public static KeyValueWatchFrame ForOpened(IReadOnlyList<int> partitions, HLCTimestamp openedAt = default) =>
+        new(KeyValueWatchFrameType.Opened, -1, null, openedAt, HLCTimestamp.Zero, KeyValueWatchLagReason.None, KeyValueResponseType.Get, partitions);
 
     /// <summary>Whether the frame ends the stream.</summary>
     public bool IsTerminal => Type is KeyValueWatchFrameType.Lagged or KeyValueWatchFrameType.HistoryUnavailable or KeyValueWatchFrameType.Refused;
@@ -282,6 +286,13 @@ public sealed class KeyValueWatchFrame
 /// A partition whose history below the cursor is gone ends the watch with
 /// <see cref="KeyValueWatchFrameType.HistoryUnavailable"/>; the documented recovery is a new snapshot. A resume needs
 /// the commit admission window on every node.</para>
+///
+/// <para><b>Partitions on other nodes.</b> With <paramref name="AllowRemote"/>, a node that hosts only some of the
+/// partitions of the scope, or none, opens the others at their replicas, and the caller gets one watch with the events
+/// of all. Without it the node serves only what it hosts, and refuses such a scope with
+/// <see cref="KeyValueResponseType.DoesNotExist"/> and the routes of each partition. The flag is for a caller in the
+/// process of the node. It is not sent to another process, so a node serves a request that arrives over the network
+/// from its own replicas only, and one node never forwards the watch of another.</para>
 /// </summary>
 public sealed record KeyValueWatchRequest(
     KeyValueWatchScope Scope,
@@ -290,7 +301,8 @@ public sealed record KeyValueWatchRequest(
     int Capacity = 0,
     IReadOnlyList<int>? Partitions = null,
     HLCTimestamp ResumeFrom = default,
-    IReadOnlyDictionary<int, HLCTimestamp>? ResumePartitions = null)
+    IReadOnlyDictionary<int, HLCTimestamp>? ResumePartitions = null,
+    bool AllowRemote = false)
 {
     /// <summary>The cursor <paramref name="partitionId"/> resumes from, or zero for live only.</summary>
     public HLCTimestamp ResumeCursorOf(int partitionId) =>

@@ -11,9 +11,9 @@ namespace Kahuna.Server.KeyValues.Ranges;
 
 /// <summary>
 /// Reacts to the committed placement map on behalf of one node: it owns the
-/// <see cref="PartitionPlacementView"/>, tears down per-partition background state when this node
-/// stops being a replica of a range, and re-derives the startup purge on the first committed map
-/// application.
+/// <see cref="PartitionPlacementView"/>, ends the watches and tears down the per-partition background
+/// state when this node stops being a replica of a range, and re-derives the startup purge on the
+/// first committed map application.
 ///
 /// <para>
 /// Both subscriptions (the view's hosted-set transitions and Raft's map-application event) are made
@@ -121,9 +121,9 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
 
     /// <summary>
     /// Reacts to hosted-set transitions of the committed placement map. Runs on the map-application
-    /// thread, so it only evicts caches, signals the background writer and schedules the heavier
-    /// purge work — the writer and the purge both re-validate each partition against the committed
-    /// map on their own threads before dropping anything.
+    /// thread, so it only ends the watches of the lost partitions, evicts caches, signals the background
+    /// writer and schedules the heavier purge work — the writer and the purge both re-validate each
+    /// partition against the committed map on their own threads before dropping anything.
     /// </summary>
     private void OnHostedPartitionsChanged(IReadOnlySet<int> gained, IReadOnlySet<int> lost)
     {
@@ -142,6 +142,14 @@ internal sealed class PartitionPlacementCoordinator : IDisposable
         PlacementMetrics.ReplicasLost.Add(lost.Count);
         if (logger.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Information))
             logger.LogHostedPartitionsLost(lost.Count, string.Join(", ", lost.Order()));
+
+        // The node applies no more entries of a lost partition, so a watch on it would stay open with no events. It ends
+        // here and not in the purge: the purge first waits for a flush and for a confirmation of the range map, it can
+        // fail and start again, and it leaves the watches alone when the partition comes back before it gets that far.
+        // Raft took the partition out of the hosted set before it raised this event, and a watch checks the hosted set
+        // again after its registration. So a watch that registers at the same time is seen here or refused there.
+        foreach (int partitionId in lost)
+            keyValues.WatchBroker.EndLostPartition(partitionId);
 
         foreach (int partitionId in lost)
             durabilityProvider.Forget(partitionId);

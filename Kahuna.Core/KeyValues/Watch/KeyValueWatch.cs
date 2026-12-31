@@ -12,6 +12,10 @@ namespace Kahuna.Server.KeyValues.Watch;
 /// An open watch on this node: the frames of every committed mutation in its scope that this replica applies
 /// after the watch was registered, on every partition the scope covers.
 ///
+/// <para><b>Partitions on other nodes.</b> A watch opened with <see cref="KeyValueWatchRequest.AllowRemote"/> can cover
+/// partitions that this node does not host. Their replicas serve them, and their frames arrive in the same buffer. The
+/// first part that ends, here or on another node, ends the whole watch with its terminal frame.</para>
+///
 /// <para><b>Registration is synchronous.</b> When the call that returned this watch completes, every entry this
 /// replica applies afterwards is matched against it. An entry whose apply had already started is matched only if
 /// it reached the match after the registration; one that did not was applied to this replica's state before the
@@ -171,8 +175,8 @@ public sealed class KeyValueWatch : IAsyncDisposable
     /// <summary>Whether events carry no value.</summary>
     public bool KeysOnly { get; }
 
-    /// <summary>The data partitions the watch is registered on: every partition the scope covered when the
-    /// watch was registered, or the subset the request named.</summary>
+    /// <summary>The data partitions the watch covers, on this node or on another one: every partition the scope
+    /// covered when the watch was registered, or the subset the request named.</summary>
     public IReadOnlyList<int> Partitions { get; }
 
     /// <summary>Every data partition the scope covered when the watch was registered, sorted. Equal to
@@ -276,6 +280,42 @@ public sealed class KeyValueWatch : IAsyncDisposable
 
         Route(frame, null, size);
         return true;
+    }
+
+    /// <summary>
+    /// Buffers one frame that another node sent for a part of this watch. That node applied the resume cursors and the
+    /// order behind pending intents already, so the frame goes to the reader as it is. A terminal frame ends the watch.
+    /// Never waits for the reader: one that is too far behind ends the watch with an overflow. Returns false once the
+    /// watch ended. No lock of any watch may be held: the node budget may end another watch from here.
+    /// </summary>
+    internal bool DeliverForwarded(KeyValueWatchFrame frame)
+    {
+        if (frame.IsTerminal)
+        {
+            End(frame);
+            return false;
+        }
+
+        if (!broker.TryCharge(this, SizeOf(frame)))
+            return false;
+
+        Buffer(frame, counted: false);
+        return !IsEnded;
+    }
+
+    /// <summary><see cref="DeliverForwarded"/>, with a wait while the reader is too far behind, as
+    /// <see cref="DeliverReplayedAsync"/> does.</summary>
+    internal async ValueTask<bool> DeliverForwardedAsync(KeyValueWatchFrame frame, CancellationToken cancellationToken)
+    {
+        if (!frame.IsTerminal)
+        {
+            long size = SizeOf(frame);
+
+            if (!await WaitForReaderAsync(size, size, cancellationToken).ConfigureAwait(false))
+                return false;
+        }
+
+        return DeliverForwarded(frame);
     }
 
     /// <summary>Waits until the reader has room for a frame of <paramref name="size"/> bytes that adds

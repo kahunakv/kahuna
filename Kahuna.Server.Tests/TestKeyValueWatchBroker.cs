@@ -115,6 +115,50 @@ public sealed class TestKeyValueWatchBroker
         Assert.Equal(1, broker.RegistrationCount);
     }
 
+    /// <summary>
+    /// A partition that comes back to the node applies its log from the first entry, so its events can be older than the
+    /// last watermark of the earlier copy. The watches that got that watermark ended with the loss. On a partition that
+    /// stays, an event below the watermark still ends the watch.
+    /// </summary>
+    [Fact]
+    public async Task EndLostPartition_ForgetsTheWatermark_SoANewWatchGetsOlderEvents()
+    {
+        KeyValueWatchBroker broker = new(NodeClock.System);
+        KeyValueWatchScope scope = KeyValueWatchScope.ForPrefix("ks/");
+        HLCTimestamp watermark = new(1, 5_000, 0);
+        HLCTimestamp older = new(1, 4_000, 0);
+
+        KeyValueWatch lost = broker.Register(scope, keysOnly: false, capacity: 16, [1]);
+        KeyValueWatch kept = broker.Register(scope, keysOnly: false, capacity: 16, [2]);
+
+        Assert.True(broker.PublishProgress(1, watermark, logIndex: 1));
+        Assert.True(broker.PublishProgress(2, watermark, logIndex: 1));
+
+        broker.EndLostPartition(1);
+
+        KeyValueWatchFrame end = (await ReadToEnd(lost))[^1];
+        Assert.Equal((KeyValueWatchLagReason.PartitionStateReplaced, 1), (end.LagReason, end.PartitionId));
+        Assert.False(kept.IsEnded);
+        Assert.False(broker.TryGetPublishedWatermark(1, out _));
+        Assert.True(broker.TryGetPublishedWatermark(2, out _));
+
+        // The stopped copy has no watch to send a watermark to, so it leaves none behind.
+        Assert.False(broker.PublishProgress(1, watermark, logIndex: 2));
+        Assert.False(broker.TryGetPublishedWatermark(1, out _));
+
+        await using KeyValueWatch renewed = broker.Register(scope, keysOnly: false, capacity: 16, [1]);
+        broker.Publish(1, KeyValueWatchEventKind.Set, "ks/a", [1], 1, Expires, older, HLCTimestamp.Zero, logIndex: 1);
+        Assert.Equal(older, Assert.Single(await ReadAvailable(renewed, 1)).Event!.CommitTimestamp);
+        Assert.False(renewed.IsEnded);
+
+        broker.Publish(2, KeyValueWatchEventKind.Set, "ks/a", [1], 1, Expires, older, HLCTimestamp.Zero, logIndex: 1);
+        Assert.Equal(KeyValueWatchLagReason.WatermarkViolated, (await ReadToEnd(kept))[^1].LagReason);
+
+        // A second loss finds nothing to end.
+        broker.EndLostPartition(2);
+        Assert.Equal(1, broker.RegistrationCount);
+    }
+
     [Fact]
     public async Task Dispose_Unregisters_AndTheReaderEndsWithoutAFrame()
     {

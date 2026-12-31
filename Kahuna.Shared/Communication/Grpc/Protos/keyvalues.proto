@@ -2549,6 +2549,8 @@ message GrpcWatchFrame {
   int32 TransactionIdNode = 14;
   int64 TransactionIdPhysical = 15;
   uint32 TransactionIdCounter = 16;
+  // The watermark of a progress frame, the last watermark of a lagged frame, or, on an opened frame, a time at or
+  // above the commit timestamp of every write that the node applied before it registered the watch.
   int32 TimestampNode = 17;
   int64 TimestampPhysical = 18;
   uint32 TimestampCounter = 19;
