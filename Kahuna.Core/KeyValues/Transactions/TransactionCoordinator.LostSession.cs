@@ -52,10 +52,13 @@ internal static class LostSessionReasons
 
     /// <summary>No record exists, and the abort was not accepted by the anchor partition.</summary>
     public const string AbortNotRecorded = "The session was lost and no record exists at the anchor; the abort could not be recorded";
+
+    /// <summary>The leader of the anchor partition is not known now, so the record cannot be read.</summary>
+    public const string AnchorLeaderUnknown = "The leader of the anchor partition cannot be resolved";
 }
 
 /// <summary>
-/// The state of the record at the anchor of a transaction that no node holds a session for, after
+/// The state of the record at the anchor of a transaction that no node that answered holds a session for, after
 /// <see cref="TransactionCoordinator.ConcludeLostSessionRecord"/>.
 /// </summary>
 internal enum LostSessionRecordState
@@ -82,8 +85,10 @@ internal enum LostSessionRecordState
 }
 
 /// <summary>What <see cref="TransactionCoordinator.ConcludeLostSessionRecord"/> found at the anchor. The abort class
-/// is set for <see cref="LostSessionRecordState.Aborted"/> only.</summary>
-internal readonly record struct LostSessionRecord(LostSessionRecordState State, TransactionAbortClass AbortClass = TransactionAbortClass.None);
+/// is set for <see cref="LostSessionRecordState.Aborted"/> only, and the reason for
+/// <see cref="LostSessionRecordState.Unknown"/> only.</summary>
+internal readonly record struct LostSessionRecord(
+    LostSessionRecordState State, TransactionAbortClass AbortClass = TransactionAbortClass.None, string? Reason = null);
 
 // The answer of a commit or a rollback whose session is gone: from the record at the anchor, or from an abort
 // that this node writes there when the record cannot exist any more.
@@ -242,8 +247,8 @@ internal sealed partial class TransactionCoordinator
     /// <summary>
     /// Proposes the abort that applies only when the log holds no record of <paramref name="transactionId"/>
     /// (<see cref="PresumeAbortFromAbsence"/>), and returns the record that the anchor leader holds after it. Null
-    /// when the proposal was not accepted. The caller tested the absence window at <paramref name="now"/> and
-    /// proved that no node holds the session.
+    /// when the proposal was not accepted. The caller tested the absence window at <paramref name="now"/>, and no
+    /// node that answered it holds the session.
     /// </summary>
     private async Task<TransactionRecord?> ProposeAbortFromAbsence(
         HLCTimestamp transactionId, string anchorKey, DurableKeyRoute route, HLCTimestamp now, long absenceWindowMs)
@@ -318,8 +323,8 @@ internal sealed partial class TransactionCoordinator
     }
 
     /// <summary>
-    /// The record at <paramref name="anchorKey"/> of a transaction that no node holds a session for, for the
-    /// check of an intent that the transaction claimed for its commit (<see cref="KeyValueOrphanedIntent.CoversClaimed"/>).
+    /// The record at <paramref name="anchorKey"/> of a transaction that no node that answered holds a session for, for
+    /// the check of an intent that the transaction claimed for its commit (<see cref="KeyValueOrphanedIntent.CoversClaimed"/>).
     /// With <see cref="Configuration.KahunaConfiguration.LostSessionPresumedAbort"/> on, it ends the two states that
     /// have no record-backed outcome, as <see cref="ResolveLostSession"/> does:
     /// <list type="bullet">
@@ -329,8 +334,10 @@ internal sealed partial class TransactionCoordinator
     /// </list>
     /// A finalize that reached the log first wins over either abort, and the answer is the record after it.
     ///
-    /// <para>The caller proved the absence of the session with a search in which a node that does not answer
-    /// keeps the result unknown. So no peer check runs here.</para>
+    /// <para>The caller searched for the session, so no peer check runs here. A node that gave the search no clear
+    /// answer can be alive and hold the session. Its finalize and this abort go through the log of the anchor, and the
+    /// first of them in that log decides, so the answer is correct in both cases. A commit that comes second is
+    /// aborted.</para>
     /// </summary>
     internal async Task<LostSessionRecord> ConcludeLostSessionRecord(HLCTimestamp transactionId, string anchorKey)
     {
@@ -362,7 +369,7 @@ internal sealed partial class TransactionCoordinator
                 record = await ProposeAbortFromAbsence(transactionId, anchorKey, route, now, absenceWindowMs).ConfigureAwait(false);
 
                 if (record is null)
-                    return new(LostSessionRecordState.Unknown);
+                    return new(LostSessionRecordState.Unknown, Reason: LostSessionReasons.AbortNotRecorded);
             }
             else if (mayConclude && !record.IsTerminal)
             {
@@ -373,7 +380,7 @@ internal sealed partial class TransactionCoordinator
                     record = await ProposeAbortPastDeadline(record, anchorKey, now).ConfigureAwait(false);
 
                     if (record is null)
-                        return new(LostSessionRecordState.Unknown);
+                        return new(LostSessionRecordState.Unknown, Reason: LostSessionReasons.UndecidedPastDeadline);
                 }
             }
 
@@ -387,7 +394,7 @@ internal sealed partial class TransactionCoordinator
         catch (PartitionNotHostedException)
         {
             // The anchor leader cannot be resolved now, so the record is not known.
-            return new(LostSessionRecordState.Unknown);
+            return new(LostSessionRecordState.Unknown, Reason: LostSessionReasons.AnchorLeaderUnknown);
         }
     }
 

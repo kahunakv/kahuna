@@ -180,6 +180,14 @@ internal enum KahunaActionKind
     /// draws it.
     /// </summary>
     CrashInsideRound,
+
+    /// <summary>
+    /// Fails each inter-node call between the target and the secondary node, in both directions, after the claim of the
+    /// staged intents of the next two-phase transaction that the target finalizes. The target goes on, holds the
+    /// session, and can still call the third node. <see cref="Heal"/> repairs it. No mix draws it, so the plans of the
+    /// seeds stay as they are.
+    /// </summary>
+    CutAfterClaim,
 }
 
 /// <summary>How the plan machinery reads <see cref="KahunaActionKind"/>: which actions open a fault and which repair one.</summary>
@@ -240,7 +248,7 @@ internal sealed class KahunaPlanVocabulary : ScenarioVocabulary<KahunaActionKind
     {
         KahunaActionKind.Crash or KahunaActionKind.CrashCoordinator or KahunaActionKind.CrashAfterClaim or KahunaActionKind.CrashInsideRound => "down:" + action.Target,
         KahunaActionKind.Pause => "pause:" + action.Target,
-        KahunaActionKind.Isolate => "isolate:" + action.Target,
+        KahunaActionKind.Isolate or KahunaActionKind.CutAfterClaim => "isolate:" + action.Target,
         KahunaActionKind.BlockLink => $"link:{action.Target}>{action.Secondary}",
         KahunaActionKind.SlowDisk => "slow-disk:" + action.Target,
         KahunaActionKind.DiskFull => "disk-full:" + action.Target,

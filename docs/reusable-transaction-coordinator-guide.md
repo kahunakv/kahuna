@@ -748,6 +748,12 @@ failed node. A network partition between the two can abort a session that was ab
 record decides: the commit on the session node answers `Aborted` with class `SessionLost`, and the caller
 starts a new transaction. No data is lost and no two callers get different outcomes.
 
+A caller of the transaction is not the only one that can cause this. A request of another transaction that meets a
+claimed write intent of the session starts a check of that session. The check writes the same abort when the session
+node gives no answer
+([§6.6.1](transaction-lifecycle-guide.md#661-commit-or-rollback-of-a-lost-session), *Claimed intents of a lost
+session*).
+
 **A session that survives its abort.** A node that is cut off holds the session through the partition, and
 no caller tells it of the abort: the caller got its answer from the record. The session would keep its locks
 until its timeout, and a lock with no lease refuses every other transaction on its key for that long. So each
@@ -881,7 +887,9 @@ such a session.
 
 When the node of the session is lost after the claim, no session remains to reap. The orphan check on the
 leader of each claimed key then reads the record at the anchor, writes the abort of a lost session when no
-record exists, and drops the claim only on an abort record. The rules are in the transaction lifecycle guide,
+record exists, and drops the claim only on an abort record. The node can stay down: a node that gives no answer
+does not stop this check. A node that is alive and gives no answer in 2 seconds is treated in the same way, and its
+commit is aborted unless it reached the log of the anchor first. The rules are in the transaction lifecycle guide,
 [§6.6.1](transaction-lifecycle-guide.md#661-commit-or-rollback-of-a-lost-session), *Claimed intents of a lost
 session*.
 

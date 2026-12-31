@@ -1,0 +1,41 @@
+seed=17
+registers=False
+appends=False
+bank=True
+snapshots=False
+locks=False
+sequences=False
+node-faults=True
+call-faults=False
+storage-faults=False
+clock-skew=False
+keys=3
+accounts=4
+
+000 TransferLeader n1 value=1
+001 TransferLeader n2 value=2
+002 Steps value=8
+003 CrashAfterClaim n1
+004 Transfer n0 value=1
+005 Transfer n0 value=18
+006 Transfer n0 value=48
+007 Steps value=2
+008 Transfer n0 value=1
+009 Transfer n0 value=18
+010 Transfer n0 value=48
+011 Steps value=2
+012 Transfer n0 value=1
+013 Transfer n0 value=18
+014 Transfer n0 value=48
+015 Steps value=2
+016 Transfer n0 value=1
+017 Transfer n0 value=18
+018 Transfer n0 value=48
+019 Steps value=2
+020 Steps value=100
+021 BankRead n0
+022 BankRead n2
+023 Steps value=280
+024 BankRead n0
+025 BankRead n2
+026 Steps value=40

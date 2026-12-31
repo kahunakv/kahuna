@@ -934,6 +934,11 @@ internal static class KahunaPlanRunner
                     state.ArmCoordinatorCrash(cluster, target, CoordinatorCrashStage.InsideRound, value);
                 break;
 
+            case KahunaActionKind.CutAfterClaim:
+                if (node.IsRunning)
+                    state.ArmCutAfterClaim(cluster, target, secondary);
+                break;
+
             case KahunaActionKind.SplitRange:
                 if (client.Keys.KeySpace is { } splitSpace && state.SplitPoints.Length > 0)
                 {
@@ -1040,6 +1045,9 @@ internal static class KahunaPlanRunner
             }
         }
 
+        /// <summary>The nodes with an armed <see cref="KahunaActionKind.CutAfterClaim"/>. Guarded by <see cref="gate"/>.</summary>
+        private readonly HashSet<int> cuts = [];
+
         /// <summary>The value of the open <see cref="KahunaActionKind.CrashInsideRound"/> of each node. Guarded by <see cref="gate"/>.</summary>
         private readonly Dictionary<int, long> roundCuts = [];
 
@@ -1101,6 +1109,35 @@ internal static class KahunaPlanRunner
 
                     return Task.CompletedTask;
                 };
+        }
+
+        /// <summary>
+        /// Arms the node: the calls between it and <paramref name="peer"/> fail from the claim of the first two-phase
+        /// transaction that its finalizer brings there. The transaction does not stop. A node that is armed to crash
+        /// is not changed.
+        /// </summary>
+        public void ArmCutAfterClaim(KahunaSimulationCluster cluster, int index, int peer)
+        {
+            lock (gate)
+            {
+                if (armed.ContainsKey(index) || !cuts.Add(index))
+                    return;
+            }
+
+            Finalizer(cluster.GetNode(index)).TestAfterStagedIntentClaimHook = (input, _) =>
+            {
+                lock (gate)
+                {
+                    if (!cuts.Remove(index))
+                        return Task.CompletedTask;
+                }
+
+                string from = cluster.GetNode(index).Endpoint, to = cluster.GetNode(peer).Endpoint;
+                cluster.InterNode.BlockDirection(from, to);
+                cluster.InterNode.BlockDirection(to, from);
+                cluster.Record($"cut node {index} from node {peer} after the claim of transaction {input.TransactionId}, anchor partition {input.AnchorPartitionId}");
+                return Task.CompletedTask;
+            };
         }
 
         private static string RoundCutPeer(KahunaSimulationCluster cluster, int index, long roundCut) =>
@@ -1317,6 +1354,7 @@ internal static class KahunaPlanRunner
                 all = [.. armed.Select(pair => (pair.Key, pair.Value))];
                 armed.Clear();
                 stages.Clear();
+                cuts.Clear();
             }
 
             foreach ((int index, ParkedFinalize? parked) in all)

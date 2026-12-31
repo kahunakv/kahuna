@@ -835,8 +835,9 @@ ends it:
   in the way of a request of another transaction, has held its key for 2 seconds, and was not checked in
   the last 5 seconds. A snapshot read at or above the staged write is such a request: the claim fixes the
   commit, so the read cannot push the commit above its timestamp, and it waits.
-- When every node answers that it holds no session, the leader of the key asks for the record at the anchor
-  (`TransactionCoordinator.ConcludeLostSessionRecord`). With `LostSessionPresumedAbort` on, this step writes
+- When no node that answers holds the session, the leader of the key asks for the record at the anchor
+  (`TransactionCoordinator.ConcludeLostSessionRecord`). A node that gives no answer in 2 seconds, or that fails
+  at once, does not stop this step. With `LostSessionPresumedAbort` on, this step writes
   the same aborts as a commit of a lost session: the abort on absence inside the absence window, and the
   abort of an undecided record past its decision deadline. A finalize that is first in the log wins over
   either abort.
@@ -854,8 +855,25 @@ ends it:
 | No answer from the anchor, or an abort that was not accepted | The intent stays. A later check asks again |
 
 A claim from a probe of a node that does not send the anchor has no anchor, and the session-owned ceiling ends
-it, as before. The record step asks only when every node answered that it holds no session. A node that does
-not answer stops it, as in §6.10, so a live session keeps its claims.
+it, as before.
+
+A coordinator that answers says that it holds the session, also while its commit runs, and its claims stay. A
+coordinator that gives no answer can be dead, or it can be alive: cut off from the leader of the key, or silent
+for more than 2 seconds. The two cases look the same to the leader. The record step is correct in both, because
+the abort and the commit go through the log of the anchor and the first of them decides:
+
+- The commit is first. The record is a commit or is undecided, and the intent stays.
+- The abort is first. The commit of the coordinator is refused when it arrives, and the client gets `Aborted`. The
+  coordinator ends the session when it reads the abort record (*A session that survives its abort*, in the
+  [reusable transaction coordinator guide](reusable-transaction-coordinator-guide.md#presumed-abort-of-a-lost-session)).
+
+A request of another transaction, a read included, can therefore abort a commit in progress of a coordinator that
+is alive and cannot be reached. A coordinator that is dead no longer blocks the snapshot reads, the scans and the
+splits of the ranges that hold its claims.
+
+An abort record is final. The leader of the key keeps the transactions that it found aborted, at most 1,024, and
+drops their other claims with no new question. A scan stops at the first claim that it meets, so without this it
+would wait for a silent node once for each claimed key.
 
 A crash that comes before the claim leaves an unclaimed staged intent on the key of the other node. Its lease
 (`StagedWriteIntentLeaseMs`, 15 seconds by default) releases it.
@@ -996,6 +1014,13 @@ leader holds nothing of the transaction with or without the release.
 was sent, and `commit_applied` for a written key that needed none. A one-phase workload whose written keys
 stay under `sent` commits on nodes that do not lead those keys.
 
+Each release request has a time limit: the Raft leadership confirmation timeout plus 3 s (5 s with the
+default timeout). The first request with no answer at its limit ends the release, and the lock releases it
+did not get an answer for are not acknowledged. After a commit, the detached retry sends them again, and
+each attempt of the retry has the same limit. A rollback answers `MustRetry`.
+`kahuna.transactions.lock_release_passes_ended_at_limit` counts the releases that ended this way. The
+[leadership fencing guide](leadership-fencing-and-apply-fingerprint-guide.md) gives the reason for the limit.
+
 ### 6.10 Locks of an ended session
 
 A lock with no lease belongs to its session and ends with it: the commit or the rollback of the session
@@ -1014,13 +1039,6 @@ stands in the way of a request of another transaction:
 |---|---|
 | A point lock, taken alone or with others | `AlreadyLocked` |
 | A write, a delete, a lease extension | `MustRetry` |
-Each release request has a time limit: the Raft leadership confirmation timeout plus 3 s (5 s with the
-default timeout). The first request with no answer at its limit ends the release, and the lock releases it
-did not get an answer for are not acknowledged. After a commit, the detached retry sends them again, and
-each attempt of the retry has the same limit. A rollback answers `MustRetry`.
-`kahuna.transactions.lock_release_passes_ended_at_limit` counts the releases that ended this way. The
-[leadership fencing guide](leadership-fencing-and-apply-fingerprint-guide.md) gives the reason for the limit.
-
 | A range lock over the key | `AlreadyLocked` |
 | The conflict check of a commit | `Aborted` |
 | A transactional read that waits for the holder | The read waits |
@@ -1040,7 +1058,7 @@ question to no other node. The answers decide the result:
 | Answers | Result |
 |---|---|
 | A node holds the session | The lock stays |
-| A node did not answer, or answered with an error | The lock stays. The next refusal after 5 seconds starts another check |
+| A node did not answer, or answered with an error | The lock stays. The next refusal after 5 seconds starts another check. A claimed intent with an anchor is different: the check goes on to the record (§6.6.1) |
 | Every node answered that it holds no session | The leader removes the intent, if the key still holds the same intent |
 
 A session is removed from its node only when its transaction has a final outcome and its releases were
@@ -1049,7 +1067,8 @@ the owner and the time the intent was planted, so a lock that the same transacti
 removed by an older check.
 
 The check runs outside the request, which is answered at once as for any live intent. A later attempt finds
-the key free. A node runs at most 16 checks at a time. A standalone node answers from its own session table.
+the key free. A node runs at most 16 checks at a time. An intent whose check got no place is due again after 500
+ms. A standalone node answers from its own session table.
 
 The rule covers the intents of point locks taken one at a time or many at a time. These are left alone:
 
@@ -1059,12 +1078,22 @@ The rule covers the intents of point locks taken one at a time or many at a time
 - A staged write that arrives after its session ended.
 
 `kahuna.kv.orphaned_intent_checks{result}` counts the checks: `released`, `session_present`, `unknown`
-(a node did not answer, or the record at the anchor could not be read), `intent_gone` (the key no longer held
-the same intent) and `not_started` (the node was already running 16 checks). Two results are for claimed
-intents only: `released_after_abort_record` (the record at the anchor is an abort, and the intent was dropped)
-and `left_for_record` (the record is a commit, is undecided, or cannot prove an abort). One warning line names
-the key, the owner and the age of each lock removed. For a claimed intent, the warning line also names the
-anchor and the class of the abort, and an information line names the record state of an intent that stays.
+(a node gave no clear answer about an intent that is not claimed, or the record at the anchor could not be read),
+`intent_gone` (the key no longer held the same intent) and `not_started` (the node was already running 16
+checks). Three results are for claimed intents only:
+
+- `released_after_abort_record`: every node answered, the record at the anchor is an abort, and the intent was
+  dropped.
+- `released_with_unanswered_peer`: the same, and a node gave no clear answer. The node can be alive, so this count
+  includes the commits in progress that the check aborted.
+- `left_for_record`: the record is a commit, is undecided, or cannot prove an abort.
+
+One warning line names the key, the owner and the age of each lock removed. For a claimed intent, the warning
+line also names the anchor, the class of the abort, and each node that gave no clear answer. An information line
+names the record state of an intent that stays. A check that ends as `unknown` writes one warning line for each
+intent, not one for each check. The line names the key, the owner, the age, and what stopped the check: each node
+with no clear answer (silent for 2 seconds, or failed at once), or the anchor and the reason that its record is not
+known.
 
 **Range locks of a lost session.** A range lock is a lease in the memory of the leader of its range. The session
 renews it on each reaper tick and releases it at the commit or the rollback. When the node of the session is

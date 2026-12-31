@@ -159,6 +159,80 @@ public sealed class TestSimulationAbandonedCommit
     }
 
     /// <summary>
+    /// The reply of the commit probe is lost, and the node of the session crashes and stays down. The other nodes elect
+    /// the leaders of each partition. No node that answers holds the session, and the dead node gives no answer. The
+    /// orphan check of the claimed key writes the abort of the transaction at the record anchor and drops the claim, so
+    /// a snapshot read and a read-only transaction are served within 10 s of the first request.
+    /// </summary>
+    [Fact]
+    public async Task LostCommitProbeReply_CoordinatorStaysDown_OrphanCheckReleasesTheClaimOnTheOtherNode()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(5));
+        CancellationToken ct = deadline.Token;
+
+        await using KahunaSimulationCluster cluster = await KahunaSimulationCluster.StartAsync(new KahunaSimulationOptions { Seed = 51 }, ct);
+        (IKahuna through, IKahuna reader, string[] keys, TransactionHandle handle, int sessionLeader, int otherLeader) =
+            await StartAbandonableTransactionAsync(cluster, TransactionTimeoutMs, ct);
+
+        cluster.CallGate.AddRule(CallFault.LoseReply, operation: "TryCheckManyWriteIntents");
+        TransactionCommitAnswer answer = await cluster.RunAsync(token => through.LocateAndCommitTransaction(handle, token), ct);
+        cluster.CallGate.ClearRules();
+        Assert.Equal(KeyValueResponseType.MustRetry, answer.Type);
+
+        cluster.Crash(sessionLeader);
+        long crashedAt = cluster.Clock.LogicalMilliseconds;
+
+        while (await cluster.GetLeaderIndexAsync(0) < 0 || await cluster.GetLeaderIndexAsync(1) < 0 || await cluster.GetLeaderIndexAsync(2) < 0)
+            await cluster.StepAsync(ct);
+
+        output.WriteLine($"{cluster.Clock.LogicalMilliseconds - crashedAt} ms after the crash: each partition has a leader");
+
+        Kommander.IRaft raft = cluster.GetNode(otherLeader).Raft!;
+        HLCTimestamp snapshot = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+        OrphanedIntentChecker checker = ((KahunaManager)reader).KeyValues.OrphanedIntents;
+        long askedAt = cluster.Clock.LogicalMilliseconds, readAfter = -1, committedAfter = -1;
+
+        for (int attempt = 0; attempt < 60 && (readAfter < 0 || committedAfter < 0); attempt++)
+        {
+            if (readAfter < 0)
+            {
+                (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await cluster.RunAsync(
+                    async token => await reader.LocateAndTryGetValue(HLCTimestamp.Zero, keys[1], -1, snapshot, KeyValueDurability.Persistent, token), ct);
+
+                output.WriteLine($"{cluster.Clock.LogicalMilliseconds - crashedAt} ms after the crash: snapshot read answered {type}");
+
+                if (type == KeyValueResponseType.Get)
+                {
+                    readAfter = cluster.Clock.LogicalMilliseconds - askedAt;
+                    Assert.Equal("100", Encoding.UTF8.GetString(entry!.Value!));
+                }
+            }
+
+            if (committedAfter < 0)
+            {
+                (KeyValueResponseType type, string? reason) = await cluster.RunAsync(token => ReadOnlyAsync(reader, keys, token), ct);
+                output.WriteLine($"{cluster.Clock.LogicalMilliseconds - crashedAt} ms after the crash: read-only transaction answered {type} ({reason})");
+
+                if (type == KeyValueResponseType.Committed)
+                    committedAfter = cluster.Clock.LogicalMilliseconds - askedAt;
+            }
+
+            if (readAfter < 0 || committedAfter < 0)
+                await cluster.RunStepsAsync(40, ct);
+        }
+
+        output.WriteLine(string.Join(", ", Enum.GetValues<OrphanedIntentCheckResult>().Select(result => $"{result}: {checker.Ended(result)}")));
+
+        // The claim was there: a check dropped it, and the dead node gave that check no answer.
+        Assert.Equal(1, checker.Ended(OrphanedIntentCheckResult.ReleasedWithUnansweredPeer));
+        Assert.False(cluster.GetNode(sessionLeader).IsRunning);
+        Assert.InRange(readAfter, 0, 10_000);
+        Assert.InRange(committedAfter, 0, 10_000);
+    }
+
+    /// <summary>
     /// Runs the transaction through the leader of the session partition, loses the reply of the commit probe, crashes
     /// and restarts that node, and optionally sends the commit again through the other node. Returns the simulated
     /// milliseconds from the first read-only transaction that a claim refused to the first one that commits. The first

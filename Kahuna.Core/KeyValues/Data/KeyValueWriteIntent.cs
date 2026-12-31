@@ -124,14 +124,20 @@ internal sealed class KeyValueWriteIntent
 /// session for the owner, nothing can release the intent and nothing can commit through it. The leader asks
 /// that question when the intent has held its key for <see cref="CheckAfterMs"/> and stands in the way of a
 /// request of another transaction (<see cref="KeyValueWriteIntentLease.IsLiveAgainstRequest"/>), and drops the
-/// intent on that answer. A node that cannot be asked can hold the session, and the intent then stays.</para>
+/// intent on that answer. A node that gives no clear answer can hold the session, and the intent then stays.</para>
 ///
 /// <para>An intent claimed by the commit probe of an interactive session (<see cref="CoversClaimed"/>) has a
 /// second rule. A proposal of the finalize can still be in flight after its session is lost, so the absence of
-/// the session does not end the claim. The record at the anchor that the claim stored does: when no node holds
-/// the session, the leader reads the record, writes the abort that the lost-session path writes when no record
+/// the session does not end the claim. The record at the anchor that the claim stored does: when no node that answers
+/// holds the session, the leader reads the record, writes the abort that the lost-session path writes when no record
 /// exists, and drops the intent only on an abort. An abort record refuses a later initialization and a later
 /// commit of the transaction, so nothing can commit through the key after the drop.</para>
+///
+/// <para>A node that gives no clear answer does not stop the second rule. A dead coordinator never answers, and its
+/// claims would else block each snapshot read, scan and split of their ranges until the node is back or the liveness
+/// ceiling passes. That node can also be alive: cut off from the leader, or silent for longer than the limit of the
+/// question. Its commit is then aborted, unless it reached the log of the anchor before the abort. A coordinator that
+/// answers keeps its claims.</para>
 ///
 /// <para>The rules leave three kinds of intent to their own machinery: one with a lease, which ends by itself;
 /// a prepared one, which the decision of its transaction resolves; and one claimed by a commit probe that
@@ -147,6 +153,11 @@ internal static class KeyValueOrphanedIntent
     /// <summary>The least time between two checks of one intent. A live owner is asked this often while another
     /// transaction keeps asking for its key.</summary>
     internal const int CheckIntervalMs = 5_000;
+
+    /// <summary>The time after which an intent is due again when its check did not start, because the node ran the most
+    /// checks it runs at once. The loss of a node can leave many claims, and one that did not get a place must not
+    /// wait for the whole interval.</summary>
+    internal const int NotStartedRetryMs = 500;
 
     /// <summary>Whether one of the two rules covers <paramref name="intent"/>.</summary>
     internal static bool Covers(KeyValueWriteIntent intent) => CoversSessionOwned(intent) || CoversClaimed(intent);
@@ -166,7 +177,7 @@ internal static class KeyValueOrphanedIntent
     /// <summary>
     /// Whether the record rule covers <paramref name="intent"/>: claimed by the commit probe of its own
     /// transaction, with the record anchor that the probe stored, and not prepared. The intent is dropped when
-    /// no node holds its session and the record at the anchor is an abort. Only the probe of an interactive
+    /// no node that answers holds its session and the record at the anchor is an abort. Only the probe of an interactive
     /// session stores an anchor. The rule does not cover a prepared intent, because the decision of its
     /// transaction resolves it.
     /// </summary>
@@ -195,6 +206,13 @@ internal static class KeyValueOrphanedIntent
         intent.SessionCheckedAt = currentTime;
         return true;
     }
+
+    /// <summary>
+    /// Makes <paramref name="intent"/> due for a check again after <see cref="NotStartedRetryMs"/>. Called in the same
+    /// turn as <see cref="TryClaimCheck"/>, when the check that it asked for did not start.
+    /// </summary>
+    internal static void CheckNotStarted(KeyValueWriteIntent intent, HLCTimestamp currentTime) =>
+        intent.SessionCheckedAt = currentTime - (CheckIntervalMs - NotStartedRetryMs);
 }
 
 /// <summary>
@@ -403,11 +421,14 @@ internal static class KeyValueWriteIntentLease
     /// </summary>
     internal static void StartOrphanCheckIfDue(KeyValueContext context, string key, KeyValueDurability durability, KeyValueWriteIntent intent, HLCTimestamp currentTime)
     {
+        if (context.OrphanedIntents is not { } checker || !KeyValueOrphanedIntent.TryClaimCheck(intent, currentTime))
+            return;
+
         // The anchor tells the check which rule to apply. The two rules cover disjoint intents.
-        if (KeyValueOrphanedIntent.TryClaimCheck(intent, currentTime))
-            context.OrphanedIntents?.Start(
-                key, durability, intent.TransactionId, intent.AcquiredAt,
-                KeyValueOrphanedIntent.CoversClaimed(intent) ? intent.RecordAnchorKey : null);
+        string? recordAnchorKey = KeyValueOrphanedIntent.CoversClaimed(intent) ? intent.RecordAnchorKey : null;
+
+        if (!checker.Start(key, durability, intent.TransactionId, intent.AcquiredAt, recordAnchorKey))
+            KeyValueOrphanedIntent.CheckNotStarted(intent, currentTime);
     }
 
     /// <summary>

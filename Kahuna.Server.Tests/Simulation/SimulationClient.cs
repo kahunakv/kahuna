@@ -790,6 +790,9 @@ internal sealed class SimulationClient
         lock (gate)
             BankReads.Add(new BankRead(id, balances, outcome));
 
+        if (outcome == OpOutcome.Ok)
+            cluster.Record($"bank read through node {nodeIndex}: committed");
+
         return outcome == OpOutcome.Ok;
     }
 

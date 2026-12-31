@@ -1477,13 +1477,15 @@ internal static class DurableTransactionMetrics
     /// <summary>
     /// Checks of the session of a transaction whose session-owned or claimed write intent, older than the check
     /// threshold, stood in the way of a request of another transaction, by result: <c>released</c> (no node holds
-    /// the session and the intent was dropped), <c>session_present</c>, <c>unknown</c> (a node could not be asked,
-    /// or the record at the anchor of a claimed intent could not be read), <c>intent_gone</c> (the intent was
-    /// released before the check ended) and <c>not_started</c> (the node ran the most checks it runs at once).
-    /// A claimed intent ends with <c>released_after_abort_record</c> (the record at its anchor is an abort and the
-    /// intent was dropped) or <c>left_for_record</c> (the record is a commit, is undecided, or cannot prove an
-    /// abort). A <c>released</c> or <c>released_after_abort_record</c> count marks an intent that nothing else
-    /// would have released before the liveness ceiling.
+    /// the session and the intent was dropped), <c>session_present</c>, <c>unknown</c> (a node gave no clear answer
+    /// about the session of an intent that is not claimed, or the record at the anchor of a claimed intent could not
+    /// be read), <c>intent_gone</c> (the intent was released before the check ended) and <c>not_started</c> (the node
+    /// ran the most checks it runs at once). A claimed intent ends with <c>released_after_abort_record</c> (every node
+    /// answered, the record at its anchor is an abort and the intent was dropped),
+    /// <c>released_with_unanswered_peer</c> (the same with a node that gave no clear answer, so a commit of a node that
+    /// is alive can be among the aborted ones) or <c>left_for_record</c> (the record is a commit, is undecided, or
+    /// cannot prove an abort). Each of the three <c>released</c> counts marks an intent that nothing else would have
+    /// released before the liveness ceiling.
     /// </summary>
     internal static readonly Counter<long> OrphanedIntentChecks =
         Meter.CreateCounter<long>(
@@ -1504,6 +1506,8 @@ internal static class DurableTransactionMetrics
 
     private static readonly KeyValuePair<string, object?> OrphanedIntentCheckLeftForRecord = new("result", "left_for_record");
 
+    private static readonly KeyValuePair<string, object?> OrphanedIntentCheckReleasedWithUnansweredPeer = new("result", "released_with_unanswered_peer");
+
     /// <summary>Counts one ended check of <see cref="OrphanedIntentChecks"/>.</summary>
     internal static void OrphanedIntentCheckEnded(OrphanedIntentCheckResult result)
     {
@@ -1515,6 +1519,7 @@ internal static class DurableTransactionMetrics
             OrphanedIntentCheckResult.NotStarted => OrphanedIntentCheckNotStarted,
             OrphanedIntentCheckResult.ReleasedAfterAbortRecord => OrphanedIntentCheckReleasedAfterAbortRecord,
             OrphanedIntentCheckResult.LeftForRecord => OrphanedIntentCheckLeftForRecord,
+            OrphanedIntentCheckResult.ReleasedWithUnansweredPeer => OrphanedIntentCheckReleasedWithUnansweredPeer,
             _ => OrphanedIntentCheckUnknown
         });
     }

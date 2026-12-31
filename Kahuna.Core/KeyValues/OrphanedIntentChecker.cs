@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 using Kommander.Time;
 
 using Kahuna.Server.KeyValues.Logging;
@@ -14,23 +16,43 @@ namespace Kahuna.Server.KeyValues;
 /// and releases the intent only when the record is an abort
 /// (<see cref="TransactionCoordinator.ConcludeLostSessionRecord"/>).
 ///
+/// <para>A node that gives no clear answer can hold the session. It stops the check of an intent with no record to
+/// read. It does not stop the check of a claimed intent: a commit of that node and the abort that the check writes go
+/// through the log of the anchor, and the first of them in that log decides. So a node that is dead keeps no claim. A
+/// node that is alive and cut off from this one, or silent for longer than the limit of the question, can lose a
+/// commit that is not in the log yet.</para>
+///
 /// <para>A check starts when an intent that is due for one stands in the way of a request of another
 /// transaction (<see cref="KeyValueWriteIntentLease.IsLiveAgainstRequest"/>), on the node that leads the key's
-/// partition. The key's actor starts it and answers the request at once: a peer that cannot be reached answers
-/// only after the inter-node request deadline, and neither the actor nor the requester waits for that. The
-/// requester's next attempt finds the key free. At most <see cref="MaxConcurrentChecks"/> run at once;
-/// a check past the limit is not started, and the intent is due again one check interval later.</para>
+/// partition. The key's actor starts it and answers the request at once: a silent peer uses the whole time limit of
+/// the question, and neither the actor nor the requester waits for that. The requester's next attempt finds the key
+/// free. At most <see cref="MaxConcurrentChecks"/> run at once. A check past the limit is not started, and the intent
+/// is due again after <see cref="KeyValueOrphanedIntent.NotStartedRetryMs"/>.</para>
 ///
 /// <para>It also runs the check of a range lock whose session can be lost (<see cref="KeyValueOrphanedRangeLock"/>),
 /// under the same limit (<see cref="StartRangeLock"/>).</para>
 /// </summary>
 internal sealed class OrphanedIntentChecker
 {
-    /// <summary>The most checks one node runs at once. Each asks every peer in turn, so the limit bounds the
-    /// requests a burst of refusals can add during a partition, when a peer answers only at its deadline.</summary>
+    /// <summary>The most checks one node runs at once. Each asks every peer, so the limit bounds the requests that a
+    /// burst of refusals can add. While a peer is silent, a check holds its place for the time limit of the question
+    /// (<see cref="LocatorTransactionOperations.PeerAnswerLimitMs"/>).</summary>
     internal const int MaxConcurrentChecks = 16;
 
+    /// <summary>The most entries that <see cref="concludedAborts"/> and <see cref="reportedUnknown"/> keep.</summary>
+    private const int MemoryCapacity = 1_024;
+
     private readonly KeyValuesRuntime runtime;
+
+    /// <summary>
+    /// The transactions whose record at the anchor is an abort, as an earlier check found. An abort record is final, so
+    /// a check of another claim of the same transaction asks no node again. A scan meets the claims of a transaction
+    /// one after the other, and each question costs the whole time limit while a peer is silent.
+    /// </summary>
+    private readonly BoundedMap<(HLCTimestamp Holder, string Anchor), ConcludedAbort> concludedAborts = new(MemoryCapacity);
+
+    /// <summary>The intents whose check ended as unknown and that a warning named already.</summary>
+    private readonly BoundedMap<(string Key, HLCTimestamp Holder, HLCTimestamp PlantedAt), bool> reportedUnknown = new(MemoryCapacity);
 
     private int checksInFlight;
 
@@ -57,11 +79,13 @@ internal sealed class OrphanedIntentChecker
     internal long ChecksEnded =>
         Ended(OrphanedIntentCheckResult.Unknown) + Ended(OrphanedIntentCheckResult.SessionPresent)
         + Ended(OrphanedIntentCheckResult.Released) + Ended(OrphanedIntentCheckResult.IntentGone)
-        + Ended(OrphanedIntentCheckResult.ReleasedAfterAbortRecord) + Ended(OrphanedIntentCheckResult.LeftForRecord);
+        + Ended(OrphanedIntentCheckResult.ReleasedAfterAbortRecord) + Ended(OrphanedIntentCheckResult.LeftForRecord)
+        + Ended(OrphanedIntentCheckResult.ReleasedWithUnansweredPeer);
 
     /// <summary>The intents this node has dropped, by either rule. Test access.</summary>
     internal long IntentsReleased =>
-        Ended(OrphanedIntentCheckResult.Released) + Ended(OrphanedIntentCheckResult.ReleasedAfterAbortRecord);
+        Ended(OrphanedIntentCheckResult.Released) + Ended(OrphanedIntentCheckResult.ReleasedAfterAbortRecord)
+        + Ended(OrphanedIntentCheckResult.ReleasedWithUnansweredPeer);
 
     /// <summary>The range lock checks this node has finished with <paramref name="result"/>. Test access.</summary>
     internal long RangeLockChecksEnded(OrphanedRangeLockCheckResult result) => Interlocked.Read(ref rangeLockEndedByResult[(int)result]);
@@ -72,27 +96,30 @@ internal sealed class OrphanedIntentChecker
     /// of the key's actor and returns at once. The check runs on the thread pool with a clean execution
     /// context, so no scope of the refused request (a forward, a session mark) reaches the requests it sends.
     /// <paramref name="recordAnchorKey"/> is the anchor of an intent of the record rule
-    /// (<see cref="KeyValueOrphanedIntent.CoversClaimed"/>), and null for an intent of the session rule.
+    /// (<see cref="KeyValueOrphanedIntent.CoversClaimed"/>), and null for an intent of the session rule. Returns false
+    /// when the node already runs the most checks it runs at once, so this one did not start.
     /// </summary>
-    internal void Start(string key, KeyValueDurability durability, HLCTimestamp holder, HLCTimestamp plantedAt, string? recordAnchorKey)
+    internal bool Start(string key, KeyValueDurability durability, HLCTimestamp holder, HLCTimestamp plantedAt, string? recordAnchorKey)
     {
         if (Interlocked.Increment(ref checksInFlight) > MaxConcurrentChecks)
         {
             Interlocked.Decrement(ref checksInFlight);
             Interlocked.Increment(ref endedByResult[(int)OrphanedIntentCheckResult.NotStarted]);
             DurableTransactionMetrics.OrphanedIntentCheckEnded(OrphanedIntentCheckResult.NotStarted);
-            return;
+            return false;
         }
 
         // SuppressFlow throws when the flow is already suppressed; the task then starts with no context anyway.
         if (ExecutionContext.IsFlowSuppressed())
         {
             _ = Task.Run(() => Check(key, durability, holder, plantedAt, recordAnchorKey));
-            return;
+            return true;
         }
 
         using (ExecutionContext.SuppressFlow())
             _ = Task.Run(() => Check(key, durability, holder, plantedAt, recordAnchorKey));
+
+        return true;
     }
 
     /// <summary>
@@ -142,67 +169,166 @@ internal sealed class OrphanedIntentChecker
     {
         OrphanedIntentCheckResult result = OrphanedIntentCheckResult.Unknown;
 
+        // The peers that gave no clear answer, as text, or null.
+        string? unanswered = null;
+
         try
         {
-            SessionPresence presence = await runtime.Locator.LocateSessionAsync(holder, runtime.Shutdown.Token).ConfigureAwait(false);
+            ConcludedAbort abort = default;
 
-            if (presence != SessionPresence.Absent)
+            if (recordAnchorKey is null || !concludedAborts.TryGet((holder, recordAnchorKey), out abort))
             {
-                result = presence == SessionPresence.Present ? OrphanedIntentCheckResult.SessionPresent : OrphanedIntentCheckResult.Unknown;
-                return;
-            }
+                SessionLocation session = await runtime.Locator.LocateSessionAsync(holder, runtime.Shutdown.Token).ConfigureAwait(false);
 
-            // A proposal of the finalize of a claimed intent can still be in flight after its session is lost, so
-            // the absence of the session does not end the claim. An abort record at the anchor does: it refuses a
-            // later initialization and a later commit of the transaction.
-            LostSessionRecord record = default;
-
-            if (recordAnchorKey is not null)
-            {
-                record = await runtime.Coordinator.ConcludeLostSessionRecord(holder, recordAnchorKey).ConfigureAwait(false);
-
-                if (record.State == LostSessionRecordState.Unknown)
-                    return;
-
-                if (record.State != LostSessionRecordState.Aborted)
+                if (session.Presence == SessionPresence.Present)
                 {
-                    result = OrphanedIntentCheckResult.LeftForRecord;
-                    runtime.Logger.LogClaimedIntentLeftForRecord(key, holder, recordAnchorKey, record.State);
+                    result = OrphanedIntentCheckResult.SessionPresent;
                     return;
+                }
+
+                if (session.Presence == SessionPresence.Unknown)
+                    return;
+
+                unanswered = session.Unanswered is { } peers ? Describe(peers) : null;
+
+                if (recordAnchorKey is null)
+                {
+                    // Only the session itself ends such an intent, and the node with no clear answer can hold it.
+                    if (unanswered is not null)
+                    {
+                        ReportUnknown(key, holder, plantedAt, $"no node that answered holds a session for the transaction, and no clear answer came from {unanswered}");
+                        return;
+                    }
+                }
+                else
+                {
+                    // A proposal of the finalize of a claimed intent can still be in flight after its session is lost,
+                    // so the absence of the session does not end the claim. An abort record at the anchor does: it
+                    // refuses a later initialization and a later commit of the transaction. For the same reason a node
+                    // with no clear answer does not stop the check here.
+                    LostSessionRecord record = await runtime.Coordinator.ConcludeLostSessionRecord(holder, recordAnchorKey).ConfigureAwait(false);
+
+                    if (record.State == LostSessionRecordState.Unknown)
+                    {
+                        ReportUnknown(key, holder, plantedAt, unanswered is null
+                            ? $"no node holds a session for the transaction, and its record at {recordAnchorKey} is not known: {record.Reason}"
+                            : $"no node that answered holds a session for the transaction, no clear answer came from {unanswered}, and its record at {recordAnchorKey} is not known: {record.Reason}");
+                        return;
+                    }
+
+                    if (record.State != LostSessionRecordState.Aborted)
+                    {
+                        result = OrphanedIntentCheckResult.LeftForRecord;
+                        runtime.Logger.LogClaimedIntentLeftForRecord(key, holder, recordAnchorKey, record.State);
+                        return;
+                    }
+
+                    abort = new(record.AbortClass, unanswered);
+                    concludedAborts.TryAdd((holder, recordAnchorKey), abort);
                 }
             }
 
             // The key can have moved on since the refusal: the holder's release arrived, or the partition changed
             // leader and dropped the lock. The actor then finds no such intent.
-            if (await Release(holder, key, durability, plantedAt, recordAnchorKey).ConfigureAwait(false) != KeyValueResponseType.Unlocked)
+            KeyValueResponseType released = await Release(holder, key, durability, plantedAt, recordAnchorKey).ConfigureAwait(false);
+            reportedUnknown.Remove((key, holder, plantedAt));
+
+            if (released != KeyValueResponseType.Unlocked)
             {
                 result = OrphanedIntentCheckResult.IntentGone;
                 return;
             }
 
-            HLCTimestamp now = runtime.Raft.HybridLogicalClock.TrySendOrLocalEvent(runtime.Raft.GetLocalNodeId());
-            long ageMs = (long)(now - plantedAt).TotalMilliseconds;
+            long ageMs = AgeOf(plantedAt);
 
             if (recordAnchorKey is null)
             {
                 result = OrphanedIntentCheckResult.Released;
                 runtime.Logger.LogOrphanedIntentReleased(key, holder, ageMs);
             }
-            else
+            else if (abort.Unanswered is null)
             {
                 result = OrphanedIntentCheckResult.ReleasedAfterAbortRecord;
-                runtime.Logger.LogClaimedIntentReleasedAfterAbortRecord(key, holder, recordAnchorKey, record.AbortClass, ageMs);
+                runtime.Logger.LogClaimedIntentReleasedAfterAbortRecord(key, holder, recordAnchorKey, abort.AbortClass, ageMs);
+            }
+            else
+            {
+                result = OrphanedIntentCheckResult.ReleasedWithUnansweredPeer;
+                runtime.Logger.LogClaimedIntentReleasedWithUnansweredPeer(key, holder, recordAnchorKey, abort.AbortClass, ageMs, abort.Unanswered);
             }
         }
         catch (Exception ex)
         {
-            runtime.Logger.LogOrphanedIntentCheckFailed(key, holder, ex.GetType().Name, ex.Message);
+            string peersPart = unanswered is null ? "" : $"no clear answer came from {unanswered}, and ";
+            string recordPart = recordAnchorKey is null ? "" : $" with the record at {recordAnchorKey}";
+            ReportUnknown(key, holder, plantedAt, $"{peersPart}the check{recordPart} failed with {ex.GetType().Name}: {ex.Message.TrimEnd('.')}");
         }
         finally
         {
             Interlocked.Increment(ref endedByResult[(int)result]);
             DurableTransactionMetrics.OrphanedIntentCheckEnded(result);
             Interlocked.Decrement(ref checksInFlight);
+        }
+    }
+
+    private long AgeOf(HLCTimestamp plantedAt) =>
+        (long)(runtime.Raft.HybridLogicalClock.TrySendOrLocalEvent(runtime.Raft.GetLocalNodeId()) - plantedAt).TotalMilliseconds;
+
+    /// <summary>
+    /// Logs why a check ended with no result, once for each intent: the check runs again for as long as requests meet
+    /// the intent. A node that stops logs nothing, because it stopped the check itself.
+    /// </summary>
+    private void ReportUnknown(string key, HLCTimestamp holder, HLCTimestamp plantedAt, string reason)
+    {
+        if (!runtime.Shutdown.IsCancellationRequested && reportedUnknown.TryAdd((key, holder, plantedAt), true))
+            runtime.Logger.LogOrphanedIntentCheckUnknown(key, holder, AgeOf(plantedAt), reason);
+    }
+
+    /// <summary>The peers that gave no clear answer, each with how it failed to.</summary>
+    private static string Describe(List<UnansweredPeer> peers) =>
+        string.Join(", ", peers.Select(static peer => peer.Silent
+            ? $"{peer.Endpoint} (silent for {LocatorTransactionOperations.PeerAnswerLimitMs} ms)"
+            : $"{peer.Endpoint} (failed at once)"));
+
+    /// <summary>What an earlier check found for a transaction whose record is an abort.</summary>
+    /// <param name="AbortClass">The class of the abort in the record.</param>
+    /// <param name="Unanswered">The peers that gave that check no clear answer, or null when every peer answered.</param>
+    private readonly record struct ConcludedAbort(TransactionAbortClass AbortClass, string? Unanswered);
+
+    /// <summary>A map with a limited size, which drops all its entries when a new one finds it full. The loss of an entry
+    /// costs one repeated question or one repeated log line.</summary>
+    private sealed class BoundedMap<TKey, TValue>(int capacity) where TKey : notnull
+    {
+        private readonly Dictionary<TKey, TValue> entries = [];
+
+        private readonly Lock gate = new();
+
+        public bool TryGet(TKey key, [MaybeNullWhen(false)] out TValue value)
+        {
+            lock (gate)
+                return entries.TryGetValue(key, out value);
+        }
+
+        /// <summary>Adds the entry and returns true, or returns false when the key is there already.</summary>
+        public bool TryAdd(TKey key, TValue value)
+        {
+            lock (gate)
+            {
+                if (entries.ContainsKey(key))
+                    return false;
+
+                if (entries.Count >= capacity)
+                    entries.Clear();
+
+                entries.Add(key, value);
+                return true;
+            }
+        }
+
+        public void Remove(TKey key)
+        {
+            lock (gate)
+                entries.Remove(key);
         }
     }
 
@@ -279,7 +405,7 @@ internal sealed class OrphanedIntentChecker
 
         try
         {
-            SessionPresence presence = await runtime.Locator.LocateSessionAsync(holder, runtime.Shutdown.Token).ConfigureAwait(false);
+            SessionPresence presence = (await runtime.Locator.LocateSessionAsync(holder, runtime.Shutdown.Token).ConfigureAwait(false)).Presence;
 
             if (presence != SessionPresence.Absent)
             {
@@ -390,7 +516,8 @@ internal enum OrphanedRangeLockCheckResult
 /// <summary>How a check of <see cref="OrphanedIntentChecker"/> ended.</summary>
 internal enum OrphanedIntentCheckResult
 {
-    /// <summary>A node could not be asked, or the check failed. The intent stays and is due again later.</summary>
+    /// <summary>A node gave no clear answer about the session of an intent with no record to read, the record of a
+    /// claimed intent is not known, or the check failed. The intent stays and is due again later.</summary>
     Unknown,
 
     /// <summary>A node holds the session. The intent stays.</summary>
@@ -399,17 +526,21 @@ internal enum OrphanedIntentCheckResult
     /// <summary>No node holds the session and the intent was dropped.</summary>
     Released,
 
-    /// <summary>No node holds the session, and the intent was gone or no longer covered when the release arrived.</summary>
+    /// <summary>The check allowed the drop, and the intent was gone or no longer covered when the release arrived.</summary>
     IntentGone,
 
     /// <summary>The node already ran the most checks it runs at once.</summary>
     NotStarted,
 
-    /// <summary>No node holds the session of a claimed intent, the record at its anchor is an abort, and the
-    /// intent was dropped.</summary>
+    /// <summary>Every node answered that it holds no session of a claimed intent, the record at its anchor is an abort,
+    /// and the intent was dropped.</summary>
     ReleasedAfterAbortRecord,
 
-    /// <summary>No node holds the session of a claimed intent, and its record does not allow the drop: a commit,
-    /// an undecided record, or no record that this node may abort. The intent stays.</summary>
-    LeftForRecord
+    /// <summary>No node that answered holds the session of a claimed intent, and its record does not allow the drop: a
+    /// commit, an undecided record, or no record that this node may abort. The intent stays.</summary>
+    LeftForRecord,
+
+    /// <summary>As <see cref="ReleasedAfterAbortRecord"/>, but at least one node gave no clear answer about the
+    /// session. That node can be alive, and a commit it had in progress is then aborted.</summary>
+    ReleasedWithUnansweredPeer
 }

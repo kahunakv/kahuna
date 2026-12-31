@@ -234,7 +234,13 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "Claimed write intent on {Key} of TxId={TransactionId} was dropped {AgeMs} ms after it was planted: no node holds a session for the transaction, and its record at {Anchor} is an abort ({AbortClass})")]
     internal static partial void LogClaimedIntentReleasedAfterAbortRecord(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, string anchor, TransactionAbortClass abortClass, long ageMs);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Claimed write intent on {Key} of TxId={TransactionId} stays: no node holds a session for the transaction, and its record at {Anchor} is {Record}")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Claimed write intent on {Key} of TxId={TransactionId} was dropped {AgeMs} ms after it was planted: no node that answered holds a session for the transaction, no clear answer came from {Peers}, and its record at {Anchor} is an abort ({AbortClass})")]
+    internal static partial void LogClaimedIntentReleasedWithUnansweredPeer(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, string anchor, TransactionAbortClass abortClass, long ageMs, string peers);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Write intent on {Key} of TxId={TransactionId} stays {AgeMs} ms after it was planted, and it blocks other transactions: {Reason}. The check runs again while requests meet the intent, and this line is not repeated for it")]
+    public static partial void LogOrphanedIntentCheckUnknown(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, long ageMs, string reason);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Claimed write intent on {Key} of TxId={TransactionId} stays: no node that answered holds a session for the transaction, and its record at {Anchor} is {Record}")]
     internal static partial void LogClaimedIntentLeftForRecord(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, string anchor, LostSessionRecordState record);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Range locks in {KeySpace} of TxId={TransactionId} were dropped: no node holds a session for the transaction, and no commit of it proved its locks on this node")]
@@ -252,7 +258,7 @@ public static partial class KahunaLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "Checking the session of TxId={TransactionId}, which holds {Key}, failed: {ExceptionType} {Reason}")]
     public static partial void LogOrphanedIntentCheckFailed(this ILogger<IKahuna> logger, string key, HLCTimestamp transactionId, string exceptionType, string reason);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Asking {Peer} whether it holds the session of TxId={TransactionId} failed: {ExceptionType} {Reason}; the peer counts as one that can hold it")]
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Asking {Peer} whether it holds the session of TxId={TransactionId} failed: {ExceptionType} {Reason}; the peer counts as one with no clear answer")]
     public static partial void LogSessionProbeFailed(this ILogger<IKahuna> logger, string peer, HLCTimestamp transactionId, string exceptionType, string reason);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Session-owned range lock over bucket {Bucket} outlived the {CeilingMs} ms liveness ceiling and was dropped; its owner TxId={TransactionId} never released it")]

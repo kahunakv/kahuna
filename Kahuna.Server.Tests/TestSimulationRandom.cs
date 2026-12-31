@@ -67,6 +67,7 @@ public sealed class TestSimulationRandom
         using MetricCapture stagedEnds = new("outcome", StagedDecisionsInstrument, StagedConclusionsInstrument);
         using MetricCapture stagedRefusals = new("reason", StagedRefusalsInstrument);
         using MetricCapture writeWaits = new("exit", WriteWaitExitsInstrument);
+        using MetricCapture intentChecks = new("result", IntentChecksInstrument);
 
         for (int seed = firstSeed; seed < firstSeed + seeds; seed++)
         {
@@ -159,6 +160,7 @@ public sealed class TestSimulationRandom
         output.WriteLine($"  concluded from the participants: {stagedEnds.Describe(StagedConclusionsInstrument)}");
         output.WriteLine($"  prepares refused for good, on each replica: {stagedRefusals.Describe(StagedRefusalsInstrument)}");
         output.WriteLine($"waiting writes, by the end of the wait: {writeWaits.Describe(WriteWaitExitsInstrument)}");
+        output.WriteLine($"checks of the owner of a write intent: {intentChecks.Describe(IntentChecksInstrument)}");
 
         Assert.True(failures.Count == 0, "Failed seeds:\n" + string.Join('\n', failures));
     }
@@ -172,6 +174,8 @@ public sealed class TestSimulationRandom
     private const string StagedRefusalsInstrument = "kahuna.durable_tx.staged_prepare_refusals";
 
     private const string WriteWaitExitsInstrument = "kahuna.kv.write_wait.exits";
+
+    private const string IntentChecksInstrument = "kahuna.kv.orphaned_intent_checks";
 
     /// <summary>Writes the plan of a run and, beside it, its error, its calls, its histories and its journal.</summary>
     private static (string PlanPath, string JournalPath) WritePlanAndJournal(int seed, KahunaPlanMix mix, KahunaPlanResult result, string name)

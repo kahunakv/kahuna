@@ -3,6 +3,7 @@ using Kahuna.Server.Tests.Simulation.History;
 using Kahuna.Server.Tests.Simulation.Plans;
 using Kommander.Simulation.Plans;
 using Kommander.Simulation.Shrinking;
+using Microsoft.Extensions.Logging;
 
 namespace Kahuna.Server.Tests;
 
@@ -197,6 +198,81 @@ public sealed class TestSimulationPlans
         Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error}");
         Assert.Contains(result.Journal, line => line.Contains("claimed and not prepared", StringComparison.Ordinal));
         Assert.Contains(result.Journal, line => line.Contains("after its coordinator crash", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The same crash, and node 1 stays down until every read of the plan ended. Node 1 cannot say whether it holds the
+    /// session of a claimed intent, so the check goes to the record at the anchor with no answer from it. The balances
+    /// are then read through both nodes that run.
+    /// </summary>
+    [Fact]
+    public async Task CrashAfterClaimPlan_WithACoordinatorThatStaysDown_ServesEveryAccountBeforeTheRepair()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        using RecordingLogProvider recorder = new();
+        using ILoggerFactory loggerFactory = TestLogFactory.Create(output, LogLevel.Error, quietKommander: true, recorder: recorder);
+
+        PlanFile<KahunaActionKind> plan = PlanCorpus.Read<KahunaActionKind>(Path.Combine(CorpusDirectory, "coordinator-crash-after-the-claim-stays-down.plan.txt"));
+        KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, loggerFactory, deadline.Token);
+        Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+        string[] beforeRepair = [.. result.Journal.TakeWhile(line => !line.Contains("repair every open fault", StringComparison.Ordinal))];
+
+        foreach (string line in beforeRepair.Where(line => line.Contains("crash", StringComparison.Ordinal) || line.Contains("bank read", StringComparison.Ordinal)))
+            output.WriteLine(line);
+
+        Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error}");
+        Assert.True(beforeRepair.Length < result.Journal.Count, "the journal does not name the repair");
+        Assert.Contains(beforeRepair, line => line.Contains("claimed and not prepared", StringComparison.Ordinal));
+        Assert.Contains(beforeRepair, line => line.EndsWith("bank read through node 0: committed", StringComparison.Ordinal));
+        Assert.Contains(beforeRepair, line => line.EndsWith("bank read through node 2: committed", StringComparison.Ordinal));
+        Assert.NotEmpty(recorder.Containing("Claimed write intent on "));
+    }
+
+    /// <summary>
+    /// Node 1 stays alive, and its calls to and from node 2 fail from the claim of its next two-phase transaction. Node
+    /// 2 leads a written key and cannot ask node 1 for the session, so its check aborts the transaction at the anchor
+    /// and drops its claim there. Node 1 keeps the claims on the keys that it leads, because it answers for its session.
+    /// Its client sends the commit again all the time. After the links heal, the transaction has one outcome, every
+    /// account is read, and the balances add up.
+    /// </summary>
+    [Fact]
+    public async Task CutAfterClaimPlan_WithACoordinatorThatIsAlive_AbortsItsTransaction_AndTheBalancesAddUp()
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        using RecordingLogProvider recorder = new();
+        using ILoggerFactory loggerFactory = TestLogFactory.Create(output, LogLevel.Error, quietKommander: true, recorder: recorder);
+
+        PlanFile<KahunaActionKind> plan = PlanCorpus.Read<KahunaActionKind>(Path.Combine(CorpusDirectory, "live-coordinator-cut-off-after-the-claim.plan.txt"));
+        KahunaPlanMix mix = KahunaPlanMix.FromHeader(plan.Header);
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunPlanAsync((int)plan.Seed, plan.Actions, mix, loggerFactory, deadline.Token);
+        Report(output, (int)plan.Seed, mix, result, real.Elapsed);
+
+        string[] beforeHeal = [.. result.Journal.TakeWhile(line => !line.EndsWith("heal node 1", StringComparison.Ordinal))];
+
+        foreach (string line in result.Journal.Where(line => line.Contains("cut node", StringComparison.Ordinal)
+            || line.Contains("heal node", StringComparison.Ordinal)
+            || line.Contains("transfer H", StringComparison.Ordinal)
+            || line.Contains("bank read", StringComparison.Ordinal)))
+            output.WriteLine(line);
+
+        foreach ((_, string message) in recorder.Containing("rite intent on "))
+            output.WriteLine(message);
+
+        Assert.True(result.Passed, $"The plan failed with {result.Signature}: {result.Error}");
+        Assert.True(beforeHeal.Length < result.Journal.Count, "the journal does not name the heal");
+        Assert.Contains(beforeHeal, line => line.Contains("cut node 1 from node 2 after the claim", StringComparison.Ordinal));
+        Assert.DoesNotContain(result.Journal, line => line.Contains("crash node", StringComparison.Ordinal));
+        Assert.Contains(recorder.Containing("Claimed write intent on "), line => line.Message.Contains("no clear answer came from", StringComparison.Ordinal));
     }
 
     /// <summary>

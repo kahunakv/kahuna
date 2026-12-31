@@ -255,9 +255,13 @@ internal sealed class LocatorTransactionOperations
     /// <param name="Holder">The peer that holds the session, or null when no peer that answered holds it.</param>
     /// <param name="Reached">Without a holder: the peers that were not silent. One of them can also have failed at
     /// once, or run a version that gives no clear answer.</param>
-    /// <param name="Silent">Without a holder: whether a peer gave no answer in time, so it can hold the session.</param>
-    /// <param name="Absent">Every peer answered that it holds no session. The session is gone for good.</param>
-    private readonly record struct SessionSearch(string? Holder, List<string> Reached, bool Silent, bool Absent);
+    /// <param name="Unanswered">Without a holder: the peers that gave no clear answer, so one of them can hold the
+    /// session. Null when every peer answered that it holds no session: the session is then gone for good.</param>
+    private readonly record struct SessionSearch(string? Holder, List<string> Reached, List<UnansweredPeer>? Unanswered)
+    {
+        /// <summary>Whether a peer gave no answer in time.</summary>
+        public bool AnySilent => Unanswered is not null && Unanswered.Exists(static peer => peer.Silent);
+    }
 
     /// <summary>
     /// Asks every peer at the same time whether it holds the session of <paramref name="transactionId"/>, and returns
@@ -287,8 +291,7 @@ internal sealed class LocatorTransactionOperations
         }
 
         List<string> reached = new(asked.Count);
-        bool silent = false;
-        bool absent = true;
+        List<UnansweredPeer>? unanswered = null;
 
         await foreach (Task<(string Peer, KeyValueResponseType? Answer)> ended in Task.WhenEach(asked).ConfigureAwait(false))
         {
@@ -296,17 +299,16 @@ internal sealed class LocatorTransactionOperations
 
             // The questions still open end by themselves, at the latest at the limit.
             if (answer == KeyValueResponseType.Set)
-                return new SessionSearch(peer, [], Silent: false, Absent: false);
+                return new SessionSearch(peer, [], Unanswered: null);
 
-            absent &= answer == OperationRegistrar.SessionAbsent;
+            if (answer != OperationRegistrar.SessionAbsent)
+                (unanswered ??= []).Add(new UnansweredPeer(peer, Silent: answer is null));
 
-            if (answer is null)
-                silent = true;
-            else
+            if (answer is not null)
                 reached.Add(peer);
         }
 
-        return new SessionSearch(null, reached, silent, absent);
+        return new SessionSearch(null, reached, unanswered);
 
         // The type of the peer's answer, or null when it gave none in time.
         async Task<(string Peer, KeyValueResponseType? Answer)> AskForSessionAsync(string peer)
@@ -360,7 +362,7 @@ internal sealed class LocatorTransactionOperations
             return new SessionOffer<T>(served, PeerHeldSession: true, undecided);
         }
 
-        bool anyUndecided = search.Silent;
+        bool anyUndecided = search.AnySilent;
 
         foreach (string reached in search.Reached)
         {
@@ -1203,26 +1205,33 @@ internal sealed class LocatorTransactionOperations
     ///
     /// <para>This node answers from its own table when it holds the session or is the only node. Otherwise it asks
     /// its peers (<see cref="FindSessionAsync"/>). A peer that gives no clear answer in time can hold the session, and
-    /// the result is then <see cref="SessionPresence.Unknown"/>, unless another peer says that it holds it. A
-    /// standalone node has only its witnesses as peers and answers from its own table.</para>
+    /// the result is then <see cref="SessionPresence.Unanswered"/> with the names of those peers, unless another peer
+    /// says that it holds it. The result is <see cref="SessionPresence.Unknown"/> when this node stops before the
+    /// question ends. A standalone node has only its witnesses as peers and answers from its own table.</para>
     /// </summary>
-    internal async Task<SessionPresence> LocateSessionAsync(HLCTimestamp transactionId, CancellationToken cancellationToken)
+    internal async Task<SessionLocation> LocateSessionAsync(HLCTimestamp transactionId, CancellationToken cancellationToken)
     {
         if (OwnsSession(transactionId))
-            return SessionPresence.Present;
+            return new(SessionPresence.Present);
 
         if (!raft.Joined)
-            return SessionPresence.Absent;
+            return new(SessionPresence.Absent);
 
         if (cancellationToken.IsCancellationRequested)
-            return SessionPresence.Unknown;
+            return new(SessionPresence.Unknown);
 
         SessionSearch search = await FindSessionAsync(SessionProbeCoordinatorKey, transactionId, cancellationToken).ConfigureAwait(false);
 
         if (search.Holder is not null)
-            return SessionPresence.Present;
+            return new(SessionPresence.Present);
 
-        return search.Absent ? SessionPresence.Absent : SessionPresence.Unknown;
+        if (search.Unanswered is null)
+            return new(SessionPresence.Absent);
+
+        // The transport of a node that stops fails its open calls, and such a failure says nothing about the peer.
+        return cancellationToken.IsCancellationRequested
+            ? new(SessionPresence.Unknown)
+            : new(SessionPresence.Unanswered, search.Unanswered);
     }
 
     /// <summary>
