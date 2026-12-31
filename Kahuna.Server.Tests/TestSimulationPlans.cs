@@ -159,13 +159,40 @@ public sealed class TestSimulationPlans
         KahunaPlanResult result = await KahunaPlanRunner.RunGeneratedAsync(seed, 80, mix, null, deadline.Token);
         Report(output, seed, mix, result, real.Elapsed);
 
-        string? waits = result.Journal.FirstOrDefault(line => line.Contains("waiting writes: ", StringComparison.Ordinal));
-        output.WriteLine(waits ?? "no count of the waiting writes");
+        AssertRequestsWaited(seed, mix, result, "smoke-waiting");
+    }
+
+    /// <summary>
+    /// Transfers and reads of three accounts take their locks with a wait limit and have no read validation. The faults are
+    /// those of the plans above. With range moves some of the transfers write with a wait and take no lock, so both kinds
+    /// of requests stand in one queue. The balances then add up, no node lost a lock that its holder kept, and no node
+    /// holds a request that waits.
+    /// </summary>
+    [Theory]
+    [InlineData(203, false)]
+    [InlineData(204, true)]
+    public async Task GeneratedPlan_WithWaitingLockRequests_PassesEveryCheck_AndLeavesNoRequestThatWaits(int seed, bool rangeMoves)
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(6));
+
+        KahunaPlanMix mix = KahunaPlanMix.WaitingLocksOnly with { RangeMoves = rangeMoves, WaitingTransfers = rangeMoves };
+
+        Stopwatch real = Stopwatch.StartNew();
+        KahunaPlanResult result = await KahunaPlanRunner.RunGeneratedAsync(seed, 80, mix, null, deadline.Token);
+        Report(output, seed, mix, result, real.Elapsed);
+        AssertRequestsWaited(seed, mix, result, "smoke-waiting-locks");
+    }
+
+    /// <summary>Asserts that the run passed and that it covered requests that wait.</summary>
+    private void AssertRequestsWaited(int seed, KahunaPlanMix mix, KahunaPlanResult result, string name)
+    {
+        string? waits = result.Journal.FirstOrDefault(line => line.Contains("waiting requests: ", StringComparison.Ordinal));
+        output.WriteLine(waits ?? "no count of the waiting requests");
 
         if (!result.Passed)
-            Assert.Fail($"Seed {seed} failed with {result.Signature}: {result.Error}\nPlan: {WritePlan(seed, mix, result, "smoke-waiting")}");
+            Assert.Fail($"Seed {seed} failed with {result.Signature}: {result.Error}\nPlan: {WritePlan(seed, mix, result, name)}");
 
-        // A run in which no write waited checks nothing about them.
         Assert.NotNull(waits);
         Assert.DoesNotContain("at most 0 at once", waits, StringComparison.Ordinal);
     }

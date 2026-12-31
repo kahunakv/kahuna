@@ -578,16 +578,17 @@ internal sealed class RoutedLockOperations
         RangeLockMode mode,
         CancellationToken cancellationToken,
         string coordinatorKey = "",
-        TransactionOperationId operationId = default
+        TransactionOperationId operationId = default,
+        KeyValueIntentWait intentWait = default
     )
     {
         RegistrationRouting routing = ClassifyRegistration(transactionId, coordinatorKey, operationId);
         if (routing is RegistrationRouting.Legacy)
-            return locator.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken);
+            return locator.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken, intentWait);
         if (routing is RegistrationRouting.Malformed)
             return Task.FromResult((KeyValueResponseType.InvalidInput, HLCTimestamp.Zero));
 
-        return RegisterAndAcquireRangeLock(transactionId, coordinatorKey, operationId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken);
+        return RegisterAndAcquireRangeLock(transactionId, coordinatorKey, operationId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken, intentWait: intentWait);
     }
 
     /// <summary>
@@ -595,12 +596,15 @@ internal sealed class RoutedLockOperations
     /// the operation and, on a confirmed lock, records the range descriptor (bounds + mode) into the
     /// coordinator-owned lock set. A confirmed re-acquire at a different mode replaces the held mode, so a
     /// shared→exclusive upgrade or heartbeat renewal does not leave a duplicate descriptor.
+    ///
+    /// <para>The wait of <paramref name="intentWait"/> is not part of the identity of the operation: it changes when the
+    /// answer comes, and not what the operation does.</para>
     /// </summary>
     private async Task<(KeyValueResponseType, HLCTimestamp)> RegisterAndAcquireRangeLock(
         HLCTimestamp transactionId, string coordinatorKey, TransactionOperationId operationId, string prefix,
         string? startKey, bool startInclusive, string? endKey, bool endInclusive, int expiresMs,
         KeyValueDurability durability, RangeLockMode mode, CancellationToken cancellationToken,
-        Func<Task>? afterSnapshot = null)
+        Func<Task>? afterSnapshot = null, KeyValueIntentWait intentWait = default)
     {
         (OperationRegistrationOutcome outcome, KeyValueResponseType cachedType, _, _, _, TransactionConflictPolicy sessionPolicy) =
             await LocateAndBeginOperation(coordinatorKey, transactionId, operationId, OperationKind.RangeLock,
@@ -649,7 +653,7 @@ internal sealed class RoutedLockOperations
         {
             using (SessionRegisteredScope.Enter())
             using (LockGrantScope.Begin(out grants))
-                (type, holder) = await locator.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, afterSnapshot, cancellationToken);
+                (type, holder) = await locator.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, afterSnapshot, cancellationToken, intentWait);
         }
         catch
         {

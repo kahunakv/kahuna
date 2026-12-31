@@ -272,7 +272,8 @@ public partial class GrpcInterNodeCommunication
         int expiresMs,
         KeyValueDurability durability,
         RangeLockMode mode,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        KeyValueIntentWait intentWait = default
     )
     {
         GrpcServerBatcher batcher = GetSharedBatcher(node);
@@ -289,6 +290,8 @@ public partial class GrpcInterNodeCommunication
             Durability            = (GrpcKeyValueDurability)durability,
             Mode                  = (GrpcRangeLockMode)mode,
             SessionRegistered     = SessionRegisteredScope.IsActive,
+            IntentWaitMs          = intentWait.LimitMs,
+            IntentWaitHoldsLocks  = intentWait.HoldsLocks,
         };
 
         if (startKey is not null) request.StartKey = startKey;

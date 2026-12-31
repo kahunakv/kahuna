@@ -5,6 +5,7 @@ using Kommander;
 using Kommander.Time;
 
 using Kahuna.Utils;
+using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
@@ -453,16 +454,113 @@ internal sealed class LocalLockOperations
         string? endKey,   bool endInclusive,
         int expiresMs,
         KeyValueDurability durability
-    ) => TryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, RangeLockMode.Exclusive);
+    ) => TryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, RangeLockMode.Exclusive, KeyValueIntentWait.None, CancellationToken.None);
 
-    public async Task<(KeyValueResponseType, HLCTimestamp HolderTransactionId)> TryAcquireRangeLock(
+    /// <summary>
+    /// Acquires a range lock on this node. A request on one key that asks for a wait can wait here until its key is free
+    /// (see <see cref="KeyValueIntentWait"/>).
+    ///
+    /// <para>The acquire always comes first, and never waits for a transaction that still runs. When it is refused for a
+    /// reason that ends, a check of the same request is parked on the actor of the key. The answer
+    /// <see cref="KeyValueResponseType.NotApplied"/> says that the key is free now, or that the time is over before the
+    /// request met a holder: the caller asks again from the start. The lock is only ever granted to a request that is on
+    /// its way now, so a cancel during the wait cannot leave a lock behind.</para>
+    /// </summary>
+    internal async Task<(KeyValueResponseType, HLCTimestamp HolderTransactionId)> TryAcquireRangeLock(
         HLCTimestamp transactionId,
         string prefix,
         string? startKey, bool startInclusive,
         string? endKey,   bool endInclusive,
         int expiresMs,
         KeyValueDurability durability,
-        RangeLockMode mode
+        RangeLockMode mode,
+        KeyValueIntentWait intentWait,
+        CancellationToken cancellationToken
+    )
+    {
+        if (intentWait.IsEnabled && !RangeLockChecks.CanWait(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, mode))
+            intentWait = KeyValueIntentWait.None;
+
+        long started = intentWait.IsEnabled ? clock.TickCount64 : 0;
+
+        KeyValueRequest request = RentRangeLockAcquire(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, intentWait);
+
+        KeyValueResponseType type;
+        HLCTimestamp holder;
+        bool endsByItself;
+
+        try
+        {
+            (type, holder, endsByItself) = await AcquireRangeLockWithWait(request, transactionId, durability, clock.TickCount64 + AcquireLockWaitMs);
+        }
+        finally
+        {
+            KeyValueRequestPool.Return(request);
+        }
+
+        if (!intentWait.IsEnabled || !endsByItself)
+            return (type, holder);
+
+        long remainingMs = Math.Min(intentWait.LimitMs, runtime.Configuration.MaxIntentWaitMs) - (clock.TickCount64 - started);
+
+        // The refusal can come from an earlier request in the queue alone. The caller asks once more without a wait, and
+        // gets the answer of the holders of the key.
+        if (remainingMs <= 0)
+            return (KeyValueResponseType.NotApplied, HLCTimestamp.Zero);
+
+        // A cancel ends the wait of the caller here. The actor still answers the check, so the task that asks it keeps the
+        // pooled request until then.
+        return await WaitUntilRangeLockIsFree(
+            transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, intentWait with { LimitMs = (int)remainingMs })
+            .WaitAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Asks the actor of the key for a check of the request, which it holds until the key is free
+    /// (<see cref="LockWaitHandler"/>). Answers <see cref="KeyValueResponseType.NotApplied"/> when the caller can ask for the
+    /// lock again, or the refusal that the caller gets when the wait is over.
+    /// </summary>
+    private async Task<(KeyValueResponseType, HLCTimestamp)> WaitUntilRangeLockIsFree(
+        HLCTimestamp transactionId,
+        string prefix,
+        string? startKey, bool startInclusive,
+        string? endKey,   bool endInclusive,
+        int expiresMs,
+        KeyValueDurability durability,
+        RangeLockMode mode,
+        KeyValueIntentWait intentWait
+    )
+    {
+        KeyValueRequest check = RentRangeLockAcquire(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, intentWait);
+        check.CheckOnly = true;
+
+        try
+        {
+            KeyValueResponse? response = await AskKeyValueActor(
+                durability == KeyValueDurability.Ephemeral ? ephemeralKeyValuesRouter : persistentKeyValuesRouter, check);
+
+            return response switch
+            {
+                null => (KeyValueResponseType.Errored, HLCTimestamp.Zero),
+                { Type: KeyValueResponseType.WaitingForReplication } => (KeyValueResponseType.MustRetry, HLCTimestamp.Zero),
+                _ => (response.Type, response.HolderTransactionId)
+            };
+        }
+        finally
+        {
+            KeyValueRequestPool.Return(check);
+        }
+    }
+
+    private static KeyValueRequest RentRangeLockAcquire(
+        HLCTimestamp transactionId,
+        string prefix,
+        string? startKey, bool startInclusive,
+        string? endKey,   bool endInclusive,
+        int expiresMs,
+        KeyValueDurability durability,
+        RangeLockMode mode,
+        KeyValueIntentWait intentWait
     )
     {
         KeyValueRequest request = KeyValueRequestPool.Rent(
@@ -488,15 +586,9 @@ internal sealed class LocalLockOperations
         request.EndInclusive   = endInclusive;
         request.RangeLockMode  = mode;
         request.SessionRegistered = SessionRegisteredScope.IsActive;
+        request.IntentWait     = intentWait;
 
-        try
-        {
-            return await AcquireRangeLockWithWait(request, transactionId, durability, clock.TickCount64 + AcquireLockWaitMs);
-        }
-        finally
-        {
-            KeyValueRequestPool.Return(request);
-        }
+        return request;
     }
 
     /// <summary>
@@ -509,8 +601,11 @@ internal sealed class LocalLockOperations
     /// resolution lands instead of after the deferred-settlement backlog reaches them. Each helping round that
     /// settles something earns an immediate retry; the whole acquire is bounded by <paramref name="deadline"/>.
     /// Exhausting either budget yields <see cref="KeyValueResponseType.MustRetry"/>, never a decided outcome.
+    ///
+    /// <para><c>EndsByItself</c> says whether a holder of a covered key refused the request, so that a wait for the key can
+    /// change the answer.</para>
     /// </summary>
-    private async Task<(KeyValueResponseType, HLCTimestamp)> AcquireRangeLockWithWait(
+    private async Task<(KeyValueResponseType Type, HLCTimestamp Holder, bool EndsByItself)> AcquireRangeLockWithWait(
         KeyValueRequest request, HLCTimestamp transactionId, KeyValueDurability durability, long deadline)
     {
         LazyRetryDelays retryDelays = new(TimeSpan.FromMilliseconds(1), MaxRetries);
@@ -526,7 +621,7 @@ internal sealed class LocalLockOperations
                 response = await AskKeyValueActor(persistentKeyValuesRouter, request);
 
             if (response is null)
-                return (KeyValueResponseType.Errored, HLCTimestamp.Zero);
+                return (KeyValueResponseType.Errored, HLCTimestamp.Zero, false);
 
             List<string>? blockingKeys = response.BlockingKeys;
 
@@ -546,7 +641,7 @@ internal sealed class LocalLockOperations
             }
 
             if (response.Type != KeyValueResponseType.WaitingForReplication)
-                return (response.Type, response.HolderTransactionId);
+                return (response.Type, response.HolderTransactionId, response.Type == KeyValueResponseType.AlreadyLocked);
 
             // The actor named the keys it waits behind: settle their decided holders now. A round that settled
             // nothing (the holder is genuinely undecided, or another helper got there first) falls through to
@@ -576,13 +671,13 @@ internal sealed class LocalLockOperations
                     if (clock.TickCount64 < deadline)
                         continue;
 
-                    return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero);
+                    return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero, true);
                 }
             }
 
             Transactions.DurableTransactionMetrics.AddKvRetryWait("TryAcquireRangeLock_4686");
             if (!retryDelays.TryNext(out TimeSpan delay) || clock.TickCount64 >= deadline)
-                return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero);
+                return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero, true);
 
             await clock.Delay(delay);
         }

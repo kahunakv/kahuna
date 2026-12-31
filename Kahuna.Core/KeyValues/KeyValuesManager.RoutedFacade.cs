@@ -271,9 +271,10 @@ internal sealed partial class KeyValuesManager
         RangeLockMode mode,
         CancellationToken cancellationToken,
         string coordinatorKey = "",
-        TransactionOperationId operationId = default
+        TransactionOperationId operationId = default,
+        KeyValueIntentWait intentWait = default
     ) =>
-        routedLocks.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken, coordinatorKey, operationId);
+        routedLocks.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken, coordinatorKey, operationId, intentWait);
 
     internal Task<(KeyValueResponseType, HLCTimestamp)> RegisterAndAcquireRangeLockWithHook(
         HLCTimestamp transactionId, string coordinatorKey, TransactionOperationId operationId, string prefix,

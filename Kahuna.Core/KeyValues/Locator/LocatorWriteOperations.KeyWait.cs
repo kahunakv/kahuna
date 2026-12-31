@@ -218,7 +218,7 @@ internal sealed partial class LocatorWriteOperations
 
         if (refusal == KeyValueResponseType.MustRetry && ParkedWriteCheck.MustGiveWay(check.IntentWaitHoldsLocks, check.TransactionId, holder))
         {
-            WriteWaitMetrics.RecordExit(WriteWaitExit.WaitDie);
+            WriteWaitMetrics.Writes.RecordExit(WriteWaitExit.WaitDie);
             return null;
         }
 

@@ -202,7 +202,8 @@ internal sealed class KeyValueContext
     /// <summary>The transactional reads parked on this actor behind live write intents of other transactions.</summary>
     internal Handlers.IntentWaitRegistry IntentWaits { get; }
 
-    /// <summary>The checks of refused transactional writes parked on this actor until their keys are free.</summary>
+    /// <summary>The checks of refused transactional writes and range lock requests parked on this actor until their keys are
+    /// free.</summary>
     internal Handlers.WriteWaitRegistry WriteWaits { get; }
 
     // Resident entries whose head or intents changed during the current actor turn, each queued once (see

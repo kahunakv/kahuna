@@ -846,6 +846,13 @@ message GrpcTryAcquireExclusiveRangeLockRequest {
   // the session of its transaction. The granting node then marks the range lock as one whose owner has a session.
   // A node that predates the field sends false.
   bool   SessionRegistered      = 15;
+  // Most milliseconds a Shared or Exclusive request on one key may wait on the server for the key. Zero: no wait. An
+  // older receiver ignores it and answers at once. A node that receives the request from another node can answer
+  // TYPE_NOT_APPLIED: the key is free now, and the node that started the request sends it again.
+  int32  IntentWaitMs           = 16;
+  // Whether the transaction already holds a write intent or a lock: such a transaction does not wait for an older one,
+  // and never goes behind a request that waits.
+  bool   IntentWaitHoldsLocks   = 17;
 }
 
 message GrpcTryAcquireExclusiveRangeLockResponse {

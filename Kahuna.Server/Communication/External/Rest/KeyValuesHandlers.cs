@@ -690,7 +690,8 @@ public static class KeyValuesHandlers
                 request.Mode,
                 cancellationToken,
                 request.CoordinatorKey ?? "",
-                new TransactionOperationId(request.OperationIdHigh, request.OperationIdLow)
+                new TransactionOperationId(request.OperationIdHigh, request.OperationIdLow),
+                new KeyValueIntentWait(request.IntentWaitMs, request.IntentWaitHoldsLocks)
             );
 
             return new KahunaKeyValueLockResponse { Type = type, HolderTransactionId = holder };

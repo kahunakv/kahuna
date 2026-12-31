@@ -232,6 +232,8 @@ time. The next one runs when the first one released the key, or 20 ms after a wa
 that finds the key free takes it and does not queue. A write that reached its limit goes to the end of the queue when
 the caller sends it again.
 
+The [lock requests that wait for the key](#lock-requests-that-wait-for-their-key) stand in the same queue.
+
 ### Deadlocks
 
 Two transactions can each hold a key that the other one wants. A transaction that holds locks therefore does not wait
@@ -254,9 +256,9 @@ most for the limit.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `MaxIntentWaitMs` | 1,000 | Cap of every wait. Zero turns the waits of reads and writes off. |
-| `MaxParkedWritesPerKey` | 64 | Most writes that wait on one key. |
-| `MaxParkedWritesPerActor` | 4,096 | Most writes that wait on one key-value actor. |
+| `MaxIntentWaitMs` | 1,000 | Cap of every wait. Zero turns the waits of reads, writes and lock requests off. |
+| `MaxParkedWritesPerKey` | 64 | Most writes and lock requests, together, that wait on one key. |
+| `MaxParkedWritesPerActor` | 4,096 | Most writes and lock requests, together, that wait on one key-value actor. |
 
 A write over a bound does not wait and gets its refusal.
 
@@ -270,6 +272,73 @@ A write over a bound does not wait and gets its refusal.
 `refused` is a final answer, such as `NotSet`. `wait_die` is a transaction that holds locks and met an older holder.
 `moved` is a check whose node no longer leads the key.
 
+## Lock requests that wait for their key
+
+A range lock request answers `AlreadyLocked` at once when another transaction holds the range. A `Shared` or `Exclusive`
+request on one key, with equal inclusive bounds, can wait on the server instead. The request carries the wait:
+
+| gRPC field | REST field | Meaning |
+|---|---|---|
+| `IntentWaitMs` | `intentWaitMs` | Most milliseconds the request may wait. Zero: no wait. |
+| `IntentWaitHoldsLocks` | `intentWaitHoldsLocks` | The transaction already holds a write intent or a lock on some key. |
+
+In .NET the fields are one `KeyValueIntentWait` parameter of `IKahuna.LocateAndTryAcquireRangeLock`. `MaxIntentWaitMs`
+cuts a larger limit. The server ignores the wait on a request over more than one key, on a `WriteFence`, and on a request
+outside a transaction. The .NET client takes range locks for scans only, so it has no parameter for the wait.
+
+### Lock answers
+
+- When the key is free, the server takes the lock and answers `Locked`.
+- When the limit passes, the answer is the refusal of a request without a wait, with the holder of that moment. A request
+  that only the queue held back takes the lock at its limit.
+- When the leader of the key changes, or a split or a merge moves the key, the answer is `MustRetry` without a holder. The
+  caller sends the request again, and it goes to the new leader.
+
+### Lock order
+
+Waiting lock requests and waiting writes of one key stand in one queue, in the order in which they arrived.
+
+- A `Shared` request that arrives while an `Exclusive` request or a write waits goes behind it. New readers therefore
+  cannot keep a writer out.
+- `Shared` requests next to each other take the lock together.
+- A caller that was told that the key is free and lost it to a request that did not wait keeps its place for half a
+  second.
+
+Some requests do not go behind the requests that wait:
+
+- A request of a transaction that holds a lock or a write.
+- A request without a wait, a request over more than one key, and the `WriteFence` of a split or a merge.
+- A locked read of the batched probe.
+- A request that finds no room in the queue.
+
+### Lock deadlocks
+
+The rule for a holder is the rule of the writes: a transaction that holds locks does not wait for an older holder. It gets
+`AlreadyLocked` at once. When an older transaction takes the key while such a request waits, the request ends in the same
+way.
+
+A place in the queue is a second kind of wait, and the comparison with the holder does not see it. For example, T3 is
+older than T1. T3 has a `Shared` lock on B, T1 has a lock on A, and T2 waits for an `Exclusive` lock on B. T1 asks for a
+`Shared` lock on B, and T3 asks for A. If T1 went behind T2, T1 would wait for T2, T2 for T3, and T3 for T1. Only a
+transaction that holds nothing goes behind a waiting request, because no transaction can wait for it.
+
+The caller must set `IntentWaitHoldsLocks` correctly. The server corrects a wrong `false` only when the transaction already
+has a lock or a write on the same key, such as at the upgrade of a `Shared` lock. A caller that sends several lock
+requests of one transaction at the same time must set it on all of them, because one request can have its lock while
+another one waits.
+
+### End of a lock wait
+
+The leader of the key holds only a check, and takes no lock for a request that waits. A caller that cancels therefore
+leaves no lock. The leader learns of the end of a holder in one of two ways:
+
+- A commit, a rollback, and a released lock wake the queue at once.
+- A lease that ends, a holder whose session is lost, and a lock over a wider range that a new holder takes wake nothing.
+  The leader looks at the key again every 50 ms while a request waits for a lock.
+
+The metrics are `kahuna.kv.lock_wait.parked`, `kahuna.kv.lock_wait.waiting`, `kahuna.kv.lock_wait.exits` and
+`kahuna.kv.lock_wait.duration`, with the meaning of the metrics of the writes.
+
 ## Failure and regression coverage
 
 `Aborted` is terminal for that transaction and requires a new transaction. `MustRetry` is an
@@ -282,5 +351,6 @@ The edge cases above are exercised by `TestEarlyWriteConflictAbort`, `TestSupers
 `TestPointLockOverCommittedUnsettledWrite`, `TestRangeLockOverDecidedIntent`,
 `TestLeaderChangeLostStaging`, and `TestRangeLockLeaseHandoff` in `Kahuna.Server.Tests`. The read floor
 is exercised by `TestTransactionalReadFloor`, `TestReadFloorRefresh`, `TestReadFloorRefreshCluster` and
-`TestWholeRegisteredReadCluster`. Waiting writes are exercised by `TestWriteWait`, `TestWriteWaitCluster`,
-`TestWriteWaitRegistry`, and the simulation plans with waiting transfers in `TestSimulationPlans`.
+`TestWholeRegisteredReadCluster`. Waiting writes are exercised by `TestWriteWait` and `TestWriteWaitCluster`, waiting
+lock requests by `TestLockWait` and `TestLockWaitCluster`, and both by `TestWriteWaitRegistry` and by the simulation plans
+with waiting transfers and waiting lock requests in `TestSimulationPlans`.

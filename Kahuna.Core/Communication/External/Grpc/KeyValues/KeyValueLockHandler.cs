@@ -272,7 +272,8 @@ internal sealed class KeyValueLockHandler
             (RangeLockMode)request.Mode,
             context.CancellationToken,
             request.CoordinatorKey,
-            new TransactionOperationId(request.OperationIdHigh, request.OperationIdLow)
+            new TransactionOperationId(request.OperationIdHigh, request.OperationIdLow),
+            new KeyValueIntentWait(request.IntentWaitMs, request.IntentWaitHoldsLocks)
         );
 
         GrpcTryAcquireExclusiveRangeLockResponse response = new()

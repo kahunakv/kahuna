@@ -350,7 +350,8 @@ off. `KAHUNA_DST_STAGED=1` or `0` sets it for every seed. The end of the test ou
 commits took the staged round and how they ended.
 
 `KAHUNA_DST_WAITING_TRANSFERS_ONLY=1` runs only transfers whose writes wait for their key on the leader, with the
-node, call and range faults. The end of the test output tells how the waits ended.
+node, call and range faults. With `KAHUNA_DST_WAITING_LOCKS_ONLY=1` a part of these transfers takes range locks that
+wait, and has no read validation. The end of the test output tells how the waits ended.
 
 A seed search writes its plans, journals and shrunk plans to `Kahuna.Server.Tests/TestResults/dst`.
 

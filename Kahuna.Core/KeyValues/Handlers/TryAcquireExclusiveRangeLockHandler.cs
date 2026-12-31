@@ -76,6 +76,16 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
         // looks up for a key, so a prefix spelled with or without a trailing slash guards the same keys.
         string keySpace = KeyValueKeySpace.OfPrefix(message.Key);
 
+        // A request that may wait gives way to the earlier ones that wait for the key. Without room in the queue it cannot
+        // stand behind them, and is served as a request without a wait.
+        if (message.IntentWait.IsEnabled && context.WriteWaits.Any)
+        {
+            HLCTimestamp ahead = AheadInLine(message, HoldsLocks(message, keySpace));
+
+            if (ahead != HLCTimestamp.Zero && context.WriteWaits.HasRoom(message.StartKey!))
+                return KeyValueResponse.Denied(KeyValueResponseType.AlreadyLocked, ahead);
+        }
+
         // Prune abandoned expired range locks on the way in so they neither block a fresh acquire
         // nor accumulate on a hot key space; drop the bucket entirely once it holds no live locks.
         if (context.LocksByRange.TryGetValue(keySpace, out List<KeyValueRangeLock>? existingLocks)
@@ -131,13 +141,10 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
 
                 // The coordinator's own renewal is not registered on the session; it keeps the mark.
                 existing.SessionRegistered |= message.SessionRegistered;
+                ReportPointLock(message);
                 return KeyValueStaticResponses.LockedResponse;
             }
 
-            // Conflict check: S∩S coexist; a WriteFence coexists with S in both directions (the fence
-            // blocks writers through the write-path check, not through reader exclusion, and a reader's
-            // Shared lock must not starve a split's quiesce); every pairing involving X conflicts, and
-            // two WriteFences conflict (two concurrent splits over one range must serialize).
             foreach (KeyValueRangeLock existing in existingLocks)
             {
                 if (existing.TransactionId == message.TransactionId)
@@ -146,14 +153,8 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
                 if (!RangeLockChecks.IsLive(context, existing, currentTime))
                     continue; // expired, or orphaned past the session-owned ceiling
 
-                if (message.RangeLockMode == RangeLockMode.Shared && existing.Mode == RangeLockMode.Shared)
-                    continue; // S∩S always compatible
-
-                if (message.RangeLockMode == RangeLockMode.WriteFence && existing.Mode == RangeLockMode.Shared)
-                    continue; // a fence tolerates readers
-
-                if (message.RangeLockMode == RangeLockMode.Shared && existing.Mode == RangeLockMode.WriteFence)
-                    continue; // readers tolerate a fence
+                if (!RangeLockChecks.ModesConflict(message.RangeLockMode, existing.Mode))
+                    continue;
 
                 if (RangeLockChecks.RangesOverlap(message.StartKey, message.StartInclusive, message.EndKey, message.EndInclusive,
                         existing.StartKey, existing.StartInclusive, existing.EndKey, existing.EndInclusive))
@@ -212,8 +213,109 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
         }
 
         locks.Add(rangeLock);
+        ReportPointLock(message);
 
         return KeyValueStaticResponses.LockedResponse;
+    }
+
+    /// <summary>Tells the queue of the key that a lock on that key alone was taken or renewed.</summary>
+    private void ReportPointLock(KeyValueRequest message)
+    {
+        if (context.WriteWaits.Any
+            && RangeLockChecks.IsOneKey(message.StartKey, message.StartInclusive, message.EndKey, message.EndInclusive))
+            context.WriteWaits.PointLockTaken(message.StartKey, message.TransactionId, message.RangeLockMode == RangeLockMode.Shared);
+    }
+
+    /// <summary>
+    /// The transaction that a request on one key has to go behind in the queue of the key, or Zero. A transaction that
+    /// holds something never goes behind a waiting request, because another transaction can already wait for it.
+    /// </summary>
+    internal HLCTimestamp AheadInLine(KeyValueRequest message, bool holdsLocks) =>
+        holdsLocks || !context.WriteWaits.Any
+            ? HLCTimestamp.Zero
+            : context.WriteWaits.AheadInLine(message.StartKey!, message.TransactionId, message.RangeLockMode == RangeLockMode.Shared);
+
+    /// <summary>
+    /// Whether the transaction of a request on one key holds a lock or a write: the caller says so, or this actor sees one
+    /// on the key itself. The second case protects the upgrade of a Shared lock and a repeated request when the caller
+    /// does not count its own lock on the key.
+    /// </summary>
+    internal bool HoldsLocks(KeyValueRequest message, string keySpace)
+    {
+        if (message.IntentWait.HoldsLocks)
+            return true;
+
+        string key = message.StartKey!;
+
+        if (context.LocksByRange.TryGetValue(keySpace, out List<KeyValueRangeLock>? locks))
+        {
+            foreach (KeyValueRangeLock held in locks)
+            {
+                if (held.TransactionId == message.TransactionId && RangeLockChecks.KeyInRange(key, held))
+                    return true;
+            }
+        }
+
+        return context.Store.TryGetValue(key, out KeyValueEntry? entry) && entry.WriteIntent?.TransactionId == message.TransactionId;
+    }
+
+    /// <summary>
+    /// What refuses a Shared or Exclusive request on one key now, or null when the request would be granted. Takes no lock
+    /// and places no intent. Among several holders it names the oldest one: a transaction that must not wait for an older
+    /// holder then learns of it, whichever of the holders came first.
+    /// </summary>
+    internal LockRefusal? Check(KeyValueRequest message, string keySpace)
+    {
+        HLCTimestamp currentTime = context.Raft.HybridLogicalClock.TrySendOrLocalEvent(context.Raft.GetLocalNodeId());
+        string key = message.StartKey!;
+
+        KeyValueRangeLock? oldest = null;
+
+        if (context.LocksByRange.TryGetValue(keySpace, out List<KeyValueRangeLock>? locks))
+        {
+            foreach (KeyValueRangeLock held in locks)
+            {
+                if (held.TransactionId == message.TransactionId
+                    || !RangeLockChecks.ModesConflict(message.RangeLockMode, held.Mode)
+                    || !RangeLockChecks.KeyInRange(key, held)
+                    || !RangeLockChecks.IsLive(context, held, currentTime))
+                    continue;
+
+                KeyValueOrphanedRangeLock.StartCheckIfDue(context, keySpace, message.Durability, held);
+
+                if (oldest is null || held.TransactionId.CompareTo(oldest.TransactionId) < 0)
+                    oldest = held;
+            }
+        }
+
+        if (oldest is not null)
+            return new(KeyValueResponseType.AlreadyLocked, oldest.TransactionId, WriteWaitReason.ScopedLock);
+
+        if (!context.Store.TryGetValue(key, out KeyValueEntry? entry))
+        {
+            return UndecidedDurableWriter(key, message) is { } durable
+                ? new(KeyValueResponseType.WaitingForReplication, durable.TransactionId, WriteWaitReason.DurableIntent)
+                : null;
+        }
+
+        switch (ClassifyForeignWriter(key, entry, message, currentTime, out HLCTimestamp holder))
+        {
+            case ForeignWriter.ReplicationInFlight:
+                return new(KeyValueResponseType.WaitingForReplication, HLCTimestamp.Zero, WriteWaitReason.Replication);
+
+            // A Shared lock is granted over it.
+            case ForeignWriter.DecidedUnsettled when message.RangeLockMode == RangeLockMode.Exclusive:
+                return new(KeyValueResponseType.WaitingForReplication, holder, WriteWaitReason.Intent, HolderDecided: true);
+
+            case ForeignWriter.Undecided:
+                return new(KeyValueResponseType.AlreadyLocked, holder, WriteWaitReason.Intent);
+
+            case ForeignWriter.UndecidedDurable:
+                return new(KeyValueResponseType.WaitingForReplication, holder, WriteWaitReason.DurableIntent);
+
+            default:
+                return null;
+        }
     }
 
     /// <summary>
@@ -429,9 +531,7 @@ internal sealed class TryAcquireExclusiveRangeLockHandler : BaseHandler
     /// </summary>
     private KeyValueResponse? DurableWriterOnPointLock(KeyValueRequest message)
     {
-        if (message.StartKey is null || message.EndKey is null
-            || !message.StartInclusive || !message.EndInclusive
-            || !string.Equals(message.StartKey, message.EndKey, StringComparison.Ordinal)
+        if (!RangeLockChecks.IsOneKey(message.StartKey, message.StartInclusive, message.EndKey, message.EndInclusive)
             || context.Store.TryGetValue(message.StartKey, out _))
             return null;
 

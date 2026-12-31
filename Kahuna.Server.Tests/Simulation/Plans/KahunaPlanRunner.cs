@@ -294,16 +294,16 @@ internal static class KahunaPlanRunner
                 state.SplitPoints = written.Length > 0 ? written : [RangedKeySpace + "/m"];
             }
 
-            if (mix.LockedAppends)
+            if (mix.LockedAppends || mix.WaitingLocks)
                 cluster.Invariants.HeldRangeLocks = client.HeldRangeLocks;
 
             if (mix.Bank)
                 await client.SetUpBankAsync(mix.Accounts, 100, cancellationToken).ConfigureAwait(false);
 
-            WaitingWrites waitingWrites = new();
+            WaitingRequests waitingRequests = new();
 
-            if (mix.WaitingTransfers)
-                cluster.AddStepCheck(waitingWrites.CountAsync);
+            if (mix.WaitingTransfers || mix.WaitingLocks)
+                cluster.AddStepCheck(waitingRequests.CountAsync);
 
             if (mix is { RangeMoves: true, StagedCommits: true })
                 await SpreadRangedKeySpaceAsync(cluster, client, mix, cancellationToken).ConfigureAwait(false);
@@ -330,8 +330,8 @@ internal static class KahunaPlanRunner
             await cluster.WaitForConvergenceAsync(ConvergenceSteps, cancellationToken).ConfigureAwait(false);
             state.CheckCrashedTransactions(cluster);
 
-            if (mix.WaitingTransfers)
-                waitingWrites.CheckNoneLeft(cluster);
+            if (mix.WaitingTransfers || mix.WaitingLocks)
+                waitingRequests.CheckNoneLeft(cluster);
 
             if (beforeFinalReads is not null)
                 await beforeFinalReads(cluster, started, cancellationToken).ConfigureAwait(false);
@@ -626,16 +626,28 @@ internal static class KahunaPlanRunner
     /// <summary>
     /// Starts three transfers that meet, each through another node. Two of them move money between the same accounts in
     /// opposite directions, so each can hold the account that the other one waits for. The third one starts from the
-    /// account of the first. The first two hold what they wrote for some simulated time, so the others wait in that time.
+    /// account of the first. The first two hold their first account for some simulated time, so the others wait in that
+    /// time. The mix says whether they write or lock with a wait, or every second one of them each.
     /// </summary>
-    private static void StartWaitingTransfers(KahunaSimulationCluster cluster, SimulationClient client, int target, int from, int to)
+    private static void StartWaitingTransfers(
+        KahunaSimulationCluster cluster, SimulationClient client, KahunaPlanMix mix, int target, int from, int to)
     {
         int accounts = client.Accounts.Count;
         int nodes = cluster.NodeCount;
 
-        client.Start(() => client.WaitingTransferAsync(target, from, to, 10, 200));
-        client.Start(() => client.WaitingTransferAsync((target + 1) % nodes, to, from, 10, 100));
-        client.Start(() => client.WaitingTransferAsync((target + 2) % nodes, from, (to + 1) % accounts, 10, 0));
+        StartOne(0, from, to, 200);
+        StartOne(1, to, from, 100);
+        StartOne(2, from, (to + 1) % accounts, 0);
+
+        void StartOne(int index, int payer, int payee, int hold)
+        {
+            int through = (target + index) % nodes;
+
+            if (mix.WaitingLocks && (!mix.WaitingTransfers || (from + index) % 2 == 0))
+                client.Start(() => client.LockingTransferAsync(through, payer, payee, 10, hold));
+            else
+                client.Start(() => client.WaitingTransferAsync(through, payer, payee, 10, hold));
+        }
     }
 
     /// <summary>
@@ -777,17 +789,17 @@ internal static class KahunaPlanRunner
                     int from = (value / 16) % client.Accounts.Count;
                     int to = (value % 16) % client.Accounts.Count;
 
-                    if (!mix.WaitingTransfers)
+                    if (!mix.WaitingTransfers && !mix.WaitingLocks)
                         client.Start(() => client.TransferAsync(target, from, to, 10));
                     else
-                        StartWaitingTransfers(cluster, client, target, from, to);
+                        StartWaitingTransfers(cluster, client, mix, target, from, to);
                 }
 
                 break;
 
             case KahunaActionKind.BankRead:
                 if (client.Accounts.Count > 0)
-                    client.Start(() => client.BankReadAsync(target, mix.WaitingTransfers ? 200 : 0));
+                    client.Start(() => client.BankReadAsync(target, mix.WaitingTransfers || mix.WaitingLocks ? 200 : 0, mix.WaitingLocks));
                 break;
 
             case KahunaActionKind.SnapshotWrite:

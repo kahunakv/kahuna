@@ -19,11 +19,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Kahuna.Server.Tests;
 
 /// <summary>
-/// The queue of write checks that wait for one key (<see cref="WriteWaitRegistry"/>): which signal runs which check, the
+/// The queue of checks that wait for one key (<see cref="WriteWaitRegistry"/>): which signal runs which check, the
 /// turn order, one answer for each check, and no run without a change of the key or a due time. The tests drive the
 /// registry without an actor, and record the messages that a check sends instead of a delivery.
 /// </summary>
-public sealed class TestWriteWaitRegistry : RaftTrackingTest
+public sealed partial class TestWriteWaitRegistry : RaftTrackingTest
 {
     private const string Key = "ww/a";
 
@@ -186,7 +186,7 @@ public sealed class TestWriteWaitRegistry : RaftTrackingTest
         Parked parked = Park(context, FirstWriter, WriteWaitReason.Intent, Holder, limitMs: 60);
 
         await UntilAsync(() => parked.Messages.Any(message => message.WriteWaitSignal == WriteWaitSignal.Limit));
-        Assert.Same(parked.Check, parked.Messages.First(message => message.WriteWaitSignal == WriteWaitSignal.Limit).ParkedWrite);
+        Assert.Same(parked.Check, parked.Messages.First(message => message.WriteWaitSignal == WriteWaitSignal.Limit).ParkedCheck);
     }
 
     // ── the order ────────────────────────────────────────────────────────────
@@ -416,7 +416,7 @@ public sealed class TestWriteWaitRegistry : RaftTrackingTest
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
-    private sealed record Parked(ParkedWriteCheck Check, ConcurrentQueue<KeyValueRequest> Messages)
+    private sealed record Parked(ParkedKeyCheck Check, ConcurrentQueue<KeyValueRequest> Messages)
     {
         internal IEnumerable<KeyValueRequest> Runs => Messages.Where(message => message.WriteWaitSignal == WriteWaitSignal.Run);
 

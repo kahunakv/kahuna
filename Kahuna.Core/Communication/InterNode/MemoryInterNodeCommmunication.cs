@@ -1383,7 +1383,8 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
         int expiresMs,
         KeyValueDurability durability,
         RangeLockMode mode,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        KeyValueIntentWait intentWait = default
     )
     {
         // Pass the caller's token so an injected delay can honor the renewal-sweep deadline (a slow
@@ -1399,7 +1400,7 @@ public class MemoryInterNodeCommmunication : IInterNodeCommunication
                 node,
                 nameof(TryAcquireRangeLock),
                 kahunaNode,
-                target => target.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken),
+                target => target.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken, intentWait: intentWait),
                 static () => UnansweredResults.TryAcquireRangeLock,
                 cancellationToken);
         }

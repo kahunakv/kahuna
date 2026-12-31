@@ -14,6 +14,7 @@ using Kahuna.Server.KeyValues.Logging;
 using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Server.KeyValues.Handlers;
 using Kahuna.Shared.KeyValue;
 
 using Kahuna.Server.Routing;
@@ -413,8 +414,9 @@ internal sealed class LocatorLockOperations
         int expiresMs,
         KeyValueDurability durability,
         RangeLockMode mode,
-        CancellationToken cancellationToken
-    ) => LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, null, cancellationToken);
+        CancellationToken cancellationToken,
+        KeyValueIntentWait intentWait = default
+    ) => LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, null, cancellationToken, intentWait);
 
     public Task<(KeyValueResponseType, HLCTimestamp HolderTransactionId)> LocateAndTryAcquireExclusiveRangeLock(
         HLCTimestamp transactionId,
@@ -437,7 +439,7 @@ internal sealed class LocatorLockOperations
         CancellationToken cancellationToken
     ) => LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, RangeLockMode.Exclusive, afterSnapshot, cancellationToken);
 
-    internal async Task<(KeyValueResponseType, HLCTimestamp)> LocateAndTryAcquireRangeLock(
+    internal Task<(KeyValueResponseType, HLCTimestamp)> LocateAndTryAcquireRangeLock(
         HLCTimestamp transactionId,
         string prefix,
         string? startKey, bool startInclusive,
@@ -446,6 +448,73 @@ internal sealed class LocatorLockOperations
         KeyValueDurability durability,
         RangeLockMode mode,
         Func<Task>? afterSnapshot,
+        CancellationToken cancellationToken,
+        KeyValueIntentWait intentWait = default
+    ) =>
+        // The node that started the request repeats it when the key is free. A node that got it forwarded waits for the key
+        // and gives the answer of the wait back.
+        intentWait.IsEnabled && !ForwardedRequestScope.IsActive
+            ? AcquireRangeLockAndWait(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, afterSnapshot, intentWait, cancellationToken)
+            : AcquireRangeLockOnce(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, afterSnapshot, intentWait, cancellationToken);
+
+    /// <summary>
+    /// Most times one waiting lock request is sent. The wait limit ends the loop in every ordinary case; this bound ends
+    /// it when a key keeps refusing a request whose check passes.
+    /// </summary>
+    internal const int MaxRunsOfWaitingLock = 32;
+
+    /// <summary>
+    /// Asks for the lock, and asks again each time the leader of the key says that the key is free. The leader holds only
+    /// a check while the request waits, and takes the lock only in answer to a new request. A caller that cancelled, or
+    /// whose node stopped, therefore leaves no lock behind that nobody releases.
+    ///
+    /// <para>Each run locates the leader and confirms its lead anew, so the grant term that a run records is that of the
+    /// leader that granted the lock. When the time is over, the last run asks without a wait, and the caller gets the
+    /// answer that it would get without one.</para>
+    /// </summary>
+    private async Task<(KeyValueResponseType, HLCTimestamp)> AcquireRangeLockAndWait(
+        HLCTimestamp transactionId,
+        string prefix,
+        string? startKey, bool startInclusive,
+        string? endKey,   bool endInclusive,
+        int expiresMs,
+        KeyValueDurability durability,
+        RangeLockMode mode,
+        Func<Task>? afterSnapshot,
+        KeyValueIntentWait intentWait,
+        CancellationToken cancellationToken
+    )
+    {
+        long limitTick = routing.Configuration.Clock.TickCount64 + Math.Min(intentWait.LimitMs, routing.Configuration.MaxIntentWaitMs);
+
+        for (int run = 1; ; run++)
+        {
+            long remainingMs = limitTick - routing.Configuration.Clock.TickCount64;
+
+            KeyValueIntentWait remaining = remainingMs > 0 && run < MaxRunsOfWaitingLock
+                ? intentWait with { LimitMs = (int)remainingMs }
+                : KeyValueIntentWait.None;
+
+            (KeyValueResponseType type, HLCTimestamp holder) = await AcquireRangeLockOnce(
+                transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, afterSnapshot, remaining, cancellationToken);
+
+            if (type != KeyValueResponseType.NotApplied || !remaining.IsEnabled)
+                return (type, holder);
+
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    private async Task<(KeyValueResponseType, HLCTimestamp)> AcquireRangeLockOnce(
+        HLCTimestamp transactionId,
+        string prefix,
+        string? startKey, bool startInclusive,
+        string? endKey,   bool endInclusive,
+        int expiresMs,
+        KeyValueDurability durability,
+        RangeLockMode mode,
+        Func<Task>? afterSnapshot,
+        KeyValueIntentWait intentWait,
         CancellationToken cancellationToken
     )
     {
@@ -464,14 +533,14 @@ internal sealed class LocatorLockOperations
             // Hash spaces never split, so no generation fence is needed.
             int hashPartitionId = routing.RoutePrefixKey(prefix);
             return await AcquireRangeLockOnPartition(transactionId, hashPartitionId, prefix,
-                startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken);
+                startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, intentWait, cancellationToken);
         }
 
         if (descriptors.Count == 1)
         {
             (KeyValueResponseType result, HLCTimestamp holder) = await AcquireRangeLockOnPartition(
                 transactionId, descriptors[0].PartitionId, prefix,
-                startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken);
+                startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, intentWait, cancellationToken);
 
             if (result != KeyValueResponseType.Locked)
                 return (result, holder);
@@ -494,7 +563,8 @@ internal sealed class LocatorLockOperations
             return (KeyValueResponseType.Locked, HLCTimestamp.Zero);
         }
 
-        // Multi-descriptor: per-range sub-locks with roll-back on partial failure.
+        // Multi-descriptor: per-range sub-locks with roll-back on partial failure. Such a range is never one key, so no
+        // sub-lock waits.
         var acquired = new List<(int PartitionId, string? ClampStart, bool ClampStartIncl, string? ClampEnd, bool ClampEndIncl)>(descriptors.Count);
 
         foreach (RangeDescriptor desc in descriptors)
@@ -503,7 +573,7 @@ internal sealed class LocatorLockOperations
                 startKey, startInclusive, endKey, endInclusive, desc);
 
             (KeyValueResponseType result, HLCTimestamp holder) = await AcquireRangeLockOnPartition(
-                transactionId, desc.PartitionId, prefix, cs, csI, ce, ceI, expiresMs, durability, mode, cancellationToken);
+                transactionId, desc.PartitionId, prefix, cs, csI, ce, ceI, expiresMs, durability, mode, KeyValueIntentWait.None, cancellationToken);
 
             if (result == KeyValueResponseType.Locked)
             {
@@ -633,6 +703,7 @@ internal sealed class LocatorLockOperations
         int expiresMs,
         KeyValueDurability durability,
         RangeLockMode mode,
+        KeyValueIntentWait intentWait,
         CancellationToken cancellationToken)
     {
         if (routing.RefusesWhileStopping())
@@ -652,7 +723,7 @@ internal sealed class LocatorLockOperations
             using (SessionRegisteredScope.Enter(SessionRegisteredScope.IsActive
                        && LockGrantScope.Current is not null
                        && routing.RangeLockRoutingKey(partitionId, prefix, startKey, endKey) is not null))
-                granted = await manager.TryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode);
+                granted = await manager.TryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, intentWait, cancellationToken);
 
             if (granted.Item1 == KeyValueResponseType.Locked && LockGrantScope.Current is not null)
             {
@@ -674,7 +745,7 @@ internal sealed class LocatorLockOperations
         logger.LogAcquireRangeLockKeyValueRedirected(prefix, partitionId, leader);
 
         using LeaderForwardScope.Scope waiting = LeaderForwardScope.Enter(raft, leader, partitionId);
-        return await interNodeCommunication.TryAcquireRangeLock(leader, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken);
+        return await interNodeCommunication.TryAcquireRangeLock(leader, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, cancellationToken, intentWait);
     }
 
     /// <summary>
@@ -689,12 +760,9 @@ internal sealed class LocatorLockOperations
         KeyValueDurability durability,
         RangeLockMode mode,
         CancellationToken cancellationToken) =>
-        mode is RangeLockMode.Shared or RangeLockMode.Exclusive && IsOneKey(startKey, startInclusive, endKey, endInclusive)
-            ? routing.ConfirmLeadershipForKeyMutation(partitionId, startKey!, durability, KeyValueActorOperation.LockGrant, cancellationToken)
+        mode is RangeLockMode.Shared or RangeLockMode.Exclusive && RangeLockChecks.IsOneKey(startKey, startInclusive, endKey, endInclusive)
+            ? routing.ConfirmLeadershipForKeyMutation(partitionId, startKey, durability, KeyValueActorOperation.LockGrant, cancellationToken)
             : routing.ConfirmLeadershipForActorMutation(partitionId, KeyValueActorOperation.LockGrant, cancellationToken);
-
-    private static bool IsOneKey(string? startKey, bool startInclusive, string? endKey, bool endInclusive) =>
-        startKey is not null && startInclusive && endInclusive && string.Equals(startKey, endKey, StringComparison.Ordinal);
 
     internal async Task<KeyValueResponseType> ReleaseRangeLockOnPartition(
         HLCTimestamp transactionId,
@@ -711,8 +779,8 @@ internal sealed class LocatorLockOperations
         // here (see LocatorRouting.AdmitLockRelease).
         LockReleaseAdmission admission = !raft.Joined
             ? LockReleaseAdmission.Confirmed
-            : IsOneKey(startKey, startInclusive, endKey, endInclusive)
-                ? await routing.AdmitLockRelease(partitionId, startKey!, durability, cancellationToken)
+            : RangeLockChecks.IsOneKey(startKey, startInclusive, endKey, endInclusive)
+                ? await routing.AdmitLockRelease(partitionId, startKey, durability, cancellationToken)
                 : await routing.AdmitLockRelease(partitionId, cancellationToken);
 
         if (admission == LockReleaseAdmission.Confirmed)

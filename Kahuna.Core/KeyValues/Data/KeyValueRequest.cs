@@ -100,7 +100,8 @@ public sealed class KeyValueRequest : IConsistentHashable
     /// <summary>
     /// Lets the first transactional latest read of a key (a point get or a batched probe) park behind a live write
     /// intent of another transaction instead of pinning the committed head below it (see
-    /// <see cref="KeyValueIntentWait"/>). <see cref="KeyValueIntentWait.None"/> on every other request.
+    /// <see cref="KeyValueIntentWait"/>). On a range lock request for one key: the request may wait for the key, so it
+    /// goes behind the earlier requests that wait there. <see cref="KeyValueIntentWait.None"/> on every other request.
     /// </summary>
     public KeyValueIntentWait IntentWait { get; internal set; }
 
@@ -112,14 +113,14 @@ public sealed class KeyValueRequest : IConsistentHashable
     internal Handlers.ParkedIntentRead? ParkedRead { get; set; }
 
     /// <summary>
-    /// What a <see cref="KeyValueRequestType.ResumeIntentWait"/> message says about the write checks parked on
+    /// What a <see cref="KeyValueRequestType.ResumeIntentWait"/> message says about the checks parked on
     /// <see cref="Key"/>. <see cref="Handlers.WriteWaitSignal.None"/> when the message wakes a parked read, and on
     /// every other type.
     /// </summary>
     internal Handlers.WriteWaitSignal WriteWaitSignal { get; set; }
 
-    /// <summary>The parked write check that <see cref="WriteWaitSignal"/> is about; null for a look at the queue.</summary>
-    internal Handlers.ParkedWriteCheck? ParkedWrite { get; set; }
+    /// <summary>The parked check that <see cref="WriteWaitSignal"/> is about; null for a look at the queue.</summary>
+    internal Handlers.ParkedKeyCheck? ParkedCheck { get; set; }
 
     /// <summary>
     /// Prefix scans: when set, entries whose newest visible state is <see cref="KeyValueState.Deleted"/>
@@ -228,7 +229,8 @@ public sealed class KeyValueRequest : IConsistentHashable
     /// A <see cref="KeyValueRequestType.TrySetMany"/> request that only checks its items: every item's condition and
     /// conflicts are evaluated and nothing is staged. An item that would stage answers
     /// <see cref="KeyValueResponseType.NotApplied"/>. The check round of a batch that spans several actors or
-    /// several partition leaders. False on every other type.
+    /// several partition leaders. On a range lock request for one key: the lock is not taken, and the answer comes when the
+    /// key is free (see <see cref="Handlers.LockWaitHandler"/>). False on every other type.
     /// </summary>
     internal bool CheckOnly { get; set; }
 
@@ -423,7 +425,7 @@ public sealed class KeyValueRequest : IConsistentHashable
         IntentWait = KeyValueIntentWait.None;
         ParkedRead = null;
         WriteWaitSignal = Handlers.WriteWaitSignal.None;
-        ParkedWrite = null;
+        ParkedCheck = null;
         IncludeTombstones = false;
         ForeignDecisionHint = default;
         ForeignScanDecisions = null;

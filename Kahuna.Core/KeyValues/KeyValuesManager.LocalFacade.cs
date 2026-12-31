@@ -220,7 +220,22 @@ internal sealed partial class KeyValuesManager
         KeyValueDurability durability,
         RangeLockMode mode
     ) =>
-        localLocks.TryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode);
+        localLocks.TryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, KeyValueIntentWait.None, CancellationToken.None);
+
+    /// <summary>The acquire that may wait on this node for its key; see
+    /// <see cref="LocalLockOperations.TryAcquireRangeLock"/>.</summary>
+    internal Task<(KeyValueResponseType, HLCTimestamp HolderTransactionId)> TryAcquireRangeLock(
+        HLCTimestamp transactionId,
+        string prefix,
+        string? startKey, bool startInclusive,
+        string? endKey,   bool endInclusive,
+        int expiresMs,
+        KeyValueDurability durability,
+        RangeLockMode mode,
+        KeyValueIntentWait intentWait,
+        CancellationToken cancellationToken
+    ) =>
+        localLocks.TryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, expiresMs, durability, mode, intentWait, cancellationToken);
 
     public Task<KeyValueResponseType> TryReleaseExclusiveRangeLock(
         HLCTimestamp transactionId,

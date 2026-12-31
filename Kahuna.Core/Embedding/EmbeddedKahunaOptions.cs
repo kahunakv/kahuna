@@ -1125,8 +1125,8 @@ public sealed class EmbeddedKahunaOptions
 
     /// <summary>
     /// Most milliseconds a transactional read may wait behind a live write intent of another transaction, and a
-    /// batched transactional write may wait for a key that refuses it; a caller's larger limit is cut to it, and zero
-    /// turns every such wait off. See
+    /// batched transactional write or a range lock request on one key may wait for a key that refuses it; a caller's larger
+    /// limit is cut to it, and zero turns every such wait off. See
     /// <see cref="Server.Configuration.KahunaConfiguration.MaxIntentWaitMs"/>.
     /// </summary>
     public int MaxIntentWaitMs { get; set; } = 1_000;
@@ -1144,13 +1144,13 @@ public sealed class EmbeddedKahunaOptions
     public int MaxParkedReadsPerActor { get; set; } = 4_096;
 
     /// <summary>
-    /// Most batched transactional writes that may wait on one key. See
+    /// Most batched transactional writes and range lock requests, together, that may wait on one key. See
     /// <see cref="Server.Configuration.KahunaConfiguration.MaxParkedWritesPerKey"/>.
     /// </summary>
     public int MaxParkedWritesPerKey { get; set; } = 64;
 
     /// <summary>
-    /// Most batched transactional writes that may wait on one key-value actor. See
+    /// Most batched transactional writes and range lock requests, together, that may wait on one key-value actor. See
     /// <see cref="Server.Configuration.KahunaConfiguration.MaxParkedWritesPerActor"/>.
     /// </summary>
     public int MaxParkedWritesPerActor { get; set; } = 4_096;

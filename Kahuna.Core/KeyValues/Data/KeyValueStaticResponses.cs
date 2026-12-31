@@ -25,6 +25,9 @@ internal static class KeyValueStaticResponses
     internal static readonly KeyValueResponse UnlockedResponse = new(KeyValueResponseType.Unlocked);
 
     internal static readonly KeyValueResponse AlreadyLockedResponse = new(KeyValueResponseType.AlreadyLocked);
+
+    /// <summary>The answer of a check that passed: nothing was applied, and the request itself would be served now.</summary>
+    internal static readonly KeyValueResponse NotAppliedResponse = new(KeyValueResponseType.NotApplied);
     
     internal static readonly KeyValueResponse AbortedResponse = new(KeyValueResponseType.Aborted);
 

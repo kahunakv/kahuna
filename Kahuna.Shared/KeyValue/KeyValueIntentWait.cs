@@ -17,17 +17,24 @@ namespace Kahuna.Shared.KeyValue;
 ///   <item><see cref="HoldsLocks"/> is true and the reading transaction is younger than the holder (wait-die: a
 ///   reader that holds a write intent or a lock could be waited on in turn, so the younger one does not wait).</item>
 /// </list>
+///
+/// <para>A Shared or Exclusive range lock request on one key (<c>[k,k]</c>, both bounds inclusive) takes the same wait,
+/// for a lock or a write of another transaction on that key. The requests that wait for a key get it in the order in
+/// which they came, in one line with the batched writes that wait for it. A Shared request goes behind an Exclusive one
+/// that came first. A request with <see cref="HoldsLocks"/> set never goes behind a waiting request: it waits only for
+/// an actual holder, and only for one that is younger. When the wait ends without the lock, the answer is that of a
+/// request without a wait. A request over a wider range does not wait.</para>
 /// </summary>
-/// <param name="LimitMs">Most milliseconds the read waits. Zero or less turns the wait off.</param>
-/// <param name="HoldsLocks">Whether the reading transaction already holds a write intent or a lock anywhere. The
-/// server cannot see the transaction's other keys, so the caller states it. A wrong value costs only performance:
-/// true when false gives up a wait the reader could take; false when true can make two transactions wait on each
-/// other until the limit.</param>
+/// <param name="LimitMs">Most milliseconds the read or the lock request waits. Zero or less turns the wait off.</param>
+/// <param name="HoldsLocks">Whether the transaction already holds a write intent or a lock anywhere. The server cannot
+/// see the transaction's other keys, so the caller states it. A wrong value costs only performance: true when false
+/// gives up a wait the caller could take; false when true can make two transactions wait on each other until the
+/// limit. Set it on every one of several lock requests that a transaction sends at the same time.</param>
 public readonly record struct KeyValueIntentWait(int LimitMs, bool HoldsLocks)
 {
-    /// <summary>No wait: the read behaves as it always did.</summary>
+    /// <summary>No wait: the read or the lock request behaves as it always did.</summary>
     public static KeyValueIntentWait None => default;
 
-    /// <summary>True when the read may wait.</summary>
+    /// <summary>True when the read or the lock request may wait.</summary>
     public bool IsEnabled => LimitMs > 0;
 }

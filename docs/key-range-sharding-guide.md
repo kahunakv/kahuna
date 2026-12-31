@@ -892,6 +892,9 @@ Implementation details:
   and return `MustRetry`. *Known limitation:* this compares two reads of the **local** map, so
   it only catches splits this node has already observed; cross-node map skew is backstopped by
   the write-path fence and the split's quiesce lock, not fully closed here.
+- **Wait on the server.** A `Shared` or `Exclusive` request on one key can wait on the leader of the key. A request over
+  more than one key cannot. See
+  [lock requests that wait for their key](transaction-read-and-lock-semantics-guide.md#lock-requests-that-wait-for-their-key).
 
 > **Prefix locks are deprecated on ranged spaces.** The old whole-bucket prefix lock can't
 > express a clean boundary once a space is split, so on a key-range space both acquire and

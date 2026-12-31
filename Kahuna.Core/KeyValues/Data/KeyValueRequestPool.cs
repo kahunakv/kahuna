@@ -389,10 +389,10 @@ internal static class KeyValueRequestPool
     }
 
     /// <summary>
-    /// Rents a <c>ResumeIntentWait</c> message about the write checks parked on <paramref name="key"/>.
+    /// Rents a <c>ResumeIntentWait</c> message about the checks parked on <paramref name="key"/>.
     /// Fire-and-forget with ownership transfer, and outside any inline scope, like <see cref="RentResumeIntentWait"/>.
     /// </summary>
-    internal static KeyValueRequest RentWriteWaitSignal(Handlers.WriteWaitSignal signal, string key, Handlers.ParkedWriteCheck? parkedWrite)
+    internal static KeyValueRequest RentWriteWaitSignal(Handlers.WriteWaitSignal signal, string key, Handlers.ParkedKeyCheck? parkedCheck)
     {
         KeyValueRequest request = Rent(
             KeyValueRequestType.ResumeIntentWait,
@@ -412,7 +412,7 @@ internal static class KeyValueRequestPool
 
         request.Inline = null;
         request.WriteWaitSignal = signal;
-        request.ParkedWrite = parkedWrite;
+        request.ParkedCheck = parkedCheck;
         request.ReturnToPoolOnReceive = true;
 
         return request;

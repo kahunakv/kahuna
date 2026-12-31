@@ -17,14 +17,20 @@ namespace Kahuna.Server.KeyValues.Handlers;
 ///
 /// <para>A check on a node that no longer leads the key answers <c>MustRetry</c> without a holder, so the caller
 /// locates the new leader.</para>
+///
+/// <para>The messages about parked checks of both kinds arrive here (<see cref="Resume"/>). The check of a range lock
+/// request runs in <see cref="LockWaitHandler"/>.</para>
 /// </summary>
 internal sealed class WriteWaitHandler : BaseHandler
 {
     private readonly TrySetHandler setHandler;
 
-    public WriteWaitHandler(KeyValueContext context, TrySetHandler setHandler) : base(context)
+    private readonly LockWaitHandler lockWaitHandler;
+
+    public WriteWaitHandler(KeyValueContext context, TrySetHandler setHandler, LockWaitHandler lockWaitHandler) : base(context)
     {
         this.setHandler = setHandler;
+        this.lockWaitHandler = lockWaitHandler;
     }
 
     /// <summary>Whether a set-many request is a check that may wait for its key.</summary>
@@ -58,13 +64,13 @@ internal sealed class WriteWaitHandler : BaseHandler
 
         if (refusal is not null && MustGiveWay(refusal, item, message.TransactionId))
         {
-            WriteWaitMetrics.RecordExit(WriteWaitExit.WaitDie);
+            WriteWaitMetrics.Writes.RecordExit(WriteWaitExit.WaitDie);
             return Answer(refusal);
         }
 
         if (!context.WriteWaits.HasRoom(item.Key!))
         {
-            WriteWaitMetrics.RecordExit(WriteWaitExit.Bound);
+            WriteWaitMetrics.Writes.RecordExit(WriteWaitExit.Bound);
             return Answer(refusal);
         }
 
@@ -90,55 +96,63 @@ internal sealed class WriteWaitHandler : BaseHandler
             return null;
         }
 
-        if (message.ParkedWrite is not { } check || !context.WriteWaits.TryBeginRun(check, message.WriteWaitSignal))
+        if (message.ParkedCheck is not { } check || !context.WriteWaits.TryBeginRun(check, message.WriteWaitSignal))
             return null;
 
-        KeyValueResponse? refusal;
-        WriteWaitExit exit;
+        KeyCheckRun run;
 
         try
         {
             if (!await context.Raft.AmILeaderQuickIfHosted(ResolvePartition(check.Key)))
-            {
-                refusal = KeyValueStaticResponses.MustRetryResponse;
-                exit = WriteWaitExit.Moved;
-            }
+                run = Moved(check);
+            else if (check is ParkedLockCheck lockCheck)
+                run = lockWaitHandler.RunAgain(lockCheck);
             else
-            {
-                refusal = await Check(check.TransactionId, check.Item, check.Item.Durability, check.PartitionId);
-
-                bool limitPassed = check.LimitPassed || context.Configuration.Clock.TickCount64 >= check.LimitTick;
-
-                if (refusal is null)
-                    exit = WriteWaitExit.Free;
-                else if (ReasonToWait(refusal, check.Key) is not { } reason)
-                    exit = WriteWaitExit.Refused;
-                else if (limitPassed)
-                    exit = WriteWaitExit.Limit;
-                else if (MustGiveWay(refusal, check.Item, check.TransactionId))
-                    exit = WriteWaitExit.WaitDie;
-                else
-                {
-                    context.WriteWaits.ParkAgain(check, reason.Reason, reason.Holder);
-                    return null;
-                }
-            }
+                run = await RunAgain((ParkedWriteCheck)check);
         }
         catch (Exception ex)
         {
             // A check that cannot run must still answer: its caller waits for this reply and nothing else.
             context.Logger.LogError(ex, "KeyValueActor/WriteWait: parked check of key {Key} failed", check.Key);
-            refusal = KeyValueStaticResponses.MustRetryResponse;
-            exit = WriteWaitExit.Moved;
+            run = Moved(check);
+        }
+
+        if (run.Exit is not { } exit)
+        {
+            context.WriteWaits.ParkAgain(check, run.Reason, run.Holder);
+            return null;
         }
 
         context.WriteWaits.Finish(check, free: exit == WriteWaitExit.Free);
 
-        WriteWaitMetrics.RecordExit(exit);
-        WriteWaitMetrics.RecordWait(check.StartTimestamp);
+        check.Metrics.RecordExit(exit);
+        check.Metrics.RecordWait(check.StartTimestamp);
 
-        check.Reply.TrySetResult(Answer(refusal));
+        check.Reply.TrySetResult(run.Answer);
         return null;
+    }
+
+    /// <summary>The end of the wait on a node that cannot serve the key: the caller locates the leader again.</summary>
+    private static KeyCheckRun Moved(ParkedKeyCheck check) =>
+        new(check is ParkedLockCheck ? KeyValueStaticResponses.MustRetryResponse : Answer(KeyValueStaticResponses.MustRetryResponse),
+            WriteWaitExit.Moved, default, default);
+
+    /// <summary>Runs a parked check again, on the node that still leads its key.</summary>
+    private async ValueTask<KeyCheckRun> RunAgain(ParkedWriteCheck check)
+    {
+        KeyValueResponse? refusal = await Check(check.TransactionId, check.Item, check.Item.Durability, check.PartitionId);
+
+        if (refusal is null)
+            return new(Answer(null), WriteWaitExit.Free, default, default);
+
+        if (ReasonToWait(refusal, check.Key) is not { } wait)
+            return new(Answer(refusal), WriteWaitExit.Refused, default, default);
+
+        WriteWaitExit? exit = check.ReachedLimit(context.Configuration.Clock) ? WriteWaitExit.Limit
+            : MustGiveWay(refusal, check.Item, check.TransactionId) ? WriteWaitExit.WaitDie
+            : null;
+
+        return new(Answer(refusal), exit, wait.Reason, wait.Holder);
     }
 
     private static KeyValueResponse Answer(KeyValueResponse? refusal) =>
@@ -202,5 +216,5 @@ internal sealed class WriteWaitHandler : BaseHandler
     /// </summary>
     private static bool MustGiveWay(KeyValueResponse refusal, KahunaSetKeyValueRequestItem item, HLCTimestamp transactionId) =>
         refusal.Type == KeyValueResponseType.MustRetry
-        && ParkedWriteCheck.MustGiveWay(item.IntentWaitHoldsLocks, transactionId, refusal.HolderTransactionId);
+        && ParkedKeyCheck.MustGiveWay(item.IntentWaitHoldsLocks, transactionId, refusal.HolderTransactionId);
 }

@@ -315,7 +315,16 @@ public interface IKahuna
 
     public Task<KeyValueResponseType> LocateAndTryAcquireExclusivePrefixLock(HLCTimestamp transactionId, string prefixKey, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
 
-    public Task<(KeyValueResponseType, HLCTimestamp HolderTransactionId)> LocateAndTryAcquireRangeLock(HLCTimestamp transactionId, string prefix, string? startKey, bool startInclusive, string? endKey, bool endInclusive, int expiresMs, KeyValueDurability durability, RangeLockMode mode, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
+    /// <summary>
+    /// Acquires a Shared, Exclusive or WriteFence lock on a range of the keys of one key space, on the leader of each
+    /// partition the range covers. A refused request answers <see cref="KeyValueResponseType.AlreadyLocked"/> with the
+    /// transaction that holds the range.
+    ///
+    /// <para><paramref name="intentWait"/> lets a Shared or Exclusive request on one key wait on the server for its key,
+    /// in the order in which the requests came; see <see cref="KeyValueIntentWait"/>. A cancel ends the wait, and no lock
+    /// is taken after it.</para>
+    /// </summary>
+    public Task<(KeyValueResponseType, HLCTimestamp HolderTransactionId)> LocateAndTryAcquireRangeLock(HLCTimestamp transactionId, string prefix, string? startKey, bool startInclusive, string? endKey, bool endInclusive, int expiresMs, KeyValueDurability durability, RangeLockMode mode, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default, KeyValueIntentWait intentWait = default);
 
     public Task<(KeyValueResponseType, HLCTimestamp HolderTransactionId)> LocateAndTryAcquireExclusiveRangeLock(HLCTimestamp transactionId, string prefix, string? startKey, bool startInclusive, string? endKey, bool endInclusive, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken);
 

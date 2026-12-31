@@ -276,8 +276,12 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
     /// <summary>Runs a read that parked behind a live write intent of another transaction again when it wakes.</summary>
     private readonly ResumeIntentWaitHandler resumeIntentWaitHandler;
 
-    /// <summary>Holds the check of a refused transactional write until its key is free, and runs it again.</summary>
+    /// <summary>Holds the check of a refused transactional write until its key is free, and runs the parked checks of the
+    /// writes and of the lock requests again.</summary>
     private readonly WriteWaitHandler writeWaitHandler;
+
+    /// <summary>Holds the check of a refused range lock request on one key until the key is free.</summary>
+    private readonly LockWaitHandler lockWaitHandler;
 
     private readonly KeyValueContext? kvContext;
 
@@ -505,7 +509,8 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
         recordReadPinHandler = new(context);
         tryProbeManyHandler = new(context, tryGetHandler, tryAcquireExclusiveRangeLockHandler);
         tryProbeManyRangesHandler = new(context, tryGetByRangeHandler, tryAcquireExclusiveRangeLockHandler);
-        writeWaitHandler = new(context, trySetHandler);
+        lockWaitHandler = new(context, tryAcquireExclusiveRangeLockHandler);
+        writeWaitHandler = new(context, trySetHandler, lockWaitHandler);
         trySetManyHandler = new(context, trySetHandler, writeWaitHandler);
         resumeIntentWaitHandler = new(context, tryGetHandler, tryProbeManyHandler);
     }
@@ -1050,7 +1055,7 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
 
     private KeyValueResponse AcquireExclusiveRangeLock(KeyValueRequest message)
     {
-        return tryAcquireExclusiveRangeLockHandler.Execute(message);
+        return message.CheckOnly ? lockWaitHandler.Execute(message) : tryAcquireExclusiveRangeLockHandler.Execute(message);
     }
 
     private KeyValueResponse ReleaseExclusiveRangeLock(KeyValueRequest message)

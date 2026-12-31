@@ -269,6 +269,40 @@ internal static class RangeLockChecks
         return locks.Count == 0;
     }
 
+    /// <summary>
+    /// Whether two range locks of different transactions over one key cannot be held together. Two Shared locks can, and a
+    /// WriteFence tolerates readers in both directions: the fence blocks writers through the write-path check, and a
+    /// reader's Shared lock must not starve the quiesce of a split. Every pair with an Exclusive lock conflicts, and so do
+    /// two fences, because two splits over one range must run one after the other.
+    /// </summary>
+    internal static bool ModesConflict(RangeLockMode requested, RangeLockMode held) =>
+        requested == RangeLockMode.Exclusive
+        || held == RangeLockMode.Exclusive
+        || (requested == RangeLockMode.WriteFence && held == RangeLockMode.WriteFence);
+
+    /// <summary>Whether the bounds name one key: <c>[k,k]</c>, both inclusive.</summary>
+    internal static bool IsOneKey(
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] string? startKey, bool startInclusive, string? endKey, bool endInclusive) =>
+        startKey is not null && startInclusive && endInclusive && string.Equals(startKey, endKey, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Whether a range lock request can wait on the server for its key: a Shared or Exclusive request of a transaction on
+    /// one key of the key space that the prefix names. A request over a wider range has no queue to stand in, and the
+    /// fence of a split or a merge must never stand behind requests that wait.
+    /// </summary>
+    internal static bool CanWait(
+        HLCTimestamp transactionId, string prefix, string? startKey, bool startInclusive, string? endKey, bool endInclusive, RangeLockMode mode)
+    {
+        if (transactionId == HLCTimestamp.Zero
+            || mode is not (RangeLockMode.Shared or RangeLockMode.Exclusive)
+            || !IsOneKey(startKey, startInclusive, endKey, endInclusive))
+            return false;
+
+        ReadOnlySpan<char> keySpace = KeyValueKeySpace.OfPrefix(prefix);
+
+        return startKey.LastIndexOf('/') == keySpace.Length && startKey.AsSpan().StartsWith(keySpace, StringComparison.Ordinal);
+    }
+
     internal static bool KeyInRange(string key, KeyValueRangeLock rangeLock)
     {
         if (rangeLock.StartKey is not null)

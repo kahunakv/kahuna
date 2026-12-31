@@ -71,7 +71,10 @@ internal sealed class TryReleaseExclusiveRangeLockHandler : BaseHandler
         if (locks.Count == 0)
             context.LocksByRange.Remove(keySpace);
 
-        context.WriteWaits.ScopedLocksReleased();
+        if (RangeLockChecks.IsOneKey(found.StartKey, found.StartInclusive, found.EndKey, found.EndInclusive))
+            context.WriteWaits.PointLockReleased(found.StartKey);
+        else
+            context.WriteWaits.ScopedLocksReleased();
 
         ReleaseExistingLocksInRange(message);
 

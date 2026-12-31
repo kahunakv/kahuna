@@ -489,7 +489,7 @@ internal sealed class SimulationClient
     }
 
     /// <summary>
-    /// The Shared range locks of the transactions that wait between their reads and their write. A transaction sends
+    /// The range locks of the transactions that wait between their reads and their write. A transaction sends
     /// nothing while its locks are in the list, so only the cluster can remove them from a lock table.
     /// </summary>
     public IReadOnlyList<HeldRangeLock> HeldRangeLocks()
@@ -504,10 +504,11 @@ internal sealed class SimulationClient
     /// <summary>
     /// Takes a range lock on one key for the transaction, and writes a refusal to the journal. A lock call that
     /// answers MustRetry or WaitingForReplication is sent again with the same operation id, up to
-    /// <see cref="RangeLockRetries"/> times.
+    /// <see cref="RangeLockRetries"/> times. With a <paramref name="wait"/> the request waits on the leader of the key.
     /// </summary>
     private async Task<bool> AcquirePointRangeLockAsync(
-        SimulatedNodeConnection connection, TransactionHandle handle, string key, RangeLockMode mode, CancellationToken ct)
+        SimulatedNodeConnection connection, TransactionHandle handle, string key, RangeLockMode mode, CancellationToken ct,
+        KeyValueIntentWait wait = default)
     {
         string keySpace = KeySpaceOf(key);
         TransactionOperationId operationId = TransactionOperationId.NewRandom();
@@ -518,7 +519,7 @@ internal sealed class SimulationClient
                 nameof(IKahuna.LocateAndTryAcquireRangeLock),
                 kahuna => kahuna.LocateAndTryAcquireRangeLock(
                     handle.TransactionId, keySpace, key, true, key, true, RangeLockLeaseMilliseconds, KeyValueDurability.Persistent, mode, ct,
-                    handle.CoordinatorKey, operationId),
+                    handle.CoordinatorKey, operationId, wait),
                 ct).ConfigureAwait(false);
 
             if (type == KeyValueResponseType.Locked)
@@ -642,7 +643,8 @@ internal sealed class SimulationClient
             Transfers.Add(new BankTransfer(id, nodeIndex, Accounts[from], Accounts[to], amount, invoke, complete, outcome));
     }
 
-    /// <summary>The wait limit of a write of <see cref="WaitingTransferAsync"/>, in simulated milliseconds.</summary>
+    /// <summary>The wait limit of a write of <see cref="WaitingTransferAsync"/> and of a lock request of
+    /// <see cref="LockingTransferAsync"/>, in simulated milliseconds.</summary>
     private const int TransferWaitMilliseconds = 800;
 
     /// <summary>
@@ -701,6 +703,88 @@ internal sealed class SimulationClient
 
         lock (gate)
             Transfers.Add(new BankTransfer(id, nodeIndex, Accounts[from], Accounts[to], amount, invoke, complete, outcome));
+    }
+
+    /// <summary>
+    /// Does the work of <see cref="TransferAsync"/> as a client with pessimistic locks that wait on the server: it locks
+    /// the account of the payer, reads it, holds the lock for <paramref name="holdMilliseconds"/> of simulated time, and
+    /// then locks, reads and writes the other account. A transfer with an odd id reads the first account under a Shared
+    /// lock and upgrades it. Its reads have no validation, so the locks alone keep the balances right. The first request
+    /// of the transaction can go behind a request that waits, and the later ones cannot, because the transaction then
+    /// holds a lock.
+    /// </summary>
+    public async Task LockingTransferAsync(int nodeIndex, int from, int to, long amount, int holdMilliseconds)
+    {
+        if (from == to)
+            return;
+
+        int id = NextId();
+        long invoke = Tick();
+        KeyValueIntentWait holdsNothing = new(TransferWaitMilliseconds, false);
+        KeyValueIntentWait holdsLocks = new(TransferWaitMilliseconds, true);
+
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "locking transfer", KeyValueTransactionLocking.Pessimistic, async (connection, handle, ct) =>
+        {
+            bool upgrades = id % 2 == 1;
+            RangeLockMode first = upgrades ? RangeLockMode.Shared : RangeLockMode.Exclusive;
+
+            if (!await AcquirePointRangeLockAsync(connection, handle, Accounts[from], first, ct, holdsNothing).ConfigureAwait(false))
+                return false;
+
+            (bool fromOk, string? fromText) = await TransactionalReadAsync(connection, handle, Accounts[from], ct).ConfigureAwait(false);
+            if (!fromOk || fromText is null)
+                return false;
+
+            long fromBalance = long.Parse(fromText, CultureInfo.InvariantCulture);
+            if (fromBalance < amount)
+                return false;
+
+            await HoldLocksAsync(nodeIndex, handle, [Accounts[from]], holdMilliseconds, ct).ConfigureAwait(false);
+
+            if (upgrades && !await AcquirePointRangeLockAsync(connection, handle, Accounts[from], RangeLockMode.Exclusive, ct, holdsLocks).ConfigureAwait(false))
+                return false;
+
+            if (!await AcquirePointRangeLockAsync(connection, handle, Accounts[to], RangeLockMode.Exclusive, ct, holdsLocks).ConfigureAwait(false))
+                return false;
+
+            (bool toOk, string? toText) = await TransactionalReadAsync(connection, handle, Accounts[to], ct).ConfigureAwait(false);
+            if (!toOk || toText is null)
+                return false;
+
+            long toBalance = long.Parse(toText, CultureInfo.InvariantCulture);
+
+            return await TransactionalWriteAsync(connection, handle, Accounts[from], (fromBalance - amount).ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false)
+                   && await TransactionalWriteAsync(connection, handle, Accounts[to], (toBalance + amount).ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+
+        long complete = outcome == OpOutcome.Unknown ? long.MaxValue : Tick();
+
+        lock (gate)
+            Transfers.Add(new BankTransfer(id, nodeIndex, Accounts[from], Accounts[to], amount, invoke, complete, outcome));
+    }
+
+    /// <summary>Waits for some simulated time with locks on <paramref name="keys"/>, which <see cref="HeldRangeLocks"/>
+    /// names meanwhile.</summary>
+    private async Task HoldLocksAsync(int nodeIndex, TransactionHandle handle, IReadOnlyList<string> keys, int milliseconds, CancellationToken ct)
+    {
+        if (milliseconds <= 0)
+            return;
+
+        HeldRangeLock[] held = [.. keys.Select(key => new HeldRangeLock(handle.TransactionId, KeySpaceOf(key), key))];
+
+        lock (gate)
+            heldRangeLocks.AddRange(held);
+
+        try
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(milliseconds), cluster.GetNode(nodeIndex).Clock.TimeProvider, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Before the next call of the transaction: that call or its failure can release a lock.
+            lock (gate)
+                heldRangeLocks.RemoveAll(held.Contains);
+        }
     }
 
     private static KahunaSetKeyValueRequestItem WaitingItem(TransactionHandle handle, string key, long balance, long revision, bool holdsLocks) => new()
@@ -763,17 +847,23 @@ internal sealed class SimulationClient
     /// <summary>
     /// Reads every account in one transaction. The read counts only when the transaction commits. True when it
     /// committed. The transaction waits <paramref name="holdMilliseconds"/> of simulated time after the first account,
-    /// so a later writer of that account meets an older reader.
+    /// so a later writer of that account meets an older reader. With <paramref name="locks"/> it takes a Shared lock on each
+    /// account before it reads it, with a wait on the server, and its reads have no validation.
     /// </summary>
-    public async Task<bool> BankReadAsync(int nodeIndex, int holdMilliseconds = 0)
+    public async Task<bool> BankReadAsync(int nodeIndex, int holdMilliseconds = 0, bool locks = false)
     {
         int id = NextId();
         Dictionary<string, long> balances = new(StringComparer.Ordinal);
+        KeyValueTransactionLocking locking = locks ? KeyValueTransactionLocking.Pessimistic : KeyValueTransactionLocking.Optimistic;
 
-        OpOutcome outcome = await InTransactionAsync(nodeIndex, "bank read", KeyValueTransactionLocking.Optimistic, async (connection, handle, ct) =>
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, locks ? "locking bank read" : "bank read", locking, async (connection, handle, ct) =>
         {
             foreach (string account in Accounts)
             {
+                if (locks && !await AcquirePointRangeLockAsync(
+                        connection, handle, account, RangeLockMode.Shared, ct, new KeyValueIntentWait(TransferWaitMilliseconds, balances.Count > 0)).ConfigureAwait(false))
+                    return false;
+
                 (bool ok, string? text) = await TransactionalReadAsync(connection, handle, account, ct).ConfigureAwait(false);
                 if (!ok)
                     return false;
@@ -781,7 +871,12 @@ internal sealed class SimulationClient
                 balances[account] = long.Parse(text ?? "0", CultureInfo.InvariantCulture);
 
                 if (holdMilliseconds > 0 && balances.Count == 1)
-                    await Task.Delay(TimeSpan.FromMilliseconds(holdMilliseconds), cluster.GetNode(nodeIndex).Clock.TimeProvider, ct).ConfigureAwait(false);
+                {
+                    if (locks)
+                        await HoldLocksAsync(nodeIndex, handle, [account], holdMilliseconds, ct).ConfigureAwait(false);
+                    else
+                        await Task.Delay(TimeSpan.FromMilliseconds(holdMilliseconds), cluster.GetNode(nodeIndex).Clock.TimeProvider, ct).ConfigureAwait(false);
+                }
             }
 
             return true;

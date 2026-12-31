@@ -45,4 +45,15 @@ public sealed class KahunaAcquireRangeLockRequest
 
     [JsonPropertyName("operationIdLow")]
     public ulong OperationIdLow { get; set; }
+
+    /// <summary>
+    /// Most milliseconds a request on one key may wait on the server for a lock or a write of another transaction (see
+    /// <see cref="KeyValueIntentWait"/>). Absent or zero means no wait.
+    /// </summary>
+    [JsonPropertyName("intentWaitMs")]
+    public int IntentWaitMs { get; set; }
+
+    /// <summary>Whether the transaction already holds a write intent or a lock (see <see cref="KeyValueIntentWait"/>).</summary>
+    [JsonPropertyName("intentWaitHoldsLocks")]
+    public bool IntentWaitHoldsLocks { get; set; }
 }
