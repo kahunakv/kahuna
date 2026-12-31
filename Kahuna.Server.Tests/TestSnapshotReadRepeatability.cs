@@ -246,6 +246,132 @@ public sealed class TestSnapshotReadRepeatability
     }
 
     /// <summary>
+    /// The index bounds the commit timestamps of what is queued from below: no queued revision is older than the bound,
+    /// and the bound follows a key that is written without a pause, so that it never has an empty queue.
+    /// </summary>
+    [Fact]
+    public void UnflushedIndex_BoundsTheCommitTimesOfTheQueue_AndTheBoundFollowsTheFlushes()
+    {
+        UnflushedKeyValueWritesIndex index = new();
+        HLCTimestamp Ts(long l) => new(1, l, 0);
+        void Record(long revision, long at) => index.Record("k", "v"u8.ToArray(), revision, HLCTimestamp.Zero, Ts(at), Ts(at), KeyValueState.Set, false);
+        long Bound() => index.TryGet("k", out UnflushedKeyValueWrite queued) ? queued.OldestCommitMs : -1;
+
+        Record(5, 50);
+        Record(6, 60);
+        Assert.Equal(50, Bound());
+
+        // The first flush that leaves writes behind has no earlier mark, so the bound stays low and stays correct.
+        Record(7, 70);
+        index.RemoveFlushed("k", 6, Ts(60));
+        Assert.Equal(50, Bound());
+
+        // From then on every flush that passes the last mark moves it.
+        Record(8, 80);
+        Record(9, 90);
+        index.RemoveFlushed("k", 8, Ts(80));
+        Assert.Equal(80, Bound());
+
+        // A flush that only reaches the mark does not.
+        Record(10, 100);
+        Record(11, 110);
+        index.RemoveFlushed("k", 9, Ts(90));
+        Assert.Equal(80, Bound());
+        index.RemoveFlushed("k", 10, Ts(100));
+        Assert.Equal(100, Bound());
+        Record(12, 120);
+        Record(13, 130);
+
+        index.RemoveFlushed("k", 13, Ts(130));
+        Assert.Equal(-1, Bound());
+    }
+
+    /// <summary>
+    /// The bound holds for any order of commit timestamps, writes and flushes: a queued revision is never older than the
+    /// bound, also when a later revision carries an earlier timestamp, which a write from a node with a slow clock can.
+    /// </summary>
+    [Fact]
+    public void UnflushedIndex_BoundIsNeverAboveAQueuedRevision()
+    {
+        long moved = 0;
+
+        for (int seed = 0; seed < 400; seed++)
+        {
+            Random random = new(seed);
+            UnflushedKeyValueWritesIndex index = new();
+            List<(long Revision, long At)> queue = [];
+            long revision = 0, now = 1_000, first = -1;
+
+            for (int step = 0; step < 200; step++)
+            {
+                now += random.Next(0, 5);
+
+                if (queue.Count == 0 || random.Next(3) > 0)
+                {
+                    long at = now - (random.Next(4) == 0 ? random.Next(0, 60) : 0);
+
+                    // A new expiry is a second write of the head revision with a later commit timestamp.
+                    if (queue.Count > 0 && random.Next(6) == 0)
+                        at = Math.Max(at, queue[^1].At + 1);
+                    else
+                        revision++;
+
+                    queue.Add((revision, at));
+                    index.Record("k", [1], revision, HLCTimestamp.Zero, HLCTimestamp.Zero, new HLCTimestamp(1, at, 0), KeyValueState.Set, false);
+                }
+                else
+                {
+                    int last = random.Next(queue.Count);
+                    (long flushed, long at) = queue[last];
+                    queue.RemoveRange(0, last + 1);
+                    index.RemoveFlushed("k", flushed, new HLCTimestamp(1, at, 0));
+                }
+
+                Assert.Equal(queue.Count > 0, index.TryGet("k", out UnflushedKeyValueWrite queued));
+                if (queue.Count == 0)
+                {
+                    first = -1;
+                    continue;
+                }
+
+                Assert.True(queued.OldestCommitMs <= queue.Min(q => q.At), $"seed {seed}, step {step}: bound {queued.OldestCommitMs}, queue {string.Join(' ', queue)}");
+
+                if (first == -1)
+                    first = queued.OldestCommitMs;
+                else if (queued.OldestCommitMs > first)
+                    moved++;
+            }
+        }
+
+        Assert.True(moved > 1_000, $"the bound moved in {moved} steps only");
+    }
+
+    /// <summary>
+    /// A scan row whose queued revisions were all committed after the snapshot is projected from the persisted history and
+    /// not fenced. One queued revision at or before the snapshot fences it.
+    /// </summary>
+    [Fact]
+    public void HistoryFence_LetsASnapshotBeforeTheWholeQueuePass()
+    {
+        UnflushedKeyValueWritesIndex index = new();
+        HLCTimestamp Ts(long l) => new(1, l, 0);
+
+        index.Record("k", "b"u8.ToArray(), 6, HLCTimestamp.Zero, Ts(60), Ts(60), KeyValueState.Set, false);
+        index.Record("k", "c"u8.ToArray(), 7, HLCTimestamp.Zero, Ts(70), Ts(70), KeyValueState.Set, false);
+
+        Assert.False(UnflushedHistoryFence.HistoryMayLag(index, "k", null, 6, Ts(59), out long ceiling));
+        Assert.Equal(UnflushedHistoryFence.NoQueuedRevision, ceiling);
+
+        // The comparison is on the millisecond, so a snapshot within it is refused.
+        Assert.True(UnflushedHistoryFence.HistoryMayLag(index, "k", null, 6, new HLCTimestamp(1, 60, 0), out ceiling));
+        Assert.Equal(5, ceiling);
+        Assert.True(UnflushedHistoryFence.HistoryMayLag(index, "k", null, 6, Ts(65), out _));
+
+        Assert.False(UnflushedHistoryFence.HistoryMayLag(index, "other", null, 6, Ts(65), out _));
+        Assert.False(UnflushedHistoryFence.HistoryMayLag(null, "k", null, 6, Ts(65), out _));
+    }
+
+    /// <summary>
     /// The history fence refuses a persisted-history answer exactly when a queued revision at or below the
     /// ceiling is missing from the archive, and allows it when the archive covers every queued revision.
     /// </summary>

@@ -1,4 +1,5 @@
 using Kommander;
+using Kommander.System;
 using Kommander.Time;
 using Kahuna.Server.Time;
 
@@ -20,7 +21,7 @@ internal enum UnhostedPurgeStatus
     Failed,
 }
 
-/// <summary>The key interval of one quiesce stamp: <c>[StartKey, EndKey)</c> of <see cref="KeySpace"/>, a null bound
+/// <summary>The key interval of one stamp, a quiesce or a copy hold: <c>[StartKey, EndKey)</c> of <see cref="KeySpace"/>, a null bound
 /// being that side's infinity.</summary>
 internal readonly record struct HeldMoveWindow(string KeySpace, string? StartKey, string? EndKey);
 
@@ -40,7 +41,8 @@ internal sealed record UnhostedPurgeResult(
 }
 
 /// <summary>
-/// The rule that keeps a purge of an unhosted partition away from the rows of a range move.
+/// The rule that keeps the purges of a partition away from the rows of a range move: the purge of a partition that this
+/// node no longer hosts, and the purge that a snapshot install of a hosted partition starts with.
 ///
 /// <para>A split or a merge copies the rows of a range into the destination partition before its cutover. A key has
 /// one backend row on a node, whatever partition wrote it. Until the cutover, the range map gives the range to the
@@ -49,28 +51,39 @@ internal sealed record UnhostedPurgeResult(
 /// destination a range with no rows on that node. A node that leads the destination later sends that loss to the
 /// other replicas.</para>
 ///
-/// <para>So the purge keeps each row that a quiesce stamp covers, and a later pass purges the owners of the interval
-/// when no stamp holds it. The stamp of a move is in the meta log before the move reads a row, so a node that
-/// confirmed its map against the meta log sees the stamp of every copy that it applied before the confirmation. A
-/// stamp holds its interval until its deadline and for a grace after it, because the cutover checks the deadline
-/// before it proposes and its proposal can commit after the deadline.</para>
+/// <para>So the purge keeps each row that a stamp covers, and a later pass purges the owners of the interval when no
+/// stamp holds it. The stamp of a move is in the meta log before the move reads a row, so a node that confirmed its map
+/// against the meta log sees the stamp of every copy that it applied before the confirmation. A merge copies inside
+/// its quiesce. A split copies the range before its quiesce, under a copy hold
+/// (<see cref="RangeDescriptor.IsCopyHold"/>), and its quiesce takes the place of the hold in one entry of the meta
+/// log. The pass inside the quiesce writes only the rows that changed since, so a row of the first copy that a node
+/// removes does not come back. A quiesce holds its interval until its deadline and for a grace after it, because the
+/// cutover checks the deadline before it proposes and its proposal can commit after the deadline. A copy hold holds it
+/// until it is removed.</para>
+///
+/// <para>An install of the source removes the rows of the source and writes the rows of the snapshot. The snapshot can
+/// be older than a copied row, so the install keeps the rows of the interval too. Each write is newest-wins, and a
+/// deleted key keeps its delete record, so the rows of the snapshot replace the kept ones that are older.</para>
 ///
 /// <para>The purge also keeps a stale row of the interval: a row of a key that the source deleted while this node was
 /// behind on the source log. If the node hosts the destination, the row stays live after the cutover.</para>
 /// </summary>
 internal static class RangeMoveHolds
 {
-    /// <summary>Whether the quiesce stamp of <paramref name="descriptor"/> holds <paramref name="key"/> at
-    /// <paramref name="now"/>: the key is in the stamped interval, and the deadline is less than
-    /// <paramref name="grace"/> before <paramref name="now"/>.</summary>
+    /// <summary>Whether the stamp of <paramref name="descriptor"/> holds <paramref name="key"/> at
+    /// <paramref name="now"/>: the key is in the stamped interval, and the stamp is a copy hold, or a quiesce whose
+    /// deadline is less than <paramref name="grace"/> before <paramref name="now"/>.</summary>
     public static bool Holds(RangeDescriptor descriptor, string key, HLCTimestamp now, TimeSpan grace) =>
-        descriptor.IsQuiescedAt(key, now - grace);
+        IsHeldAt(descriptor, now - grace) && descriptor.IsInStampedInterval(key);
 
-    /// <summary>The interval that the quiesce stamp of <paramref name="descriptor"/> covers.</summary>
+    private static bool IsHeldAt(RangeDescriptor descriptor, HLCTimestamp lapsedBefore) =>
+        descriptor.IsCopyHold || descriptor.IsQuiescedAt(lapsedBefore);
+
+    /// <summary>The interval that the stamp of <paramref name="descriptor"/> covers.</summary>
     public static HeldMoveWindow WindowOf(RangeDescriptor descriptor) =>
         new(descriptor.KeySpace, descriptor.QuiesceStartKey ?? descriptor.StartKey, descriptor.QuiesceEndKey ?? descriptor.EndKey);
 
-    /// <summary>Whether a quiesce stamp in <paramref name="map"/> holds a part of <paramref name="window"/> at
+    /// <summary>Whether a stamp in <paramref name="map"/> holds a part of <paramref name="window"/> at
     /// <paramref name="now"/>.</summary>
     public static bool StillHeld(RangeMap map, HeldMoveWindow window, HLCTimestamp now, TimeSpan grace)
     {
@@ -78,7 +91,7 @@ internal static class RangeMoveHolds
 
         foreach (RangeDescriptor descriptor in map.Descriptors)
         {
-            if (!string.Equals(descriptor.KeySpace, window.KeySpace, StringComparison.Ordinal) || !descriptor.IsQuiescedAt(lapsedBefore))
+            if (!string.Equals(descriptor.KeySpace, window.KeySpace, StringComparison.Ordinal) || !IsHeldAt(descriptor, lapsedBefore))
                 continue;
 
             HeldMoveWindow stamped = WindowOf(descriptor);
@@ -118,7 +131,7 @@ internal static class RangeMoveHolds
     ///
     /// <para>Two moves write into a destination:</para>
     /// <list type="bullet">
-    ///   <item>A split writes into the partition that it created, from its bulk copy on, before it stamps the range.
+    ///   <item>A split writes into the partition that it created, from its first copy on, before its quiesce.
     ///   Until the cutover that partition owns no range, and it is not a hash partition. A partition with no range and
     ///   no hash key space has no data that a snapshot must carry, so its export always waits.</item>
     ///   <item>A merge writes into the partition of the left range only after it stamped the whole right range, so its
@@ -173,11 +186,11 @@ internal static class RangeMoveHolds
 }
 
 /// <summary>
-/// Decides, for one purge of an unhosted partition, which keys the purge removes, against the range map of the last
+/// Decides, for one purge of a partition, which keys the purge removes, against the range map of the last
 /// <see cref="Refresh"/>. It records the windows that it kept and the partitions that now own a row of the walk. Used
 /// by one purge at a time: the store purges call <see cref="MayRemoveEntry"/> on the purge's own thread.
 /// </summary>
-internal sealed class UnhostedPurgeScope
+internal sealed class PartitionPurgeScope
 {
     private readonly int partitionId;
 
@@ -189,7 +202,7 @@ internal sealed class UnhostedPurgeScope
 
     private HLCTimestamp now;
 
-    public UnhostedPurgeScope(int partitionId, int hashPoolSize, TimeSpan grace)
+    public PartitionPurgeScope(int partitionId, int hashPoolSize, TimeSpan grace)
     {
         this.partitionId = partitionId;
         this.hashPoolSize = hashPoolSize;
@@ -247,9 +260,9 @@ internal sealed class UnhostedPurgeScope
 }
 
 /// <summary>
-/// How a purge of an unhosted partition, and a whole-partition export, read the range map: <see cref="ConfirmMapAsync"/>
+/// How a purge of a partition, and a whole-partition export, read the range map: <see cref="ConfirmMapAsync"/>
 /// answers true when the map holds every meta-log entry committed before the call, <see cref="Now"/> reads the hybrid
-/// logical clock of the node, and <see cref="Grace"/> is how long a stamp holds its interval after its deadline.
+/// logical clock of the node, and <see cref="Grace"/> is how long a quiesce holds its interval after its deadline.
 /// </summary>
 internal sealed class ConfirmedRangeMapAccess
 {
@@ -261,14 +274,18 @@ internal sealed class ConfirmedRangeMapAccess
 
     private readonly Func<HLCTimestamp> now;
 
+    private readonly Func<RangeMap, bool> hostsPartitionWithNoRange;
+
     /// <summary>How long one confirmation of the map may take. A purge that cannot confirm stops, and a later pass
     /// tries again. An export that cannot confirm fails, and the sender tries again.</summary>
     internal static readonly TimeSpan ConfirmTimeout = TimeSpan.FromSeconds(5);
 
-    public ConfirmedRangeMapAccess(Func<CancellationToken, Task<bool>> confirmMap, Func<HLCTimestamp> now, TimeSpan grace)
+    public ConfirmedRangeMapAccess(
+        Func<CancellationToken, Task<bool>> confirmMap, Func<HLCTimestamp> now, TimeSpan grace, Func<RangeMap, bool>? hostsPartitionWithNoRange = null)
     {
         this.confirmMap = confirmMap;
         this.now = now;
+        this.hostsPartitionWithNoRange = hostsPartitionWithNoRange ?? (static _ => false);
         Grace = grace;
     }
 
@@ -298,9 +315,41 @@ internal sealed class ConfirmedRangeMapAccess
             }
         },
         () => raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()),
-        grace);
+        grace,
+        map => HostsPartitionWithNoRange(raft, map));
+
+    private static bool HostsPartitionWithNoRange(IRaft raft, RangeMap map)
+    {
+        HashSet<int>? owners = null;
+
+        foreach (RaftPartitionRange partition in raft.GetPartitionMap())
+        {
+            if (partition.RoutingMode != RaftRoutingMode.Unrouted || !raft.HostsPartition(partition.PartitionId))
+                continue;
+
+            if (owners is null)
+            {
+                owners = new(map.Descriptors.Count);
+                foreach (RangeDescriptor descriptor in map.Descriptors)
+                    owners.Add(descriptor.PartitionId);
+            }
+
+            if (!owners.Contains(partition.PartitionId))
+                return true;
+        }
+
+        return false;
+    }
 
     public TimeSpan Grace { get; }
+
+    /// <summary>
+    /// Whether this node hosts a partition that a split created and that owns no range in <paramref name="map"/>, the
+    /// map as this node has it now. Only on such a node can the store hold rows that a split copied and that the map still
+    /// gives to the source. The node hosted the partition before it applied the first copied row, so an answer of
+    /// false needs no confirmation of the map. A partition whose split failed gives true until it is removed.
+    /// </summary>
+    public bool HostsPartitionWithNoRange(RangeMap map) => hostsPartitionWithNoRange(map);
 
     public Task<bool> ConfirmMapAsync(CancellationToken cancellationToken) => confirmMap(cancellationToken);
 

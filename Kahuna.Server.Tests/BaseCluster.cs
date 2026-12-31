@@ -423,7 +423,7 @@ public abstract class BaseCluster : IAsyncLifetime
     /// <param name="wrapRaft">Wraps the node's <see cref="IRaft"/> before Kahuna receives it, so a fixture can
     /// observe or fault one Raft answer (a leadership confirmation, say) while the cluster keeps running on the
     /// real instance. The returned raft array and the node registry keep the real instance.</param>
-    protected static (IRaft, IKahuna) BuildNode(
+    private protected static (IRaft, IKahuna) BuildNode(
         MemoryInterNodeCommmunication interNodeComm,
         ICommunication raftComm,
         string walStorage,
@@ -438,7 +438,8 @@ public abstract class BaseCluster : IAsyncLifetime
         Action<RaftConfiguration>? configureRaft = null,
         Action<KahunaConfiguration>? configureKahuna = null,
         Func<IRaft, IRaft>? wrapRaft = null,
-        Func<ILogger<IRaft>, IWAL>? createWal = null)
+        Func<ILogger<IRaft>, IWAL>? createWal = null,
+        Func<Kahuna.Server.KeyValues.Writes.IPartitionBatchExecutor, Kahuna.Server.KeyValues.Writes.IPartitionBatchExecutor>? writeBatchExecutorDecorator = null)
     {
         IWAL wal = createWal?.Invoke(raftLogger) ?? GetWAL(walStorage, raftLogger);
         ActorSystem actorSystem = new(logger: raftLogger);
@@ -513,7 +514,9 @@ public abstract class BaseCluster : IAsyncLifetime
 
         IRaft kahunaRaft = wrapRaft?.Invoke(raft) ?? raft;
 
-        KahunaManager kahuna = new(actorSystem, kahunaRaft, configuration, interNodeComm, kahunaLogger);
+        KahunaManager kahuna = writeBatchExecutorDecorator is null
+            ? new(actorSystem, kahunaRaft, configuration, interNodeComm, kahunaLogger)
+            : new(actorSystem, kahunaRaft, configuration, interNodeComm, (Kommander.WAL.RocksDbSharedResources?)null, kahunaLogger, raftLogger, writeBatchExecutorDecorator);
 
         raft.OnLogRestored += kahuna.OnLogRestored;
         raft.OnReplicationReceived += kahuna.OnReplicationReceived;
@@ -557,7 +560,7 @@ public abstract class BaseCluster : IAsyncLifetime
     /// network (<see cref="InMemoryCommunication.PartitionNode"/>) and heal it again — the only way to make a
     /// follower fall below the leader's WAL compaction floor and be seeded by a real snapshot install.
     /// </summary>
-    protected static async Task<(IRaft[] Rafts, IKahuna[] Kahunas, InMemoryCommunication RaftComm, MemoryInterNodeCommmunication InterComm)> AssembleClusterWithTransports(
+    private protected static async Task<(IRaft[] Rafts, IKahuna[] Kahunas, InMemoryCommunication RaftComm, MemoryInterNodeCommmunication InterComm)> AssembleClusterWithTransports(
         int nodeCount,
         string walStorage,
         int partitions,
@@ -567,7 +570,8 @@ public abstract class BaseCluster : IAsyncLifetime
         bool enablePlacementRebalancer = false,
         Action<RaftConfiguration>? configureRaft = null,
         Action<KahunaConfiguration>? configureKahuna = null,
-        Func<IRaft, IRaft>? wrapRaft = null)
+        Func<IRaft, IRaft>? wrapRaft = null,
+        Func<Kahuna.Server.KeyValues.Writes.IPartitionBatchExecutor, Kahuna.Server.KeyValues.Writes.IPartitionBatchExecutor>? writeBatchExecutorDecorator = null)
     {
         InMemoryCommunication raftComm = new();
         MemoryInterNodeCommmunication interComm = new();
@@ -583,7 +587,8 @@ public abstract class BaseCluster : IAsyncLifetime
             (rafts[i], kahunas[i]) = BuildNode(
                 interComm, raftComm, walStorage, i + 1, 8000 + i + 1,
                 endpoints.Where(e => e != self), raftLogger, kahunaLogger,
-                partitions, replicationFactor, enablePlacementRebalancer, configureRaft, configureKahuna, wrapRaft);
+                partitions, replicationFactor, enablePlacementRebalancer, configureRaft, configureKahuna, wrapRaft,
+                writeBatchExecutorDecorator: writeBatchExecutorDecorator);
         }
 
         interComm.SetNodes(endpoints.Zip(kahunas).ToDictionary(p => p.First, p => p.Second));

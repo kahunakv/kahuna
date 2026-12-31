@@ -380,4 +380,95 @@ public sealed class TestRangeMoveRecovery : BaseCluster
         Assert.True(await maps.ReleaseAbandonedQuiescesAsync(Ct));
         Assert.Equal(HLCTimestamp.Zero, maps.Current.Find(Space, $"{Space}/n")!.QuiesceOwner);
     }
+
+    // ── copy holds ───────────────────────────────────────────────────────────────
+
+    private static readonly HLCTimestamp Copy = new(1, 400, 0);
+
+    [Fact]
+    public async Task ACopyHold_KeepsTheRangeOpen_AndIsNotAbandonedWhileItsMoveRunsHere()
+    {
+        ProposeOutcomeStubRaft raft = new();
+        using RangeMapStore maps = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance, checkpointEveryMutations: 0);
+
+        Assert.True(await maps.MutateAsync(_ => [Range(null, null, Source, 1)], Ct));
+        Assert.True(await maps.HoldRangeForCopyAsync(Space, $"{Space}/m", null, Copy, Ct));
+
+        RangeDescriptor held = maps.Current.Find(Space, $"{Space}/n")!;
+        Assert.True(held.IsCopyHold);
+        Assert.False(held.IsQuiescedAt($"{Space}/n", In(maps, raft, 0)));
+        Assert.Equal(1, held.Generation);
+
+        // It has no deadline, so no amount of time makes it an abandoned one.
+        await Task.Delay(50, Ct);
+        Assert.False(maps.HasAbandonedQuiesce());
+        Assert.True(await maps.ReleaseAbandonedQuiescesAsync(Ct));
+        Assert.Equal(Copy, maps.Current.Find(Space, $"{Space}/n")!.QuiesceOwner);
+
+        Assert.True(await maps.ReleaseQuiesceAsync(Copy, Ct));
+        Assert.Equal(HLCTimestamp.Zero, maps.Current.Find(Space, $"{Space}/n")!.QuiesceOwner);
+        Assert.False(maps.Current.Find(Space, $"{Space}/n")!.IsCopyHold);
+    }
+
+    [Fact]
+    public async Task TheMetaLeader_ReleasesTheCopyHoldOfAnotherProcess()
+    {
+        using Node node = new();
+        node.Raft.LeadsMeta = true;
+
+        await node.InstallMap(Range(null, null, Source, 1) with { QuiesceOwner = new(2, 500, 0), QuiesceStartKey = $"{Space}/m" });
+
+        await WaitUntilAsync(() => node.Maps.Current.Find(Space, $"{Space}/n")!.QuiesceOwner == HLCTimestamp.Zero);
+        Assert.Null(node.Maps.Current.Find(Space, $"{Space}/n")!.QuiesceStartKey);
+    }
+
+    [Fact]
+    public async Task AQuiesce_TakesThePlaceOfTheCopyHold_OnlyWhileTheMapShowsThatHold()
+    {
+        ProposeOutcomeStubRaft raft = new();
+        using RangeMapStore maps = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance, checkpointEveryMutations: 0);
+
+        Assert.True(await maps.MutateAsync(_ => [Range(null, null, Source, 1)], Ct));
+
+        // There is no hold yet.
+        Assert.False(await maps.QuiesceHeldRangeAsync(Space, $"{Space}/m", null, Move, In(maps, raft, 60_000), Copy, Ct));
+        Assert.Equal(HLCTimestamp.Zero, maps.Current.Find(Space, $"{Space}/n")!.QuiesceOwner);
+
+        Assert.True(await maps.HoldRangeForCopyAsync(Space, $"{Space}/m", null, Copy, Ct));
+        Assert.True(await maps.QuiesceHeldRangeAsync(Space, $"{Space}/m", null, Move, In(maps, raft, 60_000), Copy, Ct));
+
+        // The end of the copy does not end the quiesce that replaced its hold.
+        Assert.True(await maps.ReleaseQuiesceAsync(Copy, Ct));
+        RangeDescriptor quiesced = maps.Current.Find(Space, $"{Space}/n")!;
+        Assert.Equal(Move, quiesced.QuiesceOwner);
+        Assert.False(quiesced.IsCopyHold);
+        Assert.True(quiesced.IsQuiescedAt($"{Space}/n", In(maps, raft, 0)));
+        Assert.False(maps.HasAbandonedQuiesce());
+    }
+
+    /// <summary>Two copies of one range cannot both reach their quiesce, so the second one does not start. A quiesce does
+    /// not wait for a copy, and the hold of a process that is gone does not stop a new copy.</summary>
+    [Fact]
+    public async Task ACopyHold_RefusesASecondCopyOfThisProcess_AndNoOtherMove()
+    {
+        ProposeOutcomeStubRaft raft = new();
+        using RangeMapStore maps = new(NodeClock.System, raft, null, null, NullLogger<IKahuna>.Instance, checkpointEveryMutations: 0);
+
+        HLCTimestamp deadProcess = new(2, 500, 0), second = new(1, 401, 0);
+
+        Assert.True(await maps.MutateAsync(_ => [Range(null, null, Source, 1) with { QuiesceOwner = deadProcess, QuiesceStartKey = $"{Space}/m" }], Ct));
+        Assert.True(await maps.HoldRangeForCopyAsync(Space, $"{Space}/m", null, Copy, Ct));
+
+        Assert.False(await maps.HoldRangeForCopyAsync(Space, $"{Space}/p", null, second, Ct));
+        Assert.Equal(Copy, maps.Current.Find(Space, $"{Space}/n")!.QuiesceOwner);
+
+        // A merge of the range quiesces it. The split finds its hold gone.
+        Assert.True(await maps.QuiesceRangeAsync(Space, null, null, second, In(maps, raft, 60_000), Ct));
+        Assert.False(await maps.QuiesceHeldRangeAsync(Space, $"{Space}/m", null, Move, In(maps, raft, 60_000), Copy, Ct));
+        Assert.Equal(second, maps.Current.Find(Space, $"{Space}/n")!.QuiesceOwner);
+
+        // A quiesce is closed for every copy.
+        Assert.False(await maps.HoldRangeForCopyAsync(Space, $"{Space}/m", null, Copy, Ct));
+        Assert.Equal(second, maps.Current.Find(Space, $"{Space}/n")!.QuiesceOwner);
+    }
 }

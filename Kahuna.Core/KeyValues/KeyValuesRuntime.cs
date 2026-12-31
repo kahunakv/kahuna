@@ -139,6 +139,9 @@ internal sealed class KeyValuesRuntime
     /// is off, in which case watches get no progress frames.</summary>
     internal KeyValueWatchWatermarks? WatchWatermarks { get; set; }
 
+    /// <summary>The closed timestamp of each partition on this replica. Null while follower reads are off.</summary>
+    internal ReplicaClosedTimestamps? ClosedTimestamps { get; set; }
+
     /// <summary>What a watch resume must know about each partition's history beyond the WAL: the install boundary and
     /// the unbounded commit ceiling.</summary>
     internal PartitionHistoryBounds? HistoryBounds { get; set; }

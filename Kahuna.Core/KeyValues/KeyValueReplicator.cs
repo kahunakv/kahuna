@@ -100,6 +100,10 @@ internal sealed class KeyValueReplicator
     /// construction).</summary>
     internal PartitionHistoryBounds? HistoryBounds { get; set; }
 
+    /// <summary>Told of every new commit that a write outside a transaction makes, and of every commit whose value this
+    /// node still verifies (manager construction). Null while follower reads are off.</summary>
+    internal ReplicaClosedTimestamps? ClosedTimestamps { get; set; }
+
     public KeyValueReplicator(
         IActorRef<BackgroundWriterActor, BackgroundWriteRequest> backgroundWriter,
         KeyValueActorRing persistentRouter,
@@ -568,8 +572,41 @@ internal sealed class KeyValueReplicator
     public void ScheduleDurableCommitRepair(int partitionId, PreparedIntent intent)
     {
         ParkCommitRepair(intent);
-        DriveCommitRepairDetached(partitionId, intent);
+        DriveCommitRepairDetached(partitionId, intent, ClosedTimestamps?.Hold(partitionId, intent.CommitTimestamp));
     }
+
+    // The bounds of the pause between two checks of a commit that a repair did not confirm.
+    private static readonly TimeSpan HoldRecheckFloor = TimeSpan.FromSeconds(1);
+
+    private static readonly TimeSpan HoldRecheckCeiling = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Releases <paramref name="hold"/> once the value of <paramref name="intent"/> is proven on this node, for a commit
+    /// whose repair did not confirm it: another repair of the key was running, or its attempts ran out. The refusal
+    /// streak can heal the key at any later time. Ends without a release when the state of the partition was replaced.
+    /// </summary>
+    private void ReleaseWhenDurable(int partitionId, PreparedIntent intent, ReplicaClosedTimestamps.ClosedTimestampHold hold) =>
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                for (TimeSpan pause = HoldRecheckFloor; hold.IsHeld; pause = pause * 2 < HoldRecheckCeiling ? pause * 2 : HoldRecheckCeiling)
+                {
+                    await clock.Delay(pause).ConfigureAwait(false);
+
+                    if (await VerifyLocallyDurableAsync(partitionId, intent).ConfigureAwait(false))
+                    {
+                        hold.Release();
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // The hold stays: the partition serves follower reads below this commit only.
+                logger.LogWarning(ex, "The check of key {Key} of transaction {TransactionId} stopped; follower reads of partition #{PartitionId} stay below its commit", intent.Key, intent.TransactionId, partitionId);
+            }
+        });
 
     // The commits whose value a restart replay found missing, per replaying partition, newest revision per key.
     private readonly ConcurrentDictionary<int, ConcurrentDictionary<string, PreparedIntent>> replayedCommitRepairs = new();
@@ -626,7 +663,7 @@ internal sealed class KeyValueReplicator
         if (!pendingCommitRepairs.TryGetValue(key, out PreparedIntent? parked))
             return false;
 
-        DriveCommitRepairDetached(partitionId, parked);
+        DriveCommitRepairDetached(partitionId, parked, hold: null);
         return true;
     }
 
@@ -678,13 +715,21 @@ internal sealed class KeyValueReplicator
             (_, existing) => existing.Revision > intent.Revision ? existing : intent);
     }
 
-    private void DriveCommitRepairDetached(int partitionId, PreparedIntent intent)
+    private void DriveCommitRepairDetached(int partitionId, PreparedIntent intent, ReplicaClosedTimestamps.ClosedTimestampHold? hold)
     {
         if (!commitRepairsInFlight.TryAdd(intent.Key, 0))
+        {
+            // The drive in flight can be for an older commit of the key.
+            if (hold is not null)
+                ReleaseWhenDurable(partitionId, intent, hold);
+
             return;
+        }
 
         _ = Task.Run(async () =>
         {
+            bool confirmed = false;
+
             try
             {
                 // Verify before driving, and re-verify as the confirm step of every rung. The settle-time
@@ -708,6 +753,7 @@ internal sealed class KeyValueReplicator
                     if (await VerifyLocallyDurableAsync(partitionId, intent).ConfigureAwait(false))
                     {
                         DiscardPendingCommitRepair(intent.Key, intent.Revision);
+                        confirmed = true;
                         return;
                     }
 
@@ -744,6 +790,7 @@ internal sealed class KeyValueReplicator
                     if (await VerifyLocallyDurableAsync(partitionId, intent).ConfigureAwait(false))
                     {
                         DiscardPendingCommitRepair(intent.Key, intent.Revision);
+                        confirmed = true;
                         return;
                     }
 
@@ -765,6 +812,7 @@ internal sealed class KeyValueReplicator
                     if (await VerifyLocallyDurableAsync(partitionId, intent).ConfigureAwait(false))
                     {
                         DiscardPendingCommitRepair(intent.Key, intent.Revision);
+                        confirmed = true;
                         return;
                     }
                 }
@@ -782,6 +830,11 @@ internal sealed class KeyValueReplicator
             finally
             {
                 commitRepairsInFlight.TryRemove(intent.Key, out _);
+
+                if (confirmed)
+                    hold?.Release();
+                else if (hold is not null)
+                    ReleaseWhenDurable(partitionId, intent, hold);
             }
         });
     }
@@ -977,6 +1030,7 @@ internal sealed class KeyValueReplicator
         int partitionId, long logIndex, HLCTimestamp transactionId, long epoch, string key, HLCTimestamp commitTimestamp)
     {
         Func<int, string, Task<ReadOnlyKeyValueEntry?>>? hydrate = hydrateFromBackend;
+        ReplicaClosedTimestamps.ClosedTimestampHold? hold = HoldUnverified(partitionId, key, commitTimestamp);
 
         if (hydrate is null)
         {
@@ -991,7 +1045,10 @@ internal sealed class KeyValueReplicator
             {
                 ReadOnlyKeyValueEntry? row = await hydrate(partitionId, key).ConfigureAwait(false);
                 if (row is not null && row.LastModified >= commitTimestamp)
+                {
+                    hold?.Release();
                     return;
+                }
             }
             catch (Exception ex)
             {
@@ -1202,7 +1259,7 @@ internal sealed class KeyValueReplicator
             // Nothing durable will land for this entry, so it must not be registered pending: a registration
             // whose artifacts never arrive parks the partition's durability floor below this index for good.
             if (!MaterializationRedundant(partitionId, log.Id, keyValueMessage))
-                VerifyMaterializationMiss(partitionId, log.Id, transactionId, keyValueMessage.Epoch, keyValueMessage.Key, keyValueMessage.Revision);
+                VerifyMaterializationMiss(partitionId, log.Id, transactionId, keyValueMessage.Epoch, keyValueMessage.Key, keyValueMessage.Revision, CommitTimestampOf(keyValueMessage));
 
             return;
         }
@@ -1215,6 +1272,9 @@ internal sealed class KeyValueReplicator
             logger.LogError(
                 "By-reference materialization for key {Key} names transaction {TransactionId} epoch {Epoch} at revision {Revision}, but the local intent stands at revision {IntentRevision} (log entry {LogIndex})",
                 keyValueMessage.Key, transactionId, keyValueMessage.Epoch, keyValueMessage.Revision, intent.Revision, log.Id);
+
+            // Nothing on this node will supply the value, so nothing releases this hold.
+            HoldUnverified(partitionId, keyValueMessage.Key, CommitTimestampOf(keyValueMessage));
             return;
         }
 
@@ -1270,9 +1330,10 @@ internal sealed class KeyValueReplicator
     /// sits on the ordered apply path and must not block.
     /// </summary>
     private void VerifyMaterializationMiss(
-        int partitionId, long logIndex, HLCTimestamp transactionId, long epoch, string key, long revision)
+        int partitionId, long logIndex, HLCTimestamp transactionId, long epoch, string key, long revision, HLCTimestamp commitTimestamp)
     {
         Func<int, string, Task<ReadOnlyKeyValueEntry?>>? hydrate = hydrateFromBackend;
+        ReplicaClosedTimestamps.ClosedTimestampHold? hold = HoldUnverified(partitionId, key, commitTimestamp);
 
         if (hydrate is null)
         {
@@ -1286,7 +1347,10 @@ internal sealed class KeyValueReplicator
             {
                 ReadOnlyKeyValueEntry? row = await hydrate(partitionId, key).ConfigureAwait(false);
                 if (row is not null && row.Revision >= revision)
+                {
+                    hold?.Release();
                     return;
+                }
             }
             catch (Exception ex)
             {
@@ -1330,6 +1394,18 @@ internal sealed class KeyValueReplicator
 
         materializationMissing?.Invoke(partitionId, logIndex, key, revision);
     }
+
+    /// <summary>
+    /// Keeps the closed timestamp of the partition below a commit whose value this node could not find. The check that
+    /// finds the value releases the hold. When the value is missing nothing does, and the partition serves follower
+    /// reads below that commit only, until an install replaces its state. Null while follower reads are off, and for a
+    /// key that the partition no longer owns, whose absence is right.
+    /// </summary>
+    private ReplicaClosedTimestamps.ClosedTimestampHold? HoldUnverified(int partitionId, string key, HLCTimestamp commitTimestamp) =>
+        ClosedTimestamps is { } closed && !IsForeign(partitionId, key) ? closed.Hold(partitionId, commitTimestamp) : null;
+
+    private static HLCTimestamp CommitTimestampOf(KeyValueMessage message) =>
+        new(message.LastModifiedNode, message.LastModifiedPhysical, message.LastModifiedCounter);
 
     /// <summary>Whether <paramref name="key"/> is known to route to a partition other than <paramref name="partitionId"/>.</summary>
     private bool IsForeign(int partitionId, string key)
@@ -1430,6 +1506,7 @@ internal sealed class KeyValueReplicator
                     return true;
 
                 HistoryBounds?.ObserveCommit(partitionId, log.Time, proposed.LastModified, proposal.AdmissionLagMs);
+                ClosedTimestamps?.ObserveCommit(partitionId, log.Time, proposed.LastModified, proposal.AdmissionLagMs);
 
                 ApplyLoggedMutation(
                     partitionId, log.Id, proposed,
@@ -1458,6 +1535,11 @@ internal sealed class KeyValueReplicator
                         return true;
 
                     HistoryBounds?.ObserveCommit(partitionId, log.Time, mutation.LastModified, keyValueMessage.AdmissionLagMs);
+
+                    // The materialization of a transaction repeats a commit that its prepare reported. The copy of a
+                    // range move belongs to a key space routed by key range, which serves no follower read.
+                    if (!mutation.IsTransactional && !keyValueMessage.StateTransferCopy)
+                        ClosedTimestamps?.ObserveCommit(partitionId, log.Time, mutation.LastModified, keyValueMessage.AdmissionLagMs);
 
                     // An extend only refreshes the expiry of a value already applied, so it runs neither witness.
                     // A delete runs the below-head witness only; the same-revision value comparison is for sets.

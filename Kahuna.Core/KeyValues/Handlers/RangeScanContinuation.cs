@@ -1378,11 +1378,13 @@ internal sealed class RangeScanContinuation : ReadContinuation
 
                 // The disk projection was read from the persisted history, which is missing any
                 // revision still queued for the background writer; if one of those is not in the
-                // archive either, the projection may be an older row than the committed answer.
-                if (UnflushedHistoryFence.HistoryMayLag(context.UnflushedWrites, key, entry.Revisions, entry.Revision - 1))
+                // archive either, the projection may be an older row than the committed answer. Revisions that
+                // were all committed after the snapshot cannot be that answer. A row that was projected while an
+                // earlier one was queued is a fenced row, which the ceiling check below decides.
+                if (UnflushedHistoryFence.HistoryMayLag(context.UnflushedWrites, key, entry.Revisions, entry.Revision - 1, snapshotTs, out _))
                     return Block(KeyValueResponseType.MustRetry, KeyValueScanBlockRule.UnflushedHistory, key, HLCTimestamp.Zero);
 
-                // Every revision queued now is in the archive and past the snapshot, so the row's as-of image
+                // Every revision queued now is past the snapshot, so the row's as-of image
                 // is in the flushed history below them, which is what the projection of a fenced row was taken
                 // from (TryGetByRangeHandler.ProjectSnapshotPage). That holds only while the queued revisions are
                 // the ones the projection was taken below: a flush that landed since moved the ceiling up, and a

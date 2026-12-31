@@ -19,11 +19,13 @@ namespace Kahuna.Server.KeyValues.Ranges;
 /// <list type="number">
 ///   <item>Validate <c>S &lt; K &lt; E</c> ordinal and both halves non-empty (no thrash).</item>
 ///   <item><c>P' = CreatePartitionAsync(newId, Unrouted)</c> — fresh empty Raft group.</item>
-///   <item>Bulk copy: read <c>[K,E)</c> at <c>snapshotTs</c> (MVCC) from P's leader and replicate
-///       the rows onto the log of P'.</item>
+///   <item>First pass, while <c>[K,E)</c> accepts writes, under a copy hold
+///       (<see cref="RangeMapStore.HoldRangeForCopyAsync"/>): replicate onto the log of P' the rows no snapshot scan
+///       can see (delete records, expired rows, the revisions that snapshot holds read), then the rows of
+///       <c>[K,E)</c> at <c>snapshotTs</c> (MVCC). Both come from P's leader.</item>
 ///   <item>Quiesce window: acquire an exclusive range lock on <c>[K,E)</c> to block
-///       concurrent 2PC commits on P; copy the range again at the quiesce timestamp; replicate the
-///       rows no copy can see and the transaction state of the range onto the log of P'.</item>
+///       concurrent 2PC commits on P; read the range again and replicate only the rows that changed since the first
+///       pass, of both kinds; replicate the transaction state of the range onto the log of P'.</item>
 ///   <item>Seal: record in the log of P that <c>[K,E)</c> leaves it (<see cref="RangeSealStore"/>), so a later
 ///       leader of P whose range map is older than the cutover does not serve the range.</item>
 ///   <item>Atomic cutover: <see cref="RangeMapStore.MutateAsync"/> replaces <c>R</c> with
@@ -41,6 +43,16 @@ namespace Kahuna.Server.KeyValues.Ranges;
 /// every committed write of <c>[K,E)</c>, because it applied them from the log it leads. The entries of
 /// P that it applies later have revisions at or below the copied rows, and the rows of P' continue from
 /// those revisions, so a late entry never replaces a newer row.
+/// </para>
+///
+/// <para>
+/// <b>The quiesce pays for the changes, not for the size.</b> Each pass reads the whole of <c>[K,E)</c>, and a read
+/// costs much less than an entry in the log of P'. The first pass records a hash of each row it wrote
+/// (<see cref="CopiedRows"/>), and the second one writes a row only when that exact row was not recorded. So a write
+/// into <c>[K,E)</c> waits for the reads of the range and for the entries of what changed. This is safe only while every
+/// replica of P' keeps the rows of the first pass. Until the cutover the map gives those rows to P, and a node that
+/// purges P would remove them. The copy hold, and the quiesce that takes its place, tell each node to keep them
+/// (<see cref="RangeMoveHolds"/>). A split whose hold is gone when it opens the quiesce refuses its attempt.
 /// </para>
 ///
 /// <para>
@@ -288,36 +300,76 @@ internal sealed class RangeSplitter
 
         // ── 4. (Partition already created by caller) ─────────────────────────────
 
-        // ── 4b. Carry the revisions the snapshot holds read ─────────────────────
+        // ── 4a. Hold the rows of [K,E) on every node ────────────────────────────
+        // Committed before the first copied row, so a node that has such a row and confirms its map sees the hold. The
+        // range keeps accepting writes.
+        HLCTimestamp copyHoldId = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
+
+        if (!await rangeMapStore.HoldRangeForCopyAsync(keySpace, splitKey, descriptor.EndKey, copyHoldId, ct))
+        {
+            logger.LogError("RangeSplitter: could not hold {Space} [{Key},{End}) for the copy",
+                keySpace, splitKey, descriptor.EndKey ?? "+inf");
+            return SplitOutcome.QuiesceFailed;
+        }
+
+        try
+        {
+            return await CopyAndCutOverAsync(descriptor, keySpace, splitKey, movingEndKey, newPartitionId, copyHoldId, duringQuiesce, ct);
+        }
+        finally
+        {
+            // Changes nothing after the quiesce took the place of the hold.
+            await rangeMapStore.ReleaseQuiesceAsync(copyHoldId, CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    /// The part of the split from the first copied row to the cutover, under the copy hold <paramref name="copyHoldId"/>.
+    /// </summary>
+    private async Task<SplitOutcome> CopyAndCutOverAsync(
+        RangeDescriptor descriptor,
+        string keySpace,
+        string splitKey,
+        string? movingEndKey,
+        int newPartitionId,
+        HLCTimestamp copyHoldId,
+        Func<Task>? duringQuiesce,
+        CancellationToken ct)
+    {
+        // What the first pass writes, for the pass inside the quiesce to leave out. One record for each kind of read: a
+        // row that the scan wrote and that expired since is a row that the walk has not written.
+        CopiedRows copiedHistory = new();
+        CopiedRows copiedRows = new();
+
+        // ── 4b. Carry what the copy cannot see, and the revisions the snapshot holds read ──
         // The copies below carry one revision per key. A replica of P' that never hosted P has no other, and a
         // replica that is behind on P's log misses the ones it did not apply, so a read at a hold would report a
-        // key changed since as missing. The walk runs ahead of the quiesce because its cost grows with the holds,
-        // and the revisions it reads are below the holds' timestamps and stop changing.
+        // key changed since as missing. The revisions the walk reads are below the holds' timestamps and stop changing.
+        // The walk also carries every delete record and expired row of the range. It must run for them again inside the
+        // quiesce (step 7a), and there it writes only the new ones.
         HLCTimestamp[] askedHolds = manager.SampleSnapshotHolds();
-        HashSet<HLCTimestamp> carriedHolds = [];
+        HashSet<HLCTimestamp> carriedHolds;
 
-        if (askedHolds.Length > 0)
+        try
         {
-            try
-            {
-                HashSet<HLCTimestamp>? carried = await manager.CarryHeldHistoryAsync(
-                    keySpace, splitKey, descriptor.EndKey, descriptor.PartitionId, newPartitionId, askedHolds, askedHolds[^1], ct);
+            HashSet<HLCTimestamp>? carried = await manager.CarryHeldHistoryAsync(
+                keySpace, splitKey, descriptor.EndKey, descriptor.PartitionId, newPartitionId, askedHolds, HLCTimestamp.Zero, ct,
+                record: copiedHistory);
 
-                if (carried is null)
-                {
-                    logger.LogError("RangeSplitter: held history did not reach P{New} for {Space} [{Key},{End})",
-                        newPartitionId, keySpace, splitKey, descriptor.EndKey ?? "+inf");
-                    return SplitOutcome.TransferFailedAt("the held-history copy did not complete");
-                }
-
-                carriedHolds = carried;
-            }
-            catch (Exception ex)
+            if (carried is null)
             {
-                logger.LogError(ex, "RangeSplitter: held history did not reach P{New} for {Space} [{Key},{End})",
+                logger.LogError("RangeSplitter: held history did not reach P{New} for {Space} [{Key},{End})",
                     newPartitionId, keySpace, splitKey, descriptor.EndKey ?? "+inf");
                 return SplitOutcome.TransferFailedAt("the held-history copy did not complete");
             }
+
+            carriedHolds = carried;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "RangeSplitter: held history did not reach P{New} for {Space} [{Key},{End})",
+                newPartitionId, keySpace, splitKey, descriptor.EndKey ?? "+inf");
+            return SplitOutcome.TransferFailedAt("the held-history copy did not complete");
         }
 
         // ── 5. Bulk copy [K,E) at snapshotTs → P' ───────────────────────────────
@@ -333,7 +385,7 @@ internal sealed class RangeSplitter
             // still in flight for the first few seconds.
             if (!await manager.CopyRangeToPartitionAsync(
                     keySpace, splitKey, descriptor.EndKey, snapshotTs, descriptor.PartitionId, newPartitionId,
-                    HLCTimestamp.Zero, ct))
+                    HLCTimestamp.Zero, ct, record: copiedRows))
             {
                 logger.LogError("RangeSplitter: bulk copy failed for {Space} [{Key},{End})",
                     keySpace, splitKey, descriptor.EndKey ?? "+inf");
@@ -390,12 +442,14 @@ internal sealed class RangeSplitter
 
         // Publish the quiesce on the descriptor itself so it is enforced wherever a write lands and
         // wherever P's leadership ends up, not only in this node's router. Fail the split if it does
-        // not commit: proceeding would copy the range while it is still accepting writes.
+        // not commit: proceeding would copy the range while it is still accepting writes. It takes the
+        // place of the copy hold, and it fails when the hold is gone: a node could then have removed rows
+        // of the first pass, and the pass below does not write them again.
         HLCTimestamp quiescedUntil =
             raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId()) + quiesceTtlMs;
 
-        bool quiescePublished = await rangeMapStore.QuiesceRangeAsync(
-            keySpace, splitKey, descriptor.EndKey, splitTxId, quiescedUntil, ct);
+        bool quiescePublished = await rangeMapStore.QuiesceHeldRangeAsync(
+            keySpace, splitKey, descriptor.EndKey, splitTxId, quiescedUntil, copyHoldId, ct);
 
         if (!quiescePublished)
         {
@@ -462,6 +516,9 @@ internal sealed class RangeSplitter
             }
 
             // ── 7. Final catch-up copy: capture writes since snapshotTs ──────────
+            // It reads the whole range and writes the rows that are not in the first pass. It compares the rows and
+            // not their commit times: a settlement can apply a write after the first pass with a commit time before it.
+            //
             // Read as the quiesce owner. The quiesce lock is a write fence: it plants no per-key
             // intent, so the copy does not wait for it. What the copy waits for is a commit that is in
             // progress over a key of [K,E): a write intent that the commit probe claimed. The settle
@@ -479,7 +536,7 @@ internal sealed class RangeSplitter
                 // destination's leader is established by now (it accepted the bulk copy).
                 if (!await manager.CopyRangeToPartitionAsync(
                         keySpace, splitKey, descriptor.EndKey, catchupTs, descriptor.PartitionId, newPartitionId,
-                        splitTxId, windowCt, RangeStateTransferService.RangeCopyQuiescedDeadlineMs))
+                        splitTxId, windowCt, RangeStateTransferService.RangeCopyQuiescedDeadlineMs, skip: copiedRows))
                 {
                     logger.LogError("RangeSplitter: catch-up copy failed for {Space} [{Key},{End})",
                         keySpace, splitKey, descriptor.EndKey ?? "+inf");
@@ -499,16 +556,17 @@ internal sealed class RangeSplitter
             // A snapshot scan does not answer a deleted key or an expired one. Without its last row, such a key keeps an
             // older row as its head on P' and comes back to life at the cutover in two cases: the bulk copy or the walk
             // above carried that older row, or a replica of P' is behind on P's log and holds it already. So every such
-            // row of the range goes to P'. The range no longer changes, so this walk finds all of them, along with the
-            // revisions of any hold registered after the first walk. A hold still unseen here can only be younger than
-            // this walk by the time its registration takes to arrive; reads at it are refused below rather than answered
-            // wrongly.
+            // row of the range goes to P', and this walk writes the ones that the first walk did not. The range no longer
+            // changes, so this walk finds all of them, along with the revisions of any hold registered after the first
+            // walk. A hold still unseen here can only be younger than this walk by the time its registration takes to
+            // arrive; reads at it are refused below rather than answered wrongly.
             HLCTimestamp[] newHolds = [.. manager.SampleSnapshotHolds().Where(hold => hold.CompareTo(catchupTs) < 0).Except(askedHolds)];
 
             try
             {
                 HashSet<HLCTimestamp>? carried = await manager.CarryHeldHistoryAsync(
-                    keySpace, splitKey, descriptor.EndKey, descriptor.PartitionId, newPartitionId, newHolds, HLCTimestamp.Zero, windowCt);
+                    keySpace, splitKey, descriptor.EndKey, descriptor.PartitionId, newPartitionId, newHolds, HLCTimestamp.Zero, windowCt,
+                    skip: copiedHistory);
 
                 if (carried is null)
                 {
@@ -709,11 +767,13 @@ internal sealed class RangeSplitter
             logger.LogRangeSplitterSplit(keySpace, splitKey, descriptor.StartKey ?? "-inf", descriptor.EndKey ?? "+inf", descriptor.PartitionId, newPartitionId, newGeneration);
 
             // One line per move at the level an operator's node log keeps: the span, both partitions, the
-            // generation and how much of the quiesce the move used, so a run's timeline can be read back.
+            // generation, how much of the quiesce the move used and how many rows it copied outside and inside it,
+            // so a run's timeline can be read back.
             logger.LogWarning(
-                "RangeSplitter: cut over {Space} [{Key},{End}) from P{Source} to P{New} at generation {Generation} with {RemainingMs} ms of its {TtlMs} ms quiesce left",
+                "RangeSplitter: cut over {Space} [{Key},{End}) from P{Source} to P{New} at generation {Generation} with {RemainingMs} ms of its {TtlMs} ms quiesce left; copied {RowsBefore} rows before the quiesce and {RowsInside} changed rows inside it",
                 keySpace, splitKey, descriptor.EndKey ?? "+inf", descriptor.PartitionId, newPartitionId, newGeneration,
-                RangeMoveQuiesce.RemainingMs(quiescedUntil, beforeCutover), quiesceTtlMs);
+                RangeMoveQuiesce.RemainingMs(quiescedUntil, beforeCutover), quiesceTtlMs,
+                copiedHistory.Count + copiedRows.Count, copiedHistory.Changed + copiedRows.Changed);
 
             return new SplitOutcome(SplitStatus.Succeeded, newPartitionId, newGeneration);
 

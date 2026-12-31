@@ -4,6 +4,7 @@ using Kommander.Time;
 using Kommander.Diagnostics;
 
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 
 using Kahuna.Server.Communication.Internode;
@@ -98,6 +99,13 @@ internal sealed class LocatorReadOperations
                 return (KeyValueResponseType.MustRetry, null);
 
             return (local.Type, local.Entry);
+        }
+
+        if (revision == -1 && routing.ReplicaReads is { } replica && ReplicaSnapshotReads.IsReplicaRead(transactionId, readTimestamp, durability, readMode))
+        {
+            (bool served, KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await replica.TryGet(partitionId, key, readTimestamp);
+            if (served)
+                return (type, entry);
         }
 
         string? leader = await routing.TryWaitForLeader(partitionId, cancellationToken);
@@ -207,6 +215,13 @@ internal sealed class LocatorReadOperations
             return await manager.TryExistsValue(transactionId, key, revision, readTimestamp, durability, cancellationToken);
         }
 
+        if (revision == -1 && routing.ReplicaReads is { } replica && ReplicaSnapshotReads.IsReplicaRead(transactionId, readTimestamp, durability))
+        {
+            (bool served, KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await replica.TryExists(partitionId, key, readTimestamp);
+            if (served)
+                return (type, entry);
+        }
+
         string? leader = await routing.TryWaitForLeader(partitionId, cancellationToken);
         if (leader is null)
             return (KeyValueResponseType.MustRetry, null);
@@ -232,6 +247,39 @@ internal sealed class LocatorReadOperations
         if (keys.Count == 0)
             return [(KeyValueResponseType.InvalidInput, string.Empty, KeyValueDurability.Persistent, null)];
 
+        // A read of the owner of a lock depends on the locks, which only the leader has.
+        if (lockOwnerId == HLCTimestamp.Zero && IsReplicaBatch(transactionId, readTimestamp, out ReplicaSnapshotReads? replica))
+        {
+            (List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>? served, List<(string key, long revision, KeyValueDurability durability)>? rest) =
+                await replica.TryReadMany(ReplicaReadKind.ExistsMany, keys, readTimestamp);
+
+            if (served is not null)
+            {
+                if (rest is not null)
+                    served.AddRange(await LocateAndTryExistsManyOnLeaders(transactionId, readTimestamp, rest, lockOwnerId, cancellationToken));
+
+                return served;
+            }
+        }
+
+        return await LocateAndTryExistsManyOnLeaders(transactionId, readTimestamp, keys, lockOwnerId, cancellationToken);
+    }
+
+    /// <summary>Whether a batch has the shape that a replica can serve; its keys decide the rest one by one.</summary>
+    private bool IsReplicaBatch(HLCTimestamp transactionId, HLCTimestamp readTimestamp, [NotNullWhen(true)] out ReplicaSnapshotReads? replica)
+    {
+        replica = routing.ReplicaReads;
+        return replica is not null && ReplicaSnapshotReads.IsReplicaRead(transactionId, readTimestamp, KeyValueDurability.Persistent);
+    }
+
+    private async Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> LocateAndTryExistsManyOnLeaders(
+        HLCTimestamp transactionId,
+        HLCTimestamp readTimestamp,
+        List<(string key, long revision, KeyValueDurability durability)> keys,
+        HLCTimestamp lockOwnerId,
+        CancellationToken cancellationToken
+    )
+    {
         string localNode = raft.GetLocalEndpoint();
         Dictionary<string, List<(string key, long revision, KeyValueDurability durability)>> acquisitionPlan = [];
 
@@ -336,6 +384,30 @@ internal sealed class LocatorReadOperations
         if (keys.Count == 0)
             return [(KeyValueResponseType.InvalidInput, string.Empty, KeyValueDurability.Persistent, null)];
 
+        if (IsReplicaBatch(transactionId, readTimestamp, out ReplicaSnapshotReads? replica))
+        {
+            (List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>? served, List<(string key, long revision, KeyValueDurability durability)>? rest) =
+                await replica.TryReadMany(ReplicaReadKind.GetMany, keys, readTimestamp);
+
+            if (served is not null)
+            {
+                if (rest is not null)
+                    served.AddRange(await LocateAndTryGetManyOnLeaders(transactionId, readTimestamp, rest, cancellationToken));
+
+                return served;
+            }
+        }
+
+        return await LocateAndTryGetManyOnLeaders(transactionId, readTimestamp, keys, cancellationToken);
+    }
+
+    private async Task<List<(KeyValueResponseType, string, KeyValueDurability, ReadOnlyKeyValueEntry?)>> LocateAndTryGetManyOnLeaders(
+        HLCTimestamp transactionId,
+        HLCTimestamp readTimestamp,
+        List<(string key, long revision, KeyValueDurability durability)> keys,
+        CancellationToken cancellationToken
+    )
+    {
         string localNode = raft.GetLocalEndpoint();
 
         // The plan groups the keys by the node that leads them. Most batches have one such node, so the plan

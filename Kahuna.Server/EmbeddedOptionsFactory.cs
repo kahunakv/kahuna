@@ -192,6 +192,7 @@ public static class EmbeddedOptionsFactory
         RangeMergeMinSize = opts.RangeMergeMinSize,
         RangeMaxRangesPerKeySpace = opts.RangeMaxRangesPerKeySpace,
         CommitAdmissionLagMs = opts.CommitAdmissionLagMs,
+        FollowerReads = opts.FollowerReads,
         HistoryHoldMaxLeaseMs = opts.HistoryHoldMaxLeaseMs,
         HistoryHoldMaxPerHolder = opts.HistoryHoldMaxPerHolder,
         HistoryHoldMaxTotal = opts.HistoryHoldMaxTotal,

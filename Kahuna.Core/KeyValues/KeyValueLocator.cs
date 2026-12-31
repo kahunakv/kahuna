@@ -68,6 +68,14 @@ internal sealed class KeyValueLocator
         transactions = new LocatorTransactionOperations(routing);
     }
 
+    /// <summary>The reads that this node serves for a partition it hosts and does not lead. Null while follower reads are
+    /// off. Set in the manager's second wiring pass, because the reads go through the actors.</summary>
+    internal ReplicaSnapshotReads? ReplicaReads => routing.ReplicaReads;
+
+    /// <summary>Turns follower reads on for every read this locator routes.</summary>
+    internal void AttachReplicaReads(KeyValuesRuntime runtime, ReplicaClosedTimestamps closed, PublishedHeadReader publishedHeads) =>
+        routing.ReplicaReads = new ReplicaSnapshotReads(runtime, routing, closed, publishedHeads);
+
     internal SessionRegistrationCounts SessionRegistrationCounts => transactions.SessionRegistrationCounts;
 
     internal SessionRegistrationForwardDurations SessionRegistrationForwardDurations => transactions.SessionRegistrationForwardDurations;

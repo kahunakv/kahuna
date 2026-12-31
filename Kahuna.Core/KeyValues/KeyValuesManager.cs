@@ -715,6 +715,10 @@ internal sealed partial class KeyValuesManager : IDisposable
         }
 
         GradeRestoredMaterializations(partitionId);
+
+        // Last: the repairs above hold the closed timestamp below the commits they verify, and the grade gates the
+        // partition when the replay left a hole.
+        runtime.ClosedTimestamps?.OnRestoreFinished(partitionId);
     }
 
     // The last restart's verdict per partition, for diagnostics and tests.
@@ -801,6 +805,13 @@ internal sealed partial class KeyValuesManager : IDisposable
     internal HLCTimestamp HighestLeadingCommit(int partitionId) =>
         runtime.HistoryBounds?.HighestLeadingCommit(partitionId) ?? HLCTimestamp.Zero;
 
+    /// <summary>The closed timestamps of this node's partitions, null while follower reads are off. Test access.</summary>
+    internal ReplicaClosedTimestamps? ClosedTimestampsForTests => runtime.ClosedTimestamps;
+
+    /// <summary>The reads this node serves without leading the partition, null while follower reads are off. Test
+    /// access.</summary>
+    internal ReplicaSnapshotReads? ReplicaReadsForTests => locator.ReplicaReads;
+
     /// <summary>The install boundaries a watch resume must start above. Test access.</summary>
     internal Watch.PartitionHistoryBounds HistoryBoundsForTests => runtime.HistoryBounds!;
 
@@ -869,6 +880,7 @@ internal sealed partial class KeyValuesManager : IDisposable
         rangeSplitTrigger?.Dispose();
         durableGaugeMeter.Dispose();
         runtime.WatchWatermarks?.Dispose();
+        runtime.ClosedTimestamps?.Dispose();
         runtime.HistoryBounds?.Flush();
         runtime.HistoryHoldPinner?.Dispose();
         runtime.HistoryHoldStore.Dispose();

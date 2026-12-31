@@ -61,6 +61,10 @@ internal sealed class LocalKeyValueReadOperations
             runtime.Configuration.MaxIntentWaitMs);
     }
 
+    /// <summary>The reader of the published head records, for the reads this node serves without leading the
+    /// partition.</summary>
+    internal PublishedHeadReader PublishedHeads => publishedHeads;
+
     // Aliases matching the field names the moved bodies use, so those bodies stay byte-for-byte as they were.
     private IRaft raft => runtime.Raft;
 

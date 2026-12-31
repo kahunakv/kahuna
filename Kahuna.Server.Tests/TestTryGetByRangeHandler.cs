@@ -1028,15 +1028,15 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
     public void ProjectSnapshotPage_QueuedRevisionsAboveFlushedHistory_ProjectsTheRowBelowThemAndFencesIt()
     {
         HLCTimestamp flushedTs   = new(0, 1000, 0);
+        HLCTimestamp thirdTs     = new(0, 1500, 0);
         HLCTimestamp snapshotTs  = new(0, 2000, 0);
-        HLCTimestamp thirdTs     = new(0, 2400, 0);
         HLCTimestamp fourthTs    = new(0, 2500, 0);
         HLCTimestamp currentTime = new(0, 3000, 0);
 
         MemoryPersistenceBackend memory = new();
         memory.StoreKeyValues([FlushedRow("doc/a", "a-disk"), FlushedRow("doc/b", "b-v2", revision: 2, physical: flushedTs.L)]);
 
-        // doc/b: revisions 3 and 4 committed after the snapshot, both still queued for the writer.
+        // doc/b: revision 3 committed before the snapshot and revision 4 after it, both still queued for the writer.
         UnflushedKeyValueWritesIndex unflushed = new();
         unflushed.Record("doc/b", Encoding.UTF8.GetBytes("b-v3"), 3, HLCTimestamp.Zero, thirdTs, thirdTs, KeyValueState.Set, false);
         unflushed.Record("doc/b", Encoding.UTF8.GetBytes("b-v4"), 4, HLCTimestamp.Zero, fourthTs, fourthTs, KeyValueState.Set, false);
@@ -1127,12 +1127,82 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
     /// still queued. When the flush of one of them lands between the projection (stage 2) and the merge (stage 3),
     /// the archive may since have trimmed a revision the projection never saw, so the page answers MustRetry rather
     /// than serving the projection; the retry projects the row again, at the new ceiling, and serves it.
+    /// Here that revision is the as-of image, so the first projection would be an older row than the committed one.
     /// </summary>
     [Fact]
     public async Task SnapshotRangeScan_FlushLandsBetweenProjectionAndMerge_RetriesInsteadOfServingTheProjection()
     {
         (RaftManager raft, FairReadScheduler scheduler, KahunaConfiguration config,
             ILogger<IKahuna> logger) = CreateRaftAndConfig("range-queued-history-moved-ceiling");
+
+        scheduler.Start();
+        try
+        {
+            HLCTimestamp flushedTs  = new(0, 1000, 0);
+            HLCTimestamp thirdTs    = new(0, 1500, 0);
+            HLCTimestamp snapshotTs = new(0, 2000, 0);
+            HLCTimestamp fourthTs   = new(0, 2500, 0);
+            HLCTimestamp fifthTs    = new(0, 2600, 0);
+
+            MemoryPersistenceBackend memory = new();
+            memory.StoreKeyValues(
+            [
+                FlushedRow("doc/a", "a-disk"),
+                FlushedRow("doc/b", "b-v2", revision: 2, physical: flushedTs.L)
+            ]);
+
+            UnflushedKeyValueWritesIndex unflushed = new();
+            unflushed.Record("doc/b", Encoding.UTF8.GetBytes("b-v3"), 3, HLCTimestamp.Zero, thirdTs, thirdTs, KeyValueState.Set, false);
+            unflushed.Record("doc/b", Encoding.UTF8.GetBytes("b-v4"), 4, HLCTimestamp.Zero, fourthTs, fourthTs, KeyValueState.Set, false);
+            unflushed.Record("doc/b", Encoding.UTF8.GetBytes("b-v5"), 5, HLCTimestamp.Zero, fifthTs, fifthTs, KeyValueState.Set, false);
+
+            // The flush of revision 3 lands right after the projection read doc/b's history below it.
+            FlushLandingBackend landing = new(memory, "doc/b", () =>
+            {
+                memory.StoreKeyValues([FlushedRow("doc/b", "b-v3", revision: 3, physical: thirdTs.L)]);
+                unflushed.RemoveFlushed("doc/b", 3, thirdTs);
+            });
+
+            UnflushedOverlayPersistenceBackend overlay = new(landing, unflushed, new UnflushedLockWritesIndex());
+
+            using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
+            IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
+                actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
+                    "range-queued-history-moved-ceiling-actor", null!, null!, overlay, raft,
+                    raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
+
+            // The archive as the trim leaves it once revision 3 is flushed.
+            KeyValueEntry resident = ResidentWithQueuedRevisions(thirdTs, fourthTs, fifthTs);
+            resident.Revisions!.Remove(3);
+            ((KeyValueActor)actorRef.Runner.Actor!).GetContext().InsertStoreEntry("doc/b", resident);
+
+            KeyValueResponse? moved = await actorRef.Ask(
+                MakeSnapshotRangeScan("doc/", limit: 10, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            Assert.NotNull(moved);
+            Assert.Equal(KeyValueResponseType.MustRetry, moved!.Type);
+            Assert.Equal(1, landing.Landed);
+
+            KeyValueResponse? served = await actorRef.Ask(
+                MakeSnapshotRangeScan("doc/", limit: 10, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            Assert.NotNull(served);
+            Assert.Equal(KeyValueResponseType.Get, served!.Type);
+            Assert.Equal(["doc/a", "doc/b"], served.RangeResult!.Items.Select(static i => i.Item1).ToList());
+            Assert.Equal(3L, served.RangeResult.Items[1].Item2.Revision);
+        }
+        finally { scheduler.Stop(); }
+    }
+
+    /// <summary>
+    /// A row whose queued revisions were all committed after the snapshot is projected from the whole flushed history and
+    /// not fenced, so a flush of one of them that lands before the merge changes nothing: no retry is needed.
+    /// </summary>
+    [Fact]
+    public async Task SnapshotRangeScan_FlushOfARevisionPastTheSnapshotLandsBeforeTheMerge_ServesTheProjection()
+    {
+        (RaftManager raft, FairReadScheduler scheduler, KahunaConfiguration config,
+            ILogger<IKahuna> logger) = CreateRaftAndConfig("range-queued-history-past-snapshot");
 
         scheduler.Start();
         try
@@ -1167,17 +1237,13 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             using IDisposable actorSystemLifetime = TestActorSystemLifetime.Create(out ActorSystem actorSystem);
             IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actorRef =
                 actorSystem.Spawn<KeyValueActor, KeyValueRequest, KeyValueResponse>(
-                    "range-queued-history-moved-ceiling-actor", null!, null!, overlay, raft,
+                    "range-queued-history-past-snapshot-actor", null!, null!, overlay, raft,
                     raft.ReadScheduler, new KeySpaceRegistry(), new RangeMapStore(NodeClock.System, raft, null, null, logger), config, logger);
 
-            ((KeyValueActor)actorRef.Runner.Actor!).GetContext().InsertStoreEntry("doc/b", ResidentWithQueuedRevisions(thirdTs, fourthTs, fifthTs));
-
-            KeyValueResponse? moved = await actorRef.Ask(
-                MakeSnapshotRangeScan("doc/", limit: 10, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-
-            Assert.NotNull(moved);
-            Assert.Equal(KeyValueResponseType.MustRetry, moved!.Type);
-            Assert.Equal(1, landing.Landed);
+            // The archive as the trim leaves it once revision 3 is flushed.
+            KeyValueEntry resident = ResidentWithQueuedRevisions(thirdTs, fourthTs, fifthTs);
+            resident.Revisions!.Remove(3);
+            ((KeyValueActor)actorRef.Runner.Actor!).GetContext().InsertStoreEntry("doc/b", resident);
 
             KeyValueResponse? served = await actorRef.Ask(
                 MakeSnapshotRangeScan("doc/", limit: 10, snapshotTs), TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -1186,6 +1252,7 @@ public sealed class TestTryGetByRangeHandler : RaftTrackingTest
             Assert.Equal(KeyValueResponseType.Get, served!.Type);
             Assert.Equal(["doc/a", "doc/b"], served.RangeResult!.Items.Select(static i => i.Item1).ToList());
             Assert.Equal(2L, served.RangeResult.Items[1].Item2.Revision);
+            Assert.Equal(1, landing.Landed);
         }
         finally { scheduler.Stop(); }
     }

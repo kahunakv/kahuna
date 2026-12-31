@@ -503,13 +503,57 @@ internal sealed class RangeMapStore : IDisposable
     /// bounds how long "later" can be.
     /// </para>
     /// </summary>
-    public async Task<bool> QuiesceRangeAsync(
+    public Task<bool> QuiesceRangeAsync(
         string keySpace,
         string? startKey,
         string? endKey,
         HLCTimestamp owner,
         HLCTimestamp until,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        StampRangeAsync(keySpace, startKey, endKey, owner, until, heldBy: HLCTimestamp.Zero, cancellationToken);
+
+    /// <summary>
+    /// Opens a copy hold over <c>[startKey, endKey)</c> of <paramref name="keySpace"/>: the interval accepts writes, and
+    /// each node keeps its rows, because <paramref name="owner"/> copies them into a partition that owns no range yet
+    /// (<see cref="RangeDescriptor.IsCopyHold"/>). Commit it before the first row of the copy, and end it with
+    /// <see cref="ReleaseQuiesceAsync"/>. It has no deadline. The leader of the meta partition removes the hold of a
+    /// move that does not run in its process, as it does with a quiesce.
+    ///
+    /// <para>False in the same cases as <see cref="QuiesceRangeAsync"/>, and when another move of this process holds the
+    /// interval for its own copy. The caller must not copy then. A quiesce does not wait for a copy hold: it replaces
+    /// the hold, and the move that lost it stops at its own quiesce.</para>
+    /// </summary>
+    public Task<bool> HoldRangeForCopyAsync(
+        string keySpace,
+        string? startKey,
+        string? endKey,
+        HLCTimestamp owner,
+        CancellationToken cancellationToken = default) =>
+        StampRangeAsync(keySpace, startKey, endKey, owner, until: HLCTimestamp.Zero, heldBy: HLCTimestamp.Zero, cancellationToken);
+
+    /// <summary>
+    /// As <see cref="QuiesceRangeAsync"/>, in the place of the copy hold that <paramref name="heldBy"/> opened over the
+    /// interval. False also when that hold is gone. A node could remove copied rows from the moment the hold ended, so
+    /// the move cannot rely on the rows it copied under it.
+    /// </summary>
+    public Task<bool> QuiesceHeldRangeAsync(
+        string keySpace,
+        string? startKey,
+        string? endKey,
+        HLCTimestamp owner,
+        HLCTimestamp until,
+        HLCTimestamp heldBy,
+        CancellationToken cancellationToken = default) =>
+        StampRangeAsync(keySpace, startKey, endKey, owner, until, heldBy, cancellationToken);
+
+    private async Task<bool> StampRangeAsync(
+        string keySpace,
+        string? startKey,
+        string? endKey,
+        HLCTimestamp owner,
+        HLCTimestamp until,
+        HLCTimestamp heldBy,
+        CancellationToken cancellationToken)
     {
         // Before the stamp can commit, so no release of abandoned stamps takes it for one.
         ownMoves[owner] = 0;
@@ -517,7 +561,7 @@ internal sealed class RangeMapStore : IDisposable
 
         try
         {
-            quiesced = await StampQuiesceAsync(keySpace, startKey, endKey, owner, until, cancellationToken).ConfigureAwait(false);
+            quiesced = await StampQuiesceAsync(keySpace, startKey, endKey, owner, until, heldBy, cancellationToken).ConfigureAwait(false);
             return quiesced;
         }
         finally
@@ -536,10 +580,11 @@ internal sealed class RangeMapStore : IDisposable
     }
 
     private async Task<bool> StampQuiesceAsync(
-        string keySpace, string? startKey, string? endKey, HLCTimestamp owner, HLCTimestamp until, CancellationToken cancellationToken)
+        string keySpace, string? startKey, string? endKey, HLCTimestamp owner, HLCTimestamp until, HLCTimestamp heldBy, CancellationToken cancellationToken)
     {
         bool matched = false;
         bool heldByAnother = false;
+        bool holdLost = false;
 
         HLCTimestamp now = raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId());
 
@@ -553,9 +598,19 @@ internal sealed class RangeMapStore : IDisposable
                 if (string.Equals(descriptor.KeySpace, keySpace, StringComparison.Ordinal)
                     && Overlaps(descriptor, startKey, endKey)
                     && descriptor.QuiesceOwner != owner
-                    && descriptor.IsQuiescedAt(now))
+                    && (descriptor.IsQuiescedAt(now)
+                        || (until == HLCTimestamp.Zero && descriptor.IsCopyHold && ownMoves.ContainsKey(descriptor.QuiesceOwner))))
                 {
                     heldByAnother = true;
+                    return existing;
+                }
+
+                if (heldBy != HLCTimestamp.Zero
+                    && string.Equals(descriptor.KeySpace, keySpace, StringComparison.Ordinal)
+                    && Overlaps(descriptor, startKey, endKey)
+                    && descriptor.QuiesceOwner != heldBy)
+                {
+                    holdLost = true;
                     return existing;
                 }
             }
@@ -591,12 +646,12 @@ internal sealed class RangeMapStore : IDisposable
             return next;
         }, cancellationToken).ConfigureAwait(false);
 
-        if (!committed || !matched || heldByAnother)
+        if (!committed || !matched || heldByAnother || holdLost)
             logger.LogWarning(
-                "Could not quiesce {Space} [{Start},{End}) — committed: {Committed}, descriptor found: {Matched}, held by another move: {Held}",
-                keySpace, startKey ?? "-inf", endKey ?? "+inf", committed, matched, heldByAnother);
+                "Could not quiesce or hold {Space} [{Start},{End}) — committed: {Committed}, descriptor found: {Matched}, held by another move: {Held}, copy hold lost: {HoldLost}",
+                keySpace, startKey ?? "-inf", endKey ?? "+inf", committed, matched, heldByAnother, holdLost);
 
-        return committed && matched && !heldByAnother;
+        return committed && matched && !heldByAnother && !holdLost;
     }
 
     /// <summary>
@@ -763,10 +818,11 @@ internal sealed class RangeMapStore : IDisposable
     }
 
     /// <summary>
-    /// Closes every quiesce window whose move cannot cut over any more: the move does not run in this process, or the
-    /// deadline of the window passed. Call it on the leader of the meta partition. A move of another process lost that
-    /// leadership, or its process died. A cutover checks the stamp of its move in the same ordered log, so a move that
-    /// still runs somewhere fails at its cutover and changes nothing.
+    /// Closes every quiesce window, and every copy hold, whose move cannot cut over any more: the move does not run in
+    /// this process, or the deadline of the window passed. A copy hold has no deadline. Call it on the leader of the
+    /// meta partition. A move of another process lost that leadership, or its process died. A quiesce checks the copy
+    /// hold of its move, and a cutover checks the stamp of its move, in the same ordered log. So a move that still runs
+    /// somewhere fails there and changes nothing.
     ///
     /// <para>The deadline alone reopens the range for writes. This also removes the stamp, which is what the leader of the
     /// source partition waits for before it lifts the seal of the move (<see cref="RangeMoveRecovery"/>).</para>
@@ -780,7 +836,7 @@ internal sealed class RangeMapStore : IDisposable
 
     private bool IsAbandoned(RangeDescriptor descriptor, HLCTimestamp now) =>
         descriptor.QuiesceOwner != HLCTimestamp.Zero
-        && (!ownMoves.ContainsKey(descriptor.QuiesceOwner) || !descriptor.IsQuiescedAt(now));
+        && (!ownMoves.ContainsKey(descriptor.QuiesceOwner) || (!descriptor.IsCopyHold && !descriptor.IsQuiescedAt(now)));
 
     private Task<bool> ReleaseQuiescesAsync(Func<RangeDescriptor, bool> closes, CancellationToken cancellationToken) =>
         MutateAsync(existing =>

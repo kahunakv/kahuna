@@ -324,6 +324,34 @@ public sealed class TestUnhostedPartitionPurge : IDisposable
         Assert.True(node.Receipts.Contains(heldTx, "ranged1/x", KeyValueDurability.Persistent));
     }
 
+    /// <summary>A copy hold is a stamp with no deadline, so it holds its rows until it is gone from the map.</summary>
+    [Fact]
+    public async Task Purge_KeepsWhatACopyHoldHolds_ForAsLongAsTheMapShowsIt()
+    {
+        RangeMap map = StampedMap(until: HLCTimestamp.Zero);
+        Assert.True(map.Descriptors[0].IsCopyHold);
+
+        Node node = MakeNode(() => map, () => map, Access(now: Ts(9_000_000_000)));
+        Assert.True(node.Backend.StoreKeyValues([KvItem("ranged1/a"), KvItem("ranged1/x")]));
+
+        UnhostedPurgeResult result = await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken);
+
+        Assert.Equal(UnhostedPurgeStatus.Completed, result.Status);
+        HeldMoveWindow window = Assert.Single(result.HeldWindows);
+        Assert.Equal(new HeldMoveWindow("ranged1", "ranged1/m", null), window);
+        Assert.Null(node.Backend.GetKeyValue("ranged1/a"));
+        Assert.NotNull(node.Backend.GetKeyValue("ranged1/x"));
+        Assert.True(RangeMoveHolds.StillHeld(map, window, Ts(9_000_000_000), TimeSpan.FromSeconds(1)));
+
+        map = BuildMap();
+        Assert.False(RangeMoveHolds.StillHeld(map, window, Ts(9_000_000_000), TimeSpan.FromSeconds(1)));
+
+        result = await node.Transfer.PurgeUnhostedPartitionAsync(2, () => true, TestContext.Current.CancellationToken);
+
+        Assert.Empty(result.HeldWindows);
+        Assert.Null(node.Backend.GetKeyValue("ranged1/x"));
+    }
+
     [Theory]
     [InlineData(10_500, true)]
     [InlineData(11_500, false)]

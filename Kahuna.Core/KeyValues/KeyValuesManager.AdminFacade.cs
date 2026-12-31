@@ -183,8 +183,11 @@ internal sealed partial class KeyValuesManager
         int destinationPartitionId,
         HLCTimestamp readerTransactionId,
         CancellationToken cancellationToken,
-        int pageDeadlineMs = RangeStateTransferService.RangeCopyOpenDeadlineMs) =>
-        rangeStateTransfer.CopyRangeToPartitionAsync(keySpace, startKey, endKey, snapshotTs, sourcePartitionId, destinationPartitionId, readerTransactionId, cancellationToken, pageDeadlineMs);
+        int pageDeadlineMs = RangeStateTransferService.RangeCopyOpenDeadlineMs,
+        CopiedRows? record = null,
+        CopiedRows? skip = null) =>
+        rangeStateTransfer.CopyRangeToPartitionAsync(
+            keySpace, startKey, endKey, snapshotTs, sourcePartitionId, destinationPartitionId, readerTransactionId, cancellationToken, pageDeadlineMs, record, skip);
 
     internal HLCTimestamp[] SampleSnapshotHolds() => rangeStateTransfer.SampleSnapshotHolds();
 
@@ -194,8 +197,10 @@ internal sealed partial class KeyValuesManager
 
     internal Task<HashSet<HLCTimestamp>?> CarryHeldHistoryAsync(
         string keySpace, string? startKey, string? endKey, int sourcePartitionId, int destinationPartitionId,
-        IReadOnlyCollection<HLCTimestamp> pins, HLCTimestamp tombstonesSince, CancellationToken cancellationToken) =>
-        rangeStateTransfer.CarryHeldHistoryAsync(keySpace, startKey, endKey, sourcePartitionId, destinationPartitionId, pins, tombstonesSince, cancellationToken);
+        IReadOnlyCollection<HLCTimestamp> pins, HLCTimestamp tombstonesSince, CancellationToken cancellationToken,
+        CopiedRows? record = null, CopiedRows? skip = null) =>
+        rangeStateTransfer.CarryHeldHistoryAsync(
+            keySpace, startKey, endKey, sourcePartitionId, destinationPartitionId, pins, tombstonesSince, cancellationToken, record, skip);
 
     internal Task<bool> ReplicateKeyValueRangePageToPartitionLeaderAsync(
         int partitionId, byte[] page, CancellationToken cancellationToken) =>

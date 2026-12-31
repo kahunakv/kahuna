@@ -373,10 +373,22 @@ internal sealed class KeyValueReplicationDispatcher
     public Task<bool> OnLogRestored(int partitionId, RaftLog log)
     {
         ApplyProgress progress = BeginApply(partitionId);
+        runtime.ClosedTimestamps?.OnEntryRestored(partitionId);
 
         try
         {
-            return RestoreCore(partitionId, log);
+            Task<bool> restored = RestoreCore(partitionId, log);
+
+            // Raft goes on to the next entry after a failed one, so the state misses it from here on.
+            if (!restored.IsCompletedSuccessfully || !restored.Result)
+                runtime.ClosedTimestamps?.OnApplyFailed(partitionId);
+
+            return restored;
+        }
+        catch
+        {
+            runtime.ClosedTimestamps?.OnApplyFailed(partitionId);
+            throw;
         }
         finally
         {
@@ -503,11 +515,22 @@ internal sealed class KeyValueReplicationDispatcher
                     runtime.WatchWatermarks?.OnEntryApplied(partitionId, log.Time, log.Id);
             }
 
+            if (runtime.ClosedTimestamps is { } closedTimestamps)
+            {
+                // The stores and the mailboxes of the actors hold the entry by now. An apply that failed or still runs
+                // leaves a gap that the closed timestamp of a later entry would cover.
+                if (applied.IsCompletedSuccessfully && applied.Result)
+                    closedTimestamps.OnEntryApplied(partitionId, log.Time, log.Id);
+                else
+                    closedTimestamps.OnApplyFailed(partitionId);
+            }
+
             return applied;
         }
         catch
         {
             runtime.WatchBroker.EndPartition(partitionId, KeyValueWatchLagReason.ApplyDiscontinuity);
+            runtime.ClosedTimestamps?.OnApplyFailed(partitionId);
             throw;
         }
         finally

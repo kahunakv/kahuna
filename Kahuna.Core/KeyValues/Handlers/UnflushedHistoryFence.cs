@@ -1,4 +1,5 @@
 using Kahuna.Server.Persistence;
+using Kommander.Time;
 
 namespace Kahuna.Server.KeyValues.Handlers;
 
@@ -22,6 +23,11 @@ namespace Kahuna.Server.KeyValues.Handlers;
 /// snapshot, which only the resident archive can tell, since it retains every unflushed revision: the
 /// merge that holds both decides, and <see cref="FlushedHistoryCeiling"/> lets it check that the ceiling
 /// has not moved since the projection was taken.</para>
+///
+/// <para>A read far enough in the past needs neither: when its timestamp is below the commit time of every queued
+/// revision, no queued revision can be its answer, and the persisted history holds everything it can see. The overloads
+/// that take the snapshot apply that rule. It is what lets a replica answer a scan of rows under write load from its
+/// store: the replica applied those rows without loading them, so no archive holds their queued revisions.</para>
 /// </summary>
 internal static class UnflushedHistoryFence
 {
@@ -79,6 +85,30 @@ internal static class UnflushedHistoryFence
 
         return false;
     }
+
+    /// <summary>
+    /// <see cref="HistoryMayLag(UnflushedKeyValueWritesIndex?, string, KeyValueRevisionHistory?, long, out long)"/> for a
+    /// read at <paramref name="snapshot"/>: false as well when every queued revision was committed after it.
+    ///
+    /// <para>Ask before the persisted history is read. A revision that leaves the queue between the read and the
+    /// question is in neither, and the answer would then be older than the committed one.</para>
+    /// </summary>
+    public static bool HistoryMayLag(
+        UnflushedKeyValueWritesIndex? unflushed, string key, KeyValueRevisionHistory? archive, long asOfCeiling, HLCTimestamp snapshot, out long flushedCeiling)
+    {
+        if (QueuedOnlyAfter(unflushed, key, snapshot))
+        {
+            flushedCeiling = NoQueuedRevision;
+            return false;
+        }
+
+        return HistoryMayLag(unflushed, key, archive, asOfCeiling, out flushedCeiling);
+    }
+
+    /// <summary>True when every revision of <paramref name="key"/> that is queued for the writer was committed after
+    /// <paramref name="snapshot"/>, or none is queued.</summary>
+    public static bool QueuedOnlyAfter(UnflushedKeyValueWritesIndex? unflushed, string key, HLCTimestamp snapshot) =>
+        unflushed is null || !unflushed.TryGet(key, out UnflushedKeyValueWrite queued) || snapshot.L < queued.OldestCommitMs;
 
     /// <summary>
     /// The highest revision below which the persisted history of <paramref name="key"/> is complete right now: one
