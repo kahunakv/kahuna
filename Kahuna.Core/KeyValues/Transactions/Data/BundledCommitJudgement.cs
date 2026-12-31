@@ -25,7 +25,15 @@ internal enum BundledCommitVerdict
 
     /// <summary>The bundle was proposed in another Raft term than the one the transaction's locks on the
     /// partition were granted under: a leader that never held those locks proposed it.</summary>
-    LeaderChanged
+    LeaderChanged,
+
+    /// <summary>The partition's replicated state cannot tell whether a read-only dependency still holds, and nothing
+    /// shows that it moved. Either a foreign intent holds the key at the revision and state that was read, so
+    /// its transaction committed the value and its settlement is open; or the transaction is older than the ledger's
+    /// retention horizon. The bundled commit is rejected as for a stale read. The proposer continues in two phases,
+    /// where the leader of the key validates the read. A proposer that predates this verdict takes the rejection for
+    /// one of the deadline gate.</summary>
+    ReadUnverified
 }
 
 /// <summary>A bundled commit verdict with the reason a rejection was given (null on admit).</summary>

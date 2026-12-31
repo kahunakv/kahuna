@@ -424,6 +424,70 @@ public sealed class TestOnePhaseOverCommittedPredecessorCluster : BaseCluster
     }
 
     /// <summary>
+    /// The second transaction only reads the key of the first one, and writes another key. The commit gate refuses a
+    /// bundle whose read key another transaction still holds, also when the read answered that transaction's value. The
+    /// leader of the keys carries the settlement in the bundle. Another node takes the two-phase flow. Both commit.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReadOfAKeyThatACommittedTransactionStillHolds_IsNoConflict(bool onTheLeader)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using Cluster cluster = await Assemble();
+
+        string read = KeyOn(cluster.Managers[0], 1, "read"), written = KeyOn(cluster.Managers[0], 1, "written");
+        string coordinatorKey = KeyOn(cluster.Managers[0], 2, "coord");
+        int leader = await cluster.LeaderOf(1, ct);
+        int session = onTheLeader ? leader : (leader + 1) % 3;
+        await cluster.MoveLeadership(2, session, ct);
+
+        TransactionHandle first = default;
+        Action release = await cluster.HoldResolutions(async () =>
+        {
+            first = await Stage(cluster.Managers[leader], read, "1", ct, read);
+            await Commit(cluster.Managers[leader], first, ct);
+            await WaitUntilAsync(() => cluster.HeldEverywhereBy(first.TransactionId, read));
+        });
+
+        KahunaManager node = cluster.Managers[session];
+        TransactionHandle second = await Begin(node, coordinatorKey, ct);
+        Assert.Equal(session, cluster.OwnerOf(second));
+
+        (KeyValueResponseType answered, ReadOnlyKeyValueEntry? entry) = await node.LocateAndTryGetValue(
+            second.TransactionId, read, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct,
+            coordinatorKey: second.CoordinatorKey, operationId: TransactionOperationId.NewRandom());
+        Assert.Equal((KeyValueResponseType.Get, "1"), (answered, Encoding.UTF8.GetString(entry!.Value!)));
+
+        (KeyValueResponseType set, _, _) = await node.LocateAndTrySetKeyValue(
+            second.TransactionId, written, "2"u8.ToArray(), null, -1, KeyValueFlags.None, 0, KeyValueDurability.Persistent, ct,
+            coordinatorKey: second.CoordinatorKey, operationId: TransactionOperationId.NewRandom());
+        Assert.Equal(KeyValueResponseType.Set, set);
+        Assert.True(cluster.HeldEverywhereBy(first.TransactionId, read));
+
+        long onePhase = cluster.Calls(session, CommitCallPath.OnePhase), twoPhase = cluster.Calls(session, CommitCallPath.TwoPhase);
+        await Commit(node, second, ct);
+
+        Assert.Equal(onTheLeader ? (1, 0) : (0, 1),
+            ((int)(cluster.Calls(session, CommitCallPath.OnePhase) - onePhase), (int)(cluster.Calls(session, CommitCallPath.TwoPhase) - twoPhase)));
+
+        if (onTheLeader)
+        {
+            Assert.Equal("settle k | init | prepare k | commit", cluster.BundleOf(second.TransactionId));
+            await WaitUntilAsync(() => cluster.FreeEverywhere(read));
+        }
+
+        release();
+        await WaitUntilAsync(() => cluster.FreeEverywhere(read) && cluster.FreeEverywhere(written), timeoutMs: 30_000);
+
+        foreach (KahunaManager reader in cluster.Managers)
+        {
+            Assert.Equal(("1", 0L), await ReadLatest(reader, read, ct));
+            Assert.Equal(("2", 0L), await ReadLatest(reader, written, ct));
+        }
+    }
+
+    /// <summary>
     /// The first transaction wrote keys on two partitions, and its record is not on the partition of the key that
     /// the second one writes. The leader of that key settles the holder in its bundle only when it leads the record
     /// too; otherwise its record store is a replica's, and the two-phase flow runs.

@@ -514,6 +514,7 @@ internal class TransactionContext
     private bool readObservationConflict;
     private string? stagedChainBreak;
     private Dictionary<int, LockGrantTerm>? lockGrantTerms;
+    private bool rangeLockGrantUnreported;
     private string? lockGrantTermChange;
     private Dictionary<int, long>? stagedIntentTerms;
     private int pendingOperationCount;
@@ -723,6 +724,17 @@ internal class TransactionContext
     internal string? LockGrantTermChange
     {
         get { lock (registryLock) return lockGrantTermChange; }
+    }
+
+    /// <summary>
+    /// Whether an operation of this transaction took a prefix or range lock and its answer named no leadership term.
+    /// The node that granted the lock predates the term report, or no key of the locked range routes to the granting
+    /// partition. No commit-time check can then see the loss of that lock, also when another lock on the same
+    /// partition reported a term.
+    /// </summary>
+    internal bool RangeLockGrantUnreported
+    {
+        get { lock (registryLock) return rangeLockGrantUnreported; }
     }
 
     /// <summary>
@@ -1073,11 +1085,20 @@ internal class TransactionContext
 
         ReadDependencyFloor = ReadDependencies.Max(ReadDependencyFloor, payload.ReadDependency);
 
+        bool grantReported = false;
+
         if (payload.LockGrantTerms is { } grants)
         {
             foreach (LockGrantTerm grant in grants)
+            {
+                grantReported |= grant.Term > 0;
                 FoldLockGrantTermLocked(grant);
+            }
         }
+
+        if (!grantReported
+            && (!string.IsNullOrEmpty(payload.AcquiredPrefixLock) || payload.AcquiredRangeLock is not null || payload.AcquiredRangeLocks is { Count: > 0 }))
+            rangeLockGrantUnreported = true;
     }
 
     /// <summary>

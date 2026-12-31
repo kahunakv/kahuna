@@ -258,13 +258,20 @@ So the lock itself is proven, by the Raft term:
   between the two would let a leader that never held the locks accept it. With
   `OnePhaseApplyTimeValidation` the bundled commit carries the term of the anchor partition's grants
   (`lockGrantTerm`), and every replica rejects it at apply unless the log entry itself was proposed in
-  that term. Without apply-time validation a multi-process group sends a transaction that holds a lock
-  through the two-phase flow (gate outcome `held_lock`).
+  that term. The term covers point, prefix and range locks, for pessimistic and optimistic transactions. An
+  optimistic transaction with a prefix or range lock on another partition uses the two-phase flow (gate
+  outcome `lock_off_partition`). Without apply-time validation a multi-process group sends a transaction
+  that holds a lock through the two-phase flow (gate outcome `held_lock`).
 - **A staged prepare carries the term.** The staged commit also validates before it proposes. Each of its
   prepares names the term in which the leader of the partition confirmed the write intents of the
   transaction (`ExclusionTerm`), and every replica refuses the prepare in another term. A transaction that
   holds a lock on a partition with no written key uses the two-phase flow (transaction lifecycle guide,
   §6.3.2).
+- **The leader checks the lease again before it appends a one-round commit.** The bundle and the staged round
+  have no lock proof after their prepares, so a lease can end between the proof and the append. The leader
+  reads the registry after it merged the commit timestamp into its clock, and it refuses the append for a
+  transaction found there (`kahuna.durable_tx.lapsed_lock_propose_refusals`). The transaction lifecycle guide,
+  §6.3.1, gives the reason for the order.
 
 A failed proof refuses the commit with the reason `Lost lock: …`. Nothing the transaction staged was
 committed, and no conflict was observed: the durable record classes the abort as `LostExclusion`, not
@@ -278,9 +285,14 @@ the term after a few attempts; a proof that failed closed without a real loss co
 Refusing to commit transaction HLC(1:…): partition 2 is no longer led under term 3, in which it granted this transaction a lock; the lock was dropped by the leader change
 ```
 
-Two limits. A lock whose lease lapses without a leader change is not covered by this proof; the base
-checks on the written keys still are. A node that predates the term report answers none, and the locks
-it granted are not checked.
+Limits of the proof:
+
+- The lapse of a prefix lock is not recorded. A prefix lock whose lease ends before the commit is not found
+  when the leader stays the same, and a row that entered the key space in that time does not stop the commit.
+  Give a prefix lock a lease that is longer than the transaction, or use a range lock over the key space.
+- A node that predates the term report answers none, and the locks it granted are not checked.
+- A split moves a part of a held range lock to a new partition. That partition reports no grant to the
+  coordinator, so a later leader change of it is not found.
 
 ### Reads forwarded between nodes
 
@@ -603,6 +615,7 @@ Completion of committed durable entry #4917 on partition 2 (PreparedIntent) did 
 | `kahuna.transactions.lock_grant_term_changes` | counter | Transactions whose lock grants on one partition reported two leadership terms |
 | `kahuna.transactions.lost_lock_aborts{detected}` | counter | Commits refused because a lock could not be proven held: `regrant`, `commit_probe`, `range_moved`, `unconfirmed`, `bundle_apply`, `lease_lapsed` |
 | `kahuna.durable_tx.one_phase_gated_commit_leader_change_rejections` | counter | One-phase bundled commits rejected at apply because another term than the lock grants' proposed them |
+| `kahuna.durable_tx.lapsed_lock_propose_refusals` | counter | One-round commits that the leader did not append because the lease of a range lock ended after the lock proof |
 | `kahuna.durable_tx.staged_prepare_refusals{reason=exclusion_lost}` | counter | Staged prepares refused at apply on this node because another term than the one that confirmed the write intents proposed them |
 | `kahuna.range.split.incomplete_source_refusals` | counter | Splits refused because the source leader's state was incomplete |
 | `kahuna.durable_tx.ordered_apply_waits_released_on_leadership_loss` | counter | Durable completions released because the node stopped leading the partition |

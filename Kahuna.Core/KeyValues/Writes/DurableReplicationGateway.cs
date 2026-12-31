@@ -372,7 +372,7 @@ internal sealed class DurableReplicationGateway
     /// </summary>
     private bool AcceptsCommitTimestamp(int partitionId, WriteSubmissionStage stage, byte[] prepareDelta)
     {
-        if (stage is not (WriteSubmissionStage.Prepare or WriteSubmissionStage.RePrepare or WriteSubmissionStage.OnePhase))
+        if (!CreatesCommit(stage))
             return true;
 
         // Bytes that are not a delta carry no timestamp to judge. The proposal and the apply handle them as before.
@@ -404,12 +404,70 @@ internal sealed class DurableReplicationGateway
         return true;
     }
 
+    /// <summary>
+    /// Whether this leader still honors every range lock of a transaction whose round decides without a check after its
+    /// prepares. The commit-time lock proof ran before the proposal, and the lease of a lock can end between the two.
+    ///
+    /// <para>The caller merged the commit timestamp into the clock of this node first (<see cref="AcceptsCommitTimestamp"/>).
+    /// So the locks kept other writers out of the range until the merge, and a writer that enters after it gets a later
+    /// commit timestamp. Without this check, a writer that entered after a lapse could commit below a timestamp that a
+    /// coordinator with a fast clock minted. A snapshot read between the two would then see that writer without the
+    /// transaction it comes after. A two-round commit has the same order: its prepare brings the timestamp before the
+    /// lock proof runs.</para>
+    ///
+    /// <para>The refusal appends nothing and names no verdict, so the attempt is retried and its next lock proof finds
+    /// the lapse.</para>
+    /// </summary>
+    private bool HonorsRangeLocks(int partitionId, HLCTimestamp transactionId)
+    {
+        if (!runtime.LapsedRangeLocks.Contains(transactionId))
+            return true;
+
+        DurableTransactionMetrics.LapsedLockProposeRefusals.Add(1);
+        logger.LogWarning(
+            "Refusing to propose the commit of transaction {TransactionId} on partition {PartitionId}: this node stopped honoring a range lock of the transaction, whose lease ran out",
+            transactionId, partitionId);
+
+        return false;
+    }
+
+    /// <summary>
+    /// <see cref="HonorsRangeLocks"/> for a delta that can hold staged prepares. The prepares of one delta belong to one
+    /// transaction and share one log entry, so the first one answers for all. An ordinary prepare passes: the lock proof
+    /// of its commit runs after it. A staged prepare that this node already applied also passes, and its apply answers it.
+    /// </summary>
+    private bool HonorsRangeLocksOfStagedPrepare(int partitionId, byte[] prepareDelta)
+    {
+        if (!PreparedIntentStore.TryGetCommandsToPropose(prepareDelta, out PreparedIntentCommand[]? commands))
+            return true;
+
+        foreach (PreparedIntentCommand command in commands)
+        {
+            if (command is PrepareIntentCommand prepare)
+                return prepare.Staged is null
+                    || !runtime.LapsedRangeLocks.Contains(prepare.Intent.TransactionId)
+                    || preparedIntentStore.HasAppliedPrepare(partitionId, prepare.Intent)
+                    || HonorsRangeLocks(partitionId, prepare.Intent.TransactionId);
+        }
+
+        return true;
+    }
+
+    private static bool CreatesCommit(WriteSubmissionStage stage) =>
+        stage is WriteSubmissionStage.Prepare or WriteSubmissionStage.RePrepare or WriteSubmissionStage.OnePhase;
+
     private async Task<bool> ReplicateDurableLocal(int partitionId, string logType, byte[] data, Writes.WriteAdmissionClass admissionClass, WriteSubmissionStage stage, IReadOnlyList<RangeFence> fences, CancellationToken cancellationToken)
     {
-        if (logType == ReplicationTypes.PreparedIntent && !AcceptsCommitTimestamp(partitionId, stage, data))
+        if (logType == ReplicationTypes.PreparedIntent)
         {
-            preparedIntentStore.RecordPrepareRejectionsForDelta(data, PrepareRejectionKind.ClockOffset);
-            return false;
+            if (!AcceptsCommitTimestamp(partitionId, stage, data))
+            {
+                preparedIntentStore.RecordPrepareRejectionsForDelta(data, PrepareRejectionKind.ClockOffset);
+                return false;
+            }
+
+            if (CreatesCommit(stage) && !HonorsRangeLocksOfStagedPrepare(partitionId, data))
+                return false;
         }
 
         TaskCompletionSource<bool> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -574,8 +632,14 @@ internal sealed class DurableReplicationGateway
 
         for (int i = 0; i < entries.Count; i++)
         {
-            if (entries[i].LogType == ReplicationTypes.PreparedIntent && !AcceptsCommitTimestamp(partitionId, submissionStage, entries[i].Payload))
+            if (entries[i].LogType != ReplicationTypes.PreparedIntent)
+                continue;
+
+            if (!AcceptsCommitTimestamp(partitionId, submissionStage, entries[i].Payload))
                 return new DurableBundleReply(false, false, PrepareRejectionKind.ClockOffset).ToWire();
+
+            if (CreatesCommit(submissionStage) && !HonorsRangeLocksOfStagedPrepare(partitionId, entries[i].Payload))
+                return new DurableBundleWireReply(false, false, 0);
         }
 
         // Term fence, see ReplicateDurableLocal.
@@ -943,6 +1007,10 @@ internal sealed class DurableReplicationGateway
 
         if (!AcceptsCommitTimestamp(partitionId, stage, anchorPrepareDelta))
             return NotCommittedOnePhaseReply with { Rejection = PrepareRejectionKind.ClockOffset };
+
+        // The bundle, and the staged record with its first prepare, both decide without a check after the append.
+        if (!HonorsRangeLocks(partitionId, transactionId))
+            return NotCommittedOnePhaseReply;
 
         TaskCompletionSource<bool> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 

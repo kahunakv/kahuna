@@ -403,9 +403,9 @@ internal sealed partial class PreparedIntentStore
             if (!commit.ApplyTimeValidation || commit.BundledReadDependencies is not { Count: > 0 } reads)
                 return BundledCommitJudgement.Admitted;
 
-            string? staleRead = JudgeReadsAgainstSlice(reads, commit.TransactionId, commit.Epoch, partitionId, ledger, admitObservedHolder: false);
+            string? staleRead = JudgeReadsAgainstSlice(reads, commit.TransactionId, commit.Epoch, partitionId, ledger, admitObservedHolder: false, out bool unverified);
             if (staleRead is not null)
-                return new(BundledCommitVerdict.StaleRead, staleRead);
+                return new(unverified ? BundledCommitVerdict.ReadUnverified : BundledCommitVerdict.StaleRead, staleRead);
 
             return BundledCommitJudgement.Admitted;
         }

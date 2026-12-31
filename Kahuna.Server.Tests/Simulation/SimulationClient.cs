@@ -128,6 +128,9 @@ internal sealed class SimulationClient
 
     public List<SnapshotRead> SnapshotReads { get; } = [];
 
+    /// <summary>The number of rows that each <see cref="CountAndInsertAsync"/> saw, with its outcome.</summary>
+    public List<(int Count, OpOutcome Outcome)> CountedInserts { get; } = [];
+
     /// <summary>The range splits, the merge passes and the replication factor changes of the run, with what each did.</summary>
     public List<ClusterMove> Moves { get; } = [];
 
@@ -486,6 +489,54 @@ internal sealed class SimulationClient
 
         lock (gate)
             Appends.Add(new AppendTxn(id, nodeIndex, mops, invoke, complete, outcome));
+    }
+
+    /// <summary>
+    /// One optimistic transaction that takes a Shared lock of <paramref name="leaseMilliseconds"/> on a whole key space,
+    /// scans it, waits <paramref name="holdMilliseconds"/> of simulated time, and inserts a row whose value is the number
+    /// of rows that it saw. With <paramref name="besideKey"/> it writes the number to that key too. The scan reads no
+    /// key that a later insert changes, so only the lock keeps two of these transactions from the same number.
+    /// </summary>
+    public async Task CountAndInsertAsync(int nodeIndex, string keySpace, string? besideKey, int leaseMilliseconds, int holdMilliseconds)
+    {
+        int count = -1;
+
+        OpOutcome outcome = await InTransactionAsync(nodeIndex, "count and insert", KeyValueTransactionLocking.Optimistic, async (connection, handle, ct) =>
+        {
+            (KeyValueResponseType locked, _) = await connection.CallAsync(
+                nameof(IKahuna.LocateAndTryAcquireRangeLock),
+                kahuna => kahuna.LocateAndTryAcquireRangeLock(
+                    handle.TransactionId, keySpace, null, true, null, false, leaseMilliseconds, KeyValueDurability.Persistent, RangeLockMode.Shared, ct,
+                    handle.CoordinatorKey, TransactionOperationId.NewRandom()),
+                ct).ConfigureAwait(false);
+
+            if (locked != KeyValueResponseType.Locked)
+                return false;
+
+            KeyValueGetByRangeResult scan = await connection.CallAsync(
+                nameof(IKahuna.LocateAndGetByRange),
+                kahuna => kahuna.LocateAndGetByRange(
+                    handle.TransactionId, keySpace, null, true, null, false, MergeAnySize, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct,
+                    coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom()),
+                ct).ConfigureAwait(false);
+
+            if (scan.Type != KeyValueResponseType.Get || scan.HasMore)
+                return false;
+
+            count = scan.Items.Count;
+
+            if (holdMilliseconds > 0)
+                await Task.Delay(TimeSpan.FromMilliseconds(holdMilliseconds), cluster.GetNode(nodeIndex).Clock.TimeProvider, ct).ConfigureAwait(false);
+
+            string value = count.ToString(CultureInfo.InvariantCulture);
+            string row = keySpace + "/" + NextId().ToString("D6", CultureInfo.InvariantCulture);
+
+            return await TransactionalWriteAsync(connection, handle, row, value, ct).ConfigureAwait(false)
+                && (besideKey is null || await TransactionalWriteAsync(connection, handle, besideKey, value, ct).ConfigureAwait(false));
+        }).ConfigureAwait(false);
+
+        lock (gate)
+            CountedInserts.Add((count, outcome));
     }
 
     /// <summary>

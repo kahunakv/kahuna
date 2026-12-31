@@ -7,6 +7,7 @@ using Kommander.Time;
 
 using Kahuna.Server.Configuration;
 using Kahuna.Server.KeyValues.Logging;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.Replication;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
@@ -52,23 +53,128 @@ internal sealed partial class TransactionCoordinator
     /// led under another term, and again at apply with apply-time validation. The staged intents and locks live
     /// only in that leader's memory, and until the bundle applies they keep snapshot reads waiting for the write.
     /// Read after the commit probe passes, since the probe reports the staged intents' term; not at eligibility.
+    ///
+    /// <para>One term covers the intents and the locks only when both have the same one. With two different terms no
+    /// single term is right, so the answer is 0 and the caller keeps the commit out of the round.</para>
     /// </summary>
     private static long AnchorExclusionTerm(TransactionContext context, int anchorPartitionId)
     {
         long stagedIntentTerm = context.StagedIntentTermOf(anchorPartitionId);
-        if (stagedIntentTerm != 0)
-            return stagedIntentTerm;
 
         if (context.SnapshotLockGrantTerms() is { } lockGrants)
         {
             foreach (LockGrantTerm grant in lockGrants)
             {
                 if (grant.PartitionId == anchorPartitionId)
-                    return grant.Term;
+                    return stagedIntentTerm == 0 || stagedIntentTerm == grant.Term ? grant.Term : 0;
             }
         }
 
-        return 0;
+        return stagedIntentTerm;
+    }
+
+    /// <summary>What <see cref="JudgeLockedRanges"/> found about the prefix and range locks of a transaction.</summary>
+    private enum LockedRangeVerdict
+    {
+        /// <summary>The transaction holds no such lock, or the round is fenced to the term of every one.</summary>
+        Fenced,
+
+        /// <summary>A lock was granted with no known leadership term.</summary>
+        TermUnknown,
+
+        /// <summary>A locked range has keys on a partition whose term the round does not carry.</summary>
+        OffPartition,
+
+        /// <summary>A lock covers keys that are not persistent.</summary>
+        NonPersistent
+    }
+
+    /// <summary>
+    /// Whether one durable round can carry the proof of every prefix and range lock of the transaction: each partition
+    /// that a locked range covers now is one whose term the round names (the anchor with
+    /// <paramref name="anchorOnly"/>, any written partition without it), and it granted the transaction a lock in a
+    /// known term.
+    ///
+    /// <para>No apply can judge a predicate, so the round depends on three other checks. The commit-time lock proof
+    /// (<see cref="FindLostLock"/>) shows that the leader which granted the lock still leads in the same term and
+    /// honored the lease (of a range lock: no leader records the lapse of a prefix lock, in one round or in two). No
+    /// writer entered the range between the scan and that proof. The leader and every replica
+    /// refuse the round in another term. In that term the claimed write intents stay until the round applies, so a
+    /// transaction that writes into the range after the proof comes after this one: if it also read a key that this
+    /// transaction writes, its own validation finds the intent or the new value.</para>
+    ///
+    /// <para>The locked range is looked up in the range map, and not only in the grants: a split moves a part of a held
+    /// lock to a partition that granted nothing.</para>
+    /// </summary>
+    private LockedRangeVerdict JudgeLockedRanges(TransactionContext context, DurableFinalizeInput input, bool anchorOnly)
+    {
+        if (context.PrefixLocksAcquired is not { Count: > 0 } && context.RangeLocksAcquired is not { Count: > 0 })
+            return LockedRangeVerdict.Fenced;
+
+        if (context.RangeLockGrantUnreported || context.SnapshotLockGrantTerms() is not { } lockGrants)
+            return LockedRangeVerdict.TermUnknown;
+
+        if (context.PrefixLocksAcquired is { Count: > 0 } prefixLocks)
+        {
+            foreach ((string prefix, KeyValueDurability durability) in prefixLocks)
+            {
+                LockedRangeVerdict verdict = JudgeLockedRange(input, lockGrants, anchorOnly, durability, prefix, startKey: null, endKey: null, endInclusive: false);
+                if (verdict != LockedRangeVerdict.Fenced)
+                    return verdict;
+            }
+        }
+
+        if (context.RangeLocksAcquired is { Count: > 0 } rangeLocks)
+        {
+            foreach (RangeLockKey range in rangeLocks.Keys)
+            {
+                LockedRangeVerdict verdict = JudgeLockedRange(input, lockGrants, anchorOnly, range.Durability, range.Prefix, range.StartKey, range.EndKey, range.EndInclusive);
+                if (verdict != LockedRangeVerdict.Fenced)
+                    return verdict;
+            }
+        }
+
+        return LockedRangeVerdict.Fenced;
+    }
+
+    private LockedRangeVerdict JudgeLockedRange(
+        DurableFinalizeInput input, List<LockGrantTerm> lockGrants, bool anchorOnly,
+        KeyValueDurability durability, string prefix, string? startKey, string? endKey, bool endInclusive)
+    {
+        if (durability != KeyValueDurability.Persistent)
+            return LockedRangeVerdict.NonPersistent;
+
+        string keySpace = KeyValueKeySpace.OfPrefix(prefix);
+        ArraySegment<RangeDescriptor> descriptors = manager.RangeMapStore.Current.FindIntersecting(keySpace, startKey, endKey, endInclusive);
+
+        // A key space with no descriptor is hash-routed: every key of it is on one partition.
+        if (descriptors.Count == 0)
+            return TryLocateRead(keySpace + "/") is { } partitionId
+                ? JudgeLockedPartition(input, lockGrants, anchorOnly, partitionId)
+                : LockedRangeVerdict.OffPartition;
+
+        foreach (RangeDescriptor descriptor in descriptors)
+        {
+            LockedRangeVerdict verdict = JudgeLockedPartition(input, lockGrants, anchorOnly, descriptor.PartitionId);
+            if (verdict != LockedRangeVerdict.Fenced)
+                return verdict;
+        }
+
+        return LockedRangeVerdict.Fenced;
+    }
+
+    private static LockedRangeVerdict JudgeLockedPartition(DurableFinalizeInput input, List<LockGrantTerm> lockGrants, bool anchorOnly, int partitionId)
+    {
+        if (anchorOnly ? partitionId != input.AnchorPartitionId : !IsWrittenPartition(input, partitionId))
+            return LockedRangeVerdict.OffPartition;
+
+        foreach (LockGrantTerm grant in lockGrants)
+        {
+            if (grant.PartitionId == partitionId)
+                return LockedRangeVerdict.Fenced;
+        }
+
+        return LockedRangeVerdict.TermUnknown;
     }
 
     /// <summary>
@@ -90,9 +196,12 @@ internal sealed partial class TransactionCoordinator
     /// <para><b>With apply-time validation</b>, the bundled commit proves its read set at apply, in log order,
     /// against the partition's committed-head ledger: every co-bundled validated base, and every read-only point
     /// dependency routed to the anchor partition (carried in the command). Those no longer close the bundle.
-    /// Still closing it is any dependency with no deterministic apply-time check: a prefix or range lock (a
-    /// predicate, not a key), a read-only key on another partition (no cross-partition state at apply), or a
-    /// read-only non-persistent key (its writes never feed the ledger). Routing uses the same locate that froze
+    /// A prefix or range lock is a predicate, which no apply can judge. It does not close the bundle while the
+    /// bundle is fenced to the term of the lock (see <see cref="JudgeLockedRanges"/>), so every key of the locked
+    /// range must be on the anchor partition and the term of the grant must be known. The rows that a scan returned
+    /// are read keys like any other. What still closes the bundle is a lock that does not meet that rule, a
+    /// read-only key on another partition (no cross-partition state at apply), a read-only non-persistent key (its
+    /// writes never feed the ledger), or more read keys than one log entry can carry. Routing uses the same locate that froze
     /// the intents, so a read and a write of one key agree on the partition. A hash-routed read's partition comes
     /// from its key space's placement (<see cref="Shared.Routing.HashPlacement"/>): a consumer that reads an index
     /// entry and writes a row keeps the bundle open by putting the index key space in the row's placement group.</para>
@@ -135,10 +244,22 @@ internal sealed partial class TransactionCoordinator
         if (!RequiresReadSetValidation(context))
             return new OnePhaseEligibility(ReadSetExclusion: null, ApplyTimeValidation: true, OnPartitionReadDependencies: null);
 
-        if (closesBundle && (context.PrefixLocksAcquired is { Count: > 0 } || context.RangeLocksAcquired is { Count: > 0 }))
-            return new OnePhaseEligibility(OnePhaseGateOutcome.PredicateRead, ApplyTimeValidation: true, OnPartitionReadDependencies: null);
+        if (closesBundle)
+        {
+            OnePhaseGateOutcome? lockExclusion = JudgeLockedRanges(context, input, anchorOnly: true) switch
+            {
+                LockedRangeVerdict.Fenced => null,
+                LockedRangeVerdict.OffPartition => OnePhaseGateOutcome.LockOffPartition,
+                LockedRangeVerdict.NonPersistent => OnePhaseGateOutcome.NonPersistentRead,
+                _ => OnePhaseGateOutcome.PredicateRead
+            };
+
+            if (lockExclusion is not null)
+                return new OnePhaseEligibility(lockExclusion, ApplyTimeValidation: true, OnPartitionReadDependencies: null);
+        }
 
         List<BundledReadDependency>? onPartitionReads = null;
+        long readBytes = 0;
 
         if (context.ReadKeys is { Count: > 0 })
         {
@@ -165,6 +286,11 @@ internal sealed partial class TransactionCoordinator
 
                     continue;
                 }
+
+                // A scan can return more keys than one log entry, or one request to a remote anchor leader, may carry.
+                readBytes += DurableFinalizeInputBuilder.EstimateReadDependencyBytes(readKey.Key);
+                if (closesBundle && readBytes > DurableFinalizeInputBuilder.MaxPrepareGroupBytes)
+                    return new OnePhaseEligibility(OnePhaseGateOutcome.ReadsTooLarge, ApplyTimeValidation: true, OnPartitionReadDependencies: null);
 
                 (onPartitionReads ??= []).Add(new BundledReadDependency(readKey.Key, readKey.Revision, readKey.Exists));
             }

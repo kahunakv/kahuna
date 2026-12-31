@@ -1,5 +1,6 @@
 using System.Text;
 using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Ranges;
 using Kahuna.Server.KeyValues.Transactions;
 using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Server.KeyValues.Writes;
@@ -24,6 +25,10 @@ public sealed class TestSimulationCommitClockJump
 
     /// <summary>Ten seconds: below the maximum clock offset.</summary>
     private const long NearMs = 10_000;
+
+    /// <summary>The lease that a range lock has left when its transaction commits. It is enough for the lock proof, and it
+    /// ends before the next heartbeat brings the clock of the coordinator to the leader.</summary>
+    private const int LeaseLeftAtTheCommitMs = 50;
 
     /// <summary>Led by the node that coordinates.</summary>
     private const int CoordinatorPartition = 1;
@@ -139,6 +144,87 @@ public sealed class TestSimulationCommitClockJump
 
         Assert.Equal(KeyValueResponseType.Committed, answer.Type);
         Assert.Equal("staged", (await SnapshotReadAsync(cluster, reader, keys[0], ct)).Value);
+    }
+
+    /// <summary>
+    /// The clock of the coordinator is ahead, and the lease of a range lock ends between the lock proof of the commit and
+    /// its append. A row enters the range at the clock of the leader, below the commit timestamp. The leader refuses the
+    /// append, so no snapshot shows the row without the transaction that scanned the range before it.
+    /// </summary>
+    [Theory]
+    [InlineData(KeyValueTransactionLocking.Optimistic)]
+    [InlineData(KeyValueTransactionLocking.Pessimistic)]
+    public async Task CommitTimestampAboveARowThatEnteredTheScannedRange_IsRefusedByTheLeader(KeyValueTransactionLocking locking)
+    {
+        using CancellationTokenSource deadline = Deadline();
+        CancellationToken ct = deadline.Token;
+        using ILoggerFactory loggerFactory = CreateLoggers();
+        await using KahunaSimulationCluster cluster = await StartClusterAsync(loggerFactory, staged: true, ct);
+
+        KahunaSimulationNode coordinator = await LeaderOfAsync(cluster, CoordinatorPartition);
+        KahunaSimulationNode leader = await LeaderOfAsync(cluster, FirstPartition);
+        string counted = TestSimulationCrashRecovery.PickKeysOnPartition(cluster, FirstPartition, 1)[0];
+        string space = KeySpaceRegistry.ExtractKeySpace(counted), phantom = space + "/phantom";
+        const int leaseMs = 2_000;
+
+        (KeyValueResponseType started, TransactionHandle handle) = await cluster.RunAsync(token => coordinator.Node!.Kahuna.LocateAndStartTransaction(
+            new KeyValueTransactionOptions
+            {
+                CoordinatorKey = TestSimulationCrashRecovery.PickKeysOnPartition(cluster, CoordinatorPartition, 1)[0],
+                Locking = locking, ReadValidation = ReadValidation.TrackAndValidate, Timeout = 30_000
+            }, token), ct);
+        Assert.Equal(KeyValueResponseType.Set, started);
+
+        long grantedAt = leader.Clock.TickCount64;
+        (KeyValueResponseType locked, _) = await cluster.RunAsync(token => coordinator.Node!.Kahuna.LocateAndTryAcquireRangeLock(
+            handle.TransactionId, space, phantom, true, phantom, true, leaseMs, KeyValueDurability.Persistent, RangeLockMode.Shared, token,
+            coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom()), ct);
+        Assert.Equal(KeyValueResponseType.Locked, locked);
+
+        KeyValueWriteAnswer staged = await cluster.RunAsync(token => coordinator.Node!.Kahuna.LocateAndTrySetKeyValue(
+            handle.TransactionId, counted, "0"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, token, 0,
+            handle.CoordinatorKey, TransactionOperationId.NewRandom()), ct);
+        Assert.Equal(KeyValueResponseType.Set, staged.Type);
+
+        DurableTransactionFinalizer finalizer = ((KahunaManager)coordinator.Node!.Kahuna).KeyValues.Coordinator.DurableFinalizerForTests;
+        int ran = 0;
+        long enteredAt = 0;
+        finalizer.TestAfterReadSetValidationHook = async token =>
+        {
+            if (Interlocked.Increment(ref ran) != 1)
+                return;
+
+            KeyValueWriteAnswer entered;
+            do
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(1), leader.Clock.TimeProvider, token);
+                entered = await leader.Node!.Kahuna.LocateAndTrySetKeyValue(
+                    HLCTimestamp.Zero, phantom, "1"u8.ToArray(), null, -1, KeyValueFlags.Set, 0, KeyValueDurability.Persistent, token);
+            } while (entered.Type != KeyValueResponseType.Set);
+
+            enteredAt = leader.Clock.TickCount64;
+        };
+
+        while (leader.Clock.TickCount64 < grantedAt + leaseMs - LeaseLeftAtTheCommitMs)
+            await cluster.StepAsync(ct);
+
+        coordinator.Clock.WallClockOffsetMilliseconds = NearMs;
+        long committedAt = leader.Clock.TickCount64;
+        TransactionCommitAnswer answer = await CommitAsync(cluster, coordinator, handle, ct);
+        for (int attempt = 0; attempt < 20 && answer.Type == KeyValueResponseType.MustRetry; attempt++)
+            answer = await CommitAsync(cluster, coordinator, handle, ct);
+
+        (KeyValueResponseType rowType, _, HLCTimestamp rowStamp) = await ReadAsync(cluster, leader, phantom, HLCTimestamp.Zero, ct);
+        (KeyValueResponseType countType, _, HLCTimestamp countStamp) = await ReadAsync(cluster, leader, counted, HLCTimestamp.Zero, ct);
+        output.WriteLine($"commit sent {committedAt - grantedAt} ms after the grant, row in after {enteredAt - grantedAt} ms");
+        output.WriteLine($"commit {answer.Type} {answer.Refusal}; row {rowType} at {rowStamp}; count {countType} at {countStamp}");
+
+        Assert.True(ran >= 1);
+        Assert.Equal(KeyValueResponseType.Get, rowType);
+        if (countType == KeyValueResponseType.Get)
+            Assert.True(countStamp < rowStamp, $"the count of a range without the row committed at {countStamp}, after the row at {rowStamp}");
+
+        Assert.Equal((KeyValueResponseType.Aborted, CommitRefusalClass.LostLock), (answer.Type, answer.Refusal));
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────────────────

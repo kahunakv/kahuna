@@ -102,9 +102,14 @@ internal enum OnePhaseGateOutcome
     /// the bundle could not fence at apply.</summary>
     ValidatedBase,
 
-    /// <summary>Apply-time validation on, multi-process group: a prefix or range lock — a predicate, not a
-    /// key, so no deterministic apply-time check exists for it.</summary>
+    /// <summary>Apply-time validation on, multi-process group: a prefix or range lock whose grant reported no
+    /// leadership term. No apply can judge a predicate, so the bundle depends on the term of the lock, and without
+    /// the term nothing refuses the bundle after the lock is lost.</summary>
     PredicateRead,
+
+    /// <summary>Apply-time validation on, multi-process group: a prefix or range lock that covers keys of a
+    /// partition other than the anchor. The bundle carries the term of the anchor partition only.</summary>
+    LockOffPartition,
 
     /// <summary>Apply-time validation on, multi-process group: a read-only key that routes to a partition
     /// other than the anchor — no cross-partition state exists at apply. Under hash routing this is the
@@ -113,8 +118,13 @@ internal enum OnePhaseGateOutcome
     OffPartitionRead,
 
     /// <summary>Apply-time validation on, multi-process group: a read-only key of a non-persistent durability,
-    /// whose writes never feed the committed-head ledger.</summary>
+    /// whose writes never feed the committed-head ledger, or a prefix or range lock over such keys.</summary>
     NonPersistentRead,
+
+    /// <summary>Apply-time validation on, multi-process group: the read-only keys take more bytes than one prepare
+    /// group may (see <see cref="DurableFinalizeInputBuilder.MaxPrepareGroupBytes"/>). The bundle carries every one
+    /// of them in one log entry, and in one request when another node leads the anchor partition.</summary>
+    ReadsTooLarge,
 
     /// <summary>Apply-time validation off, multi-process group: the transaction holds a lock, which lives only
     /// in a partition leader's memory. Without apply-time validation the bundle cannot prove at apply that the
@@ -169,7 +179,14 @@ internal enum OnePhaseFallbackReason
     /// The commit probe reported no leadership term for the anchor partition, so the bundle had nothing to be
     /// fenced to and the transaction took the standard flow instead.
     /// </summary>
-    ExclusionTermUnknown
+    ExclusionTermUnknown,
+
+    /// <summary>
+    /// The bundled commit gate could not judge a read-only dependency at apply, and nothing showed that the read
+    /// moved (see <see cref="BundledCommitVerdict.ReadUnverified"/>). The standard flow validates the read on its
+    /// leader.
+    /// </summary>
+    ReadUnverified
 }
 
 /// <summary>Why a commit or a rollback with no session proposed an abort at the record anchor; the tag of
@@ -1659,8 +1676,9 @@ internal static class DurableTransactionMetrics
 
     /// <summary>
     /// One-phase-eligible transactions that fell back to the standard 2PC flow, tagged by <c>reason</c>: a
-    /// foreign durable intent on a written key that the bundle could not settle itself (see
-    /// <see cref="OnePhaseCarriedSettles"/>), failed up-front validation, or a remote anchor leader. Counts
+    /// foreign durable intent on a written key, or on a key that the bundle reads, that the bundle could not settle
+    /// itself (see <see cref="OnePhaseCarriedSettles"/>), failed up-front validation, a remote anchor leader, no known
+    /// exclusion term, or a read that the gate could not judge. Counts
     /// only attempts the gate admitted (see <see cref="OnePhaseGateDecisions"/> for the ones it excluded). A
     /// high rate relative to <see cref="OnePhaseCommits"/> means the fast path rarely completes and the
     /// workload still pays both barriers.
@@ -1686,9 +1704,9 @@ internal static class DurableTransactionMetrics
     /// Every finalize's one-phase eligibility verdict, tagged by <c>outcome</c>: <c>entered</c>, or the reason
     /// the gate kept it on the two-phase path — <c>disabled</c>; with apply-time validation off,
     /// <c>read_set_beyond_writes</c> or <c>validated_base</c>; with it on, <c>predicate_read</c>,
-    /// <c>off_partition_read</c> or <c>non_persistent_read</c>; and for any mode <c>multi_partition</c>,
-    /// <c>anchor_off_partition</c> or <c>paged_prepare</c> (see <see cref="OnePhaseGateOutcome"/> for what each
-    /// names). Together with
+    /// <c>lock_off_partition</c>, <c>off_partition_read</c>, <c>non_persistent_read</c> or <c>reads_too_large</c>; and
+    /// for any mode <c>multi_partition</c>, <c>anchor_off_partition</c> or <c>paged_prepare</c> (see
+    /// <see cref="OnePhaseGateOutcome"/> for what each names). Together with
     /// <see cref="OnePhaseCommits"/> and <see cref="OnePhaseFallbacks"/> this closes the accounting: every
     /// finalize is exactly one of excluded, fell back, or committed one-phase.
     /// </summary>
@@ -1702,6 +1720,8 @@ internal static class DurableTransactionMetrics
     private static readonly KeyValuePair<string, object?> GateReadSet = new("outcome", "read_set_beyond_writes");
     private static readonly KeyValuePair<string, object?> GateValidatedBase = new("outcome", "validated_base");
     private static readonly KeyValuePair<string, object?> GatePredicateRead = new("outcome", "predicate_read");
+    private static readonly KeyValuePair<string, object?> GateLockOffPartition = new("outcome", "lock_off_partition");
+    private static readonly KeyValuePair<string, object?> GateReadsTooLarge = new("outcome", "reads_too_large");
     private static readonly KeyValuePair<string, object?> GateOffPartitionRead = new("outcome", "off_partition_read");
     private static readonly KeyValuePair<string, object?> GateNonPersistentRead = new("outcome", "non_persistent_read");
     private static readonly KeyValuePair<string, object?> GateHeldLock = new("outcome", "held_lock");
@@ -1712,6 +1732,7 @@ internal static class DurableTransactionMetrics
     private static readonly KeyValuePair<string, object?> FallbackValidationFailed = new("reason", "validation_failed");
     private static readonly KeyValuePair<string, object?> FallbackRemoteLeader = new("reason", "remote_leader");
     private static readonly KeyValuePair<string, object?> FallbackExclusionTermUnknown = new("reason", "exclusion_term_unknown");
+    private static readonly KeyValuePair<string, object?> FallbackReadUnverified = new("reason", "read_unverified");
     private static readonly KeyValuePair<string, object?> FallbackOther = new("reason", "other");
 
     internal static void OnePhaseGateDecided(OnePhaseGateOutcome outcome) =>
@@ -1722,6 +1743,8 @@ internal static class DurableTransactionMetrics
             OnePhaseGateOutcome.ReadSetBeyondWrites => GateReadSet,
             OnePhaseGateOutcome.ValidatedBase => GateValidatedBase,
             OnePhaseGateOutcome.PredicateRead => GatePredicateRead,
+            OnePhaseGateOutcome.LockOffPartition => GateLockOffPartition,
+            OnePhaseGateOutcome.ReadsTooLarge => GateReadsTooLarge,
             OnePhaseGateOutcome.OffPartitionRead => GateOffPartitionRead,
             OnePhaseGateOutcome.NonPersistentRead => GateNonPersistentRead,
             OnePhaseGateOutcome.HeldLock => GateHeldLock,
@@ -1737,6 +1760,7 @@ internal static class DurableTransactionMetrics
             OnePhaseFallbackReason.ValidationFailed => FallbackValidationFailed,
             OnePhaseFallbackReason.RemoteLeader => FallbackRemoteLeader,
             OnePhaseFallbackReason.ExclusionTermUnknown => FallbackExclusionTermUnknown,
+            OnePhaseFallbackReason.ReadUnverified => FallbackReadUnverified,
             _ => FallbackOther
         });
 
@@ -1866,8 +1890,9 @@ internal static class DurableTransactionMetrics
     /// <summary>
     /// One-phase bundled commits rejected at apply because a carried read-only dependency no longer held: a
     /// foreign undecided or committed intent held the read key, or the ledger's head had moved past the observed
-    /// state — the write-skew shape of a stalled bundle, caught in log order. Each occurrence is a prevented
-    /// write skew; the proposing finalizer drives a truthful conflict abort from it.
+    /// state — the write-skew shape of a stalled bundle, caught in log order. The proposing finalizer drives a
+    /// truthful conflict abort from it. A read that the gate cannot judge is counted apart, by the coordinator, as the
+    /// fallback reason <c>read_unverified</c>.
     /// </summary>
     internal static readonly Counter<long> OnePhaseGatedCommitStaleReadRejections =
         Meter.CreateCounter<long>(
@@ -1980,6 +2005,16 @@ internal static class DurableTransactionMetrics
             description: "One-phase bundles refused before append because the anchor partition's term differed from the one the commit probe confirmed the transaction's staged intents under.");
 
     private static long onePhaseBundleTermFenceRefusals;
+
+    /// <summary>
+    /// One-phase bundles and staged prepares the leader refused before the append because it stopped honoring a range
+    /// lock of the transaction after the commit-time lock proof. Nothing is appended, and the next proof of the
+    /// transaction finds the lapse.
+    /// </summary>
+    internal static readonly Counter<long> LapsedLockProposeRefusals =
+        Meter.CreateCounter<long>(
+            "kahuna.durable_tx.lapsed_lock_propose_refusals",
+            description: "One-phase bundles and staged prepares refused before append because a range lock of the transaction lapsed after the lock proof.");
 
     /// <summary>Process-wide count behind <see cref="OnePhaseBundleTermFenceRefusals"/>, readable for tests.</summary>
     internal static long OnePhaseBundleTermFenceRefusalsCount => Interlocked.Read(ref onePhaseBundleTermFenceRefusals);

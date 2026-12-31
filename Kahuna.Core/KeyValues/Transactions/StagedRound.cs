@@ -23,13 +23,15 @@ internal enum StagedGateOutcome
     /// <summary>The record is on a partition with no written key, so the record and a prepare are not one batch.</summary>
     AnchorOffPartition,
 
-    /// <summary>A prefix or range lock: a predicate, which no apply can judge.</summary>
+    /// <summary>A prefix or range lock that must be validated, whose grant reported no leadership term. No participant
+    /// would see its loss.</summary>
     PredicateRead,
 
     /// <summary>A lock on a partition with no written key, whose loss no participant would see.</summary>
     LockOffPartition,
 
-    /// <summary>A read of a key that is not persistent: its writes are in no log.</summary>
+    /// <summary>A read of a key that is not persistent, or a prefix or range lock over such keys: their writes are in
+    /// no log.</summary>
     NonPersistentRead,
 
     /// <summary>A read of a key on a partition with no written key, which no participant judges.</summary>

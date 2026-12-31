@@ -208,12 +208,13 @@ internal sealed partial class DurableTransactionFinalizer
         // against the partition's replicated committed-head ledger, and a base or read a competitor moved past
         // before the bundle applied rejects the commit on every replica. The caller then keeps the bundle open
         // for read-modify-write and on-partition-read transactions in multi-process groups too, and closes it
-        // only for the dependencies no deterministic apply-time check exists for (predicates, off-partition
-        // reads). The pre-propose validations below stay: they avoid proposing bundles that will be rejected;
+        // only for a dependency that neither the apply-time check nor the term fence of the bundle covers (an
+        // off-partition read, or a predicate whose lock is on another partition or has no known term). The
+        // pre-propose validations below stay: they avoid proposing bundles that will be rejected;
         // the apply-time check is the backstop for the stall window, not their replacement.
         // Every finalize records its gate verdict, so excluded transactions are visible beside the entered ones
         // that later commit or fall back. The caller's read-set exclusion is recorded as it was classified — the
-        // shape that closed the bundle (a predicate, an off-partition read, ...) is what an operator needs to act
+        // shape that closed the bundle (an off-partition lock, an off-partition read, ...) is what an operator needs to act
         // on, and a single coarse tag would make a workload the bundle cannot serve look like a flag that did
         // not take effect.
         //

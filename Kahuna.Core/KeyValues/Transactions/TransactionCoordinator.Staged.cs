@@ -14,8 +14,9 @@ internal sealed partial class TransactionCoordinator
     /// be one that a participant can judge at the apply of its prepare, or one whose result cannot change before that
     /// apply. The write intents and the locks of the transaction give the second kind: they keep each conflicting
     /// transaction out while the leader that holds them leads, and the prepare names its term. A lock or a read on a
-    /// partition with no written key has no prepare to carry the term, so it keeps two rounds. So does a predicate
-    /// that must be validated, and a key that is not persistent, whose writes are in no log.</para>
+    /// partition with no written key has no prepare to carry the term, so it keeps two rounds. So does a prefix or
+    /// range lock that must be validated and whose grant reported no term (see <see cref="JudgeLockedRanges"/>), and a
+    /// key that is not persistent, whose writes are in no log.</para>
     ///
     /// <para>The path belongs to the identity. A later attempt of the same input takes the same one, so this runs
     /// only for an input that no attempt proposed.</para>
@@ -68,8 +69,17 @@ internal sealed partial class TransactionCoordinator
 
         if (RequiresReadSetValidation(context))
         {
-            if (context.PrefixLocksAcquired is { Count: > 0 } || context.RangeLocksAcquired is { Count: > 0 })
-                return StagedGateOutcome.PredicateRead;
+            switch (JudgeLockedRanges(context, input, anchorOnly: false))
+            {
+                case LockedRangeVerdict.TermUnknown:
+                    return StagedGateOutcome.PredicateRead;
+
+                case LockedRangeVerdict.OffPartition:
+                    return StagedGateOutcome.LockOffPartition;
+
+                case LockedRangeVerdict.NonPersistent:
+                    return StagedGateOutcome.NonPersistentRead;
+            }
 
             if (context.ReadKeys is { Count: > 0 })
             {

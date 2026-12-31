@@ -59,7 +59,7 @@ internal sealed partial class PreparedIntentStore
 
         if (staged.ReadDependencies is { Count: > 0 } reads)
         {
-            string? readConflict = JudgeReadsAgainstSlice(reads, intent.TransactionId, intent.Epoch, partitionId, ledger, admitObservedHolder: true);
+            string? readConflict = JudgeReadsAgainstSlice(reads, intent.TransactionId, intent.Epoch, partitionId, ledger, admitObservedHolder: true, out _);
             if (readConflict is not null)
                 return RefuseStagedPrepareLocked(prepare, existing, partitionId, logIndex, entryTime, PrepareRejectionKind.StaleBase, readConflict);
         }
@@ -426,12 +426,20 @@ internal sealed partial class PreparedIntentStore
     /// and the committed heads of <paramref name="ledger"/>. Answers the conflict, or null when every read still
     /// holds. <paramref name="admitObservedHolder"/> admits a foreign intent at the revision and the state that the
     /// transaction observed: a read answers the value of an intent only after its transaction committed, so this is
-    /// the value that was read, not one that replaces it. Caller holds <see cref="applyGate"/>.</summary>
+    /// the value that was read, not one that replaces it. Without it such an intent is an objection that sets
+    /// <paramref name="unverified"/>, as is a transaction older than the retention horizon: the slice cannot show that
+    /// the read holds, and it does not show that the read moved. Caller holds <see cref="applyGate"/>.</summary>
     private string? JudgeReadsAgainstSlice(
-        IReadOnlyList<BundledReadDependency> reads, HLCTimestamp transactionId, long epoch, int partitionId, PartitionLedger? ledger, bool admitObservedHolder)
+        IReadOnlyList<BundledReadDependency> reads, HLCTimestamp transactionId, long epoch, int partitionId, PartitionLedger? ledger, bool admitObservedHolder,
+        out bool unverified)
     {
+        unverified = false;
+
         if (IsOlderThanSliceHorizon(transactionId, ledger))
+        {
+            unverified = true;
             return "transaction began before the ledger retention horizon; its read-set cannot be verified";
+        }
 
         foreach (BundledReadDependency read in reads)
         {
@@ -441,10 +449,17 @@ internal sealed partial class PreparedIntentStore
             // against this partition's log counts, as for a prepare: an intent that another log carried
             // is history of a key that moved, and no replica that applies the logs in step holds it here.
             PreparedIntent? holder = FindCompetitorAgainst(read.Key, partitionId, transactionId, epoch);
-            if (holder is not null
-                && !(admitObservedHolder && !holder.NoRevision && holder.Revision == read.ObservedRevision
-                     && (holder.State == KeyValueState.Set) == read.ObservedExists))
-                return $"read key {read.Key} is held by a live prepared intent of transaction {holder.TransactionId}";
+            if (holder is not null)
+            {
+                bool observed = !holder.NoRevision && holder.Revision == read.ObservedRevision
+                    && (holder.State == KeyValueState.Set) == read.ObservedExists;
+
+                if (!observed || !admitObservedHolder)
+                {
+                    unverified = observed;
+                    return $"read key {read.Key} is held by a live prepared intent of transaction {holder.TransactionId}";
+                }
+            }
 
             if (ledger is null
                 || !ledger.Heads.TryGetValue(read.Key, out CommittedHead head)

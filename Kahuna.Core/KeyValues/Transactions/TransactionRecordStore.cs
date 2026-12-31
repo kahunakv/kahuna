@@ -344,6 +344,9 @@ internal sealed class TransactionRecordStore
                         case BundledCommitVerdict.LeaderChanged:
                             DurableTransactionMetrics.OnePhaseGatedCommitLeaderChangeRejections.Add(1);
                             break;
+                        // No read moved, as far as this apply can tell. The proposer counts its fallback.
+                        case BundledCommitVerdict.ReadUnverified:
+                            break;
                         default:
                             DurableTransactionMetrics.OnePhaseGatedCommitRejections.Add(1);
                             break;

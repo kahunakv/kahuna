@@ -362,17 +362,21 @@ network hop, still one durable round. The `remote_leader` fallback reason then a
 remote leader is an older node without the typed operation. With `OnePhaseApplyTimeValidation` on, the bundled commit also proves its
 read set at apply time, in log order, against the partition's replicated committed-head ledger — so a
 read-then-written base and a read-only point read *on the anchor partition* keep the bundle open in a
-multi-process cluster. What still closes it is a dependency no deterministic apply-time check exists
-for. Every finalize records its verdict on `kahuna.durable_tx.one_phase_gate{outcome}`:
+multi-process cluster. So does a prefix or range lock on the anchor partition, which the leader term of the
+bundle protects (see "A scan under a range lock" below). What still closes the bundle is a dependency that
+neither an apply-time check nor that term covers. Every finalize records its verdict on
+`kahuna.durable_tx.one_phase_gate{outcome}`:
 
 | outcome | meaning |
 |---|---|
 | `entered` | eligible; later counted as a one-phase commit or a fallback (`one_phase_fallbacks{reason}`) |
 | `disabled` | the node has no bundle path wired |
 | `read_set_beyond_writes`, `validated_base` | apply-time validation **off**, multi-process: a read-only dependency, or a read-then-written base |
-| `predicate_read` | apply-time validation **on**: a prefix or range lock (a predicate, not a key) |
+| `predicate_read` | apply-time validation **on**: a prefix or range lock whose grant reported no leader term. A node of an older build grants such a lock |
+| `lock_off_partition` | apply-time validation **on**: a prefix or range lock that covers keys on a partition other than the anchor |
 | `off_partition_read` | apply-time validation **on**: a read-only key routed to a partition other than the anchor |
-| `non_persistent_read` | apply-time validation **on**: a read-only key of a non-persistent durability |
+| `non_persistent_read` | apply-time validation **on**: a read-only key, or a prefix or range lock, of a non-persistent durability |
+| `reads_too_large` | apply-time validation **on**: the read-only keys take more than 1 MiB, so one log entry cannot carry them |
 | `multi_partition`, `anchor_off_partition` | the write set spans partitions, or the anchor is not a participant |
 | `paged_prepare` | the write set is on one partition, and it has several prepare groups (§6.1); the bundle is one log entry, so it can carry one group only |
 
@@ -387,6 +391,32 @@ The gate admits a value head at or below the revision that an absent base or an 
 build that does not record that revision rejects such a bundle where a current build admits it, so keep
 `OnePhaseApplyTimeValidation` off during a rolling upgrade from such a build. The same applies to a build that
 does not know an extend from a set at the gate: it rejects the extend of a value that a transaction wrote.
+
+**A scan under a range lock.** A transaction with read validation can scan a range under a prefix or range lock.
+The rows that the scan returned are read keys, and the gate judges them as any other. No apply can judge that no
+row was *added* to the range. The lock gives that proof, in this order:
+
+1. The lock keeps every other writer out of the range from the scan to the lock proof of the commit. The proof shows
+   that the leader which granted the lock still leads in the same term, and that the lease of a range lock did not
+   end (see the [leadership fencing guide](leadership-fencing-and-apply-fingerprint-guide.md)).
+2. The bundle names that term. The leader refuses to append it in another term, and every replica refuses its commit
+   when the log entry has another term. A new leader does not have the lock, so a row can enter the range under it.
+3. The leader merges the commit timestamp into its clock and then checks that it still honors every range lock of the
+   transaction. When a lease ended since the proof, it refuses the append, and the attempt answers a retry. The next
+   lock proof finds the lapse and the commit answers `Aborted` with the class `LostLock`.
+   `kahuna.durable_tx.lapsed_lock_propose_refusals` counts these refusals.
+
+After step 3 a row can enter the range before the bundle applies, when the lease ends in that time. Its transaction
+then comes after this one. It gets a later commit timestamp. If it read a key that this transaction writes, its
+validation finds the claimed write intent or the new value.
+
+The check of step 3 is about the timestamp. The clock of a coordinator can be ahead of the clock of the leader.
+Without the check, a row that entered after the lapse could commit below the timestamp of the transaction that did not
+see it, and a snapshot read between the two would show the row alone. The check applies to pessimistic transactions
+too.
+
+The locked range is looked up in the range map when the commit starts. A split can move a part of the range to a
+partition that did not grant the lock, and the outcome is then `lock_off_partition`.
 
 **A written key that another transaction's intent still holds.** The bundled prepare is refused over a held
 key, and the decision in the same batch cannot be withheld, so the attempt reads the intent store before it
@@ -410,6 +440,15 @@ The bundle settles a holder when all of these are true:
 
 Any other holder (undecided, aborted, or decided on a record that another node leads) falls back to the two-phase
 flow with the reason `foreign_intent`, and the helping pass of step 2 deals with it.
+
+**A read key that another transaction's intent still holds.** The gate refuses a bundle while the intent of another
+transaction holds one of its read keys, also when the read answered the value of that intent. The bundle settles such
+a holder under the same conditions, for at most 64 read keys. Above that number, or with another holder, the commit
+uses the two-phase flow with the reason `foreign_intent`. A node that does not lead the anchor partition cannot see
+the holder with certainty. The gate then answers that it could not judge the read, and the commit continues in two
+rounds with the reason `read_unverified`. The same reason covers a transaction that is older than the history of
+committed heads. In each case the leader of the read key validates the read, and only a read that moved aborts the
+commit.
 `kahuna.durable_tx.one_phase_carried_settles` counts the intents whose settlement a committed bundle carried.
 
 A leader change between the validation and the propose refuses the bundle, as it does without a holder: the bundle
@@ -479,7 +518,8 @@ before the first proposal. Three rules keep their result true up to the apply of
   transaction finds them in its own probe.
 - Each prepare names the term in which the leader of its partition confirmed these intents. Every replica refuses
   the prepare in another term, because a new leader does not have the intents. The commit then answers `Aborted`
-  with the class `LostLock`.
+  with the class `LostLock`. This rule and the lease check of §6.3.1 also protect a prefix or range lock: the leader
+  of each participant makes that check before it appends the prepare.
 - Each participant judges the bases and the reads of its own keys again at the apply of the prepare, in log order,
   against its committed-head ledger. A key that moved refuses the prepare, and the commit answers `Aborted`.
 
@@ -529,9 +569,9 @@ coordinator helps to settle the holder, and it proposes the prepare again.
 | `retention_too_short` | The minimum retention of a decided record is 35 seconds or less, so a late copy of the round could be accepted after the record is removed |
 | `non_persistent_write` | The transaction also writes a key that is not persistent |
 | `anchor_off_partition` | The record is on a partition with no written key |
-| `predicate_read` | A prefix lock or a range lock that must be validated |
-| `lock_off_partition` | A lock on a partition with no written key. No prepare can report its loss |
-| `non_persistent_read` | A read of a key that is not persistent |
+| `predicate_read` | A prefix lock or a range lock that must be validated, and whose grant reported no leader term |
+| `lock_off_partition` | A lock on a partition with no written key, or a range lock that covers keys there. No prepare can report its loss |
+| `non_persistent_read` | A read of a key that is not persistent, or a prefix or range lock on such keys |
 | `read_off_partition` | A read of a key on a partition with no written key, or of a key that no range covers. No participant judges it |
 | `reads_too_large` | The keys that the transaction read on one partition take more than 1 MiB. The prepare that carries them would be too large |
 | `replicas_not_confirmed` | A replica of a participant did not confirm that it applies the staged state |

@@ -31,7 +31,7 @@ namespace Kahuna.Server.Tests;
 /// one-transaction entry run inside a batch — never as the whole batch — because the aggregator coalesces a
 /// bundle with unrelated same-partition submissions, such as a predecessor's deferred settlement.</para>
 /// </summary>
-public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
+public sealed partial class TestOnePhaseApplyTimeGateCluster : BaseCluster
 {
     private const int Partitions = 4;
 
@@ -39,8 +39,11 @@ public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
 
     private readonly ILogger<IKahuna> kahunaLogger;
 
+    private readonly ITestOutputHelper output;
+
     public TestOnePhaseApplyTimeGateCluster(ITestOutputHelper outputHelper)
     {
+        output = outputHelper;
         ILoggerFactory loggerFactory = TestLogFactory.Create(outputHelper);
         raftLogger = loggerFactory.CreateLogger<IRaft>();
         kahunaLogger = loggerFactory.CreateLogger<IKahuna>();
@@ -66,9 +69,18 @@ public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
 
         public KahunaManager? Kahuna { get; set; }
 
+        public IRaft? Raft { get; set; }
+
         public bool Armed { set => armed = value; }
 
         public bool InjectStalledBeforeNext { set => injectBeforeNext = value; }
+
+        /// <summary>Replays the stalled batches with no expected term, as a node that predates the fence of the append
+        /// proposes them. Without it, the log refuses a batch that was built in an earlier term.</summary>
+        public bool ReplayWithoutTermFence { get; set; }
+
+        /// <summary>Replayed batches that the log refused.</summary>
+        public int RefusedReplays { get; private set; }
 
         public int StalledBatches { get { lock (stalled) return stalled.Count; } }
 
@@ -217,11 +229,18 @@ public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
 
             foreach ((int partition, RaftProposalEntry[] entries) in toReplay)
             {
-                await inner.ReplicateAsync(partition, entries, ct);
+                RaftProposalEntry[] replayed = ReplayWithoutTermFence ? [.. entries.Select(static entry => entry with { ExpectedTerm = 0 })] : entries;
+
+                if (!(await inner.ReplicateAsync(partition, replayed, ct)).Success)
+                {
+                    RefusedReplays++;
+                    continue;
+                }
 
                 foreach (RaftProposalEntry entry in entries)
                 {
-                    RaftLog log = new() { LogType = entry.Type, LogData = entry.Data };
+                    // The term of the append: the followers get it with the entry, and the commit gate compares it.
+                    RaftLog log = new() { LogType = entry.Type, LogData = entry.Data, Term = Raft!.GetPartitionTerm(partition) };
                     if (entry.Type == ReplicationTypes.TransactionRecord)
                         Kahuna!.DurableTransactionRecordStore.Replicate(partition, log);
                     else if (entry.Type == ReplicationTypes.PreparedIntent)
@@ -278,7 +297,10 @@ public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
         };
 
         for (int i = 0; i < 3; i++)
+        {
             cluster.Taps[i].Kahuna = cluster.Managers[i];
+            cluster.Taps[i].Raft = cluster.Rafts[i];
+        }
 
         return cluster;
     }
@@ -749,7 +771,7 @@ public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
     }
 
     [Fact]
-    public async Task OffPartitionRead_AndRangeLock_KeepTheBundleClosed_OnPartitionRead_Opens()
+    public async Task OffPartitionRead_KeepsTheBundleClosed_OnPartitionRead_AndRangeLock_Open()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         Cluster cluster = await Assemble(applyTimeValidation: true);
@@ -776,7 +798,7 @@ public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
                 Assert.Equal(0, cluster.Taps[leader].OnePhaseBundles);
                 Assert.True(cluster.Taps[leader].TwoPhaseAnchorBundles >= 1);
 
-                // A range lock is a predicate, not a key: closed.
+                // A range lock on the anchor partition: the bundle is fenced to the term the lock was granted in. Open.
                 cluster.Taps[leader].ResetCounts();
                 (TransactionHandle rangeHandle, _) = await StartAndRead(coordinator, coordinatorKey, key, ct);
                 (KeyValueResponseType lockType, _) = await coordinator.LocateAndTryAcquireRangeLock(
@@ -786,8 +808,8 @@ public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
                 Assert.Equal(KeyValueResponseType.Locked, lockType);
                 await Write(coordinator, rangeHandle, key, "102", ct);
                 Assert.Equal(KeyValueResponseType.Committed, (await coordinator.LocateAndCommitTransaction(rangeHandle, ct)).Type);
-                Assert.Equal(0, cluster.Taps[leader].OnePhaseBundles);
-                Assert.True(cluster.Taps[leader].TwoPhaseAnchorBundles >= 1);
+                Assert.Equal(1, cluster.Taps[leader].OnePhaseBundles);
+                Assert.Equal(0, cluster.Taps[leader].TwoPhaseAnchorBundles);
 
                 // A read-only key on the anchor partition rides into the bundle as a checked dependency: open.
                 string onPartitionRead = KeyRoutedTo(coordinator, "atv-read", partition);
@@ -868,8 +890,8 @@ public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
                 Assert.True(gate.Total("kahuna.durable_tx.one_phase_gate", "off_partition_read") > offPartitionBefore);
                 Assert.Equal(0, gate.Total("kahuna.durable_tx.one_phase_gate", "read_set_beyond_writes"));
 
-                // A range lock is a predicate: named as one.
-                double predicateBefore = gate.Total("kahuna.durable_tx.one_phase_gate", "predicate_read");
+                // A range lock over the rows of the anchor partition keeps the bundle open.
+                double enteredBefore = gate.Total("kahuna.durable_tx.one_phase_gate", "entered");
                 cluster.Taps[leader].ResetCounts();
                 (TransactionHandle ranged, _) = await StartAndRead(coordinator, coordinatorKey, row, ct);
                 (KeyValueResponseType lockType, _) = await coordinator.LocateAndTryAcquireRangeLock(
@@ -879,8 +901,8 @@ public sealed class TestOnePhaseApplyTimeGateCluster : BaseCluster
                 Assert.Equal(KeyValueResponseType.Locked, lockType);
                 await Write(coordinator, ranged, row, "103", ct);
                 Assert.Equal(KeyValueResponseType.Committed, (await coordinator.LocateAndCommitTransaction(ranged, ct)).Type);
-                Assert.Equal(0, cluster.Taps[leader].OnePhaseBundles);
-                Assert.True(gate.Total("kahuna.durable_tx.one_phase_gate", "predicate_read") > predicateBefore);
+                Assert.Equal(1, cluster.Taps[leader].OnePhaseBundles);
+                Assert.True(gate.Total("kahuna.durable_tx.one_phase_gate", "entered") > enteredBefore);
 
                 Assert.Equal("103", await ReadValue(cluster.Managers[0], row, ct));
             });

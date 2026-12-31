@@ -381,6 +381,39 @@ public sealed class TestOnePhaseApplyTimeGate
         Assert.Equal(BundledCommitVerdict.StaleRead, verdict);
     }
 
+    /// <summary>
+    /// The key is held at the revision and the state that was read, so its transaction committed that value and only its
+    /// settlement is open. The bundle is refused, because every replica of every version refuses it. The verdict is not
+    /// a stale read, so the proposer does not take it for a conflict.
+    /// </summary>
+    [Fact]
+    public void ReadDependency_HeldAtTheObservedState_RejectsAsUnverified()
+    {
+        (TransactionRecordStore records, PreparedIntentStore intents) = Stores();
+        intents.Apply(new PrepareIntentCommand(MakeIntent("g/read", Ts(900), revision: 6, baseRevision: 5, KeyValueState.Set)), Partition);
+
+        long before = DurableTransactionMetrics.OnePhaseGatedCommitStaleReadRejectionsCount;
+
+        HLCTimestamp txId = Ts(1_100);
+        HLCTimestamp opId = Ts(1_200);
+        Assert.Equal(TransactionApplyOutcome.Rejected,
+            ApplyBundle(records, intents, txId, MakeIntent("g/write", txId, revision: 1, PreparedIntent.UnknownBaseRevision, KeyValueState.Undefined), opId,
+                reads: [new BundledReadDependency("g/read", 6, ObservedExists: true)]));
+
+        Assert.Equal(TransactionDecision.Undecided, records.Get(txId, 1)!.Decision);
+        Assert.Equal(before, DurableTransactionMetrics.OnePhaseGatedCommitStaleReadRejectionsCount);
+        Assert.True(records.TryTakeGatedRejectionVerdict(txId, 1, opId, out BundledCommitVerdict verdict));
+        Assert.Equal(BundledCommitVerdict.ReadUnverified, verdict);
+
+        // The same revision with the other state is a value that was not read.
+        HLCTimestamp second = Ts(1_150);
+        HLCTimestamp secondOp = Ts(1_250);
+        ApplyBundle(records, intents, second, MakeIntent("g/write2", second, revision: 1, PreparedIntent.UnknownBaseRevision, KeyValueState.Undefined), secondOp,
+            reads: [new BundledReadDependency("g/read", 6, ObservedExists: false)]);
+        Assert.True(records.TryTakeGatedRejectionVerdict(second, 1, secondOp, out verdict));
+        Assert.Equal(BundledCommitVerdict.StaleRead, verdict);
+    }
+
     [Fact]
     public void ReadDependency_HeldByAForeignAbortedIntent_Admits()
     {

@@ -13,11 +13,17 @@ namespace Kahuna.Server.KeyValues.Transactions;
 
 internal sealed partial class DurableTransactionFinalizer
 {
+    /// <summary>How many settlements of committed transactions a bundle carries for keys that it only reads. A scan
+    /// right after a bulk write can meet one intent per row. Two durable rounds then cost less than one entry that
+    /// settles them all, which their own transactions do at the same time.</summary>
+    private const int MaxSettlementsCarriedForReads = 64;
+
     /// <summary>
     /// The one-phase commit fast path body. Returns the finalize outcome, or a <see langword="null"/> outcome with
     /// the reason when this transaction must fall back to the standard 2PC flow (a foreign durable intent on a
-    /// written key that the bundle cannot settle, failed up-front validation, or an older remote anchor leader
-    /// without the typed one-phase operation). Callable only when the participant set is exactly the anchor
+    /// written or read key that the bundle cannot settle, failed up-front validation, a read that the gate cannot
+    /// judge, or an older remote anchor leader without the typed one-phase operation). Callable only when the
+    /// participant set is exactly the anchor
     /// partition and <see cref="replicateOnePhaseBundle"/> is wired.
     /// </summary>
     private async Task<(DurableFinalizeOutcome? Outcome, OnePhaseFallbackReason Fallback)> TryOnePhaseFinalizeAsync(
@@ -67,6 +73,11 @@ internal sealed partial class DurableTransactionFinalizer
         //  - this node as the leader of the anchor partition and of the predecessor's record.
         // Any other holder (undecided, aborted, or decided on a record that another node leads) falls back to the
         // two-phase flow, whose prepare, retry and helping machinery owns that conflict.
+        //
+        // The same holds for a key that the bundle only reads. The gate refuses the bundle while an intent of another
+        // transaction holds the key, also when that transaction committed the value that was read. With its settlement
+        // in the batch the key has a committed head at the revision that was read, and the read holds. An intent that
+        // is resolved as aborted here is no objection of the gate.
         List<PreparedIntent>? committedHolders = null;
 
         foreach (PreparedIntent intent in partition.Intents)
@@ -75,8 +86,7 @@ internal sealed partial class DurableTransactionFinalizer
             if (holder is null || (holder.TransactionId == input.TransactionId && holder.Epoch == input.Epoch))
                 continue;
 
-            if (!applyTimeValidation || !materializeOnResolve || isCommittedHolder is null
-                || !await IsCommittedHolderAsync(partition.PartitionId, holder, committedHolders).ConfigureAwait(false))
+            if (!await CanCarrySettlementAsync(holder).ConfigureAwait(false))
             {
                 DurableTransactionMetrics.OnePhasePreBundle(MetricElapsedMs(attemptStart), forwarded: false);
                 return (null, OnePhaseFallbackReason.ForeignIntent);
@@ -84,6 +94,33 @@ internal sealed partial class DurableTransactionFinalizer
 
             (committedHolders ??= new(partition.Intents.Count)).Add(holder);
         }
+
+        if (applyTimeValidation && bundledReadDependencies is not null)
+        {
+            int carriedForReads = 0;
+
+            foreach (BundledReadDependency read in bundledReadDependencies)
+            {
+                PreparedIntent? holder = intentStore.Get(read.Key);
+                if (holder is null
+                    || holder.Resolution == PreparedIntentResolution.Aborted
+                    || (holder.TransactionId == input.TransactionId && holder.Epoch == input.Epoch))
+                    continue;
+
+                if (++carriedForReads > MaxSettlementsCarriedForReads || !await CanCarrySettlementAsync(holder).ConfigureAwait(false))
+                {
+                    DurableTransactionMetrics.OnePhasePreBundle(MetricElapsedMs(attemptStart), forwarded: false);
+                    return (null, OnePhaseFallbackReason.ForeignIntent);
+                }
+
+                (committedHolders ??= []).Add(holder);
+            }
+        }
+
+        ValueTask<bool> CanCarrySettlementAsync(PreparedIntent holder) =>
+            applyTimeValidation && materializeOnResolve && isCommittedHolder is not null
+                ? IsCommittedHolderAsync(partition.PartitionId, holder, committedHolders)
+                : ValueTask.FromResult(false);
 
         // Validation runs BEFORE anything durable — unlike 2PC's post-prepare validation. Safe for the same
         // reason as the pre-flight: conflicting writers are excluded by the in-memory write intents, and so are
@@ -284,6 +321,14 @@ internal sealed partial class DurableTransactionFinalizer
                 case BundledCommitVerdict.StaleRead:
                     return (await DecideAsync(input, commit: false, TransactionAbortClass.Conflict, opId, cancellationToken,
                         CommitRefusalClass.Conflict, "A read dependency moved before the bundled commit applied").ConfigureAwait(false), OnePhaseFallbackReason.None);
+
+                case BundledCommitVerdict.ReadUnverified:
+                    // Not a conflict: the gate could not judge a read, and nothing shows that the read moved. The
+                    // usual case is a committed transaction whose settlement was not visible to the pre-flight,
+                    // because this node does not lead the anchor partition. A retry of the bundle can meet the same
+                    // verdict. The standard flow keeps the prepare that this batch installed and validates the read
+                    // on its leader, after every prepare is durable.
+                    return (null, OnePhaseFallbackReason.ReadUnverified);
 
                 case BundledCommitVerdict.LeaderChanged:
                     // The anchor partition changed leader between the validation and the propose, so the locks

@@ -700,6 +700,79 @@ public sealed class TestStagedCommitCluster
         Assert.True(firstAnswer.Type == KeyValueResponseType.Committed || otherAnswer.Type == KeyValueResponseType.Committed, "no transaction committed");
     }
 
+    /// <summary>
+    /// A transaction scans a range under a Shared lock on one of the two partitions that it writes. After its checks the
+    /// lease of the lock ends, or that partition changes leader, and then a row enters the range. The transaction does not
+    /// commit, and it leaves nothing on either partition.
+    /// </summary>
+    [Theory]
+    [InlineData(AnchorPartition, false)]
+    [InlineData(AnchorPartition, true)]
+    [InlineData(SecondPartition, false)]
+    [InlineData(SecondPartition, true)]
+    public async Task ARangeLockThatIsLostBeforeTheRound_AbortsTheCommit(int partition, bool leaderChange)
+    {
+        using CancellationTokenSource cts = new(RunDeadline);
+        CancellationToken ct = cts.Token;
+
+        (EmbeddedKahunaCluster cluster, Layout layout, string anchor, string second) = await StartAsync(ct);
+        await using EmbeddedKahunaCluster owned = cluster;
+
+        IKahuna owner = cluster.GetNode(layout.Owner).Kahuna;
+        string space = KeySpaceRegistry.ExtractKeySpace(KeyOn(cluster, partition, "rl"));
+        const int leaseMs = 2_000;
+
+        TransactionHandle handle = await StartTransactionAsync(cluster, layout.Owner, ct, locking: KeyValueTransactionLocking.Optimistic);
+        (KeyValueResponseType locked, _) = await owner.LocateAndTryAcquireRangeLock(
+            handle.TransactionId, space, null, true, null, false, leaseMs, KeyValueDurability.Persistent, RangeLockMode.Shared, ct,
+            coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom());
+        Assert.Equal(KeyValueResponseType.Locked, locked);
+
+        KeyValueGetByRangeResult scan = await owner.LocateAndGetByRange(
+            handle.TransactionId, space, null, true, null, false, 100, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct,
+            coordinatorKey: handle.CoordinatorKey, operationId: TransactionOperationId.NewRandom());
+        Assert.Equal((KeyValueResponseType.Get, 0), (scan.Type, scan.Items.Count));
+
+        await SetAsync(cluster, layout.Owner, handle, anchor, "lost-a", ct);
+        await SetAsync(cluster, layout.Owner, handle, second, "lost-b", ct);
+
+        int ran = 0;
+        DurableTransactionFinalizer finalizer = FinalizerOf(cluster, layout.Owner);
+        finalizer.TestAfterStagedIntentClaimHook = async (_, token) =>
+        {
+            if (Interlocked.Increment(ref ran) != 1)
+                return;
+
+            if (leaderChange)
+                await MoveLeaderAsync(cluster, partition, layout.Owner, token);
+            else
+                await Task.Delay(leaseMs + 300, token);
+
+            byte[] insert = Encoding.UTF8.GetBytes($"BEGIN SET `{space}/phantom` 'phantom' COMMIT END");
+            while ((await cluster.GetNode(layout.Owner).Kahuna.TryExecuteTransactionScript(insert, null, null)).Type != KeyValueResponseType.Set)
+                await Task.Delay(RetryPause, token);
+        };
+
+        using MetricCapture gates = new("verdict", StagedGateMetric);
+        TransactionCommitAnswer answer = await CommitAsync(cluster, layout.Owner, handle with { RecordAnchorKey = anchor }, ct);
+        finalizer.TestAfterStagedIntentClaimHook = null;
+
+        Assert.True(ran >= 1);
+        Assert.True(gates.Total(StagedGateMetric, "entered") >= 1, "the commit has to be admitted to the staged round");
+        Assert.Equal(KeyValueResponseType.Aborted, answer.Type);
+        Assert.Equal("phantom", await ReadAsync(cluster, layout.Owner, space + "/phantom", ct));
+
+        for (int member = 0; member < cluster.NodeCount; member++)
+        {
+            int index = member;
+            await WaitUntilAsync(
+                () => Manager(cluster, index).DurablePreparedIntentStore.Get(anchor) is null && Manager(cluster, index).DurablePreparedIntentStore.Get(second) is null,
+                $"member {index} settles every intent", ct);
+            Assert.Null(await ReadAsync(cluster, index, anchor, ct));
+            Assert.Null(await ReadAsync(cluster, index, second, ct));
+        }
+    }
+
     private static async Task ReadInAsync(
         EmbeddedKahunaCluster cluster, int member, TransactionHandle handle, string key, CancellationToken ct,
         KeyValueDurability durability = KeyValueDurability.Persistent, KeyValueResponseType expected = KeyValueResponseType.Get)
@@ -740,7 +813,8 @@ public sealed class TestStagedCommitCluster
 
     /// <summary>
     /// What a transaction did decides whether its commit takes one round. A read of a key on a written partition keeps
-    /// one round. A read, a lock or a write that no prepare can judge gives two rounds, and the commit is the same.
+    /// one round, and so does a range lock there. A read, a lock or a write that no prepare can judge or fence gives two
+    /// rounds, and the commit is the same.
     /// </summary>
     [Fact]
     public async Task ACommitTakesOneRound_OnlyWhenEachCheckIsJudgedByAPrepare()
@@ -777,9 +851,47 @@ public sealed class TestStagedCommitCluster
             Assert.Equal(KeyValueResponseType.Locked, locked);
         }, ct, KeyValueTransactionLocking.Pessimistic);
 
-        await AssertVerdictAsync(cluster, layout, anchor, second, "predicate_read", async tx =>
+        async Task LockRange(TransactionHandle tx, string key, KeyValueDurability durability = KeyValueDurability.Persistent)
+        {
+            (KeyValueResponseType locked, _) = await owner.LocateAndTryAcquireRangeLock(
+                tx.TransactionId, KeySpaceRegistry.ExtractKeySpace(key), null, true, null, false, 30_000, durability, RangeLockMode.Shared, ct,
+                coordinatorKey: tx.CoordinatorKey, operationId: TransactionOperationId.NewRandom());
+            Assert.Equal(KeyValueResponseType.Locked, locked);
+        }
+
+        // A prefix or range lock on a written partition is fenced by the prepare of that partition.
+        await AssertVerdictAsync(cluster, layout, anchor, second, "entered", async tx =>
             Assert.Equal(KeyValueResponseType.Locked, await owner.LocateAndTryAcquireExclusivePrefixLock(
                 tx.TransactionId, KeySpaceRegistry.ExtractKeySpace(beside), 30_000, KeyValueDurability.Persistent, ct, tx.CoordinatorKey, TransactionOperationId.NewRandom())), ct);
+        await AssertVerdictAsync(cluster, layout, anchor, second, "entered", async tx =>
+        {
+            await LockRange(tx, anchor);
+            await LockRange(tx, beside);
+            await Read(tx, beside);
+        }, ct);
+
+        // One on a partition with no written key has no prepare to carry its term.
+        await AssertVerdictAsync(cluster, layout, anchor, second, "lock_off_partition", async tx =>
+        {
+            await LockRange(tx, beside);
+            await LockRange(tx, elsewhere);
+        }, ct);
+        await AssertVerdictAsync(cluster, layout, anchor, second, "non_persistent_read", tx => LockRange(tx, beside, KeyValueDurability.Ephemeral), ct);
+
+        // A node that reports no term granted the lock.
+        await AssertVerdictAsync(cluster, layout, anchor, second, "predicate_read", async tx =>
+        {
+            await LockRange(tx, beside);
+
+            TransactionOperationId operation = TransactionOperationId.NewRandom();
+            await owner.LocateAndBeginOperation(tx.CoordinatorKey, tx.TransactionId, operation, OperationKind.RangeLock, (byte[]?)null, ct);
+            await owner.LocateAndCompleteOperation(tx.CoordinatorKey, tx.TransactionId, operation, new OperationCompletionPayload
+            {
+                AcquiredRangeLock = (new RangeLockKey(KeySpaceRegistry.ExtractKeySpace(beside), "x", true, "y", false, KeyValueDurability.Persistent), RangeLockMode.Shared),
+                Durability = KeyValueDurability.Persistent,
+                CachedType = KeyValueResponseType.Locked
+            }, ct);
+        }, ct);
 
         // The reads of one partition are larger than one prepare can carry.
         await AssertVerdictAsync(cluster, layout, anchor, second, "reads_too_large", async tx =>
