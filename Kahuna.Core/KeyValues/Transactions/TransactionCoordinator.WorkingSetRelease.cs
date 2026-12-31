@@ -34,6 +34,14 @@ internal sealed partial class TransactionCoordinator
     /// it reports (<see cref="TransactionContext.KeysReleasedByCommitApply"/>) is left out. Every item is attempted
     /// even after a failure. Returns true when every mandatory release acknowledged; the caller uses it to
     /// decide whether a rollback may report <c>RolledBack</c> or must retry.
+    ///
+    /// <para>Each release call has a time limit, <see cref="LockReleaseLimit"/>. A release can wait on a node
+    /// that does not answer, such as a leadership confirmation on a partition whose executor a consumer apply
+    /// callback holds. The first call with no answer at its limit ends the pass: its mandatory releases and
+    /// those not sent yet are recorded as unacknowledged, as a refused release is. A pass whose calls all
+    /// answer is not cut, however long it takes, so a rollback of many locks on a slow cluster still ends. The
+    /// call that got no answer can still arrive later. A release matches the transaction id, so a late one
+    /// removes only what this transaction still holds.</para>
     /// </remarks>
     internal async Task<bool> ReleaseWorkingSet(TransactionContext context)
     {
@@ -51,194 +59,270 @@ internal sealed partial class TransactionCoordinator
         bool committed = context.State == KeyValueTransactionState.Committed;
         bool allMandatoryAcked = true;
 
-        int lockCount = context.LocksAcquired?.Count ?? 0;
-        // Clean staged writes only when no prepare ran. While Pending, each modified key holds only its
-        // write-time intent and no proposal ticket, so the ticket-free release is the only cleanup. Once a
-        // prepare ran (Preparing/Prepared/Committing/RollingBack/RolledBack), 2PC owns those proposals and
-        // cleans them via their tickets; releasing here could clear an intent under an in-flight rollback.
-        int pendingModifiedCount = context.State == KeyValueTransactionState.Pending ? (context.ModifiedKeys?.Count ?? 0) : 0;
-        int readCount = context.ReadKeys?.Count ?? 0;
+        // Each release call has a time limit. A call with no answer at its limit is recorded as unacknowledged,
+        // and the releases after it are not sent.
+        PooledCancellationSource? limit = null;
+        bool endedAtLimit = false;
 
-        // The written keys a one-phase commit already cleaned on their leader: the apply of each committed value
-        // removed the transaction's write intent and MVCC entry in the turn of the key's actor, which is all a
-        // release of the key removes. Nothing is sent for them, as a lock, as a staged write or as a read
-        // snapshot. Only an apply that answered so on this node counts (see DurableCommitApply); every other key
-        // keeps its release.
-        IReadOnlySet<string>? releasedByApply = context.KeysReleasedByCommitApply;
-        int leftToCommitApply = 0;
-
-        // No per-key footprint, or one already released inside its actor turn: skip to the prefix/range releases.
-        if (!context.PerKeyWorkingSetReleased && (lockCount > 0 || pendingModifiedCount > 0 || readCount > 0))
+        try
         {
-            // Intent-bearing per-key cleanup: point locks and, while Pending, staged writes. The set is
-            // authoritative for the acknowledgement checks below; read keys append straight to the batch list
-            // (their source dictionary already guarantees uniqueness). Both collections are created at the first
-            // key that needs a release, so a commit whose apply cleaned every key allocates neither.
-            HashSet<(string, KeyValueDurability)>? mandatoryKeys = null;
+            int lockCount = context.LocksAcquired?.Count ?? 0;
+            // Clean staged writes only when no prepare ran. While Pending, each modified key holds only its
+            // write-time intent and no proposal ticket, so the ticket-free release is the only cleanup. Once a
+            // prepare ran (Preparing/Prepared/Committing/RollingBack/RolledBack), 2PC owns those proposals and
+            // cleans them via their tickets; releasing here could clear an intent under an in-flight rollback.
+            int pendingModifiedCount = context.State == KeyValueTransactionState.Pending ? (context.ModifiedKeys?.Count ?? 0) : 0;
+            int readCount = context.ReadKeys?.Count ?? 0;
 
-            if (context.LocksAcquired is not null)
+            // The written keys a one-phase commit already cleaned on their leader: the apply of each committed value
+            // removed the transaction's write intent and MVCC entry in the turn of the key's actor, which is all a
+            // release of the key removes. Nothing is sent for them, as a lock, as a staged write or as a read
+            // snapshot. Only an apply that answered so on this node counts (see DurableCommitApply); every other key
+            // keeps its release.
+            IReadOnlySet<string>? releasedByApply = context.KeysReleasedByCommitApply;
+            int leftToCommitApply = 0;
+
+            // No per-key footprint, or one already released inside its actor turn: skip to the prefix/range releases.
+            if (!context.PerKeyWorkingSetReleased && (lockCount > 0 || pendingModifiedCount > 0 || readCount > 0))
             {
-                foreach ((string, KeyValueDurability) lockKey in context.LocksAcquired)
+                // Intent-bearing per-key cleanup: point locks and, while Pending, staged writes. The set is
+                // authoritative for the acknowledgement checks below; read keys append straight to the batch list
+                // (their source dictionary already guarantees uniqueness). Both collections are created at the first
+                // key that needs a release, so a commit whose apply cleaned every key allocates neither.
+                HashSet<(string, KeyValueDurability)>? mandatoryKeys = null;
+
+                if (context.LocksAcquired is not null)
                 {
-                    // A committed modified key was already unlocked by the commit phase; don't release it twice.
-                    if (committed && context.ModifiedKeys is not null && context.ModifiedKeys.Contains(lockKey))
-                        continue;
-
-                    if (WasReleasedByCommitApply(releasedByApply, lockKey))
-                        continue;
-
-                    (mandatoryKeys ??= new(lockCount + pendingModifiedCount)).Add(lockKey);
-                }
-            }
-
-            if (pendingModifiedCount > 0 && context.ModifiedKeys is not null)
-            {
-                foreach ((string, KeyValueDurability) modified in context.ModifiedKeys)
-                {
-                    if (WasReleasedByCommitApply(releasedByApply, modified))
+                    foreach ((string, KeyValueDurability) lockKey in context.LocksAcquired)
                     {
-                        leftToCommitApply++;
-                        continue;
-                    }
+                        // A committed modified key was already unlocked by the commit phase; don't release it twice.
+                        if (committed && context.ModifiedKeys is not null && context.ModifiedKeys.Contains(lockKey))
+                            continue;
 
-                    (mandatoryKeys ??= new(lockCount + pendingModifiedCount)).Add(modified);
-                }
-            }
+                        if (WasReleasedByCommitApply(releasedByApply, lockKey))
+                            continue;
 
-            // One batched round-trip cleans every per-key entry; the release handler is idempotent, so a key
-            // already cleaned is a harmless no-op.
-            List<(string, KeyValueDurability)>? perKey = null;
-
-            if (mandatoryKeys is not null)
-            {
-                perKey = new(mandatoryKeys.Count + readCount);
-
-                foreach ((string, KeyValueDurability) mandatory in mandatoryKeys)
-                    perKey.Add(mandatory);
-            }
-
-            // Best-effort read MVCC cleanup for keys not already covered by a mandatory release or a committed
-            // mutation (which the commit phase already cleaned).
-            if (context.ReadKeys is not null)
-            {
-                foreach ((string, KeyValueDurability) readKey in context.ReadKeys.Keys)
-                {
-                    if (mandatoryKeys is not null && mandatoryKeys.Contains(readKey))
-                        continue;
-
-                    if (committed && context.ModifiedKeys is not null && context.ModifiedKeys.Contains(readKey))
-                        continue;
-
-                    if (WasReleasedByCommitApply(releasedByApply, readKey))
-                        continue;
-
-                    (perKey ??= new(readCount)).Add(readKey);
-                }
-            }
-
-            CountPointReleases(sent: perKey?.Count ?? 0, leftToCommitApply);
-
-            try
-            {
-                if (perKey is { Count: 1 })
-                {
-                    (string key, KeyValueDurability durability) = perKey[0];
-
-                    (KeyValueResponseType type, string _) = await manager.LocateAndTryReleaseExclusiveLock(context.TransactionId, key, durability, CancellationToken.None);
-
-                    if (mandatoryKeys is not null && mandatoryKeys.Contains((key, durability)) && !IsReleaseAcked(type))
-                    {
-                        allMandatoryAcked = false;
-                        context.RecordUnacknowledgedRelease(PendingLockRelease.OfPoint(key, durability));
+                        (mandatoryKeys ??= new(lockCount + pendingModifiedCount)).Add(lockKey);
                     }
                 }
-                else if (perKey is { Count: > 1 })
+
+                if (pendingModifiedCount > 0 && context.ModifiedKeys is not null)
                 {
-                    List<(KeyValueResponseType, string, KeyValueDurability)> results =
-                        await manager.LocateAndTryReleaseManyExclusiveLocks(context.TransactionId, perKey, CancellationToken.None);
-
-                    if (mandatoryKeys is not null)
+                    foreach ((string, KeyValueDurability) modified in context.ModifiedKeys)
                     {
-                        // Index responses by key to verify every mandatory key. A mandatory key missing from the
-                        // results, or with a non-proof response, is not acknowledged.
-                        Dictionary<(string, KeyValueDurability), KeyValueResponseType> releasedByKey = new(results.Count);
-                        foreach ((KeyValueResponseType type, string key, KeyValueDurability durability) in results)
-                            releasedByKey[(key, durability)] = type;
-
-                        foreach ((string, KeyValueDurability) mandatory in mandatoryKeys)
+                        if (WasReleasedByCommitApply(releasedByApply, modified))
                         {
-                            if (!releasedByKey.TryGetValue(mandatory, out KeyValueResponseType type) || !IsReleaseAcked(type))
+                            leftToCommitApply++;
+                            continue;
+                        }
+
+                        (mandatoryKeys ??= new(lockCount + pendingModifiedCount)).Add(modified);
+                    }
+                }
+
+                // One batched round-trip cleans every per-key entry; the release handler is idempotent, so a key
+                // already cleaned is a harmless no-op.
+                List<(string, KeyValueDurability)>? perKey = null;
+
+                if (mandatoryKeys is not null)
+                {
+                    perKey = new(mandatoryKeys.Count + readCount);
+
+                    foreach ((string, KeyValueDurability) mandatory in mandatoryKeys)
+                        perKey.Add(mandatory);
+                }
+
+                // Best-effort read MVCC cleanup for keys not already covered by a mandatory release or a committed
+                // mutation (which the commit phase already cleaned).
+                if (context.ReadKeys is not null)
+                {
+                    foreach ((string, KeyValueDurability) readKey in context.ReadKeys.Keys)
+                    {
+                        if (mandatoryKeys is not null && mandatoryKeys.Contains(readKey))
+                            continue;
+
+                        if (committed && context.ModifiedKeys is not null && context.ModifiedKeys.Contains(readKey))
+                            continue;
+
+                        if (WasReleasedByCommitApply(releasedByApply, readKey))
+                            continue;
+
+                        (perKey ??= new(readCount)).Add(readKey);
+                    }
+                }
+
+                CountPointReleases(sent: perKey?.Count ?? 0, leftToCommitApply);
+
+                try
+                {
+                    if (perKey is { Count: 1 })
+                    {
+                        (string key, KeyValueDurability durability) = perKey[0];
+                        CancellationToken limited = ArmReleaseLimit(ref limit);
+
+                        (KeyValueResponseType type, string _) = await manager.LocateAndTryReleaseExclusiveLock(context.TransactionId, key, durability, limited).WaitAsync(limited);
+
+                        if (mandatoryKeys is not null && mandatoryKeys.Contains((key, durability)) && !IsReleaseAcked(type))
+                        {
+                            allMandatoryAcked = false;
+                            context.RecordUnacknowledgedRelease(PendingLockRelease.OfPoint(key, durability));
+                        }
+                    }
+                    else if (perKey is { Count: > 1 })
+                    {
+                        CancellationToken limited = ArmReleaseLimit(ref limit);
+
+                        List<(KeyValueResponseType, string, KeyValueDurability)> results =
+                            await manager.LocateAndTryReleaseManyExclusiveLocks(context.TransactionId, perKey, limited).WaitAsync(limited);
+
+                        if (mandatoryKeys is not null)
+                        {
+                            // Index responses by key to verify every mandatory key. A mandatory key missing from the
+                            // results, or with a non-proof response, is not acknowledged.
+                            Dictionary<(string, KeyValueDurability), KeyValueResponseType> releasedByKey = new(results.Count);
+                            foreach ((KeyValueResponseType type, string key, KeyValueDurability durability) in results)
+                                releasedByKey[(key, durability)] = type;
+
+                            foreach ((string, KeyValueDurability) mandatory in mandatoryKeys)
                             {
-                                allMandatoryAcked = false;
-                                context.RecordUnacknowledgedRelease(PendingLockRelease.OfPoint(mandatory.Item1, mandatory.Item2));
+                                if (!releasedByKey.TryGetValue(mandatory, out KeyValueResponseType type) || !IsReleaseAcked(type))
+                                {
+                                    allMandatoryAcked = false;
+                                    context.RecordUnacknowledgedRelease(PendingLockRelease.OfPoint(mandatory.Item1, mandatory.Item2));
+                                }
                             }
                         }
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                logger.LogError("ReleaseWorkingSet keys: {Type} {Message}\n{StackTrace}", ex.GetType().Name, ex.Message, ex.StackTrace);
-                allMandatoryAcked = false;
-
-                if (mandatoryKeys is not null)
+                catch (Exception ex)
                 {
-                    foreach ((string key, KeyValueDurability durability) in mandatoryKeys)
-                        context.RecordUnacknowledgedRelease(PendingLockRelease.OfPoint(key, durability));
+                    if (EndedAtReleaseLimit(ex, limit))
+                        endedAtLimit = true;
+                    else
+                        logger.LogError("ReleaseWorkingSet keys: {Type} {Message}\n{StackTrace}", ex.GetType().Name, ex.Message, ex.StackTrace);
+
+                    allMandatoryAcked = false;
+
+                    if (mandatoryKeys is not null)
+                    {
+                        foreach ((string key, KeyValueDurability durability) in mandatoryKeys)
+                            context.RecordUnacknowledgedRelease(PendingLockRelease.OfPoint(key, durability));
+                    }
                 }
             }
-        }
 
-        // Prefix locks (mandatory).
-        if (context.PrefixLocksAcquired is not null)
-        {
-            foreach ((string prefixKey, KeyValueDurability durability) in context.PrefixLocksAcquired)
+            // Prefix locks (mandatory).
+            if (context.PrefixLocksAcquired is not null)
             {
-                try
+                foreach ((string prefixKey, KeyValueDurability durability) in context.PrefixLocksAcquired)
                 {
-                    KeyValueResponseType type = await manager.LocateAndTryReleaseExclusivePrefixLock(context.TransactionId, prefixKey, durability, CancellationToken.None);
-                    if (!IsReleaseAcked(type))
+                    CancellationToken limited = ArmReleaseLimit(ref limit);
+
+                    if (limited.IsCancellationRequested)
                     {
+                        endedAtLimit = true;
+                        allMandatoryAcked = false;
+                        context.RecordUnacknowledgedRelease(PendingLockRelease.OfPrefix(prefixKey, durability));
+                        continue;
+                    }
+
+                    try
+                    {
+                        KeyValueResponseType type = await manager.LocateAndTryReleaseExclusivePrefixLock(context.TransactionId, prefixKey, durability, limited).WaitAsync(limited);
+                        if (!IsReleaseAcked(type))
+                        {
+                            allMandatoryAcked = false;
+                            context.RecordUnacknowledgedRelease(PendingLockRelease.OfPrefix(prefixKey, durability));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (EndedAtReleaseLimit(ex, limit))
+                            endedAtLimit = true;
+                        else
+                            logger.LogError("ReleaseWorkingSet prefix {Prefix}: {Type} {Message}", prefixKey, ex.GetType().Name, ex.Message);
+
                         allMandatoryAcked = false;
                         context.RecordUnacknowledgedRelease(PendingLockRelease.OfPrefix(prefixKey, durability));
                     }
                 }
-                catch (Exception ex)
-                {
-                    logger.LogError("ReleaseWorkingSet prefix {Prefix}: {Type} {Message}", prefixKey, ex.GetType().Name, ex.Message);
-                    allMandatoryAcked = false;
-                    context.RecordUnacknowledgedRelease(PendingLockRelease.OfPrefix(prefixKey, durability));
-                }
             }
-        }
 
-        // Range locks (mandatory).
-        if (context.RangeLocksAcquired is not null)
-        {
-            foreach (RangeLockKey range in context.RangeLocksAcquired.Keys)
+            // Range locks (mandatory).
+            if (context.RangeLocksAcquired is not null)
             {
-                try
+                foreach (RangeLockKey range in context.RangeLocksAcquired.Keys)
                 {
-                    KeyValueResponseType type = await manager.LocateAndTryReleaseExclusiveRangeLock(
-                        context.TransactionId, range.Prefix, range.StartKey, range.StartInclusive,
-                        range.EndKey, range.EndInclusive, range.Durability, CancellationToken.None);
-                    if (!IsReleaseAcked(type))
+                    CancellationToken limited = ArmReleaseLimit(ref limit);
+
+                    if (limited.IsCancellationRequested)
                     {
+                        endedAtLimit = true;
+                        allMandatoryAcked = false;
+                        context.RecordUnacknowledgedRelease(PendingLockRelease.OfRange(range));
+                        continue;
+                    }
+
+                    try
+                    {
+                        KeyValueResponseType type = await manager.LocateAndTryReleaseExclusiveRangeLock(
+                            context.TransactionId, range.Prefix, range.StartKey, range.StartInclusive,
+                            range.EndKey, range.EndInclusive, range.Durability, limited).WaitAsync(limited);
+                        if (!IsReleaseAcked(type))
+                        {
+                            allMandatoryAcked = false;
+                            context.RecordUnacknowledgedRelease(PendingLockRelease.OfRange(range));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (EndedAtReleaseLimit(ex, limit))
+                            endedAtLimit = true;
+                        else
+                            logger.LogError("ReleaseWorkingSet range {Prefix}: {Type} {Message}", range.Prefix, ex.GetType().Name, ex.Message);
+
                         allMandatoryAcked = false;
                         context.RecordUnacknowledgedRelease(PendingLockRelease.OfRange(range));
                     }
                 }
-                catch (Exception ex)
-                {
-                    logger.LogError("ReleaseWorkingSet range {Prefix}: {Type} {Message}", range.Prefix, ex.GetType().Name, ex.Message);
-                    allMandatoryAcked = false;
-                    context.RecordUnacknowledgedRelease(PendingLockRelease.OfRange(range));
-                }
             }
+        }
+        finally
+        {
+            limit?.Dispose();
+        }
+
+        if (endedAtLimit)
+        {
+            DurableTransactionMetrics.LockReleasePassEndedAtLimit();
+
+            logger.LogWarning(
+                "Transaction {TransactionId}: a release of its locks got no answer within {LimitMs} ms; that release and the releases not sent after it stay unacknowledged",
+                context.TransactionId, (long)LockReleaseLimit.TotalMilliseconds);
         }
 
         return allMandatoryAcked;
     }
+
+    /// <summary>
+    /// Starts the time limit of the next release call of a pass and returns its token. One source serves the
+    /// pass: the first call rents it, so a pass that sends nothing rents nothing, and each later call starts
+    /// the limit again. Once a call ended at its limit the token stays cancelled, and the caller sends no
+    /// further release.
+    /// </summary>
+    private CancellationToken ArmReleaseLimit(ref PooledCancellationSource? limit)
+    {
+        limit ??= CancellationSourcePool.Rent(configuration.Clock);
+
+        CancellationTokenSource source = limit.Value.Source;
+        source.CancelAfter(LockReleaseLimit);
+
+        return source.Token;
+    }
+
+    /// <summary>Whether a release call ended because its time limit ended, and not because the release failed.</summary>
+    private static bool EndedAtReleaseLimit(Exception ex, PooledCancellationSource? limit) =>
+        ex is OperationCanceledException && limit is { } started && started.Source.IsCancellationRequested;
 
     /// <summary>
     /// Whether a lock/MVCC release response is <b>proof</b> that this transaction's effect on the key is gone.

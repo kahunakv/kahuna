@@ -75,10 +75,12 @@ internal static class PartitionLeaderResolver
     /// <see cref="IRaft.ConfirmLeadershipAsync"/> (read-index) that answers <see langword="false"/>
     /// for a partition this node does not host instead of throwing. False keeps its existing
     /// meaning at every call site: do not serve an authoritative read from local state.
+    /// It also answers <see langword="false"/>, with no question to Raft, when this node's view
+    /// names another node as the leader (see <see cref="AnotherNodeLeads"/>).
     /// </summary>
     public static async ValueTask<bool> ConfirmLeadershipIfHosted(this IRaft raft, int partitionId, CancellationToken cancellationToken)
     {
-        if (!raft.HostsPartition(partitionId))
+        if (!raft.HostsPartition(partitionId) || AnotherNodeLeads(raft, partitionId))
             return false;
 
         try
@@ -96,10 +98,12 @@ internal static class PartitionLeaderResolver
     /// does not host instead of throwing. True proves this node's leadership as
     /// <see cref="ConfirmLeadershipIfHosted"/> does, without the wait for the committed entries this node did not
     /// deliver yet, so the caller must know that none of them can change what it serves.
+    /// It answers <see langword="false"/>, with no question to Raft, when this node's view names
+    /// another node as the leader (see <see cref="AnotherNodeLeads"/>).
     /// </summary>
     public static async ValueTask<bool> ConfirmLeadershipLeaseIfHosted(this IRaft raft, int partitionId, CancellationToken cancellationToken)
     {
-        if (!raft.HostsPartition(partitionId))
+        if (!raft.HostsPartition(partitionId) || AnotherNodeLeads(raft, partitionId))
             return false;
 
         try
@@ -110,6 +114,30 @@ internal static class PartitionLeaderResolver
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Whether this node's view of a hosted partition names another node as its leader. A confirmation
+    /// can succeed only on the node that leads, so the confirmation wrappers answer
+    /// <see langword="false"/> at once for such a partition.
+    ///
+    /// <para>The view is <see cref="IRaft.GetPartitionLeaderHint"/>, which reads published state and
+    /// does not wait for the partition's executor. A confirmation on a node with no fresh lease is a
+    /// question to that executor. While a consumer apply callback holds the executor, the question
+    /// gets no answer, and the caller would wait although another node leads the partition and can
+    /// serve the operation.</para>
+    ///
+    /// <para>The view can be stale. A false answer sends the caller to its forward or retry path,
+    /// and the node that receives the operation confirms its own leadership. During an election
+    /// this node names no leader of its own, and the hint can then come from gossip and name the
+    /// previous leader. If this node wins that election, its callers retry until it publishes its
+    /// leadership.</para>
+    /// </summary>
+    private static bool AnotherNodeLeads(IRaft raft, int partitionId)
+    {
+        string? leader = raft.GetPartitionLeaderHint(partitionId);
+
+        return !string.IsNullOrEmpty(leader) && !string.Equals(leader, raft.GetLocalEndpoint(), StringComparison.Ordinal);
     }
 
     /// <summary>

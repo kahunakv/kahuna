@@ -251,7 +251,8 @@ internal sealed partial class TransactionCoordinator
     /// answers. A release is served for locks the node holds even without quorum-confirmed leadership
     /// (<c>LocatorRouting.AdmitLockRelease</c>), so the missing confirmation that refused the commit as a lost
     /// lock does not also block cleanup of the locks left behind. A mandatory release still unacknowledged (no
-    /// node could vouch for it during an election, or its leader was unreachable) is retried detached by
+    /// node could vouch for it during an election, its leader was unreachable, or a release call got no answer
+    /// within its time limit) is retried detached by
     /// <see cref="RetryUnacknowledgedReleases"/> until acknowledged, the lock lease ends, or the node shuts down.
     /// A lock the retry never reaches lapses with its lease; the retry's final warning explains the writers that
     /// waited.
@@ -291,7 +292,9 @@ internal sealed partial class TransactionCoordinator
     /// Retries a finalized transaction's unacknowledged mandatory lock releases, backing off from
     /// <see cref="LockReleaseRetryInitialDelayMs"/>, doubling up to <see cref="LockReleaseRetryMaxDelayMs"/>.
     /// Each attempt re-resolves admission and leader through the locator, so a newly elected leader is found,
-    /// and a release this node cannot vouch for is carried to the other voters. Ends when every release is
+    /// and a release this node cannot vouch for is carried to the other voters. Each attempt of one release ends
+    /// within <see cref="LockReleaseLimit"/>, so a release that gets no answer does not stop the other releases
+    /// or the end of the retry. Ends when every release is
     /// acknowledged, when the transaction's latest lock lease ends (<see cref="TransactionContext.LockLeaseEndTicks"/>;
     /// the participant effect window if no lock had a lease), or on shutdown. Runs detached: the commit already
     /// answered and the session stays finalized.
@@ -340,9 +343,13 @@ internal sealed partial class TransactionCoordinator
 
                 for (int i = pending.Count - 1; i >= 0; i--)
                 {
+                    long attemptMs = Math.Min((long)LockReleaseLimit.TotalMilliseconds, retryUntil - clock.TickCount64);
+                    if (attemptMs <= 0 || shutdown.IsCancellationRequested)
+                        break;
+
                     DurableTransactionMetrics.LockReleaseRetried();
 
-                    if (!await TryReleasePending(context.TransactionId, pending[i]).ConfigureAwait(false))
+                    if (!await TryReleasePending(context.TransactionId, pending[i], attemptMs).ConfigureAwait(false))
                         continue;
 
                     pending.RemoveAt(i);
@@ -369,9 +376,21 @@ internal sealed partial class TransactionCoordinator
         logger.LogLockReleasesLeftToLease(context.TransactionId, pending.Count, attempts, elapsedMs, ended);
     }
 
-    /// <summary>One retry of one unacknowledged release, over the locator; true when the answer is proof.</summary>
-    private async Task<bool> TryReleasePending(HLCTimestamp transactionId, PendingLockRelease release)
+    /// <summary>
+    /// One retry of one unacknowledged release, over the locator; true when the answer is proof. An attempt with
+    /// no answer within <paramref name="limitMs"/>, or at the node shutdown, answers false, and its call can
+    /// still arrive later.
+    /// </summary>
+    private async Task<bool> TryReleasePending(HLCTimestamp transactionId, PendingLockRelease release, long limitMs)
     {
+        using PooledCancellationSource limit = CancellationSourcePool.Rent(configuration.Clock);
+        limit.Source.CancelAfter(TimeSpan.FromMilliseconds(limitMs));
+        CancellationToken limited = limit.Source.Token;
+
+        // Disposed before the source goes back to its pool, so a shutdown cannot cancel a later rental.
+        using CancellationTokenRegistration onShutdown = shutdown.UnsafeRegister(
+            static source => ((CancellationTokenSource)source!).Cancel(), limit.Source);
+
         try
         {
             KeyValueResponseType type;
@@ -379,21 +398,25 @@ internal sealed partial class TransactionCoordinator
             switch (release.Shape)
             {
                 case PendingLockShape.Point:
-                    (type, _) = await manager.LocateAndTryReleaseExclusiveLock(transactionId, release.Key, release.Durability, CancellationToken.None).ConfigureAwait(false);
+                    (type, _) = await manager.LocateAndTryReleaseExclusiveLock(transactionId, release.Key, release.Durability, limited).WaitAsync(limited).ConfigureAwait(false);
                     break;
 
                 case PendingLockShape.Prefix:
-                    type = await manager.LocateAndTryReleaseExclusivePrefixLock(transactionId, release.Key, release.Durability, CancellationToken.None).ConfigureAwait(false);
+                    type = await manager.LocateAndTryReleaseExclusivePrefixLock(transactionId, release.Key, release.Durability, limited).WaitAsync(limited).ConfigureAwait(false);
                     break;
 
                 default:
                     type = await manager.LocateAndTryReleaseExclusiveRangeLock(
                         transactionId, release.Range.Prefix, release.Range.StartKey, release.Range.StartInclusive,
-                        release.Range.EndKey, release.Range.EndInclusive, release.Range.Durability, CancellationToken.None).ConfigureAwait(false);
+                        release.Range.EndKey, release.Range.EndInclusive, release.Range.Durability, limited).WaitAsync(limited).ConfigureAwait(false);
                     break;
             }
 
             return IsReleaseAcked(type);
+        }
+        catch (OperationCanceledException) when (limited.IsCancellationRequested)
+        {
+            return false;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

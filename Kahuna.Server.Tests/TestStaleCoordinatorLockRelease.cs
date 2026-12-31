@@ -22,8 +22,8 @@ namespace Kahuna.Server.Tests;
 /// away, it holds nothing of the transaction and cannot vouch that the lock is gone. These tests pin what then
 /// happens to the release: it travels to the other voters and the confirmed leader drops the lock; a release
 /// that no node can vouch for is not acknowledged; a commit retries the releases it could not get acknowledged
-/// until the lock lease ends; and a node that signaled its shutdown takes no new session, forwarded commit or
-/// lock grant, while it still passes a release on.
+/// until the lock lease ends; a release that gets no answer ends at a time limit; and a node that signaled its
+/// shutdown takes no new session, forwarded commit or lock grant, while it still passes a release on.
 /// </summary>
 public sealed class TestStaleCoordinatorLockRelease : BaseCluster
 {
@@ -117,6 +117,47 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
         return (keys[0].Key, keys[0].Value, leaders[0], keys[1].Value, moved);
     }
 
+    /// <summary>
+    /// Two partitions that one node leads: the data partition, whose leader holds the locks, and the
+    /// coordinator partition, whose leader begins the sessions. With more partitions than nodes, one node
+    /// leads at least two of them.
+    /// </summary>
+    private static async Task<(int DataPartition, string DataKey, string CoordinatorKey, int Node)> PickOneLeaderOfTwo(
+        KeyValuePair<int, string>[] keys, IRaft[] rafts, CancellationToken ct)
+    {
+        int[] leaders = new int[keys.Length];
+        for (int i = 0; i < keys.Length; i++)
+            leaders[i] = await LeaderIndexOf(keys[i].Key, rafts, ct);
+
+        for (int data = 0; data < keys.Length; data++)
+        {
+            for (int coordinator = 0; coordinator < keys.Length; coordinator++)
+            {
+                if (data != coordinator && leaders[data] == leaders[coordinator])
+                    return (keys[data].Key, keys[data].Value, keys[coordinator].Value, leaders[data]);
+            }
+        }
+
+        throw new InvalidOperationException("no node leads two partitions");
+    }
+
+    /// <summary><paramref name="count"/> keys of <paramref name="partition"/>, each in a bucket of its own.</summary>
+    private static List<string> KeysOf(KahunaManager probe, int partition, string tag, int count)
+    {
+        string random = Guid.NewGuid().ToString("N")[..8];
+        List<string> found = new(count);
+
+        for (int i = 0; i < 16_384 && found.Count < count; i++)
+        {
+            string candidate = $"{tag}more{i}/{random}";
+            if (probe.KeyValues.LocateDurablePartition(candidate).PartitionId == partition)
+                found.Add(candidate);
+        }
+
+        Assert.Equal(count, found.Count);
+        return found;
+    }
+
     private static async Task Seed(KahunaManager session, string key, CancellationToken ct)
     {
         (KeyValueResponseType seedType, _, _) = await RetryOnMustRetryAsync(
@@ -192,6 +233,53 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
                 return KeyValueResponseType.MustRetry;
 
             await Task.Delay(50, ct);
+        }
+    }
+
+    /// <summary>The leaders that a scenario depends on, each with the term it led in when it was marked.</summary>
+    private sealed class LeadershipWatch
+    {
+        private readonly List<(IRaft Raft, int Partition, long Term)> marks = [];
+
+        public void Mark(IRaft raft, int partitionId) => marks.Add((raft, partitionId, raft.GetPartitionTerm(partitionId)));
+
+        /// <summary>Whether each marked node still leads its partition, in the term of its mark.</summary>
+        public async Task<bool> Held()
+        {
+            foreach ((IRaft raft, int partitionId, long term) in marks)
+            {
+                if (raft.GetPartitionTerm(partitionId) != term || !await raft.AmILeaderQuick(partitionId))
+                    return false;
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Runs a scenario that needs its leaders to stay for its whole time. A release goes to the node that leads
+    /// the partition now, so after a leader change the injected fault is not on its path and the scenario shows
+    /// nothing. A scenario that fails after such a change runs again, with new keys and a new transaction. A
+    /// failure while each leader stayed is a failure of the test.
+    /// </summary>
+    private static async Task RunWhileLeadersStay(Func<LeadershipWatch, Task> scenario)
+    {
+        const int attempts = 3;
+
+        for (int attempt = 1; ; attempt++)
+        {
+            LeadershipWatch watch = new();
+
+            try
+            {
+                await scenario(watch);
+                return;
+            }
+            catch (Exception ex) when (ex is Xunit.Sdk.XunitException or TimeoutException)
+            {
+                if (attempt == attempts || await watch.Held())
+                    throw;
+            }
         }
     }
 
@@ -442,6 +530,200 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
             {
                 overrides[dataLeader].Restore();
             }
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// The node that leads the lock's partition also coordinates the transaction, and its leadership
+    /// confirmation for that partition gets no answer. The rollback must not wait for the answer: the release
+    /// ends at its time limit, the rollback answers MustRetry, and the lock stays. Once confirmations are
+    /// answered again, the same rollback releases the lock and answers RolledBack.
+    /// </summary>
+    [Fact]
+    public async Task RollbackWhoseReleaseGetsNoAnswer_EndsAtTheLimit_AndASecondRollbackDropsTheLock()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, KahunaManager[] managers, List<LeadershipOverridingRaft> overrides) = await AssembleOverridable();
+
+        try
+        {
+            await RunWhileLeadersStay(async watch =>
+            {
+                KeyValuePair<int, string>[] keys = FreshKeyPerPartition(managers[0], "rna");
+                Assert.True(keys.Length > Nodes, "the fixture needs more partitions than nodes, so that one node leads two of them");
+
+                (int dataPartition, string dataKey, string coordinatorKey, int node) = await PickOneLeaderOfTwo(keys, rafts, ct);
+
+                KahunaManager leader = managers[node];
+                watch.Mark(rafts[node], dataPartition);
+                watch.Mark(rafts[node], leader.KeyValues.LocateDurablePartition(coordinatorKey).PartitionId);
+                await Seed(leader, dataKey, ct);
+
+                TransactionHandle holder = await StartPessimistic(leader, coordinatorKey, ct);
+                Assert.Equal(KeyValueResponseType.Locked, await TryPointRangeLock(leader, holder, dataKey, RangeLockMode.Shared, ct));
+                Assert.True(await HoldsRangeLock(leader, dataKey, holder.TransactionId));
+
+                long endedAtLimitBefore = DurableTransactionMetrics.LockReleasePassesEndedAtLimitCount;
+
+                overrides[node].LeaveUnanswered(dataPartition);
+
+                try
+                {
+                    Task<KeyValueResponseType> rollback = leader.LocateAndRollbackTransaction(holder, ct);
+
+                    Assert.True(await EndsWithin(rollback, UnansweredReleaseLimitMs, ct), "the rollback must answer although the release of its lock gets no answer");
+                    Assert.Equal(KeyValueResponseType.MustRetry, await rollback);
+
+                    Assert.True(DurableTransactionMetrics.LockReleasePassesEndedAtLimitCount > endedAtLimitBefore, "the release must have ended at its time limit");
+                    Assert.True(await HoldsRangeLock(leader, dataKey, holder.TransactionId), "a release that got no answer must not drop the lock");
+                }
+                finally
+                {
+                    overrides[node].Restore();
+                }
+
+                Assert.Equal(KeyValueResponseType.RolledBack, await RollBackAbandoned(leader, holder, ct));
+                Assert.False(await HoldsRangeLock(leader, dataKey, holder.TransactionId));
+            });
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// Every release of a rollback gets its answer, each one late. Together they take longer than the time
+    /// limit of one release, which must not cut them: the rollback releases every lock and answers RolledBack.
+    /// A limit on the whole release would answer MustRetry here, and each new rollback would start over.
+    /// </summary>
+    [Fact]
+    public async Task RollbackWhoseReleasesAllAnswerLate_IsNotCutByTheLimitOfOneRelease()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, KahunaManager[] managers, List<LeadershipOverridingRaft> overrides) = await AssembleOverridable();
+
+        try
+        {
+            await RunWhileLeadersStay(async watch =>
+            {
+                KeyValuePair<int, string>[] keys = FreshKeyPerPartition(managers[0], "ral");
+                Assert.True(keys.Length > Nodes, "the fixture needs more partitions than nodes, so that one node leads two of them");
+
+                (int dataPartition, _, string coordinatorKey, int node) = await PickOneLeaderOfTwo(keys, rafts, ct);
+
+                KahunaManager leader = managers[node];
+                watch.Mark(rafts[node], dataPartition);
+                watch.Mark(rafts[node], leader.KeyValues.LocateDurablePartition(coordinatorKey).PartitionId);
+                List<string> lockedKeys = KeysOf(leader, dataPartition, "ral", count: 4);
+
+                TransactionHandle holder = await StartPessimistic(leader, coordinatorKey, ct);
+
+                foreach (string key in lockedKeys)
+                {
+                    await Seed(leader, key, ct);
+                    Assert.Equal(KeyValueResponseType.Locked, await TryPointRangeLock(leader, holder, key, RangeLockMode.Shared, ct));
+                }
+
+                // Four releases, each with a confirmation that answers after 1.5 s: 6 s at least, against a limit
+                // of 5 s for one release.
+                TimeSpan limitOfOneRelease = rafts[node].Configuration.LeadershipConfirmationTimeout + TransactionCoordinator.LockReleaseLimitSlack;
+                overrides[node].AnswerLate(dataPartition, TimeSpan.FromMilliseconds(1_500));
+
+                long startedTicks = Environment.TickCount64;
+
+                try
+                {
+                    Task<KeyValueResponseType> rollback = leader.LocateAndRollbackTransaction(holder, ct);
+
+                    Assert.True(await EndsWithin(rollback, 2 * UnansweredReleaseLimitMs, ct), "the rollback must answer");
+                    Assert.Equal(KeyValueResponseType.RolledBack, await rollback);
+                }
+                finally
+                {
+                    overrides[node].Restore();
+                }
+
+                long elapsedMs = Environment.TickCount64 - startedTicks;
+                Assert.True(elapsedMs > limitOfOneRelease.TotalMilliseconds, $"the releases must take longer than the limit of one release, and took {elapsedMs} ms");
+
+                foreach (string key in lockedKeys)
+                    Assert.False(await HoldsRangeLock(leader, key, holder.TransactionId));
+            });
+        }
+        finally
+        {
+            await LeaveCluster(rafts[0], rafts[1], rafts[2]);
+        }
+    }
+
+    /// <summary>
+    /// The detached retry of a commit sends a release to the leader of the lock's partition, and the leader's
+    /// confirmation gets no answer. The attempt must end at its time limit and not hold the retry: once
+    /// confirmations are answered again, a later attempt lands the release long before the lock lease ends.
+    /// The attempt that got no answer never gets one, so only a new attempt can release the lock.
+    /// </summary>
+    [Fact]
+    public async Task CommitRetryWhoseAttemptGetsNoAnswer_EndsTheAttemptAtTheLimit_AndALaterAttemptDropsTheLock()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (IRaft[] rafts, KahunaManager[] managers, List<LeadershipOverridingRaft> overrides) = await AssembleOverridable();
+
+        try
+        {
+            await RunWhileLeadersStay(async watch =>
+            {
+                KeyValuePair<int, string>[] keys = FreshKeyPerPartition(managers[0], "cna");
+                Assert.True(keys.Length >= 2, "the fixture needs a data partition and a coordinator partition");
+
+                (int dataPartition, string dataKey, int dataLeader, string coordinatorKey, int coordinatorLeader) = await PickDistinctLeaders(keys, rafts, ct);
+
+                KahunaManager leader = managers[dataLeader];
+                KahunaManager coordinator = managers[coordinatorLeader];
+                watch.Mark(rafts[dataLeader], dataPartition);
+                watch.Mark(rafts[coordinatorLeader], coordinator.KeyValues.LocateDurablePartition(coordinatorKey).PartitionId);
+                await Seed(leader, dataKey, ct);
+
+                TransactionHandle holder = await StartPessimistic(coordinator, coordinatorKey, ct);
+                Assert.Equal(KeyValueResponseType.Locked, await TryPointRangeLock(coordinator, holder, dataKey, RangeLockMode.Shared, ct));
+                Assert.True(await HoldsRangeLock(leader, dataKey, holder.TransactionId));
+
+                long lateBefore = DurableTransactionMetrics.LockReleasesLateCount;
+                long retriesBefore = DurableTransactionMetrics.LockReleaseRetriesCount;
+
+                // The data leader vouches for nothing: the commit answers with its release not acknowledged, and
+                // the detached retry starts.
+                overrides[dataLeader].Disown(dataPartition);
+
+                try
+                {
+                    TransactionCommitAnswer commit = await coordinator.LocateAndCommitTransaction(holder, ct);
+                    Assert.NotEqual(KeyValueResponseType.MustRetry, commit.Type);
+
+                    await WaitUntilAsync(() => DurableTransactionMetrics.LockReleaseRetriesCount > retriesBefore, timeoutMs: 5_000);
+
+                    // From here the data leader gives no answer. An attempt of the retry waits on it until its own
+                    // limit ends.
+                    overrides[dataLeader].LeaveUnanswered(dataPartition);
+
+                    await WaitUntilAsync(() => overrides[dataLeader].ConfirmationsEndedByTheirCaller > 0, timeoutMs: UnansweredReleaseLimitMs);
+                    Assert.True(await HoldsRangeLock(leader, dataKey, holder.TransactionId), "no attempt can land while the leader gives no answer");
+                }
+                finally
+                {
+                    overrides[dataLeader].Restore();
+                }
+
+                await WaitUntilAsync(async () => !await HoldsRangeLock(leader, dataKey, holder.TransactionId), timeoutMs: UnansweredReleaseLimitMs);
+                await WaitUntilAsync(() => DurableTransactionMetrics.LockReleasesLateCount > lateBefore, timeoutMs: 5_000);
+            });
         }
         finally
         {
@@ -732,6 +1014,13 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
     /// </summary>
     private const int ScenarioLimitMs = 120_000;
 
+    /// <summary>
+    /// The longest a release that gets no answer may hold its caller: the time limit of a release call with the
+    /// default Raft confirmation timeout (5 s), and time for the drain of the lock renewals before it. Scaled by
+    /// <c>KAHUNA_TEST_TIMING_SCALE</c> where it bounds a wait.
+    /// </summary>
+    private const int UnansweredReleaseLimitMs = 20_000;
+
     /// <summary>The longest the teardown of the nodes may run, scaled by <c>KAHUNA_TEST_TIMING_SCALE</c>.</summary>
     private const int TeardownLimitMs = 30_000;
 
@@ -774,8 +1063,9 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
     /// <summary>
     /// An <see cref="IRaft"/> that delegates every member to the real <see cref="RaftManager"/>, except that
     /// Kahuna's view of one partition's leadership can be faulted: the confirmation refused, the leadership
-    /// claimed without one (the node answers that it leads and names itself as the leader), or disowned (the
-    /// node answers that it does not lead). The real instance keeps leading, heartbeating and replicating.
+    /// claimed without one (the node answers that it leads and names itself as the leader), disowned (the
+    /// node answers that it does not lead), or the confirmation left with no answer. The real instance keeps
+    /// leading, heartbeating and replicating.
     /// </summary>
     private sealed class LeadershipOverridingRaft(IRaft inner) : IRaft
     {
@@ -784,6 +1074,30 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
         private int claimedPartition = -1;
 
         private int disownedPartition = -1;
+
+        private int unansweredPartition = -1;
+
+        private int latePartition = -1;
+
+        private TimeSpan lateBy;
+
+        private int confirmationsEndedByTheirCaller;
+
+        /// <summary>The confirmations that got no answer and ended because the token of their caller ended.</summary>
+        public int ConfirmationsEndedByTheirCaller => Volatile.Read(ref confirmationsEndedByTheirCaller);
+
+        /// <summary>
+        /// This node gives no answer to a leadership confirmation of <paramref name="partitionId"/>, as a node
+        /// does when a consumer apply callback holds the executor of the partition and no lease is fresh. The
+        /// confirmation waits until the token of its caller ends. A confirmation that already waits gets no
+        /// answer when the fault is lifted. Replaces a refusal or a disowned leadership of this node.
+        /// </summary>
+        public void LeaveUnanswered(int partitionId)
+        {
+            Volatile.Write(ref unansweredPartition, partitionId);
+            Volatile.Write(ref refusedPartition, -1);
+            Volatile.Write(ref disownedPartition, -1);
+        }
 
         /// <summary>This node answers that it leads <paramref name="partitionId"/>, and that no quorum confirms it.</summary>
         public void ClaimWithoutConfirmation(int partitionId)
@@ -799,17 +1113,58 @@ public sealed class TestStaleCoordinatorLockRelease : BaseCluster
             Volatile.Write(ref disownedPartition, partitionId);
         }
 
+        /// <summary>
+        /// This node answers a leadership confirmation of <paramref name="partitionId"/> late, by
+        /// <paramref name="delay"/>, with the answer of the real instance.
+        /// </summary>
+        public void AnswerLate(int partitionId, TimeSpan delay)
+        {
+            lateBy = delay;
+            Volatile.Write(ref latePartition, partitionId);
+        }
+
         public void Restore()
         {
             Volatile.Write(ref refusedPartition, -1);
             Volatile.Write(ref claimedPartition, -1);
             Volatile.Write(ref disownedPartition, -1);
+            Volatile.Write(ref unansweredPartition, -1);
+            Volatile.Write(ref latePartition, -1);
         }
 
-        public ValueTask<bool> ConfirmLeadershipAsync(int partitionId, CancellationToken cancellationToken = default) =>
-            Volatile.Read(ref refusedPartition) == partitionId
+        public ValueTask<bool> ConfirmLeadershipAsync(int partitionId, CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref unansweredPartition) == partitionId)
+                return new ValueTask<bool>(GiveNoAnswer(cancellationToken));
+
+            if (Volatile.Read(ref latePartition) == partitionId)
+                return new ValueTask<bool>(AnswerLate(partitionId, cancellationToken));
+
+            return Volatile.Read(ref refusedPartition) == partitionId
                 ? ValueTask.FromResult(false)
                 : inner.ConfirmLeadershipAsync(partitionId, cancellationToken);
+        }
+
+        private async Task<bool> AnswerLate(int partitionId, CancellationToken cancellationToken)
+        {
+            await Task.Delay(lateBy, cancellationToken);
+            return await inner.ConfirmLeadershipAsync(partitionId, cancellationToken);
+        }
+
+        private async Task<bool> GiveNoAnswer(CancellationToken cancellationToken)
+        {
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref confirmationsEndedByTheirCaller);
+                throw;
+            }
+
+            return false;
+        }
 
         public ValueTask<bool> AmILeaderQuick(int partitionId)
         {

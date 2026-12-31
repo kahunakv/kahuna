@@ -42,6 +42,51 @@ public sealed class TestPartitionLeaderResolver
         Assert.False(await raft.ConfirmLeadershipIfHosted(1, CancellationToken.None));
     }
 
+    /// <summary>
+    /// A hosted partition whose leader, in this node's view, is another node. Only the leader can confirm, and
+    /// the question to Raft can wait on a partition executor that an apply callback holds, so both
+    /// confirmations answer false and Raft is not asked.
+    /// </summary>
+    [Fact]
+    public async Task HostedPartition_LedByAnotherNode_IsNotConfirmedWithoutCallingKommander()
+    {
+        LeadershipStubRaft raft = new()
+        {
+            Hosts = true,
+            LocalEndpoint = "node1:2070",
+            LeaderHint = "node2:2070",
+            Failure = new InvalidOperationException("the raw API must not be reached")
+        };
+
+        Assert.False(await raft.ConfirmLeadershipIfHosted(1, CancellationToken.None));
+        Assert.False(await raft.ConfirmLeadershipLeaseIfHosted(1, CancellationToken.None));
+
+        Assert.Equal(0, raft.RawCalls);
+    }
+
+    /// <summary>
+    /// A hosted partition whose view names this node as the leader, or names no leader: the confirmations
+    /// ask Raft and return its answer.
+    /// </summary>
+    [Theory]
+    [InlineData("node1:2070")]
+    [InlineData("")]
+    [InlineData(null)]
+    public async Task HostedPartition_WithNoOtherLeaderInView_AsksKommander(string? leaderHint)
+    {
+        LeadershipStubRaft raft = new() { Hosts = true, Answer = true, LocalEndpoint = "node1:2070", LeaderHint = leaderHint };
+
+        Assert.True(await raft.ConfirmLeadershipIfHosted(1, CancellationToken.None));
+        Assert.True(await raft.ConfirmLeadershipLeaseIfHosted(1, CancellationToken.None));
+        Assert.Equal(2, raft.RawCalls);
+
+        raft.Answer = false;
+
+        Assert.False(await raft.ConfirmLeadershipIfHosted(1, CancellationToken.None));
+        Assert.False(await raft.ConfirmLeadershipLeaseIfHosted(1, CancellationToken.None));
+        Assert.Equal(4, raft.RawCalls);
+    }
+
     [Fact]
     public async Task NotHostedPartition_AnswersRetryablyWithoutCallingKommander()
     {

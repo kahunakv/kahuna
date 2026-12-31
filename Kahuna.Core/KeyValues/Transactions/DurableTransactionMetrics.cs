@@ -1367,6 +1367,13 @@ internal static class DurableTransactionMetrics
             "kahuna.transactions.lock_releases_left_to_lease",
             description: "Mandatory lock releases never acknowledged, left to lapse with the lock lease.");
 
+    /// <summary>Passes of lock releases that ended because one release call got no answer within its time limit: a
+    /// node did not answer the release, or did not answer the leadership confirmation that admits it.</summary>
+    internal static readonly Counter<long> LockReleasePassesEndedAtLimit =
+        Meter.CreateCounter<long>(
+            "kahuna.transactions.lock_release_passes_ended_at_limit",
+            description: "Passes of lock releases that ended because a release call got no answer within its time limit.");
+
     /// <summary>
     /// Keys of the working-set release that ends a transaction, tagged by <c>result</c>: <c>sent</c> for a per-key
     /// release that was sent (a point lock, a staged write or a read snapshot), and <c>commit_applied</c> for a
@@ -1390,6 +1397,16 @@ internal static class DurableTransactionMetrics
     private static long lockReleaseRetries;
     private static long lockReleasesLate;
     private static long lockReleasesLeftToLease;
+    private static long lockReleasePassesEndedAtLimit;
+
+    /// <summary>Process-wide count behind <see cref="LockReleasePassesEndedAtLimit"/>, readable for tests.</summary>
+    internal static long LockReleasePassesEndedAtLimitCount => Interlocked.Read(ref lockReleasePassesEndedAtLimit);
+
+    internal static void LockReleasePassEndedAtLimit()
+    {
+        Interlocked.Increment(ref lockReleasePassesEndedAtLimit);
+        LockReleasePassesEndedAtLimit.Add(1);
+    }
 
     /// <summary>Process-wide count behind <see cref="LockReleaseRetries"/>, readable for tests.</summary>
     internal static long LockReleaseRetriesCount => Interlocked.Read(ref lockReleaseRetries);

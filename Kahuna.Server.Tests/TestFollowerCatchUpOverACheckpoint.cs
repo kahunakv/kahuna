@@ -164,7 +164,7 @@ public sealed class TestFollowerCatchUpOverACheckpoint : BaseCluster, IDisposabl
         Assert.Empty(recorder.Containing("apply divergence"));
         Assert.All(rows, row => Assert.Equal(expected.ToString(), row));
         Assert.Empty(recorder.Containing("acknowledged stale-base commit"));
-        Assert.Empty(recorder.Containing("rejected at apply"));
+        Assert.Empty(UnexpectedBundleRejections());
 
         await LeaveCluster(rafts[0], rafts[1], rafts[2]);
     }
@@ -277,7 +277,7 @@ public sealed class TestFollowerCatchUpOverACheckpoint : BaseCluster, IDisposabl
             long expected = 1000 + acknowledged;
             Assert.All(rows, row => Assert.Equal(expected.ToString(), row));
             Assert.Empty(recorder.Containing("acknowledged stale-base commit"));
-            Assert.Empty(recorder.Containing("rejected at apply"));
+            Assert.Empty(UnexpectedBundleRejections());
         }
         finally
         {
@@ -400,6 +400,18 @@ public sealed class TestFollowerCatchUpOverACheckpoint : BaseCluster, IDisposabl
 
     /// <summary>One read-modify-write of the key in a pessimistic transaction: the value plus one, or 1000 when the
     /// key does not exist yet.</summary>
+    /// <summary>
+    /// The one-phase bundles that were rejected at apply, without the ones whose own prepare was refused.
+    ///
+    /// <para>A coordinator that does not lead the partition of the key checks its own copy of the intents before it
+    /// proposes a bundle. That copy can be behind the leader. The leader can then find the key held by the
+    /// transaction before, refuse the prepare and reject the bundle with it. Nothing was acknowledged, and the commit
+    /// runs again. Each other rejection is a commit that a replica judged against a state the proposer did not see,
+    /// which these scenarios must not show.</para>
+    /// </summary>
+    private IEnumerable<(LogLevel Level, string Message)> UnexpectedBundleRejections() =>
+        recorder.Containing("rejected at apply").Where(entry => !entry.Message.Contains("is not held by transaction", StringComparison.Ordinal));
+
     private static async Task<string> UpdateAsync(IKahuna kahuna, CancellationToken ct)
     {
         for (int attempt = 0; ; attempt++)

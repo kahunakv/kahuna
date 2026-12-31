@@ -93,7 +93,9 @@ internal sealed class ProposeOutcomeStubRaft : IRaft
 
     public IReadOnlyList<RaftReplica> GetPartitionReplicas(int partitionId) => [];
 
-    public string? GetPartitionLeaderHint(int partitionId) => LeaderEndpoint;
+    // This stub answers every leadership question with "this node leads", so its leader view names this node.
+    // A node whose view names another leader is not asked for a confirmation.
+    public string? GetPartitionLeaderHint(int partitionId) => LocalEndpoint;
 
     public bool IsInitialized => true;
     public bool Joined => true;

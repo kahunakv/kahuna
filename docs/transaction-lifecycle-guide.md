@@ -1014,6 +1014,13 @@ stands in the way of a request of another transaction:
 |---|---|
 | A point lock, taken alone or with others | `AlreadyLocked` |
 | A write, a delete, a lease extension | `MustRetry` |
+Each release request has a time limit: the Raft leadership confirmation timeout plus 3 s (5 s with the
+default timeout). The first request with no answer at its limit ends the release, and the lock releases it
+did not get an answer for are not acknowledged. After a commit, the detached retry sends them again, and
+each attempt of the retry has the same limit. A rollback answers `MustRetry`.
+`kahuna.transactions.lock_release_passes_ended_at_limit` counts the releases that ended this way. The
+[leadership fencing guide](leadership-fencing-and-apply-fingerprint-guide.md) gives the reason for the limit.
+
 | A range lock over the key | `AlreadyLocked` |
 | The conflict check of a commit | `Aborted` |
 | A transactional read that waits for the holder | The read waits |

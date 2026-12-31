@@ -112,6 +112,26 @@ lock is gone by then anyway), or when the node shuts down. The meters
 `kahuna.transactions.lock_releases_left_to_lease` count the attempts, the releases acknowledged late, and
 the releases given up on.
 
+**A release with no answer ends its pass at a time limit.** The locks of a transaction are released in
+one pass: after a commit, in a rollback, or for a reaped session. Each release request of the pass has a
+time limit, the Raft leadership confirmation timeout plus 3 s (5 s with the default timeout). The first
+request with no answer at its limit ends the pass. That release and the releases not sent yet are
+unacknowledged: the commit answers and the detached retry takes them, and a rollback answers `MustRetry`.
+A pass whose requests all answer is not cut, so a rollback of many locks on a slow cluster still ends.
+Each attempt of the detached retry has the same limit, so one release with no answer does not hold the
+other releases. `kahuna.transactions.lock_release_passes_ended_at_limit` counts the passes that ended this
+way. The limit covers the releases only. The leadership confirmations that a commit asks for before its
+outcome is set, in the lock proof and in the prepare, depend on the Raft confirmation timeout. The
+executor of the partition enforces that timeout, so an executor that is held does not enforce it.
+
+**A node that names another leader asks its own Raft for no confirmation.** A leadership confirmation on a
+node with no fresh lease is a question to the Raft executor of the partition. A consumer apply callback
+that does not return holds that executor, and the question then gets no answer. Only the leader can
+confirm, so a node whose published view names another node as the leader answers "not confirmed" without
+the question, and the operation goes to that leader. The published view can be stale. The node that
+receives the operation confirms its own leadership, and the forward budget bounds the hops. This applies
+to every operation that passes the confirmation: reads, writes, lock grants and lock releases.
+
 **A node that is shutting down takes no new work and trusts no belief of its own.** From its shutdown
 signal until it is gone, a node refuses a new transaction session, a commit of a session it does not own,
 and a lock grant, with `MustRetry`, so the sender resolves another target. A session begun there would be

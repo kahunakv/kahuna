@@ -3,7 +3,8 @@ using Kahuna.Server.Time;
 namespace Kahuna.Server.KeyValues.Transactions;
 
 /// <summary>
-/// A small pool of reusable <see cref="CancellationTokenSource"/> instances for the script executor.
+/// A small pool of reusable <see cref="CancellationTokenSource"/> instances for the script executor and for
+/// the time limit of a lock release pass.
 ///
 /// <para>Every script allocated two of them: one for the admission wait and one for the execution
 /// deadline. The first is armed only when the caller asked to queue, so below the admission ceiling it
@@ -18,7 +19,8 @@ namespace Kahuna.Server.KeyValues.Transactions;
 /// <para><b>A rented source's token must not outlive the rental.</b> Reuse issues a fresh token, so a
 /// token captured by something still running would be reset under it, and a later cancellation of an
 /// unrelated script would arrive at the wrong place. The executor awaits every call it hands the token
-/// to, and stores it nowhere, which is what makes the reuse safe.</para>
+/// to, and stores it nowhere, which is what makes the reuse safe. A lock release pass stops its wait for a
+/// call only after the limit of that call cancelled the source, and a cancelled source is never parked.</para>
 /// </summary>
 internal static class CancellationSourcePool
 {

@@ -303,6 +303,8 @@ public sealed class TestKeyValueLocatorLeaderNotResolved
 
         public IReadOnlyList<RaftBackfillStatus> GetBackfillStatuses(int partitionId) => throw new NotImplementedException();
 
-        public string? GetPartitionLeaderHint(int partitionId) => throw new NotImplementedException();
+        // No leader is resolved in the restart window, so the node's view names none. The confirmation reads
+        // this view before it asks Raft.
+        public string? GetPartitionLeaderHint(int partitionId) => null;
     }
 }

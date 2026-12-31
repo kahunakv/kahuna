@@ -135,6 +135,16 @@ internal sealed partial class TransactionCoordinator : IDisposable
 
     internal const int LockReleaseRetryMaxDelayMs = 1_000;
 
+    /// <summary>Added to the leadership confirmation timeout of Raft to give <see cref="LockReleaseLimit"/>.</summary>
+    internal static readonly TimeSpan LockReleaseLimitSlack = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// The time limit of one release call of a pass of lock releases (<see cref="ReleaseWorkingSet"/>) and of one
+    /// attempt of the detached retry. A release that gets no leadership confirmation is served on belief when the confirmation
+    /// times out in Raft (see <c>LocatorRouting.AdmitLockRelease</c>), so the limit is longer than that timeout.
+    /// </summary>
+    internal TimeSpan LockReleaseLimit => raft.Configuration.LeadershipConfirmationTimeout + LockReleaseLimitSlack;
+
     public TransactionCoordinator(KeyValuesManager manager, KahunaConfiguration configuration, IRaft raft, ILogger<IKahuna> logger, TransactionPriorityOrderer orderer, LiveTransactions liveTransactions, CancellationToken shutdown = default)
     {
         this.manager = manager;
