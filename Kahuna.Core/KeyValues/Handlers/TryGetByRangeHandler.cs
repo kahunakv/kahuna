@@ -427,9 +427,10 @@ internal sealed class TryGetByRangeHandler : BaseHandler
             // snapshot, which only the resident archive can tell (it retains every unflushed revision):
             // the merge serves the row from the archive, or from the projection once the archive has
             // shown none of the queued revisions at or before the snapshot, and fails the page closed
-            // when neither can answer. The window is bounded by the flush cadence.
+            // when neither can answer. The window is bounded by the flush cadence. A snapshot from before every
+            // queued revision needs none of them, so the row is projected from the whole history and not fenced.
             long historyCeiling = e.Revision - 1;
-            bool fenced = UnflushedHistoryFence.HistoryMayLag(unflushed, k, archive: null, historyCeiling, out long flushedCeiling);
+            bool fenced = UnflushedHistoryFence.HistoryMayLag(unflushed, k, archive: null, historyCeiling, snapshotTs, out long flushedCeiling);
             if (fenced)
             {
                 (fencedKeys ??= new(StringComparer.Ordinal))[k] = flushedCeiling;

@@ -196,6 +196,21 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// <summary>Registers a projection-purge observer; see <see cref="projectionPurgeObservers"/>.</summary>
     internal void AddProjectionPurgeObserver(Action<int> observer) => projectionPurgeObservers.Add(observer);
 
+    /// <summary>Callbacks told that an install is about to replace a partition's state on this node, before the first
+    /// row goes. The install can fail part of the way: <see cref="installedThroughObservers"/> reports only one that
+    /// completed.</summary>
+    private readonly List<Action<int>> installStartedObservers = [];
+
+    /// <summary>Registers an install-started observer; see <see cref="installStartedObservers"/>.</summary>
+    internal void AddInstallStartedObserver(Action<int> observer) => installStartedObservers.Add(observer);
+
+    /// <summary>Callbacks told that an un-host purge removed a partition's whole state from this node. The purge stays
+    /// silent here when it stops part of the way (see <see cref="projectionPurgeObservers"/> for its start).</summary>
+    private readonly List<Action<int>> purgeCompletedObservers = [];
+
+    /// <summary>Registers a purge-completed observer; see <see cref="purgeCompletedObservers"/>.</summary>
+    internal void AddPurgeCompletedObserver(Action<int> observer) => purgeCompletedObservers.Add(observer);
+
     // What this node can answer for each installed partition; null until wired, which exports and records no history.
     private InstalledHistoryFence? installedHistory;
 
@@ -862,6 +877,9 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
         {
             MarkInstallIncomplete(partitionId);
 
+            foreach (Action<int> observer in installStartedObservers)
+                observer(partitionId);
+
             // Flush the background writer before purging, exactly like the un-host purge: a write
             // queued by a pre-snapshot apply and still unflushed would otherwise land after the
             // install. Lock rows are blind upserts, so a late write resurrects an already-superseded
@@ -1490,6 +1508,10 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
                 return UnhostedPurgeResult.Failed;
 
             ClearInstallIncomplete(partitionId);
+
+            foreach (Action<int> observer in purgeCompletedObservers)
+                observer(partitionId);
+
             return new UnhostedPurgeResult(UnhostedPurgeStatus.Completed, scope.HeldWindows, scope.MovedOwners);
         }
         finally

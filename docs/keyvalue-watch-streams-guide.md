@@ -109,6 +109,8 @@ smaller value can send a watermark that a later event goes below. A watch that s
 `Lagged(WatermarkViolated)`. With the window off (the default), streams carry no progress frames, no
 `TransactionEnd`, and a watch cannot resume.
 
+[Follower reads](follower-reads-guide.md) rest on the same window.
+
 ## Resume
 
 A request can name a cursor: `KeyValueWatchRequest.ResumeFrom` (every partition) and `ResumePartitions` (per

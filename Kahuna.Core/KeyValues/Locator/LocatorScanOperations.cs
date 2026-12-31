@@ -112,6 +112,10 @@ internal sealed class LocatorScanOperations
                 return await manager.GetByBucket(transactionId, prefixedKey, readTimestamp, durability, cancellationToken);
             }
 
+            if (routing.ReplicaReads is { } replica && ReplicaSnapshotReads.IsReplicaRead(transactionId, readTimestamp, durability)
+                && await replica.TryGetByBucket(singlePartitionId, prefixedKey, readTimestamp) is { } served)
+                return served;
+
             string? singleLeader = await routing.TryWaitForLeader(singlePartitionId, cancellationToken);
             if (singleLeader is null || singleLeader == raft.GetLocalEndpoint())
                 return new(KeyValueResponseType.MustRetry, []);
@@ -280,6 +284,10 @@ internal sealed class LocatorScanOperations
 
             if (!raft.Joined || await ConfirmLeadershipForPage(singlePartitionId, prefix, startKey, endKey, endInclusive, cancellationToken))
                 return await ServeRangePage(singlePartitionId, transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, snapshotAtLeader, readMode, cancellationToken);
+
+            if (!snapshotAtLeader && routing.ReplicaReads is { } replica && ReplicaSnapshotReads.IsReplicaRead(transactionId, readTimestamp, durability, readMode)
+                && await replica.TryGetByRange(singlePartitionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, readMode) is { } served)
+                return served;
 
             string? singleLeader = await routing.TryWaitForLeader(singlePartitionId, cancellationToken);
             if (singleLeader is null || singleLeader == raft.GetLocalEndpoint())

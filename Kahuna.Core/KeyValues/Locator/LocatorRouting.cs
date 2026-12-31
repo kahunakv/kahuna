@@ -83,6 +83,14 @@ internal sealed class LocatorRouting
 
     internal ILogger<IKahuna> Logger => logger;
 
+    /// <summary>
+    /// The reads that this node serves for a partition it hosts and does not lead. Null while follower reads are off. An
+    /// operation asks it after its leadership check failed and before it looks for the leader, so a read that the leader
+    /// serves takes the same path with follower reads on and off, and a node that is cut off from the leader does not
+    /// wait for an election before it answers. A read served there records no route: a route names the leader.
+    /// </summary>
+    internal ReplicaSnapshotReads? ReplicaReads { get; set; }
+
     // The keys that entries of this node, handed to Raft and not delivered yet, can still change.
     private readonly Writes.UndeliveredKeys undeliveredKeys;
 

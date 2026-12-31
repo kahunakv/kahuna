@@ -914,6 +914,9 @@ public sealed class KahunaCommandLineOptions
     [Option("commit-admission-lag-ms", Required = false, HelpText = "Milliseconds a new commit's timestamp may trail the time of the log entry that carries it. Positive turns on the commit admission window: a prepare or a write outside a transaction whose timestamp falls outside (entry time - lag, entry time + 5 s) is refused retryably, and watches send progress watermarks. Enable only when every node runs a version that reads it, with the same value on every node. 0 disables it. Default 0.", Default = 0)]
     public int CommitAdmissionLagMs { get; set; }
 
+    [Option("follower-reads", Required = false, HelpText = "Answer reads at a past timestamp from any node that hosts the partition, with no message to its leader. Covers reads older than --commit-admission-lag-ms in key spaces routed by hash; every other read goes to the leader. Requires --commit-admission-lag-ms, on every node before this is turned on. Default false.", Default = false)]
+    public bool FollowerReads { get; set; }
+
     [Option("history-hold-max-lease-ms", Required = false, HelpText = "Longest lease, in milliseconds, a history hold may ask for. A hold keeps a partition's WAL retained on every replica until it is released or purged after its lease. 0 means no bound. Default 86400000 (one day).", Default = 86_400_000)]
     public int HistoryHoldMaxLeaseMs { get; set; } = 86_400_000;
 

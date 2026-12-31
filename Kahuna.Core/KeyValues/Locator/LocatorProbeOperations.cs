@@ -127,8 +127,26 @@ internal sealed class LocatorProbeOperations
         Dictionary<string, List<int>>? remoteGroups = null;
         List<Task>? work = null;
 
+        ReplicaSnapshotReads? replica = lockMode == KeyValueProbeLock.None && ReplicaSnapshotReads.IsReplicaRead(transactionId, readTimestamp, durability, readMode)
+            ? routing.ReplicaReads
+            : null;
+
         foreach ((int partitionId, List<int> positions) in groups)
         {
+            if (replica is not null
+                && !await routing.AmILeaderQuickIfHosted(partitionId)
+                && await replica.TryProbeMany(partitionId, Subset(keys, positions), readTimestamp, readMode) is { } served)
+            {
+                // One group holds every key in input order, so its answers are the result.
+                if (groups.Count == 1)
+                    return served;
+
+                results ??= new KeyValueProbeResult[keys.Count];
+                for (int j = 0; j < positions.Count; j++)
+                    results[positions[j]] = served[j];
+                continue;
+            }
+
             string? leader = await routing.TryWaitForLeader(partitionId, leaderByPartition, cancellationToken);
 
             if (leader is null)
@@ -421,8 +439,21 @@ internal sealed class LocatorProbeOperations
         Dictionary<string, List<int>>? remoteGroups = null;
         List<Task>? work = null;
 
+        ReplicaSnapshotReads? replica = lockMode == KeyValueProbeLock.None && ReplicaSnapshotReads.IsReplicaRead(transactionId, readTimestamp, durability, readMode)
+            ? routing.ReplicaReads
+            : null;
+
         foreach ((int partitionId, List<int> positions) in groups)
         {
+            if (replica is not null
+                && !await routing.AmILeaderQuickIfHosted(partitionId)
+                && await replica.TryProbeManyRanges(partitionId, prefix, Subset(seeks, positions), readTimestamp, readMode) is { } served)
+            {
+                for (int j = 0; j < positions.Count; j++)
+                    results[positions[j]] = served[j];
+                continue;
+            }
+
             string? leader = await routing.TryWaitForLeader(partitionId, leaderByPartition, cancellationToken);
 
             if (leader is null)

@@ -11,6 +11,12 @@ namespace Kahuna.Server.Persistence;
 /// <see cref="OldestRevision"/> is the lowest revision of the key still queued behind this head: the
 /// persisted revision history is complete only below it, so a history read that needs a revision at or
 /// above it may answer with an older row than the one committed.
+///
+/// <para><see cref="OldestCommitMs"/> is a lower bound, in physical milliseconds, of the commit timestamps of every
+/// revision of the key that is still queued. A history read at an earlier time needs none of them, so the persisted
+/// history answers it. <see cref="CommitMsSinceMark"/> and <see cref="MarkRevision"/> move that bound up while the key
+/// is written without a pause: the first is the same bound over the writes recorded since the last confirmed flush
+/// that moved it, and the second is the head at that flush.</para>
 /// </summary>
 internal readonly record struct UnflushedKeyValueWrite(
     byte[]? Value,
@@ -20,7 +26,10 @@ internal readonly record struct UnflushedKeyValueWrite(
     HLCTimestamp LastModified,
     KeyValueState State,
     bool NoRevision,
-    long OldestRevision);
+    long OldestRevision,
+    long OldestCommitMs,
+    long CommitMsSinceMark,
+    long MarkRevision);
 
 /// <summary>
 /// Node-local overlay of committed key-value writes that have been queued for the background writer
@@ -90,7 +99,7 @@ internal sealed class UnflushedKeyValueWritesIndex
         HLCTimestamp expires, HLCTimestamp lastUsed, HLCTimestamp lastModified,
         KeyValueState state, bool noRevision)
     {
-        UnflushedKeyValueWrite incoming = new(value, revision, expires, lastUsed, lastModified, state, noRevision, revision);
+        UnflushedKeyValueWrite incoming = new(value, revision, expires, lastUsed, lastModified, state, noRevision, revision, lastModified.L, lastModified.L, -1);
 
         // The incoming row rides along as the factory argument. A lambda that captured it would cost a
         // display class and a delegate per call, and this runs twice per committed write on the leader.
@@ -99,9 +108,14 @@ internal sealed class UnflushedKeyValueWritesIndex
             if (entries.TryGetValue(key, out UnflushedKeyValueWrite existing))
             {
                 long oldest = Math.Min(existing.OldestRevision, incoming.Revision);
-                UnflushedKeyValueWrite merged = IsNewer(existing, incoming.Revision, incoming.LastModified)
-                    ? existing with { OldestRevision = oldest }
-                    : incoming with { OldestRevision = oldest };
+                UnflushedKeyValueWrite newest = IsNewer(existing, incoming.Revision, incoming.LastModified) ? existing : incoming;
+                UnflushedKeyValueWrite merged = newest with
+                {
+                    OldestRevision = oldest,
+                    OldestCommitMs = Math.Min(existing.OldestCommitMs, incoming.OldestCommitMs),
+                    CommitMsSinceMark = Math.Min(existing.CommitMsSinceMark, incoming.CommitMsSinceMark),
+                    MarkRevision = existing.MarkRevision
+                };
 
                 if (entries.TryUpdate(key, merged, existing))
                     return;
@@ -142,7 +156,7 @@ internal sealed class UnflushedKeyValueWritesIndex
 
                 // Conditional update: a concurrent Record lowers or replaces the entry, and the loop
                 // re-reads it rather than overwriting that newer state.
-                if (entries.TryUpdate(key, current with { OldestRevision = flushedRevision + 1 }, current))
+                if (entries.TryUpdate(key, AdvancePast(current, flushedRevision), current))
                 {
                     onFlushed?.Invoke(key, flushedRevision, flushedLastModified);
                     return;
@@ -160,6 +174,31 @@ internal sealed class UnflushedKeyValueWritesIndex
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// The entry of a key after a confirmed flush of <paramref name="flushedRevision"/> that leaves newer revisions
+    /// queued.
+    ///
+    /// <para>The commit timestamps of the revisions that left the queue are not known one by one, and the timestamps of
+    /// a key are not taken to rise with its revisions, so the flushed one is no bound for the rest. When the flush
+    /// passed the head of the last mark, everything still queued was recorded after that mark, and the bound over
+    /// those writes takes over. A key that is written without a pause then carries a bound that is a few flush rounds
+    /// old. A flush at or below the mark keeps the bound, which stays correct because fewer writes are queued. At the
+    /// mark itself a write of the same revision with a new expiry can still be queued from before the mark.</para>
+    /// </summary>
+    private static UnflushedKeyValueWrite AdvancePast(in UnflushedKeyValueWrite current, long flushedRevision)
+    {
+        if (flushedRevision <= current.MarkRevision)
+            return current with { OldestRevision = flushedRevision + 1 };
+
+        return current with
+        {
+            OldestRevision = flushedRevision + 1,
+            OldestCommitMs = Math.Min(current.CommitMsSinceMark, current.LastModified.L),
+            CommitMsSinceMark = long.MaxValue,
+            MarkRevision = current.Revision
+        };
     }
 
     public bool TryGet(string key, out UnflushedKeyValueWrite write) => entries.TryGetValue(key, out write);

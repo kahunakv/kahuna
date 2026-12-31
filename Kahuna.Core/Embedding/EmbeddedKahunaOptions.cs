@@ -1253,6 +1253,13 @@ public sealed class EmbeddedKahunaOptions
     /// </summary>
     public int CommitAdmissionLagMs { get; set; }
 
+    /// <summary>
+    /// Whether this node answers reads at a past timestamp for the partitions it hosts and does not lead, with no
+    /// message to the leader. Requires <see cref="CommitAdmissionLagMs"/>, on every node of the group before this is
+    /// turned on. Off by default. See <see cref="Server.Configuration.KahunaConfiguration.FollowerReads"/>.
+    /// </summary>
+    public bool FollowerReads { get; set; }
+
     /// <summary>The longest lease a history hold may ask for, in milliseconds; zero means no bound. See
     /// <see cref="Server.Configuration.KahunaConfiguration.HistoryHoldMaxLeaseMs"/>.</summary>
     public int HistoryHoldMaxLeaseMs { get; set; } = 86_400_000;

@@ -766,6 +766,7 @@ public sealed class EmbeddedKahunaNode : IAsyncDisposable
             LostSessionPresumedAbort = options.LostSessionPresumedAbort,
             AbandonedFinalizeGraceMs = options.AbandonedFinalizeGraceMs,
             CommitAdmissionLagMs = options.CommitAdmissionLagMs,
+            FollowerReads = options.FollowerReads,
             HistoryHoldMaxLeaseMs = options.HistoryHoldMaxLeaseMs,
             HistoryHoldMaxPerHolder = options.HistoryHoldMaxPerHolder,
             HistoryHoldMaxTotal = options.HistoryHoldMaxTotal,

@@ -7,8 +7,8 @@ namespace Kahuna.Server.Tests;
 
 /// <summary>
 /// Recording a committed write into the unflushed overlay runs twice per direct write on the leader, so it
-/// must not allocate beyond the dictionary's own node. The row is an 80-byte struct the dictionary cannot
-/// write atomically, so it replaces the node on every update (about 120 bytes); the merge rule must not add a
+/// must not allocate beyond the dictionary's own node. The row is a 128-byte struct the dictionary cannot
+/// write atomically, so it replaces the node on every update (about 168 bytes); the merge rule must not add a
 /// closure or a delegate on top of that.
 /// </summary>
 public sealed class TestUnflushedKeyValueWritesIndexAllocation(ITestOutputHelper output)
@@ -34,9 +34,9 @@ public sealed class TestUnflushedKeyValueWritesIndexAllocation(ITestOutputHelper
 
         output.WriteLine($"{perCall} bytes allocated per Record of an existing key");
 
-        // The replaced node alone is about 120 bytes; a captured update lambda added a display class and a
+        // The replaced node alone is about 168 bytes; a captured update lambda added a display class and a
         // delegate (about 160 bytes more) per call.
-        Assert.InRange(perCall, 0, 160);
+        Assert.InRange(perCall, 0, 184);
 
         Assert.True(overlay.TryGet("k", out UnflushedKeyValueWrite head));
         Assert.Equal(1_000 + Iterations - 1, head.Revision);

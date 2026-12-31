@@ -649,8 +649,28 @@ internal sealed class KeyValuesManagerBuilder
 
         replicator.HistoryBounds = historyBounds;
         restorer.HistoryBounds = historyBounds;
-        preparedIntentStore.AttachCommitObserver(historyBounds.ObserveCommit);
+        Action<int, HLCTimestamp, HLCTimestamp, long> commitObserver = historyBounds.ObserveCommit;
         runtime.HistoryBounds = historyBounds;
+
+        // The admission window is what lets a replica know that no older commit is still to come, so follower reads
+        // exist only under it.
+        if (configuration is { FollowerReads: true, CommitAdmissionLagMs: > 0 })
+        {
+            ReplicaClosedTimestamps closedTimestamps = new(
+                preparedIntentStore, configuration.CommitAdmissionLagMs, configuration.Clock,
+                partitionStateTransfer.IsInstallIncomplete, raft.HostsPartition, logger);
+
+            partitionStateTransfer.AddInstallStartedObserver(closedTimestamps.OnInstallStarted);
+            partitionStateTransfer.AddInstalledThroughObserver((partitionId, _) => closedTimestamps.OnStateReplaced(partitionId));
+            partitionStateTransfer.AddProjectionPurgeObserver(closedTimestamps.OnPurgeStarted);
+            partitionStateTransfer.AddPurgeCompletedObserver(closedTimestamps.OnStateReplaced);
+
+            replicator.ClosedTimestamps = closedTimestamps;
+            runtime.ClosedTimestamps = closedTimestamps;
+            commitObserver += closedTimestamps.ObserveCommit;
+        }
+
+        preparedIntentStore.AttachCommitObserver(commitObserver);
 
         KeyValueWatchReplayer replayer = new(
             raft, replicationDispatcher.LiveIndex, historyBounds, configuration.CommitAdmissionLagMs > 0, logger,
@@ -688,6 +708,10 @@ internal sealed class KeyValuesManagerBuilder
             rangeStateTransfer.LiftSealsAsync, logger, runtime.Shutdown.Token);
         localKeyValues = new(runtime);
         localKeyValueReads = new(runtime, localKeyValues);
+
+        if (runtime.ClosedTimestamps is { } closed)
+            locator.AttachReplicaReads(runtime, closed, localKeyValueReads.PublishedHeads);
+
         localLocks = new(runtime, localKeyValues);
         localMutationTickets = new(runtime);
         localScans = new(runtime, localKeyValues);

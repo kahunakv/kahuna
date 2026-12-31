@@ -1304,6 +1304,23 @@ public sealed class KahunaConfiguration
     public int CommitAdmissionLagMs { get; set; }
 
     /// <summary>
+    /// Whether a node answers reads at a past timestamp for the partitions it hosts and does not lead, with no message
+    /// to the leader. A replica serves such a read when every commit at or below the timestamp is on it, which is the
+    /// case for timestamps older than <see cref="CommitAdmissionLagMs"/> plus the time the newest log entry needed to
+    /// arrive; an idle partition adds up to one second. It forwards any other read to the leader, as every replica does
+    /// with the setting off. Off by default.
+    ///
+    /// <para>Covers persistent reads that carry a read timestamp and no transaction, in key spaces routed by hash. Key
+    /// spaces routed by key range are always read from the leader.</para>
+    ///
+    /// <para>Requires <see cref="CommitAdmissionLagMs"/>. Turn that on with the same value on every node of the group
+    /// first, and this after every node runs with it: a node without the window can commit at a timestamp that a
+    /// replica already served. A partition that sees a commit of such a node stops its follower reads for a
+    /// minute.</para>
+    /// </summary>
+    public bool FollowerReads { get; set; }
+
+    /// <summary>
     /// The longest lease, in milliseconds, a history hold may ask for. A hold keeps a partition's WAL retained on every
     /// replica until it is released or its lease lapses and the reaper purges it, so this bounds how long a holder that
     /// vanished can pin the WAL. Zero means no bound. Defaults to one day.

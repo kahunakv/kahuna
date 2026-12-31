@@ -186,6 +186,10 @@ public static class ConfigurationValidator
             throw new KahunaServerException(
                 $"CommitAdmissionLagMs ({configuration.CommitAdmissionLagMs} ms) must be between 0 (off) and 3600000 ms.");
 
+        if (configuration.FollowerReads && configuration.CommitAdmissionLagMs == 0)
+            throw new KahunaServerException(
+                "FollowerReads (--follower-reads) requires CommitAdmissionLagMs (--commit-admission-lag-ms) above 0, with the same value on every node: without the commit admission window a replica cannot know that no older commit is still to come.");
+
         if (configuration.HistoryHoldMaxLeaseMs < 0 || configuration.HistoryHoldMaxPerHolder < 0 || configuration.HistoryHoldMaxTotal < 0)
             throw new KahunaServerException(
                 "HistoryHoldMaxLeaseMs, HistoryHoldMaxPerHolder and HistoryHoldMaxTotal must not be negative (0 means no bound).");
