@@ -43,7 +43,8 @@ public static class InteractiveConsole
         Dictionary<string, KahunaLock> elocks = new();
         Dictionary<string, KahunaTransactionScript> scripts = new();
 
-        if (LineEditor.IsSupported(AnsiConsole.Console))
+        // The editor reads single keys, which redirected input cannot give.
+        if (!Console.IsInputRedirected && LineEditor.IsSupported(AnsiConsole.Console))
         {
             string[] keywords =
             [
@@ -242,18 +243,13 @@ public static class InteractiveConsole
         {
             try
             {
-                string? command;
+                string? command = await ReadCommand(editor);
 
-                if (editor is not null)
-                    command = await editor.ReadLine(CancellationToken.None);
-                else
-                    command = AnsiConsole.Prompt(new TextPrompt<string>("kahuna-cli> ").AllowEmpty());
-
-                // The editor returns null when Ctrl+C is pressed on an already-empty prompt: exit cleanly,
+                // Null means Ctrl+C on an already-empty prompt, or the end of the input: exit cleanly,
                 // disposing any held locks and saving history the same way the "exit" command does.
                 if (command is null)
                 {
-                    AnsiConsole.MarkupLine("[cyan]\nExiting...[/]");
+                    WriteExiting();
                     await Exit(historyPath, history, locks, elocks);
                     break;
                 }
@@ -418,11 +414,64 @@ public static class InteractiveConsole
             catch (RpcException ex) when (ex.StatusCode is StatusCode.Cancelled or StatusCode.Unavailable or StatusCode.Internal)
             {
                 AnsiConsole.MarkupLine("[red]Cannot connect to the server.[/] Check that the server is running and the connection settings are correct.\n");
+                ReportFailure();
             }
             catch (Exception ex)
             {
                 AnsiConsole.MarkupLine("[red]{0}[/]: {1}\n", Markup.Escape(ex.GetType().Name), Markup.Escape(ex.Message));
+                ReportFailure();
             }
+        }
+    }
+
+    // A script that sends commands through a pipe reads only the exit code, so one failed command makes it 1. The
+    // later commands still run. A person at a terminal already saw the message, so the exit code stays 0 there.
+    private static void ReportFailure()
+    {
+        if (Console.IsInputRedirected)
+            Environment.ExitCode = 1;
+    }
+
+    private static void WriteUsage(string usage)
+    {
+        AnsiConsole.MarkupLine("[yellow]usage: {0}[/]\n", Markup.Escape(usage));
+        ReportFailure();
+    }
+
+    /// <summary>
+    /// Reads the next command. Returns null when the shell must exit: the user pressed Ctrl+C on an empty prompt, or
+    /// no more input can arrive because the redirected input ended or the terminal closed.
+    /// </summary>
+    private static async Task<string?> ReadCommand(LineEditor? editor)
+    {
+        try
+        {
+            if (editor is not null)
+                return await editor.ReadLine(CancellationToken.None);
+
+            // Console.ReadLine reports the end of the input. The Spectre prompt throws for redirected input, and each
+            // later read would throw again at once.
+            AnsiConsole.Write("kahuna-cli> ");
+            return Console.ReadLine();
+        }
+        catch (IOException)
+        {
+            // The terminal is gone, so each later read would fail in the same way at once.
+            return null;
+        }
+    }
+
+    // Tells the user that the shell exits. When the terminal closed, the later messages have no reader, and a failed
+    // write must not stop the release of the locks or the save of the history.
+    private static void WriteExiting()
+    {
+        try
+        {
+            AnsiConsole.MarkupLine("[cyan]\nExiting...[/]");
+        }
+        catch (IOException)
+        {
+            AnsiConsole.Console = AnsiConsole.Create(new AnsiConsoleSettings { Out = new AnsiConsoleOutput(TextWriter.Null) });
         }
     }
 
@@ -449,6 +498,7 @@ public static class InteractiveConsole
             catch (Exception ex)
             {
                 AnsiConsole.MarkupLine("[red]{0}[/]: {1}\n", Markup.Escape(ex.GetType().Name), Markup.Escape(ex.Message));
+                ReportFailure();
             }
         }
 
@@ -463,6 +513,7 @@ public static class InteractiveConsole
             catch (Exception ex)
             {
                 AnsiConsole.MarkupLine("[red]{0}[/]: {1}\n", Markup.Escape(ex.GetType().Name), Markup.Escape(ex.Message));
+                ReportFailure();
             }
         }
 
@@ -539,7 +590,10 @@ public static class InteractiveConsole
             locks.TryAdd(parts[1], kahunaLock);
         }
         else
+        {
             AnsiConsole.MarkupLine("[yellow]not acquired[/]\n");
+            ReportFailure();
+        }
     }
 
     /// <summary>
@@ -570,6 +624,7 @@ public static class InteractiveConsole
         else
         {
             AnsiConsole.MarkupLine("[yellow]not acquired[/]\n");
+            ReportFailure();
         }
     }
 
@@ -596,11 +651,15 @@ public static class InteractiveConsole
             if (success)
                 AnsiConsole.MarkupLine("[cyan]f{0} extended {1}[/]\n", fencingToken, Markup.Escape(Encoding.UTF8.GetString(kahunaLock.Owner)));
             else
+            {
                 AnsiConsole.MarkupLine("[yellow]not acquired[/]\n");
+                ReportFailure();
+            }
         }
         else
         {
             AnsiConsole.MarkupLine("[yellow]not acquired[/]\n");
+            ReportFailure();
         }
     }
 
@@ -641,7 +700,7 @@ public static class InteractiveConsole
         string[] parts = commandTrim.Split(" ", StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 2)
         {
-            AnsiConsole.MarkupLine("[yellow]usage: create-sequence <name> [initial-value] [increment] [max-value] [block-size][/]\n");
+            WriteUsage("create-sequence <name> [initial-value] [increment] [max-value] [block-size]");
             return;
         }
 
@@ -666,7 +725,7 @@ public static class InteractiveConsole
         string[] parts = commandTrim.Split(" ", StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 3)
         {
-            AnsiConsole.MarkupLine("[yellow]usage: update-sequence <name> <current-value> [increment] [max-value] [block-size][/]\n");
+            WriteUsage("update-sequence <name> <current-value> [increment] [max-value] [block-size]");
             return;
         }
 
@@ -692,7 +751,7 @@ public static class InteractiveConsole
         string[] parts = commandTrim.Split(" ", StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 2)
         {
-            AnsiConsole.MarkupLine("[yellow]usage: get-sequence <name>[/]\n");
+            WriteUsage("get-sequence <name>");
             return;
         }
 
@@ -713,7 +772,7 @@ public static class InteractiveConsole
         string[] parts = commandTrim.Split(" ", StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 2)
         {
-            AnsiConsole.MarkupLine("[yellow]usage: next-sequence <name> [idempotency-key][/]\n");
+            WriteUsage("next-sequence <name> [idempotency-key]");
             return;
         }
 
@@ -728,7 +787,7 @@ public static class InteractiveConsole
         string[] parts = commandTrim.Split(" ", StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 3)
         {
-            AnsiConsole.MarkupLine("[yellow]usage: reserve-sequence <name> <count> [idempotency-key][/]\n");
+            WriteUsage("reserve-sequence <name> <count> [idempotency-key]");
             return;
         }
 
@@ -743,7 +802,7 @@ public static class InteractiveConsole
         string[] parts = commandTrim.Split(" ", StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 2)
         {
-            AnsiConsole.MarkupLine("[yellow]usage: delete-sequence <name>[/]\n");
+            WriteUsage("delete-sequence <name>");
             return;
         }
 
@@ -768,7 +827,7 @@ public static class InteractiveConsole
 
         if (parts.Length < 2 || (parts.Length > 2 && !keysOnly))
         {
-            AnsiConsole.MarkupLine("[yellow]usage: watch <prefix> [[keys-only]][/]\n");
+            WriteUsage("watch <prefix> [keys-only]");
             return;
         }
 
@@ -786,7 +845,8 @@ public static class InteractiveConsole
 
         try
         {
-            await KeyValueWatchCommand.Run(connection, parts[1], keysOnly, null, stop.Token);
+            if (!await KeyValueWatchCommand.Run(connection, parts[1], keysOnly, null, stop.Token))
+                ReportFailure();
         }
         finally
         {
@@ -831,7 +891,7 @@ public static class InteractiveConsole
         string[] parts = commandTrim.Split(" ", StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 3)
         {
-            AnsiConsole.MarkupLine("[yellow]usage: cluster leave <node-endpoint>[/]\n");
+            WriteUsage("cluster leave <node-endpoint>");
             return;
         }
 
@@ -1046,6 +1106,9 @@ public static class InteractiveConsole
             case KeyValueResponseType.Prepared:
             case KeyValueResponseType.Committed:
             case KeyValueResponseType.RolledBack:
+                AnsiConsole.MarkupLine("[yellow]{0}[/]ms\n", result.Type, result.TimeElapsedMs);
+                break;
+
             case KeyValueResponseType.Errored:
             case KeyValueResponseType.InvalidInput:
             case KeyValueResponseType.MustRetry:
@@ -1053,6 +1116,7 @@ public static class InteractiveConsole
             case KeyValueResponseType.AlreadyLocked:
             default:
                 AnsiConsole.MarkupLine("[yellow]{0}[/]ms\n", result.Type, result.TimeElapsedMs);
+                ReportFailure();
                 break;
         }
 
@@ -1083,6 +1147,7 @@ public static class InteractiveConsole
         if (!File.Exists(parts[1]))
         {
             AnsiConsole.MarkupLine("[red]File does not exist[/]");
+            ReportFailure();
             return;
         }
 
@@ -1099,6 +1164,7 @@ public static class InteractiveConsole
         catch (Exception ex)
         {
             AnsiConsole.MarkupLine("[red]{0}[/]: {1}\n", Markup.Escape(ex.GetType().Name), Markup.Escape(ex.Message));
+            ReportFailure();
         }
     }
 

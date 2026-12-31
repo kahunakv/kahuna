@@ -58,6 +58,10 @@ public static class HistoryHoldCommand
 
     private static void Print(HistoryHoldAnswer answer, string? format)
     {
+        // Every refusal has a type from Errored up, and also a hold that no longer exists: its history can be gone.
+        if (answer.Type >= KeyValueResponseType.Errored)
+            Environment.ExitCode = 1;
+
         if (format == "json")
         {
             Console.WriteLine(JsonSerializer.Serialize(HistoryHoldWire.ToRest(answer), KahunaJsonContext.Default.KahunaHistoryHoldResponse));

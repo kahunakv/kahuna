@@ -12,6 +12,12 @@ namespace RadLine
         // (the drain only runs at all once a burst has already been detected).
         private const int GracePeriodMs = 30;
 
+        // How often to look for a key. Each look is a system call, so the poll slows down when nobody
+        // types. The slower poll delays only the first key after a pause.
+        private const int ActivePollMs = 5;
+        private const int IdlePollMs = 50;
+        private const int IdleAfterMs = 1000;
+
         private readonly IInputSource _source;
         private readonly Queue<ConsoleKeyInfo> _queue;
         private readonly List<ConsoleKeyInfo> _escBuffer;
@@ -22,6 +28,11 @@ namespace RadLine
         // every newline between those markers is content, not a request to submit.
         private bool _inPaste;
         private bool _lastPasteCarriageReturn;
+
+        /// <summary>
+        /// Whether the last read found the end of the input: the terminal closed and no key can arrive.
+        /// </summary>
+        public bool EndOfInput { get; private set; }
 
         private enum MarkerMatch { None, Partial, StartComplete, EndComplete }
 
@@ -41,6 +52,7 @@ namespace RadLine
             _inPaste = false;
             _lastPasteCarriageReturn = false;
             _escBuffer.Clear();
+            EndOfInput = false;
         }
 
         public async Task<ConsoleKeyInfo?> ReadKey(bool multiline, CancellationToken cancellationToken)
@@ -54,6 +66,12 @@ namespace RadLine
             var key = await ReadKeyFromSource(wait: true, cancellationToken);
             if (key == null)
             {
+                return null;
+            }
+
+            if (IsEndOfInput(key.Value))
+            {
+                EndOfInput = true;
                 return null;
             }
 
@@ -85,7 +103,10 @@ namespace RadLine
             while (true)
             {
                 var key = await ReadKeyWithGrace(GracePeriodMs, cancellationToken);
-                if (key == null)
+
+                // At the end of the input a key is always available and always empty, so the drain
+                // would never stop. The next read reports the end.
+                if (key == null || IsEndOfInput(key.Value))
                 {
                     break;
                 }
@@ -204,6 +225,14 @@ namespace RadLine
             return key.KeyChar is '\n' or '\r' or '\u2028' or '\u2029' or '\u0085';
         }
 
+        // A closed terminal reports that a key is available, and the read then returns no bytes. The
+        // console gives that read as a control character with no key code. No keypress has this form:
+        // Ctrl+D and Ctrl+Space, for example, arrive with a key code.
+        private static bool IsEndOfInput(ConsoleKeyInfo key)
+        {
+            return key.Key == default && key.KeyChar < ' ';
+        }
+
         // Matches the accumulated keys against ESC [ 2 0 0 ~ (paste start) / ESC [ 2 0 1 ~ (paste end).
         private static MarkerMatch MatchMarker(List<ConsoleKeyInfo> buffer)
         {
@@ -266,6 +295,8 @@ namespace RadLine
         {
             if (wait)
             {
+                var idleAt = Environment.TickCount64 + IdleAfterMs;
+
                 while (true)
                 {
                     if (cancellationToken.IsCancellationRequested)
@@ -278,7 +309,8 @@ namespace RadLine
                         break;
                     }
 
-                    await Task.Delay(5, cancellationToken).ConfigureAwait(false);
+                    var pollMs = Environment.TickCount64 < idleAt ? ActivePollMs : IdlePollMs;
+                    await Task.Delay(pollMs, cancellationToken).ConfigureAwait(false);
                 }
             }
 

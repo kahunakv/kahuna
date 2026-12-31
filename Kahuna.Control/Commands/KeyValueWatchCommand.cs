@@ -30,14 +30,16 @@ public static class KeyValueWatchCommand
             stop.Cancel();
         };
 
-        await Run(connection, prefix, keysOnly, format, stop.Token, resumeFrom is null ? default : HistoryHoldCommand.ParseTimestamp(resumeFrom));
+        if (!await Run(connection, prefix, keysOnly, format, stop.Token, resumeFrom is null ? default : HistoryHoldCommand.ParseTimestamp(resumeFrom)))
+            Environment.ExitCode = 1;
     }
 
     /// <summary>
     /// Watches <paramref name="prefix"/> and prints each frame until the watch ends or
-    /// <paramref name="cancellationToken"/> is cancelled. The caller decides what cancels it.
+    /// <paramref name="cancellationToken"/> is cancelled. The caller decides what cancels it. Returns false when the
+    /// watch ended by itself, for example because the node closed it.
     /// </summary>
-    public static async Task Run(KahunaClient connection, string prefix, bool keysOnly, string? format, CancellationToken cancellationToken, Kommander.Time.HLCTimestamp resumeFrom = default)
+    public static async Task<bool> Run(KahunaClient connection, string prefix, bool keysOnly, string? format, CancellationToken cancellationToken, Kommander.Time.HLCTimestamp resumeFrom = default)
     {
         try
         {
@@ -62,6 +64,8 @@ public static class KeyValueWatchCommand
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
+
+        return cancellationToken.IsCancellationRequested;
     }
 
     private static string Describe(KeyValueWatchFrame frame)

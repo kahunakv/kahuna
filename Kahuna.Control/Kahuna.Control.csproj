@@ -23,6 +23,8 @@
         <PackageReadmeFile>README.md</PackageReadmeFile>
         <PackageTags>dotnet;kahuna;cli;</PackageTags>
         <ServerGarbageCollection>true</ServerGarbageCollection>
+        <!-- The tool runs for a short time or waits for keys, so profile data does not repay its compile time. -->
+        <TieredPGO>false</TieredPGO>
     </PropertyGroup>
 
     <PropertyGroup>

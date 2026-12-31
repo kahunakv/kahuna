@@ -14,6 +14,9 @@ using Kahuna.Control;
 using Kahuna.Control.Commands;
 using Spectre.Console;
 
+// The exit code for a command line that does not parse, the same as the server's. Every other failure exits with 1.
+const int InvalidCommandLineExitCode = 2;
+
 // Some capable terminals (e.g. Rio, WezTerm) advertise a TERM value that Spectre.Console's ANSI
 // detector doesn't recognize, so it disables the rich line editor even though the terminal handles
 // ANSI fine. Passing --force-rich (or setting KAHUNA_FORCE_RICH=1) forces the capabilities on so the
@@ -36,7 +39,14 @@ ParserResult<KahunaControlOptions> optsResult = ParseCommandLine(args);
 
 KahunaControlOptions? opts = optsResult.Value;
 if (opts is null)
+{
+    // The parser already printed the help, the version, or what is wrong with the arguments. Only a
+    // request for the help or the version is a success.
+    if (!optsResult.Errors.All(static e => e is HelpRequestedError or HelpVerbRequestedError or VersionRequestedError))
+        Environment.ExitCode = InvalidCommandLineExitCode;
+
     return;
+}
 
 // When --restore / --backup-incremental / --backup-chain appear in the raw args but the parser
 // couldn't bind a value (the flag was passed without its required argument), the nullable
@@ -45,6 +55,7 @@ if (opts is null)
 if (args.Any(a => a is "--restore") && !opts.Restore.HasValue)
 {
     AnsiConsole.MarkupLine("[red]--restore requires a backup ID (UUID). Example: --restore <leaf-backup-id>[/]");
+    Environment.ExitCode = 1;
     return;
 }
 
@@ -52,6 +63,7 @@ if (args.Any(a => a is "--backup-incremental" or "--backup-chain") &&
     !opts.ParentBackupId.HasValue && !opts.BackupChain.HasValue)
 {
     AnsiConsole.MarkupLine("[red]--backup-incremental and --backup-chain require a backup ID (UUID).[/]");
+    Environment.ExitCode = 1;
     return;
 }
 
@@ -298,6 +310,7 @@ if (IsSingleCommand(opts))
             if (opts.ParentBackupId is null)
             {
                 AnsiConsole.MarkupLine("[red]--backup-incremental requires --parent-backup-id[/]");
+                Environment.ExitCode = 1;
                 return;
             }
             await BackupIncrementalCommand.Execute(connection, opts.ParentBackupId.Value, format);
@@ -333,6 +346,7 @@ if (IsSingleCommand(opts))
             if (string.IsNullOrWhiteSpace(opts.TargetDir))
             {
                 AnsiConsole.MarkupLine("[red]--restore requires --target-dir[/]");
+                Environment.ExitCode = 1;
                 return;
             }
             await RestoreCommand.Execute(connection, opts.Restore.Value, opts.TargetDir, opts.TargetTimeMs, format);
@@ -342,6 +356,7 @@ if (IsSingleCommand(opts))
     catch (Exception ex)
     {
         AnsiConsole.WriteLine("{0}: {1}", ex.GetType().Name, ex.Message);
+        Environment.ExitCode = 1;
         return;
     }
 }
@@ -360,7 +375,9 @@ static Task<KahunaClient> GetConnection(KahunaControlOptions opts, string? admin
 
     bool insecure = opts.Insecure || connectionPool.All(IsLocalhost);
 
-    KahunaOptions kahunaOptions = new() { AllowInsecureCertificateValidation = insecure, AdminApiKey = adminKey };
+    // The tool sends one request at a time, so one channel is enough. Each attempt to reach a node that is down
+    // opens every channel of the pool.
+    KahunaOptions kahunaOptions = new() { AllowInsecureCertificateValidation = insecure, AdminApiKey = adminKey, GrpcChannelPoolSize = 1 };
 
     return Task.FromResult(new KahunaClient(connectionPool, null, null, kahunaOptions));
 }

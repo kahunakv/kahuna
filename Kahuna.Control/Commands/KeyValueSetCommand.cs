@@ -29,5 +29,8 @@ public static class KeyValueSetCommand
             Console.WriteLine("{0}", result.ToJson());
         else
             Console.WriteLine("r{0} {1}", result.Revision, result.Success ? "set" : "not set");
+
+        if (!result.Success)
+            Environment.ExitCode = 1;
     }
 }

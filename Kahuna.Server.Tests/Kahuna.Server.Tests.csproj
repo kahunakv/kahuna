@@ -41,6 +41,10 @@
       <ProjectReference Include="..\Kahuna.Client\Kahuna.Client.csproj" />
       <ProjectReference Include="..\Kahuna.Client.AspNetCore\Kahuna.Client.AspNetCore.csproj" />
       <ProjectReference Include="..\Kahuna.Server\Kahuna.Server.csproj" />
+      <!-- The line editor of the command-line shell. -->
+      <ProjectReference Include="..\Radline\RadLine\RadLine.csproj" />
+      <!-- The command-line client. The exit code tests start it as a process, so it is built and not referenced. -->
+      <ProjectReference Include="..\Kahuna.Control\Kahuna.Control.csproj" ReferenceOutputAssembly="false" />
       <!-- Built and copied so the extension-assembly loader tests have a real assembly to point at.
            It is not referenced for compilation: the loader must find its provider by reflection,
            exactly as it would for an assembly the server has never seen. -->

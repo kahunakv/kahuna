@@ -80,7 +80,8 @@ namespace RadLine
                 {
                     // A real (token) cancellation always aborts. A Ctrl+C keypress only aborts when
                     // the prompt is empty; if there's content, discard it and drop to a fresh prompt.
-                    if (cancellationToken.IsCancellationRequested || state.IsEmpty)
+                    // The end of the input always aborts, because no key can arrive after it.
+                    if (cancellationToken.IsCancellationRequested || _input.EndOfInput || state.IsEmpty)
                     {
                         cancelled = true;
                         break;
@@ -205,6 +206,11 @@ namespace RadLine
                 // Get command
                 var command = default(LineEditorCommand);
                 var key = await _input.ReadKey(MultiLine, cancellationToken).ConfigureAwait(false);
+
+                if (_input.EndOfInput)
+                {
+                    return (state.Buffer, SubmitAction.Cancel);
+                }
 
                 // Console.WriteLine(key.Value.Key);
                 if (key != null)

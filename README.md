@@ -127,6 +127,23 @@ dotnet tool install -g Kahuna.Control
 kahuna-cli
 ```
 
+In a script, pass one command as an option, or send commands through a pipe. Each line of the pipe is
+one command, and the client exits at the end of the input. `run <file>` runs a script of several lines.
+
+```bash
+kahuna-cli --set greeting --value hello
+printf 'set a "1"\nget a\n' | kahuna-cli
+```
+
+| Exit code | When |
+|---|---|
+| 0 | Every command ran. A read that finds no value, and a conditional `set` that does not apply, are answers and not failures. |
+| 1 | A command failed. For example, the server did not answer, the lock was not acquired, extended or released, or the script ended with a rollback. |
+| 2 | The command line is not valid. |
+
+A failed command in a pipe does not stop the later commands. A session at a terminal exits with 0 after a
+failed command, because its message is on the screen.
+
 The NuGet libraries (`Kahuna.Client`, `Kahuna.Client.AspNetCore`, `Kahuna.Core` and `Kahuna.Shared`)
 target .NET 10 and .NET 11.
 

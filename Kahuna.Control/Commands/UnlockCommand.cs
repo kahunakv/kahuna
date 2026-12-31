@@ -20,5 +20,8 @@ public static class UnlockCommand
             Console.WriteLine("{0}", result.ToString());
         else
             Console.WriteLine("{0}", result ? "unlocked" : "not unlocked");
+
+        if (!result)
+            Environment.ExitCode = 1;
     }
 }

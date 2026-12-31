@@ -19,5 +19,8 @@ public static class ExtendLockCommand
             Console.WriteLine("{0}", extended);
         else
             Console.WriteLine("f{0} {1}", fencingToken, extended ? "extended" : "not extended");
+
+        if (!extended)
+            Environment.ExitCode = 1;
     }
 }
