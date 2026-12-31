@@ -72,23 +72,27 @@ public sealed class TestPartitionStateTransfer : IDisposable
         public bool DrainInvoked;
     }
 
-    private Node MakeNode(IPersistenceBackend? backend = null, string? storagePath = null, Action<Node>? onDrain = null)
+    private Node MakeNode(
+        IPersistenceBackend? backend = null, string? storagePath = null, Action<Node>? onDrain = null,
+        Func<RangeMap>? currentMap = null, ConfirmedRangeMapAccess? mapAccess = null)
     {
         backend ??= new MemoryPersistenceBackend();
-        RangeMap map = BuildMap();
+        RangeMap builtMap = BuildMap();
+        currentMap ??= () => builtMap;
 
         CompletionReceiptStore receipts = new();
         TransactionRecordStore records = new();
         PreparedIntentStore intents = new();
 
-        PartitionDataEnumerator enumerator = new(backend, () => map, new DataPartitionRouter(HashPoolSize));
+        PartitionDataEnumerator enumerator = new(backend, currentMap, new DataPartitionRouter(HashPoolSize));
 
         Node node = null!;
         PartitionStateTransfer transfer = new(
             enumerator, backend, receipts, records, intents,
-            () => map, new DataPartitionRouter(HashPoolSize),
+            currentMap, new DataPartitionRouter(HashPoolSize),
             () => { node!.DrainInvoked = true; onDrain?.Invoke(node!); return Task.CompletedTask; },
-            storagePath, "rev", NullLogger<IKahuna>.Instance);
+            storagePath, "rev", NullLogger<IKahuna>.Instance,
+            mapAccess: mapAccess);
 
         node = new Node { Backend = backend, Receipts = receipts, Records = records, Intents = intents, Transfer = transfer };
         return node;
@@ -257,6 +261,97 @@ public sealed class TestPartitionStateTransfer : IDisposable
         Assert.NotNull(target.Backend.GetKeyValue("ranged2/x"));
         Assert.NotNull(target.Backend.GetKeyValue($"{foreign}/k"));
         Assert.NotNull(target.Backend.GetLock($"{foreign}/l"));
+    }
+
+    /// <summary>"ranged1" on partition 2, with a copy hold over <c>[ranged1/m, +inf)</c>, as during the first copy of a
+    /// split.</summary>
+    private static RangeMap CopyHeldMap() => new([
+        new RangeDescriptor { KeySpace = "ranged1", PartitionId = 2, Generation = 1, QuiesceOwner = Ts(1), QuiesceStartKey = "ranged1/m" }
+    ]);
+
+    /// <summary>
+    /// A split copied rows of the source into a partition that this node hosts too, and then a snapshot of the source
+    /// arrives that is older than one of the copied rows. The split does not write a row again that did not change, so
+    /// the install must not remove it.
+    /// </summary>
+    [Fact]
+    public async Task Import_KeepsTheRowsOfACopyHold_AndTakesTheNewerRowsOfTheSnapshot()
+    {
+        Node source = MakeNode();
+        Assert.True(source.Backend.StoreKeyValues([
+            KvItem("ranged1/a", 8), KvItem("ranged1/n", 4), KvItem("ranged1/p", 9)]));
+
+        byte[] snapshot = await Export(source, 2);
+
+        // The hold reaches the map of this node with the confirmation, after the copied rows did.
+        RangeMap map = BuildMap();
+        int confirmations = 0;
+
+        Node target = MakeNode(currentMap: () => map, mapAccess: new ConfirmedRangeMapAccess(
+            _ => { confirmations++; map = CopyHeldMap(); return Task.FromResult(true); },
+            () => Ts(5_000), TimeSpan.FromSeconds(1), hostsPartitionWithNoRange: _ => true));
+
+        Assert.True(target.Backend.StoreKeyValues([
+            KvItem("ranged1/a", 2), KvItem("ranged1/b", 2),
+            KvItem("ranged1/n", 6), KvItem("ranged1/p", 3), KvItem("ranged1/q", 5)]));
+
+        await Import(target, 2, snapshot);
+
+        Assert.Equal(1, confirmations);
+
+        // Outside the hold, the snapshot is the whole state.
+        Assert.Equal(8, target.Backend.GetKeyValue("ranged1/a")!.Revision);
+        Assert.Null(target.Backend.GetKeyValue("ranged1/b"));
+
+        // Inside it, the newest row of each key stays.
+        Assert.Equal(6, target.Backend.GetKeyValue("ranged1/n")!.Revision);
+        Assert.Equal(9, target.Backend.GetKeyValue("ranged1/p")!.Revision);
+        Assert.Equal(5, target.Backend.GetKeyValue("ranged1/q")!.Revision);
+    }
+
+    /// <summary>A node whose map cannot be confirmed cannot tell which rows a split copied. The install fails before it
+    /// removes a row, and the sender tries again.</summary>
+    [Fact]
+    public async Task Import_RemovesNothing_WhenItCannotTellWhatASplitHolds()
+    {
+        Node source = MakeNode();
+        Assert.True(source.Backend.StoreKeyValues([KvItem("ranged1/a", 8)]));
+        byte[] snapshot = await Export(source, 2);
+
+        bool confirmed = false;
+        Node target = MakeNode(mapAccess: new ConfirmedRangeMapAccess(
+            _ => Task.FromResult(confirmed), () => Ts(5_000), TimeSpan.FromSeconds(1), hostsPartitionWithNoRange: _ => true));
+        Assert.True(target.Backend.StoreKeyValues([KvItem("ranged1/b", 2)]));
+
+        await Assert.ThrowsAsync<KahunaServerException>(() => Import(target, 2, snapshot));
+
+        Assert.Equal(2, target.Backend.GetKeyValue("ranged1/b")!.Revision);
+        Assert.Null(target.Backend.GetKeyValue("ranged1/a"));
+
+        confirmed = true;
+        await Import(target, 2, snapshot);
+
+        Assert.Null(target.Backend.GetKeyValue("ranged1/b"));
+        Assert.Equal(8, target.Backend.GetKeyValue("ranged1/a")!.Revision);
+    }
+
+    /// <summary>A node that hosts no partition of a running split has no copied row, so its install does not need the meta
+    /// log. A cluster that starts can have no leader of the meta partition yet.</summary>
+    [Fact]
+    public async Task Import_DoesNotAskTheMetaLog_WhenTheNodeHostsNoPartitionWithoutARange()
+    {
+        Node source = MakeNode();
+        Assert.True(source.Backend.StoreKeyValues([KvItem("ranged1/a", 8)]));
+        byte[] snapshot = await Export(source, 2);
+
+        Node target = MakeNode(mapAccess: new ConfirmedRangeMapAccess(
+            _ => throw new InvalidOperationException("the install asked the meta log"), () => Ts(5_000), TimeSpan.FromSeconds(1)));
+        Assert.True(target.Backend.StoreKeyValues([KvItem("ranged1/b", 2)]));
+
+        await Import(target, 2, snapshot);
+
+        Assert.Null(target.Backend.GetKeyValue("ranged1/b"));
+        Assert.Equal(8, target.Backend.GetKeyValue("ranged1/a")!.Revision);
     }
 
     /// <summary>

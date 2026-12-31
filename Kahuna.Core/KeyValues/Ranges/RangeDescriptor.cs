@@ -58,6 +58,9 @@ internal sealed record RangeDescriptor
     /// The transaction id of the range move that opened the quiesce. A release clears the quiesce
     /// only when it matches, so a straggling release from a move that already gave up cannot open a
     /// later move's window.
+    ///
+    /// <para>An owner with no deadline is a copy hold (<see cref="IsCopyHold"/>): a split copies the interval into a new
+    /// partition, and the range still accepts writes.</para>
     /// </summary>
     public HLCTimestamp QuiesceOwner { get; init; }
 
@@ -107,11 +110,21 @@ internal sealed record RangeDescriptor
     /// True when <paramref name="key"/> specifically falls in the quiesced sub-interval and the
     /// deadline has not lapsed. The caller is responsible for matching <see cref="KeySpace"/>.
     /// </summary>
-    public bool IsQuiescedAt(string key, HLCTimestamp now)
-    {
-        if (!IsQuiescedAt(now))
-            return false;
+    public bool IsQuiescedAt(string key, HLCTimestamp now) => IsQuiescedAt(now) && IsInStampedInterval(key);
 
+    /// <summary>
+    /// True when a split copies a part of this range into a new partition ahead of its quiesce. The range accepts
+    /// writes, so no write fence reads this. It tells each node to keep the rows of the interval: the node can hold
+    /// them as a replica of the new partition, which owns no range until the cutover (<see cref="RangeMoveHolds"/>).
+    /// The hold has no deadline, because a copy takes as long as the range needs. The move that opened it ends it, or the
+    /// leader of the meta partition does when that move is gone.
+    /// </summary>
+    public bool IsCopyHold => QuiesceOwner != HLCTimestamp.Zero && QuiescedUntil == HLCTimestamp.Zero;
+
+    /// <summary>True when <paramref name="key"/> is in the interval of the quiesce or of the copy hold. The caller checks
+    /// that there is one.</summary>
+    public bool IsInStampedInterval(string key)
+    {
         if (QuiesceStartKey is not null && string.CompareOrdinal(key, QuiesceStartKey) < 0)
             return false;
 
@@ -138,7 +151,7 @@ internal sealed record RangeDescriptor
 
     public override string ToString() =>
         $"Range({KeySpace} [{StartKey ?? "-inf"}, {EndKey ?? "+inf"}) -> P{PartitionId} gen{Generation}"
-        + (QuiescedUntil == HLCTimestamp.Zero
-            ? ")"
-            : $" quiescing [{QuiesceStartKey ?? "-inf"}, {QuiesceEndKey ?? "+inf"}) until {QuiescedUntil})");
+        + (QuiescedUntil != HLCTimestamp.Zero ? $" quiescing [{QuiesceStartKey ?? "-inf"}, {QuiesceEndKey ?? "+inf"}) until {QuiescedUntil})"
+            : IsCopyHold ? $" copying [{QuiesceStartKey ?? "-inf"}, {QuiesceEndKey ?? "+inf"}))"
+            : ")");
 }

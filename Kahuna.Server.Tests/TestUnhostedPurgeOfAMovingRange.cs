@@ -11,9 +11,9 @@ using Kommander.Time;
 namespace Kahuna.Server.Tests;
 
 /// <summary>
-/// A node that stops hosting a partition purges the rows of the partition, except the rows of a range that a quiesce
-/// stamp holds: a split or a merge can have copied them into a partition that the node hosts. When the stamp ends
-/// without a cutover, a later pass of the node purges them.
+/// A node that stops hosting a partition purges the rows of the partition, except the rows of a range that a stamp
+/// holds, the quiesce of a move or the copy hold of a split: the move can have copied them into a partition that the node
+/// hosts. When the stamp ends without a cutover, a later pass of the node purges them.
 /// </summary>
 public sealed class TestUnhostedPurgeOfAMovingRange
 {
@@ -34,14 +34,17 @@ public sealed class TestUnhostedPurgeOfAMovingRange
         return deadline;
     }
 
-    [Fact]
-    public async Task HeldRows_StayUntilTheStampIsReleased_ThenThePurgeRemovesThem()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HeldRows_StayUntilTheStampIsReleased_ThenThePurgeRemovesThem(bool copyHold)
     {
         using CancellationTokenSource deadline = Deadline();
         CancellationToken ct = deadline.Token;
 
         await using KahunaSimulationCluster cluster = await StartAsync(seed: 83, ct);
-        (int partition, HLCTimestamp owner, IPersistenceBackend store) = await TrimOneNodeUnderAStampAsync(cluster, TimeSpan.FromMinutes(2), ct);
+        (int partition, HLCTimestamp owner, IPersistenceBackend store) = await TrimOneNodeUnderAStampAsync(
+            cluster, copyHold ? null : TimeSpan.FromMinutes(2), ct);
 
         // The stamp stays live, so the row stays for as long as the test steps.
         await cluster.RunStepsAsync(20, ct);
@@ -93,12 +96,12 @@ public sealed class TestUnhostedPurgeOfAMovingRange
 
     /// <summary>
     /// Writes a key on each side of <see cref="StampStart"/>, stamps <c>[StampStart, +inf)</c> of the key space for
-    /// <paramref name="stampLifetime"/>, and trims one node out of the partition of the key space. Returns the
-    /// partition, the owner of the stamp and the store of the trimmed node, after its purge removed the row that the
-    /// stamp does not hold.
+    /// <paramref name="stampLifetime"/> (null opens a copy hold), and trims one node out of the partition of the key
+    /// space. Returns the partition, the owner of the stamp and the store of the trimmed node, after its purge removed
+    /// the row that the stamp does not hold.
     /// </summary>
     private static async Task<(int Partition, HLCTimestamp Owner, IPersistenceBackend Store)> TrimOneNodeUnderAStampAsync(
-        KahunaSimulationCluster cluster, TimeSpan stampLifetime, CancellationToken ct)
+        KahunaSimulationCluster cluster, TimeSpan? stampLifetime, CancellationToken ct)
     {
         await KahunaPlanRunner.RegisterRangedKeySpaceAsync(cluster, KeySpace, ct);
 
@@ -126,7 +129,10 @@ public sealed class TestUnhostedPurgeOfAMovingRange
         RangeMapStore rangeMaps = ((KahunaManager)leaderNode.Node!.Kahuna).KeyValues.RangeMapStore;
         HLCTimestamp owner = leaderNode.Raft!.HybridLogicalClock.TrySendOrLocalEvent(leaderNode.Raft.GetLocalNodeId());
 
-        Assert.True(await cluster.RunAsync(token => rangeMaps.QuiesceRangeAsync(KeySpace, StampStart, null, owner, owner + stampLifetime, token), ct));
+        Assert.True(await cluster.RunAsync(
+            token => stampLifetime is { } lifetime
+                ? rangeMaps.QuiesceRangeAsync(KeySpace, StampStart, null, owner, owner + lifetime, token)
+                : rangeMaps.HoldRangeForCopyAsync(KeySpace, StampStart, null, owner, token), ct));
 
         // Every node sees the stamp before the trim.
         await TestSimulatedInterNodeTransport.StepUntilAsync(cluster, () => cluster.Nodes.All(node =>

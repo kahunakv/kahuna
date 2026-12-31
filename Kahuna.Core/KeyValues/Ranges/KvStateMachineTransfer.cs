@@ -579,7 +579,33 @@ internal sealed class KvStateMachineTransfer : IRaftStateMachineTransfer
         page.WriteDelimitedTo(stream);
     }
 
-    private static RangeSnapshotEntry ToSnapshotEntry(string key, ReadOnlyKeyValueEntry entry)
+    /// <summary>One page of <paramref name="rows"/> on its own, as <see cref="ReadFrame"/> reads it.</summary>
+    internal static byte[] FrameOf(IReadOnlyList<RangeSnapshotEntry> rows)
+    {
+        RangeSnapshotPage page = new();
+        page.Entries.AddRange(rows);
+        page.Checksum = ChecksumOf(page.Entries);
+
+        using MemoryStream frame = new();
+        page.WriteDelimitedTo(frame);
+        return frame.ToArray();
+    }
+
+    /// <summary>The page in <paramref name="frame"/>, or null when it does not parse or its checksum does not match.</summary>
+    internal static RangeSnapshotPage? ReadFrame(byte[] frame)
+    {
+        try
+        {
+            RangeSnapshotPage? page = RangeSnapshotPage.Parser.ParseDelimitedFrom(new MemoryStream(frame));
+            return page is not null && ChecksumOf(page.Entries) == page.Checksum ? page : null;
+        }
+        catch (InvalidProtocolBufferException)
+        {
+            return null;
+        }
+    }
+
+    internal static RangeSnapshotEntry ToSnapshotEntry(string key, ReadOnlyKeyValueEntry entry)
     {
         RangeSnapshotEntry message = new()
         {

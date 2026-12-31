@@ -411,13 +411,17 @@ Step by step:
    P0 leader. The test helper `SplitViaLeaders` resolves that one leader and drives both steps
    through it.
 
-3. **Transfer the data** for `[K, E)` from P to P'. Done in two passes by
-   `RangeStateTransferService.CopyRangeToPartitionAsync`: a **bulk copy** at a fixed MVCC snapshot
-   timestamp, then a **catch-up copy** under the quiesce lock that captures any writes in between.
-   Each pass reads pages of 256 rows from P's leader and replicates each page onto the Raft log of P'
-   through the leader of P'. A replica keeps the newest revision of each row, so the overlap of the two
-   passes changes nothing. A page is a `RangeSnapshotPage` with an FNV-1a checksum that the leader of
-   P' verifies before it proposes the rows.
+3. **Transfer the data** for `[K, E)` from P to P'. Done in two passes. Each pass makes two reads of the
+   range on P's leader, and it replicates the rows onto the Raft log of P' through the leader of P':
+   - the **copy** (`RangeStateTransferService.CopyRangeToPartitionAsync`) reads the live rows at an MVCC
+     snapshot timestamp, in pages of 256 rows;
+   - the **walk** (`CarryHeldHistoryAsync`, step 4) reads what a snapshot does not show: the deleted keys,
+     the expired keys, and the revisions that snapshot holds read.
+
+   The first pass runs while the range accepts writes. The second pass runs under the quiesce lock and
+   captures the writes in between. A replica keeps the newest revision of each row, so the order in which
+   the rows of the two passes arrive changes nothing. A page is a `RangeSnapshotPage` with an FNV-1a
+   checksum that the leader of P' verifies before it proposes the rows.
 
    **The rows go through the log of P' at every replication factor**, full replication included. Under
    full replication every node also hosts P, but a node can be behind on P's log. The election of P'
@@ -428,11 +432,28 @@ Step by step:
    at or below the copied ones, and P' continues from the copied revisions. A late entry of P therefore
    never replaces a row that P' wrote.
 
-   The bulk copy runs before the quiesce, so it does not block writes. The catch-up copy and the walk of
-   the deleted and expired keys (step 4) run inside the quiesce, and both read the whole moving range. The
-   time that the range refuses writes therefore grows with the number of its keys, deleted keys included.
-   A range with many times more keys than `--range-split-threshold` can need more time than
-   `--range-move-quiesce-ttl` allows. Its split attempt then fails, and the range stays on P.
+   **The second pass writes only the rows that changed.** The first pass records a 128-bit hash of each row
+   that it wrote (`CopiedRows`, 16 bytes for each row, in the memory of the node that runs the split). The
+   second pass reads the whole range again and leaves out each row with a recorded hash. The hash covers the
+   key, the value, the revision, the state, the expiry and the commit time. The commit time alone is not
+   enough, because a deferred settlement can apply a write after the first pass with a commit time before
+   it. The changed rows of many pages go into one proposal. So the time that the range refuses writes is
+   the time of the two reads plus the entries of what changed. The reads still grow with the number of
+   keys, deleted keys included, but one read costs much less than one entry in the log of P'. The Warning
+   line of the cutover shows how many rows each pass wrote.
+
+   **The copy hold.** A row that the second pass leaves out must still be on every replica of P'. Until the
+   cutover the map gives the row to P, so a node that hosts P' could remove it: a node that stops hosting P
+   purges the rows of P, and a snapshot install of P starts with the same purge. So the split commits a copy
+   hold in the range map before it copies the first row (`RangeMapStore.HoldRangeForCopyAsync`). The hold is
+   a `QuiesceOwner` with no `QuiescedUntil`. No write fence reads it, so the range stays open. Both purges
+   keep the rows that it covers (`RangeMoveHolds`). The quiesce takes the place of the hold in one map entry,
+   and only while the map still shows the hold. Otherwise the attempt fails with `QuiesceFailed`. The split
+   releases its hold when it fails, and the P0 leader releases the hold of a process that is gone.
+
+   An install of P on a node that hosts a split-created partition with no range confirms its map against the
+   meta partition before it removes a page of rows. If it cannot confirm the map, the install fails before it
+   removes the page, and the sender tries again.
 
 4. **Quiesce** the range during the catch-up→cutover window so no write is lost. Two
    complementary layers:
@@ -524,11 +545,12 @@ Step by step:
    to the split's own transaction id, so a straggling release cannot reopen a *later* split's
    window, and a successful cutover clears the quiesce atomically by replacing the descriptor.
 
-   A move also carries what its copies cannot: each key's revision at each snapshot hold, walked on
-   the source leader (a split walks it ahead of the quiesce, with its bulk copy; a merge walks it
-   inside the quiesce, because every merge write into the survivor's log must follow the stamp), and
-   inside the quiesce the holds registered since, every tombstone of the range and the last row of every
-   expired key. A snapshot scan shows neither a deleted key nor an expired one. Without that walk such a
+   A move also carries what its copies cannot: each key's revision at each snapshot hold, every tombstone
+   of the range and the last row of every expired key, all walked on the source leader. A split walks them
+   ahead of the quiesce, with its first copy, and again inside the quiesce, where it writes the tombstones
+   and expired rows that are new and the revisions of the holds registered since. A merge walks them inside
+   the quiesce, because every merge write into the survivor's log must follow the stamp.
+   A snapshot scan shows neither a deleted key nor an expired one. Without that walk such a
    key would come back to life at the cutover in two cases: the bulk copy carried an older row of it, or a
    replica of the destination is behind on the source's log and holds an older row. The moved range's
    descriptor records what it can answer, at every replication factor, so every
@@ -1111,9 +1133,11 @@ A write to a key-range space, start to finish:
 
 6. RangeSplitter, on the P0 leader (system + meta):
      - creates partition 8 (CreatePartitionAsync, P0 leader),
+     - commits a copy hold over [users/0500, users/0700), and copies that slice onto P8's log
+       while it still accepts writes,
      - quiesces [users/0500, users/0700) (WriteFence on P6's leader + a replicated
        QuiescedUntil deadline on the descriptor, visible on every node),
-     - bulk copy (before the quiesce) + catch-up copy of that slice onto P8's log,
+     - reads the slice again and copies the rows that changed onto P8's log,
      - seals [users/0500, users/0700) in P6's log with generation 43,
      - MutateAsync cutover on P0: P6 keeps [0250,0500) gen 43,
        P8 gets [0500,0700) gen 43, old descriptor removed,
@@ -1143,10 +1167,11 @@ The remaining storage limitation is **orphan cleanup**. Source rows are retained
 a delete in a node-global backend could also remove rows the destination owns on the same node.
 Partition-scoped storage would allow bounded physical removal without depending on current routing.
 The current un-host purge filters rows by ownership rather than issuing a partition-prefix delete.
-It also keeps each row that a quiesce stamp covers, until one stamp lifetime after the stamp's
-deadline, because a destination partition that the node hosts can hold the copy in the same row.
-The cutover checks the deadline before it proposes and can commit after it. When no stamp holds the
-range any more, a later pass purges its owners that the node does not host.
+It also keeps each row that a range move holds, because a destination partition that the node hosts
+can have its copy in the same row. A copy hold of a split keeps its rows until the hold is gone from
+the map. A quiesce keeps them until one stamp lifetime after its deadline, because the cutover checks
+the deadline before it proposes and can commit after it. When no stamp holds the range any more, a
+later pass purges its owners that the node does not host.
 
 ### Other deferred work
 

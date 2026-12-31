@@ -37,6 +37,8 @@ public sealed class TestSplitLaggingReplicaLeadsDestination : BaseCluster
 
     private const string Unchanged = Space + "/s";
 
+    private const string RanOut = Space + "/t";
+
     private static readonly string[] MovedKeys = [Overwritten, Transactional, Created, Deleted, Expired, Unchanged];
 
     private const int SourcePartition = RangeMapStore.FirstDataPartitionId;
@@ -163,7 +165,7 @@ public sealed class TestSplitLaggingReplicaLeadsDestination : BaseCluster
         return entry.LastModified;
     }
 
-    private static async Task<int> Split(Node[] nodes, CancellationToken ct)
+    private static async Task<int> Split(Node[] nodes, CancellationToken ct, Func<Task>? beforeEachAttempt = null)
     {
         // A leader that steps down during an attempt can leave the quiesce of the attempt in the range map. A later
         // attempt is refused until that quiesce ends on its own.
@@ -173,6 +175,9 @@ public sealed class TestSplitLaggingReplicaLeadsDestination : BaseCluster
         {
             int meta = await LeaderOf(RangeMapStore.MetaPartitionId, nodes, ct);
             int newPartition = RangeSplitter.ComputeNextPartitionId(nodes[meta].Raft, nodes[meta].Kahuna.RangeMapStore.Current);
+
+            if (beforeEachAttempt is not null)
+                await beforeEachAttempt();
 
             SplitOutcome outcome = await nodes[meta].Kahuna.ForceSplitAtKeyAsync(Space, SplitKey, duringQuiesce: null, ct);
 
@@ -324,6 +329,121 @@ public sealed class TestSplitLaggingReplicaLeadsDestination : BaseCluster
 
                 Assert.Equal("one", (await Read(node.Kahuna, StayedKey, HLCTimestamp.Zero, ct))?.Value);
             }
+
+            Assert.False(nodes[behind].Kahuna.KeyValues.DivergenceContainment.AnyGated);
+        }
+        finally
+        {
+            await LeaveCluster(nodes[0].Raft, nodes[1].Raft, nodes[2].Raft);
+        }
+    }
+
+    /// <summary>
+    /// The split copies the range while it accepts writes, and inside the quiesce it copies only what changed since. Each
+    /// kind of change between the two copies must reach the node that is behind: the first copy already gave it an older
+    /// row, or no row, and the log of the new partition is the only log it applies.
+    /// </summary>
+    [Fact]
+    public async Task NodeBehindOnTheSource_LeadsTheNewPartition_WithEachChangeBetweenTheTwoCopies()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Node[] nodes = await AssembleWithOneRange(ct);
+
+        string[] seeded = [StayedKey, Overwritten, Transactional, Deleted, Expired, Unchanged, RanOut];
+
+        try
+        {
+            foreach (string key in seeded)
+                await Set(nodes[0].Kahuna, key, "one", ct);
+
+            foreach (Node node in nodes)
+            {
+                foreach (string key in seeded)
+                    await WaitUntilAsync(() => RowOf(node, key).Value == "one", timeoutMs: 30_000);
+            }
+
+            int behind = await SelectNodeThatFallsBehind(nodes, drivesTheSplit: false, ct);
+            KahunaManager current = nodes[(behind + 1) % nodes.Length].Kahuna;
+
+            HeldPartitionLogs heldLogs = new(nodes[behind].Kahuna);
+            heldLogs.Hold(SourcePartition, static _ => true);
+
+            Dictionary<string, (string? Value, long Revision)> acknowledged = [];
+
+            // A row that lives long enough for the first copy to see it as a live one. The walk of the expired rows takes a
+            // row up to ten seconds ahead of its expiry.
+            const int runsOutAfterMs = 12_000;
+
+            async Task BeforeTheFirstCopy()
+            {
+                foreach (string key in (string[])[Overwritten, Deleted, Expired, Unchanged])
+                    acknowledged[key] = ("two", (await Set(current, key, "two", ct)).Revision);
+
+                acknowledged[Transactional] = ("two", await CommitThroughScript(current, Transactional, "two"));
+                acknowledged[RanOut] = (null, (await Set(current, RanOut, "two", ct, expiresMs: runsOutAfterMs)).Revision);
+
+                if (await Read(current, Created, HLCTimestamp.Zero, ct) is not null)
+                    await Delete(current, Created, ct);
+            }
+
+            async Task BetweenTheCopies()
+            {
+                // The first copy gave the node each row as it was then, and the node still applies no entry of the source.
+                foreach (string key in (string[])[Overwritten, Transactional, Deleted, Expired, Unchanged, RanOut])
+                    await WaitUntilAsync(() => RowOf(nodes[behind], key).Value == "two", timeoutMs: 30_000);
+
+                Assert.Equal("two", (await Read(current, RanOut, HLCTimestamp.Zero, ct))?.Value);
+
+                acknowledged[Overwritten] = ("three", (await Set(current, Overwritten, "three", ct)).Revision);
+                acknowledged[Transactional] = ("three", await CommitThroughScript(current, Transactional, "three"));
+                acknowledged[Created] = ("three", (await Set(current, Created, "three", ct)).Revision);
+                acknowledged[Deleted] = (null, (await Delete(current, Deleted, ct)).Revision);
+                acknowledged[Expired] = (null, (await Set(current, Expired, "three", ct, expiresMs: 1)).Revision);
+
+                foreach (string key in (string[])[Expired, RanOut])
+                    await WaitUntilAsync(async () => await Read(current, key, HLCTimestamp.Zero, ct) is null, timeoutMs: 30_000);
+            }
+
+            foreach (Node node in nodes)
+                node.Kahuna.RangeSplitter.AfterBulkCopy = BetweenTheCopies;
+
+            int destination = await Split(nodes, ct, BeforeTheFirstCopy);
+            await MoveLeadershipTo(nodes, destination, behind, ct);
+
+            Assert.Equal("one", RowOf(nodes[behind], StayedKey).Value);
+            Assert.True(heldLogs.Count(SourcePartition) > 0);
+
+            foreach (Node node in nodes)
+            {
+                foreach ((string key, (string? value, long revision)) in acknowledged)
+                {
+                    (string Value, long Revision)? read = await Read(node.Kahuna, key, HLCTimestamp.Zero, ct);
+
+                    Assert.True(read?.Value == value, $"{key} reads '{read?.Value}', and the last acknowledged value is '{value}'");
+
+                    if (value is not null)
+                        Assert.Equal(revision, read!.Value.Revision);
+                }
+            }
+
+            foreach ((string key, (string? _, long revision)) in acknowledged)
+                await WaitUntilAsync(() => RowOf(nodes[behind], key).Revision == revision, timeoutMs: 30_000);
+
+            Assert.Equal(KeyValueState.Deleted, RowOf(nodes[behind], Deleted).State);
+
+            // The next write of each key continues the revisions of the source, and the late source entries change nothing.
+            Dictionary<string, long> written = [];
+
+            foreach ((string key, (string? _, long revision)) in acknowledged)
+            {
+                written[key] = (await Set(current, key, "four", ct)).Revision;
+                Assert.True(written[key] > revision, $"{key} got revision {written[key]}, and revision {revision} was acknowledged before the split");
+            }
+
+            await heldLogs.ReleaseAsync(SourcePartition);
+
+            foreach (string key in acknowledged.Keys)
+                await WaitUntilAsync(() => RowOf(nodes[behind], key) == (KeyValueState.Set, "four", written[key]), timeoutMs: 30_000);
 
             Assert.False(nodes[behind].Kahuna.KeyValues.DivergenceContainment.AnyGated);
         }

@@ -265,7 +265,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     // Whether an installed partition snapshot must carry the committed-head ledger (see ImportPartitionState).
     private readonly bool requireLedgerOnInstall;
 
-    /// <summary>The range-map checks of a purge of an unhosted partition (see <see cref="RangeMoveHolds"/>).</summary>
+    /// <summary>The range-map checks of a purge and of an export (see <see cref="RangeMoveHolds"/>).</summary>
     private readonly ConfirmedRangeMapAccess mapAccess;
 
     public PartitionStateTransfer(
@@ -1468,7 +1468,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
             foreach (Action<int> observer in stateReplacedObservers)
                 observer(partitionId);
 
-            UnhostedPurgeScope scope = new(partitionId, hashPool.PoolSize, mapAccess.Grace);
+            PartitionPurgeScope scope = new(partitionId, hashPool.PoolSize, mapAccess.Grace);
             scope.Refresh(currentMap(), mapAccess.Now());
 
             if (!PurgeUnhostedStores(partitionId, scope))
@@ -1504,7 +1504,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// caller checked that the partition is still unhosted, and nothing waits between that check and the removals in
     /// memory. False when a slice could not be persisted.
     /// </summary>
-    private bool PurgeUnhostedStores(int partitionId, UnhostedPurgeScope scope)
+    private bool PurgeUnhostedStores(int partitionId, PartitionPurgeScope scope)
     {
         Func<string, bool> mayRemove = scope.MayRemoveEntry;
 
@@ -1553,14 +1553,20 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// their owner, and the pages that held owned rows and were deleted (key-value and lock pages alike).</summary>
     internal readonly record struct PurgeScan(int ScannedPages, long ScannedRows, int PurgedPages);
 
-    /// <summary>The install's form of the purge: the walk is never aborted, and what it scanned and deleted is
-    /// returned for the install's phase report, since the purge is a whole-family scan whose cost is the node's
-    /// data, not the partition's. The scanned counts tell a family with nothing to purge from a filter that
-    /// matched nothing: a purge that reported no owned page after 28 s of scanning could not be read either way.</summary>
+    /// <summary>The install's form of the purge. It keeps the rows that a range move holds, and it throws when it cannot
+    /// tell which rows those are, so the sender tries the install again. What it scanned and deleted is returned for the
+    /// install's phase report, since the purge is a whole-family scan whose cost is the node's data, not the partition's.
+    /// The scanned counts tell a family with nothing to purge from a filter that matched nothing: a purge that reported
+    /// no owned page after 28 s of scanning could not be read either way.</summary>
     private async Task<PurgeScan> PurgePartitionBackendRowsCountingPagesAsync(int partitionId, CancellationToken ct)
     {
         PurgeScan scan = default;
-        await PurgePartitionBackendRowsAsync(partitionId, proceed: null, scope: null, scanned: s => scan = s, ct).ConfigureAwait(false);
+        PartitionPurgeScope scope = new(partitionId, hashPool.PoolSize, mapAccess.Grace);
+
+        if (!await PurgePartitionBackendRowsAsync(partitionId, proceed: null, scope, scanned: s => scan = s, ct, hosted: true).ConfigureAwait(false))
+            throw new KahunaServerException(
+                $"ImportPartitionState: the range map could not be confirmed against the meta log, so the install of partition {partitionId} cannot tell which rows a range move holds.");
+
         return scan;
     }
 
@@ -1568,13 +1574,15 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     /// can host the partition again while the purge is part of the way through the rows. Null in production.</summary>
     internal Func<int, Task>? UnhostedRowPageDeletedForTesting { get; set; }
 
-    /// <summary>The walk under both purges. With a <paramref name="scope"/> (the purge of an unhosted partition), each
-    /// key-value page is checked against the range map, confirmed against the meta log first, and the rows that the
-    /// scope keeps stay. A move can stamp a range between two pages, and its copy can reach this node before the
-    /// stamp does, so one confirmation at the start of the walk is not enough. Returns false when
-    /// <paramref name="proceed"/> stopped the walk or the map could not be confirmed.</summary>
+    /// <summary>The walk under both purges. With a <paramref name="scope"/>, each key-value page is checked against the
+    /// range map, confirmed against the meta log first, and the rows that the scope keeps stay. A move can stamp a range
+    /// between two pages, and its copy can reach this node before the stamp does, so one confirmation at the start of the
+    /// walk is not enough. A purge for an install (<paramref name="hosted"/>) confirms the map only on a node that can
+    /// hold rows of a split: the meta log can have no leader yet while a cluster starts, and an install must not wait
+    /// for it without a reason. Returns false when <paramref name="proceed"/> stopped the walk or the map could not be
+    /// confirmed.</summary>
     private async Task<bool> PurgePartitionBackendRowsAsync(
-        int partitionId, Func<bool>? proceed, UnhostedPurgeScope? scope, Action<PurgeScan>? scanned, CancellationToken ct)
+        int partitionId, Func<bool>? proceed, PartitionPurgeScope? scope, Action<PurgeScan>? scanned, CancellationToken ct, bool hosted = false)
     {
         int pages = 0;
         int scannedPages = 0;
@@ -1585,7 +1593,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
         {
             if (scope is not null)
             {
-                if (!await mapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
+                if ((!hosted || mapAccess.HostsPartitionWithNoRange(currentMap())) && !await mapAccess.ConfirmMapAsync(ct).ConfigureAwait(false))
                     return false;
 
                 scope.Refresh(currentMap(), mapAccess.Now());
@@ -1611,7 +1619,7 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
 
             pages++;
 
-            if (scope is not null && UnhostedRowPageDeletedForTesting is { } pageDeleted)
+            if (scope is not null && !hosted && UnhostedRowPageDeletedForTesting is { } pageDeleted)
                 await pageDeleted(partitionId).ConfigureAwait(false);
         }
 
@@ -1636,8 +1644,8 @@ internal sealed class PartitionStateTransfer : IRaftPartitionStateTransfer
     }
 
     /// <summary>The ownership filter of the export and of the install's durable-store purges: a key (or record anchor)
-    /// the given map assigns to <paramref name="partitionId"/>. The purge of an unhosted partition uses
-    /// <see cref="UnhostedPurgeScope"/>, which also keeps what a range move holds.</summary>
+    /// the given map assigns to <paramref name="partitionId"/>. The purge of an unhosted partition, and the purge of the
+    /// rows before an install, use <see cref="PartitionPurgeScope"/>, which also keeps what a range move holds.</summary>
     private Func<string, bool> OwnedKeyPredicate(RangeMap map, int partitionId)
     {
         int hashPoolSize = hashPool.PoolSize;

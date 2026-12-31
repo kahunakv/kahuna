@@ -853,6 +853,11 @@ internal sealed class RangeStateTransferService
     /// wait is bounded by <paramref name="pageDeadlineMs"/>, and a copy that gives up names the rule, the
     /// key and the transaction it waited for.
     /// </para>
+    /// <para>
+    /// A split copies the range twice. The first copy records its rows in <paramref name="record"/>. The second one gets
+    /// them as <paramref name="skip"/>, reads the whole range again and writes only the rows that changed. It must hold a
+    /// guarantee that every replica of the destination still has the rows of the first copy (<see cref="RangeMoveHolds"/>).
+    /// </para>
     /// </summary>
     internal async Task<bool> CopyRangeToPartitionAsync(
         string keySpace,
@@ -863,8 +868,11 @@ internal sealed class RangeStateTransferService
         int destinationPartitionId,
         HLCTimestamp readerTransactionId,
         CancellationToken cancellationToken,
-        int pageDeadlineMs = RangeCopyOpenDeadlineMs)
+        int pageDeadlineMs = RangeCopyOpenDeadlineMs,
+        CopiedRows? record = null,
+        CopiedRows? skip = null)
     {
+        RangePassWriter writer = new(this, destinationPartitionId, pageDeadlineMs, record, skip);
         string? cursorKey = startKey;
         bool cursorInclusive = true;
 
@@ -930,16 +938,16 @@ internal sealed class RangeStateTransferService
 
             if (page.Items.Count > 0)
             {
-                using MemoryStream frame = new();
-                KvStateMachineTransfer.WritePage(frame, page.Items, hasMore: false);
+                RangeSnapshotEntry[] rows = new RangeSnapshotEntry[page.Items.Count];
+                for (int i = 0; i < rows.Length; i++)
+                    rows[i] = KvStateMachineTransfer.ToSnapshotEntry(page.Items[i].Item1, page.Items[i].Item2);
 
-                if (!await ReplicateKeyValueRangePageToPartitionLeaderAsync(
-                        destinationPartitionId, frame.ToArray(), cancellationToken, pageDeadlineMs).ConfigureAwait(false))
+                if (!await writer.WriteAsync(rows, frame: null, cancellationToken).ConfigureAwait(false))
                     return false;
             }
 
             if (!page.HasMore)
-                return true;
+                return await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
 
             // A page with no rows can have more rows after it, so the page names the key to resume at.
             cursorKey = page.GetResumeKey();
@@ -951,6 +959,76 @@ internal sealed class RangeStateTransferService
                 return false;
             }
         }
+    }
+
+    /// <summary>
+    /// Writes the rows of one pass over a moving range into the log of the destination. A first pass writes each page as it
+    /// was read, and records it after it is durable. A later pass drops the rows that the first pass recorded and
+    /// collects the others, so a few changes in many pages cost a few proposals. With neither, each page is written.
+    /// </summary>
+    private sealed class RangePassWriter(
+        RangeStateTransferService transfer, int destinationPartitionId, int pageDeadlineMs, CopiedRows? record, CopiedRows? skip)
+    {
+        // The changed rows that are not written yet. They take at most one page of the source.
+        private List<RangeSnapshotEntry> changed = [];
+
+        private long changedBytes;
+
+        /// <summary>Takes the next page of the pass. <paramref name="frame"/> is its serialized form, when the caller has
+        /// it. False means that a page is not durable, and that the pass must stop.</summary>
+        public async Task<bool> WriteAsync(IReadOnlyList<RangeSnapshotEntry> rows, byte[]? frame, CancellationToken cancellationToken)
+        {
+            if (skip is null)
+            {
+                if (!await ReplicateAsync(frame ?? KvStateMachineTransfer.FrameOf(rows), cancellationToken).ConfigureAwait(false))
+                    return false;
+
+                record?.Add(rows);
+                return true;
+            }
+
+            List<RangeSnapshotEntry> pageChanges = [];
+            long pageBytes = 0;
+
+            foreach (RangeSnapshotEntry row in rows)
+            {
+                if (skip.Contains(row))
+                    continue;
+
+                pageChanges.Add(row);
+                pageBytes += row.Value.Length;
+            }
+
+            if (pageChanges.Count == 0)
+                return true;
+
+            skip.Changed += pageChanges.Count;
+
+            // One page of the source always fits into a proposal, so only the sum of two pages has to be checked.
+            if ((changed.Count + pageChanges.Count > RangeCopyPageSize || changedBytes + pageBytes > HeldHistoryPageBytes)
+                && !await CompleteAsync(cancellationToken).ConfigureAwait(false))
+                return false;
+
+            changed.AddRange(pageChanges);
+            changedBytes += pageBytes;
+            return true;
+        }
+
+        /// <summary>Writes the changed rows that are left. False means that they are not durable.</summary>
+        public async Task<bool> CompleteAsync(CancellationToken cancellationToken)
+        {
+            if (changed.Count == 0)
+                return true;
+
+            byte[] frame = KvStateMachineTransfer.FrameOf(changed);
+            changed = [];
+            changedBytes = 0;
+
+            return await ReplicateAsync(frame, cancellationToken).ConfigureAwait(false);
+        }
+
+        private Task<bool> ReplicateAsync(byte[] frame, CancellationToken cancellationToken) =>
+            transfer.ReplicateKeyValueRangePageToPartitionLeaderAsync(destinationPartitionId, frame, cancellationToken, pageDeadlineMs);
     }
 
     // Keys per page of a held-history walk, and the row bytes at which a page stops taking more keys. A page is replicated
@@ -1066,11 +1144,15 @@ internal sealed class RangeStateTransferService
     /// Returns the asked pins the destination can then answer; null means the walk did not complete and the caller must
     /// abort before cutover. A peer that predates the walk carries nothing, so it answers for none of them, and the range's
     /// history bound then refuses reads at those timestamps rather than answering them wrongly.
+    /// <para><paramref name="record"/> and <paramref name="skip"/> are as in <see cref="CopyRangeToPartitionAsync"/>, for the
+    /// two walks of a split.</para>
     /// </summary>
     internal async Task<HashSet<HLCTimestamp>?> CarryHeldHistoryAsync(
         string keySpace, string? startKey, string? endKey, int sourcePartitionId, int destinationPartitionId,
-        IReadOnlyCollection<HLCTimestamp> pins, HLCTimestamp tombstonesSince, CancellationToken cancellationToken)
+        IReadOnlyCollection<HLCTimestamp> pins, HLCTimestamp tombstonesSince, CancellationToken cancellationToken,
+        CopiedRows? record = null, CopiedRows? skip = null)
     {
+        RangePassWriter writer = new(this, destinationPartitionId, RangeCopyOpenDeadlineMs, record, skip);
         HashSet<HLCTimestamp> carried = [.. pins];
         HLCTimestamp[] asked = [.. pins];
         string? cursor = null;
@@ -1088,12 +1170,20 @@ internal sealed class RangeStateTransferService
 
             carried.ExceptWith(page.RefusedPins);
 
-            if (page.Rows.Length > 0
-                && !await ReplicateKeyValueRangePageToPartitionLeaderAsync(destinationPartitionId, page.Rows, cancellationToken).ConfigureAwait(false))
-                return null;
+            if (page.Rows.Length > 0)
+            {
+                if (KvStateMachineTransfer.ReadFrame(page.Rows) is not { } rows)
+                {
+                    logger.LogWarning("Range held-history page is corrupt Partition={Partition}", sourcePartitionId);
+                    return null;
+                }
+
+                if (!await writer.WriteAsync(rows.Entries, page.Rows, cancellationToken).ConfigureAwait(false))
+                    return null;
+            }
 
             if (!page.HasMore || page.NextCursor is null)
-                return carried;
+                return await writer.CompleteAsync(cancellationToken).ConfigureAwait(false) ? carried : null;
 
             cursor = page.NextCursor;
         }
@@ -1321,20 +1411,9 @@ internal sealed class RangeStateTransferService
     /// </summary>
     public async Task<bool> ReplicateKeyValueRangePageLocal(int partitionId, byte[] page, CancellationToken cancellationToken)
     {
-        Kahuna.Server.Replication.Protos.RangeSnapshotPage? parsed;
-        try
+        if (KvStateMachineTransfer.ReadFrame(page) is not { } parsed)
         {
-            parsed = Kahuna.Server.Replication.Protos.RangeSnapshotPage.Parser.ParseDelimitedFrom(new MemoryStream(page));
-        }
-        catch (Google.Protobuf.InvalidProtocolBufferException ex)
-        {
-            logger.LogWarning("Range-copy page is corrupt: {Message}", ex.Message);
-            return false;
-        }
-
-        if (parsed is null || KvStateMachineTransfer.ChecksumOf(parsed.Entries) != parsed.Checksum)
-        {
-            logger.LogWarning("Range-copy page failed checksum verification for partition {Partition}", partitionId);
+            logger.LogWarning("Range-copy page for partition {Partition} is corrupt or failed its checksum", partitionId);
             return false;
         }
 
