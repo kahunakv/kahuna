@@ -98,6 +98,14 @@ public static class DashboardHandlers
         "kahuna.durable_tx.session_registration_forwards",
         "kahuna.durable_tx.session_registration_forward_ms",
 
+        // The reads at a past timestamp that this node answered as a replica, the ones it left to the leader by reason,
+        // the partitions it stopped serving, and how far the closed timestamp trails the clock.
+        "kahuna.kv.replica_read.served_total",
+        "kahuna.kv.replica_read.declined_total",
+        "kahuna.kv.replica_read.suspended_total",
+        "kahuna.kv.replica_read.closed_lag_ms",
+        "kahuna.kv.replica_read.unserved_partitions",
+
         // The leadership confirmation of staged writes, lock operations and commit checks, and the ones that kept the
         // wait for the apply.
         "kahuna.kv.mutation.confirm",

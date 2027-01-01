@@ -100,6 +100,9 @@ now is absent from the answer, on a follower and on the leader alike.
 
 ## Observability
 
+The dashboard metrics endpoint (`/v1/dashboard/metrics`) of each node serves these metrics. A counter starts at zero when
+the process starts, and it has no row before its first count.
+
 | Metric | Kind | Meaning |
 |--------|------|---------|
 | `kahuna.kv.replica_read.served_total` | counter | Reads this node answered as a replica, by `kind`. A batch counts once per partition. |
