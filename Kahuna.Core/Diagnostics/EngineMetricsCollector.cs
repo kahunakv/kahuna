@@ -79,9 +79,11 @@ internal readonly ref struct EngineMeasurementKey(
 /// beside other tests must assert on metric <i>presence</i> and monotonicity, never on exact
 /// counts.</para>
 ///
-/// <para><b>Window.</b> Counters and histograms accumulate from the moment this collector starts —
-/// process start in practice — and there is no reset. Gauges hold no history: they are sampled
-/// during <see cref="Snapshot"/> and report only that instant. An observable <i>counter</i> is
+/// <para><b>Window.</b> Counters and histograms accumulate from the moment this collector starts, and
+/// there is no reset. In the server that moment is the first request to the dashboard metrics endpoint,
+/// not the start of the process: the container creates the collector when the endpoint first asks for
+/// it, and measurements recorded before then are not in the totals. Gauges hold no history: they are
+/// sampled during <see cref="Snapshot"/> and report only that instant. An observable <i>counter</i> is
 /// reported as a gauge whose value is its cumulative total, since that is what the instrument
 /// publishes.</para>
 ///

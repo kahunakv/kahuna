@@ -100,8 +100,9 @@ now is absent from the answer, on a follower and on the leader alike.
 
 ## Observability
 
-The dashboard metrics endpoint (`/v1/dashboard/metrics`) of each node serves these metrics. A counter starts at zero when
-the process starts, and it has no row before its first count.
+The dashboard metrics endpoint (`/v1/dashboard/metrics`) of each node serves these metrics. Its counters start at zero at
+the first request to the endpoint after the process starts, and not when the process starts. Reads before that request
+are not in the counts, so send one request to each node before you measure. A counter has no row before its first count.
 
 | Metric | Kind | Meaning |
 |--------|------|---------|
