@@ -365,6 +365,10 @@ internal sealed partial class KeyValuesManager
     ) =>
         routedScans.LocateAndTryRollbackManyMutations(transactionId, keys, cancellationToken);
 
+    /// <summary>See <see cref="IKahuna.GetNewestLocalReadTimestamp"/>.</summary>
+    public ValueTask<HLCTimestamp> GetNewestLocalReadTimestamp(IReadOnlyList<string> keySpaces) =>
+        locator.GetNewestLocalReadTimestamp(keySpaces);
+
     public Task<KeyValueGetByBucketResult> LocateAndGetByBucket(HLCTimestamp transactionId, string prefixedKey, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default) =>
         routedScans.LocateAndGetByBucket(transactionId, prefixedKey, readTimestamp, durability, cancellationToken, coordinatorKey, operationId);
 

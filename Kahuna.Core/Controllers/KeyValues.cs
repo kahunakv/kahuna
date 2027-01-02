@@ -384,6 +384,10 @@ public sealed partial class KahunaManager
         return keyValues.LocateAndGetByRange(transactionId, prefix, startKey, startInclusive, endKey, endInclusive, limit, readTimestamp, durability, cancellationToken, coordinatorKey, operationId, snapshotAtLeader, readMode);
     }
 
+    /// <inheritdoc/>
+    public ValueTask<HLCTimestamp> GetNewestLocalReadTimestamp(IReadOnlyList<string> keySpaces) =>
+        keyValues.GetNewestLocalReadTimestamp(keySpaces);
+
     public Task<KeyValueProbeRangeResult[]> LocateAndTryProbeManyRanges(
         HLCTimestamp transactionId,
         HLCTimestamp readTimestamp,

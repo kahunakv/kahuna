@@ -45,6 +45,65 @@ internal sealed class LocatorReadOperations
     }
 
     /// <summary>
+    /// See <see cref="IKahuna.GetNewestLocalReadTimestamp"/>. The checks are those of the reads themselves: the belief
+    /// that this node leads the partition, and the conditions under which it serves a replica read. A leader that lost
+    /// the partition and does not know it yet answers the present; a read at the present then fails its leadership
+    /// confirmation and is forwarded.
+    /// </summary>
+    public async ValueTask<HLCTimestamp> GetNewestLocalReadTimestamp(IReadOnlyList<string> keySpaces)
+    {
+        if (!raft.Joined || routing.Stopping)
+            return HLCTimestamp.Zero;
+
+        long lowestClosedMs = long.MaxValue;
+
+        for (int i = 0; i < keySpaces.Count; i++)
+        {
+            string keySpace = KeyValueKeySpace.OfPrefix(keySpaces[i]);
+
+            if (routing.KeySpaceRegistry.GetMode(keySpace) == RoutingMode.KeyRange)
+            {
+                if (!await LeadsEveryRange(keySpace).ConfigureAwait(false))
+                    return HLCTimestamp.Zero;
+
+                continue;
+            }
+
+            int partitionId = routing.RoutePrefixKey(keySpace);
+
+            if (await routing.AmILeaderQuickIfHosted(partitionId).ConfigureAwait(false))
+                continue;
+
+            long closedMs = routing.ReplicaReads?.ServesThroughMs(partitionId) ?? 0;
+
+            if (closedMs == 0)
+                return HLCTimestamp.Zero;
+
+            lowestClosedMs = Math.Min(lowestClosedMs, closedMs);
+        }
+
+        // A closed timestamp covers every commit of its millisecond, whatever the counter and the node of the commit.
+        return lowestClosedMs == long.MaxValue
+            ? raft.HybridLogicalClock.TrySendOrLocalEvent(raft.GetLocalNodeId())
+            : new(int.MaxValue, lowestClosedMs, uint.MaxValue);
+    }
+
+    /// <summary>Whether this node leads each range of a key space that is routed by key range. A replica serves no read
+    /// of such a key space. A key space with no range yet is led by no node.</summary>
+    private async ValueTask<bool> LeadsEveryRange(string keySpace)
+    {
+        IReadOnlyList<RangeDescriptor> ranges = manager.RangeMapStore.Current.FindAll(keySpace);
+
+        for (int i = 0; i < ranges.Count; i++)
+        {
+            if (!await routing.AmILeaderQuickIfHosted(ranges[i].PartitionId).ConfigureAwait(false))
+                return false;
+        }
+
+        return ranges.Count > 0;
+    }
+
+    /// <summary>
     /// Locates the leader node for the given key and executes the TryGetValue request.
     /// </summary>
     /// <param name="transactionId"></param>

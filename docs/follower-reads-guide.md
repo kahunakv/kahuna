@@ -50,6 +50,22 @@ follower when its timestamp is older than about L, plus up to one second, plus t
 
 A transaction that prepared and does not resolve keeps the closed timestamp below its commit until it resolves.
 
+## Asking for the newest local timestamp
+
+`IKahuna.GetNewestLocalReadTimestamp(keySpaces)` answers the newest timestamp at which the node can read all the given
+key spaces from its own state. A caller that accepts data up to some age asks first, compares the answer with the oldest
+timestamp it accepts, and gives the chosen timestamp to its reads. The call sends no message and waits for nothing.
+
+| State of the node | Answer |
+|-------------------|--------|
+| It leads every partition of the key spaces | The present |
+| It hosts the partitions that it does not lead, and serves follower reads of them | The lowest closed timestamp of those partitions |
+| It cannot serve one of the key spaces | `HLCTimestamp.Zero` |
+
+The answer is advice, and a read at it returns the same rows as on the leader. When leadership moves or a replica stops
+serving after the answer, the read is forwarded. Two answers can go down in time, for example after the node lost the
+leadership of a partition, so a caller that needs reads that never go back keeps its own lowest timestamp.
+
 ## Turning it on
 
 1. Set `CommitAdmissionLagMs` to the same value on every node, and restart them one by one. 5000 is a good start: a
@@ -134,6 +150,7 @@ missed a commit.
 | `ReplicaSnapshotReads` | Decides whether the node serves a read, reads locally, and checks the state again after the read |
 | `ReplicaReadMetrics` | The counters |
 | `LocatorRouting.ReplicaReads` | Where the read, scan and probe operations of the locator ask for a follower read |
+| `LocatorReadOperations.GetNewestLocalReadTimestamp` | Answers the newest timestamp the node can read at by itself |
 | `CommitAdmission` | The admission window |
 
 An operation asks for a follower read after its leadership check failed and before it looks for the leader. The path of

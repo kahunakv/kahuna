@@ -107,6 +107,10 @@ internal sealed class KeyValueLocator
     public ValueTask<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> LocateAndTryGetValue(HLCTimestamp transactionId, string key, long revision, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken, KeyValueReadMode readMode = KeyValueReadMode.Default, KeyValueIntentWait intentWait = default) =>
         reads.LocateAndTryGetValue(transactionId, key, revision, readTimestamp, durability, cancellationToken, readMode, intentWait);
 
+    /// <summary>See <see cref="IKahuna.GetNewestLocalReadTimestamp"/>.</summary>
+    public ValueTask<HLCTimestamp> GetNewestLocalReadTimestamp(IReadOnlyList<string> keySpaces) =>
+        reads.GetNewestLocalReadTimestamp(keySpaces);
+
     /// <summary>
     /// The other node that leads both the coordinator partition of a session and <paramref name="key"/>, or null.
     /// See <see cref="LocatorTransactionOperations.FindSharedLeader"/>.

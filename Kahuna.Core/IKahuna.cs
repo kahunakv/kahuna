@@ -62,6 +62,26 @@ public interface IKahuna
 
     public Task<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> LocateAndTryExistsValue(HLCTimestamp transactionId, string key, long revision, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default);
 
+    /// <summary>
+    /// The newest timestamp at which this node can answer reads of all of <paramref name="keySpaces"/> from its own
+    /// state, or <see cref="HLCTimestamp.Zero"/> when there is none. It sends no message to another node. A caller that
+    /// accepts data of some age asks here first, and gives the answer to its reads as their read timestamp.
+    /// <list type="bullet">
+    /// <item>This node leads every partition of the key spaces: the present.</item>
+    /// <item>It hosts the rest as a replica and follower reads are on: the lowest closed timestamp of those
+    /// partitions.</item>
+    /// <item>It does not host a partition, serves no replica read of it now, or does not lead a part of a key space that
+    /// is routed by key range: <see cref="HLCTimestamp.Zero"/>.</item>
+    /// </list>
+    ///
+    /// <para>The answer is advice. A read at it returns the same rows as on the leader. When the leadership or the state of
+    /// a partition changes after the answer, or when the local state cannot answer at once, the read is forwarded as any
+    /// other. A later answer can be lower than an earlier one, after a leadership change for example.</para>
+    /// </summary>
+    /// <param name="keySpaces">The text before the last <c>/</c> of the keys to read, with or without that slash. An
+    /// empty list answers the present.</param>
+    public ValueTask<HLCTimestamp> GetNewestLocalReadTimestamp(IReadOnlyList<string> keySpaces);
+
     public Task<KeyValueResponseType> LocateAndTryCheckWriteIntent(HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken);
 
     /// <summary>Probes many keys for concurrent write intents in one pass, grouped by owning node. Returns one

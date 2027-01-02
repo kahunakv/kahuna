@@ -424,23 +424,36 @@ internal sealed class ReplicaSnapshotReads
 
     // ── eligibility ──────────────────────────────────────────────────────────────
 
+    /// <summary>The newest time, in physical milliseconds, at which this node may answer a read of
+    /// <paramref name="partitionId"/> now, or zero when it may answer none. It is a question and no read, so it counts
+    /// nothing as declined.</summary>
+    internal long ServesThroughMs(int partitionId) =>
+        Obstacle(partitionId) is null ? closed.Read(partitionId).ClosedMs : 0;
+
+    /// <summary>Why this node may answer no read of <paramref name="partitionId"/> now, whatever its timestamp, or null
+    /// when its closed timestamp decides.</summary>
+    private ReplicaReadDecline? Obstacle(int partitionId)
+    {
+        if (runtime.Shutdown.IsCancellationRequested)
+            return ReplicaReadDecline.Stopping;
+
+        if (!raft.HostsPartition(partitionId))
+            return ReplicaReadDecline.NotHosted;
+
+        if (runtime.DivergenceContainment.IsGated(partitionId))
+            return ReplicaReadDecline.Gated;
+
+        return runtime.RangeSealGate.MayRefuse(partitionId) ? ReplicaReadDecline.Sealed : null;
+    }
+
     /// <summary>Whether this node may answer a read of <paramref name="partitionId"/> at <paramref name="readTimestamp"/>
     /// now. The caller passes <paramref name="generation"/> to <see cref="IsStillServed"/> after the read.</summary>
     private bool TryAdmit(int partitionId, HLCTimestamp readTimestamp, out long generation)
     {
         generation = 0;
 
-        if (runtime.Shutdown.IsCancellationRequested)
-            return Decline(ReplicaReadDecline.Stopping);
-
-        if (!raft.HostsPartition(partitionId))
-            return Decline(ReplicaReadDecline.NotHosted);
-
-        if (runtime.DivergenceContainment.IsGated(partitionId))
-            return Decline(ReplicaReadDecline.Gated);
-
-        if (runtime.RangeSealGate.MayRefuse(partitionId))
-            return Decline(ReplicaReadDecline.Sealed);
+        if (Obstacle(partitionId) is { } obstacle)
+            return Decline(obstacle);
 
         (long closedMs, generation) = closed.Read(partitionId);
 

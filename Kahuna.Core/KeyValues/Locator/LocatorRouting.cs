@@ -465,7 +465,7 @@ internal sealed class LocatorRouting
 
     /// <summary><see cref="KeyValuesManager.Stopping"/>; false for a locator built without a manager, as the
     /// routing unit tests build it.</summary>
-    private bool Stopping => manager is not null && manager.Stopping;
+    internal bool Stopping => manager is not null && manager.Stopping;
 
     /// <summary>
     /// Memoizing variant of <see cref="TryWaitForLeader(int, CancellationToken)"/> for batch

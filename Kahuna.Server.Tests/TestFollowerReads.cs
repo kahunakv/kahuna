@@ -295,6 +295,144 @@ public sealed class TestFollowerReads : BaseCluster
         });
     }
 
+    /// <summary>The timestamp that a node names is one that it answers: every read of it is served with no other node.</summary>
+    [Fact]
+    public async Task TheNewestLocalReadTimestamp_IsAnsweredByTheNodeThatNamedIt()
+    {
+        await WithCluster(async (cluster, ct) =>
+        {
+            const string key = $"{Space}/a";
+            await SetValue(cluster.Nodes[0], key, "v1", ct);
+            int partition = cluster.Nodes[0].KeyValues.LocateDurablePartition(key).PartitionId;
+            HLCTimestamp written = await Now(cluster, ct);
+            await WaitUntilClosed(cluster, partition, written);
+
+            int leader = await LeaderIndexOf(cluster.Rafts, partition, ct);
+            cluster.InterComm.SetNodes([]);
+
+            for (int round = 0; round < 50; round++)
+            {
+                for (int i = 0; i < Nodes; i++)
+                {
+                    KahunaManager node = cluster.Nodes[i];
+                    long before = (await Now(cluster, ct)).L;
+                    HLCTimestamp newest = await node.GetNewestLocalReadTimestamp([round % 2 == 0 ? Space : Space + "/"]);
+
+                    if (i == leader)
+                        Assert.True(newest.L >= before, $"the leader answered {before - newest.L} ms before the present");
+                    else
+                        Assert.InRange(newest.L, written.L, before + 1_000 - LagMs);
+
+                    (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await node.LocateAndTryGetValue(HLCTimestamp.Zero, key, -1, newest, KeyValueDurability.Persistent, ct);
+                    Assert.Equal((KeyValueResponseType.Get, "v1"), (type, Text(entry)));
+                }
+            }
+
+            foreach (int i in Enumerable.Range(0, Nodes).Where(i => i != leader))
+            {
+                Assert.Equal(50, Replica(cluster.Nodes[i]).ServedCount(ReplicaReadKind.Get));
+                Assert.All(Enum.GetValues<ReplicaReadDecline>(), reason => Assert.Equal(0, Replica(cluster.Nodes[i]).DeclinedCount(reason)));
+            }
+        });
+    }
+
+    [Fact]
+    public async Task TheNewestLocalReadTimestamp_IsTheLowestOverTheKeySpaces()
+    {
+        await WithCluster(async (cluster, ct) =>
+        {
+            KahunaManager any = cluster.Nodes[0];
+            const string first = "lowest0/space";
+            int firstPartition = any.KeyValues.LocateDurablePartition($"{first}/a").PartitionId;
+
+            string second = Enumerable.Range(1, 1_000).Select(i => $"lowest{i}/space")
+                .First(space => any.KeyValues.LocateDurablePartition($"{space}/a").PartitionId != firstPartition);
+            int secondPartition = any.KeyValues.LocateDurablePartition($"{second}/a").PartitionId;
+
+            await SetValue(any, $"{first}/a", "1", ct);
+            await SetValue(any, $"{second}/a", "2", ct);
+            HLCTimestamp at = await Now(cluster, ct);
+            await WaitUntilClosed(cluster, firstPartition, at);
+            await WaitUntilClosed(cluster, secondPartition, at);
+
+            // Two partitions have two leaders at most, so one of the three nodes leads neither.
+            int firstLeader = await LeaderIndexOf(cluster.Rafts, firstPartition, ct);
+            int secondLeader = await LeaderIndexOf(cluster.Rafts, secondPartition, ct);
+            int follower = Enumerable.Range(0, Nodes).First(i => i != firstLeader && i != secondLeader);
+            KahunaManager node = cluster.Nodes[follower];
+
+            // One commit whose value is not proven yet holds back its own partition only.
+            ReplicaClosedTimestamps.ClosedTimestampHold hold = Closed(node).Hold(secondPartition, at);
+            await WaitUntilAsync(() => Closed(node).Read(firstPartition).ClosedMs > at.L + 100, timeoutMs: 30_000);
+
+            HLCTimestamp held = new(int.MaxValue, at.L - 1, uint.MaxValue);
+            Assert.Equal(held, await node.GetNewestLocalReadTimestamp([second]));
+            Assert.Equal(held, await node.GetNewestLocalReadTimestamp([first, second]));
+            Assert.Equal(held, await node.GetNewestLocalReadTimestamp([second, first]));
+            Assert.True((await node.GetNewestLocalReadTimestamp([first])).L > at.L);
+
+            // The leader of the partition reads at the present, and a partition that it follows holds it back.
+            if (firstLeader != secondLeader)
+                Assert.True((await cluster.Nodes[secondLeader].GetNewestLocalReadTimestamp([second, first])).L < (await Now(cluster, ct)).L - LagMs / 2);
+
+            hold.Release();
+            await WaitUntilAsync(async () => (await node.GetNewestLocalReadTimestamp([first, second])).L > at.L, timeoutMs: 30_000);
+        });
+    }
+
+    [Fact]
+    public async Task ThereIsNoLocalReadTimestamp_WhenTheNodeCannotServeAKeySpace()
+    {
+        await WithCluster(async (cluster, ct) =>
+        {
+            const string key = $"{Space}/a";
+            const string ranged = "ranged/space";
+            KahunaManager any = cluster.Nodes[0];
+
+            Assert.True(await any.RegisterKeyRangeAsync(ranged, ct));
+            await SetValue(any, key, "v1", ct);
+            await SetValue(any, $"{ranged}/a", "r1", ct);
+            HLCTimestamp at = await Now(cluster, ct);
+
+            int partition = any.KeyValues.LocateDurablePartition(key).PartitionId;
+            await WaitUntilClosed(cluster, partition, at);
+            int follower = (await LeaderIndexOf(cluster.Rafts, partition, ct) + 1) % Nodes;
+            KahunaManager node = cluster.Nodes[follower];
+
+            // A key space that is routed by key range is served by its leader only.
+            await WaitUntilAsync(() => cluster.Nodes.All(n => n.GetRangeMap(ranged).KeySpaces[0].Descriptors.Count > 0), timeoutMs: 30_000);
+            int rangedLeader = await LeaderIndexOf(cluster.Rafts, any.GetRangeMap(ranged).KeySpaces[0].Descriptors[0].PartitionId, ct);
+
+            for (int i = 0; i < Nodes; i++)
+            {
+                long before = (await Now(cluster, ct)).L;
+                HLCTimestamp newest = await cluster.Nodes[i].GetNewestLocalReadTimestamp([ranged]);
+
+                if (i == rangedLeader)
+                    Assert.True(newest.L >= before);
+                else
+                    Assert.Equal(HLCTimestamp.Zero, newest);
+            }
+
+            // The state of the partition on the node is known to miss a value.
+            using (node.KeyValues.DivergenceContainment.GateForTests(partition))
+                Assert.Equal(HLCTimestamp.Zero, await node.GetNewestLocalReadTimestamp([Space]));
+
+            // The state of the partition is being replaced.
+            Closed(node).OnInstallStarted(partition);
+            Assert.Equal(HLCTimestamp.Zero, await node.GetNewestLocalReadTimestamp([Space]));
+            Closed(node).OnStateReplaced(partition);
+            await WaitUntilAsync(async () => await node.GetNewestLocalReadTimestamp([Space]) != HLCTimestamp.Zero, timeoutMs: 30_000);
+
+            // With nothing to read, every time will do.
+            long present = (await Now(cluster, ct)).L;
+            Assert.True((await node.GetNewestLocalReadTimestamp([])).L >= present);
+
+            // A question is no read.
+            Assert.All(Enum.GetValues<ReplicaReadDecline>(), reason => Assert.Equal(0, Replica(node).DeclinedCount(reason)));
+        });
+    }
+
     [Fact]
     public async Task WithTheSettingOff_NoReplicaServes()
     {
@@ -311,6 +449,11 @@ public sealed class TestFollowerReads : BaseCluster
                 Assert.Null(node.KeyValues.ClosedTimestampsForTests);
                 Assert.Equal("v1", await Read(node, key, at, ct));
             }
+
+            int leader = await LeaderIndexOf(cluster.Rafts, cluster.Nodes[0].KeyValues.LocateDurablePartition(key).PartitionId, ct);
+
+            for (int i = 0; i < Nodes; i++)
+                Assert.Equal(i == leader, await cluster.Nodes[i].GetNewestLocalReadTimestamp([Space]) != HLCTimestamp.Zero);
         }, followerReads: false);
     }
 
@@ -375,6 +518,7 @@ public sealed class TestFollowerReads : BaseCluster
 
             Assert.Equal("v1", await Read(cluster.Nodes[outside], key, at, ct));
             Assert.Equal(1, Replica(cluster.Nodes[outside]).DeclinedCount(ReplicaReadDecline.NotHosted));
+            Assert.Equal(HLCTimestamp.Zero, await cluster.Nodes[outside].GetNewestLocalReadTimestamp([Space]));
         }, replicationFactor: 1);
     }
 
