@@ -40,7 +40,7 @@ namespace Kahuna.Server.Tests.Simulation;
 /// or for a held call. The rounds wait one real millisecond each, which no node can see, because every timeout of a
 /// node reads the simulated clock.</para>
 ///
-/// <para>A client operation that started but did not run yet (<see cref="TrackQueuedWork"/>) keeps every settle
+/// <para>A client operation that did not reach its first wait yet (<see cref="TrackQueuedWork"/>) keeps every settle
 /// open, because it runs on a thread of the pool and no counter shows it. A settle that ends while such work waits,
 /// or while an actor is busy and no simulated wait, held call or held Raft message can explain it, is inconclusive:
 /// <see cref="InconclusiveSettles"/> counts it and the journal names it. The settle cannot see a queued
@@ -260,17 +260,18 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
     public long BusySettles { get; private set; }
 
     /// <summary>
-    /// Settles that ended while work that can run was left: a client operation that did not start, or a busy actor
-    /// that no simulated wait, held call or held Raft message explains. Each one is in the journal.
+    /// Settles that ended while work that can run was left: a client operation that did not reach its first wait, or a
+    /// busy actor that no simulated wait, held call or held Raft message explains. Each one is in the journal.
     /// </summary>
     public long InconclusiveSettles { get; private set; }
 
-    /// <summary>Counts of client operations that started and did not run yet. See <see cref="TrackQueuedWork"/>.</summary>
+    /// <summary>Counts of client operations that did not reach their first wait yet. See <see cref="TrackQueuedWork"/>.</summary>
     private readonly List<Func<int>> queuedWork = [];
 
     /// <summary>
-    /// Adds a count of operations that a client started on the thread pool and that did not run yet. A settle does
-    /// not end while the count is above zero, up to <see cref="KahunaSimulationOptions.MaxSettleRounds"/> rounds.
+    /// Adds a count of operations that a client started on the thread pool and that did not reach their first wait yet.
+    /// A settle does not end while the count is above zero, up to
+    /// <see cref="KahunaSimulationOptions.MaxSettleRounds"/> rounds.
     /// </summary>
     internal void TrackQueuedWork(Func<int> queued)
     {
@@ -610,7 +611,7 @@ internal sealed class KahunaSimulationCluster : IAsyncDisposable
 
         if (queued > 0)
         {
-            RecordInconclusiveSettle($"{queued} client operations did not start in {options.MaxSettleRounds} rounds");
+            RecordInconclusiveSettle($"{queued} client operations did not reach their first wait in {options.MaxSettleRounds} rounds");
             return;
         }
 

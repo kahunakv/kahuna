@@ -101,6 +101,38 @@ public sealed class TestSimulationCluster
         output.WriteLine($"busy settles {cluster.BusySettles}, inconclusive settles {cluster.InconclusiveSettles}");
     }
 
+    [Fact]
+    public async Task Settle_WaitsForAClientOperationThatIsSlowToReachItsFirstCall()
+    {
+        CancellationToken ct = Deadline(out CancellationTokenSource deadline);
+        using CancellationTokenSource _ = deadline;
+
+        await using KahunaSimulationCluster cluster = await KahunaSimulationCluster.StartAsync(new KahunaSimulationOptions { Seed = 13 }, ct);
+        await cluster.SpreadLeadersAsync(ct);
+
+        string[] keys = TestSimulatedInterNodeTransport.PickKeysOnEveryDataPartition(cluster, "settle/b");
+        SimulationClient client = new(cluster);
+        int entered = 0;
+        KeyValueResponseType outcome = KeyValueResponseType.Errored;
+
+        // The body has its thread, and loses the processor in front of its first call for longer than eight quiet rounds.
+        client.Start(() =>
+        {
+            Thread.Sleep(150);
+            Volatile.Write(ref entered, 1);
+            return CommitAsync();
+        });
+
+        await cluster.SettleAsync(ct);
+        Assert.Equal(1, Volatile.Read(ref entered));
+
+        await client.DrainAsync(ct);
+        Assert.Equal(KeyValueResponseType.Committed, outcome);
+
+        async Task CommitAsync() =>
+            outcome = await TestSimulatedInterNodeTransport.CommitWritesAsync(cluster.GetNode(0).Node!.Kahuna, keys, "slow", ct);
+    }
+
     internal static long SimulatedMs(KahunaSimulationCluster cluster) =>
         cluster.Clock.LogicalMilliseconds - Kommander.Simulation.Time.VirtualTickSource.BaseLogicalMilliseconds;
 

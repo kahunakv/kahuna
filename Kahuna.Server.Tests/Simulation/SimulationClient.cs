@@ -100,7 +100,7 @@ internal sealed class SimulationClient
 
     private HLCTimestamp latestSnapshotCommit = HLCTimestamp.Zero;
 
-    /// <summary>Operations that <see cref="Start"/> started and that did not run yet.</summary>
+    /// <summary>Operations that <see cref="Start"/> started and that did not reach their first wait yet.</summary>
     private int queuedStarts;
 
     /// <summary>Operations that <see cref="Start"/> started.</summary>
@@ -208,8 +208,8 @@ internal sealed class SimulationClient
         string? label = Label;
         long started = cluster.Clock.LogicalMilliseconds;
 
-        // A settle does not end until the body runs, so a step cannot crash a node in front of an operation
-        // that the plan already started.
+        // A settle does not end until the operation reaches its first wait, so a step cannot crash a node in front of
+        // an operation that the plan already started.
         Interlocked.Increment(ref queuedStarts);
 
         // Numbered here and not in the body: the bodies start on the thread pool in any order.
@@ -218,13 +218,25 @@ internal sealed class SimulationClient
 
         Task task = StartQueue(async () =>
         {
-            Interlocked.Decrement(ref queuedStarts);
             operationLabel.Value = label;
             operationCoordinatorKeys.Value = coordinatorKeys;
 
             try
             {
-                await operation().ConfigureAwait(false);
+                Task running;
+
+                // The thread can lose the processor at any point in front of the first call of the operation, and no
+                // counter of the cluster shows that. The count therefore drops after the operation gave back its task.
+                try
+                {
+                    running = operation();
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref queuedStarts);
+                }
+
+                await running.ConfigureAwait(false);
             }
             finally
             {
