@@ -50,9 +50,10 @@ public sealed class KahunaDashboardMetricRow
 }
 
 /// <summary>
-/// The curated instrument set this node has recorded since process start.
+/// The curated instrument set this node has recorded since the first request to this endpoint, which
+/// creates the collector. What the node did before that request is not in the totals.
 ///
-/// <para><b>No rate is computed here.</b> The collector accumulates from process start and never
+/// <para><b>No rate is computed here.</b> The collector accumulates from that first request and never
 /// resets, and this endpoint holds no previous sample, so a rate is the browser's job: it keeps the
 /// last value per instrument and divides by elapsed monotonic time. <see cref="MonotonicMs"/> is
 /// served for exactly that division — a wall clock can step, and a rate measured across a step is
