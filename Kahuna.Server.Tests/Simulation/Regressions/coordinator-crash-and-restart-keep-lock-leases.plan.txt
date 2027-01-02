@@ -12,10 +12,13 @@ clock-skew=True
 keys=3
 accounts=4
 
-000 CrashCoordinator n2
-001 Acquire n2 value=1
-002 ReserveRange n2 value=7
-003 Append n1 value=2
-004 Append n1
-005 Restart n2
-006 Acquire n1
+000 TransferLeader n2 value=2
+001 Steps value=8
+002 CrashCoordinator n2
+003 Acquire n2 value=1
+004 ReserveRange n2 value=7
+005 Append n1 value=2
+006 Append n1
+007 Steps value=8
+008 Restart n2
+009 Acquire n1

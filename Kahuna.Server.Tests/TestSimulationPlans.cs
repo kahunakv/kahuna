@@ -20,6 +20,21 @@ public sealed class TestSimulationPlans
     /// <summary>Where a failed run writes its plan and its shrunk plan.</summary>
     internal static readonly string ArtifactDirectory = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "TestResults", "dst");
 
+    /// <summary>
+    /// The journal text that shows that a corpus plan reached the state it is kept for, and the fewest lines with it. A
+    /// plan that misses its state passes every check and covers nothing. The other plans that arm a node have a test of
+    /// their own.
+    /// </summary>
+    private static readonly Dictionary<string, (string Text, int AtLeast)> CorpusTargets = new(StringComparer.Ordinal)
+    {
+        // Node 2 crashes with a prepared transaction, so its restart follows a crash while the lock leases run.
+        ["coordinator-crash-and-restart-keep-lock-leases.plan.txt"] = ("crash coordinator node 2 with transaction", 1),
+
+        // The intents of an abandoned transfer block the final bank read for about 15 simulated seconds. The read runs
+        // once in each second, and each refused read writes one line.
+        ["staged-intent-of-a-lost-session-holds-its-lease.plan.txt"] = ("Concurrent write intent detected on read key bank", 10),
+    };
+
     private readonly ITestOutputHelper output;
 
     public TestSimulationPlans(ITestOutputHelper output) => this.output = output;
@@ -45,6 +60,7 @@ public sealed class TestSimulationPlans
     {
         IReadOnlyList<PlanFile<KahunaActionKind>> corpus = PlanCorpus.Load<KahunaActionKind>(CorpusDirectory);
         Assert.NotEmpty(corpus);
+        HashSet<string> replayed = new(StringComparer.Ordinal);
 
         foreach (PlanFile<KahunaActionKind> plan in corpus)
         {
@@ -60,7 +76,21 @@ public sealed class TestSimulationPlans
 
             if (!result.Passed)
                 Assert.Fail($"Regression plan {plan.Name} failed with {result.Signature}: {result.Error}");
+
+            if (CorpusTargets.TryGetValue(plan.Name, out (string Text, int AtLeast) target))
+            {
+                int reached = result.Journal.Count(line => line.Contains(target.Text, StringComparison.Ordinal));
+
+                Assert.True(
+                    reached >= target.AtLeast,
+                    $"Regression plan {plan.Name} has {reached} journal lines with \"{target.Text}\", and needs {target.AtLeast}.\n{string.Join("\n", result.Journal)}");
+            }
+
+            replayed.Add(plan.Name);
         }
+
+        // A renamed plan must not lose its target.
+        Assert.Subset(replayed, CorpusTargets.Keys.ToHashSet(StringComparer.Ordinal));
     }
 
     [Fact]

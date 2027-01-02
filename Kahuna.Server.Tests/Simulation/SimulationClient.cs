@@ -34,6 +34,12 @@ namespace Kahuna.Server.Tests.Simulation;
 /// shares, so the order of two operations that did not overlap is their real order. The lock history uses
 /// simulated milliseconds instead, because the checker compares them with lease lengths.
 /// </para>
+/// <para>
+/// <b>Coordinators.</b> Each transaction gives a coordinator key, which selects the partition whose leader coordinates
+/// it. Without a key the server makes a random one. A transaction that names no coordinator makes its key from the seed
+/// of the cluster, the position of its operation in the order of the <see cref="Start"/> calls, and its position in that
+/// operation, so a plan that runs again gives it the same coordinator partition.
+/// </para>
 /// </summary>
 internal sealed class SimulationClient
 {
@@ -97,10 +103,20 @@ internal sealed class SimulationClient
     /// <summary>Operations that <see cref="Start"/> started and that did not run yet.</summary>
     private int queuedStarts;
 
+    /// <summary>Operations that <see cref="Start"/> started.</summary>
+    private int startedOperations;
+
+    /// <summary>
+    /// The coordinator keys of the transactions that run outside <see cref="Start"/>, such as the starting balances.
+    /// They have their own count, because the number of their attempts can differ between two runs of one plan.
+    /// </summary>
+    private readonly CoordinatorKeySource directCoordinatorKeys;
+
     public SimulationClient(KahunaSimulationCluster cluster, SimulationKeys? keys = null)
     {
         this.cluster = cluster;
         Keys = keys ?? SimulationKeys.Hashed;
+        directCoordinatorKeys = new CoordinatorKeySource(CoordinatorKeyPrefix("direct"));
         cluster.TrackQueuedWork(() => Volatile.Read(ref queuedStarts));
     }
 
@@ -172,6 +188,20 @@ internal sealed class SimulationClient
     /// <summary>The label of the operation that runs on this flow, for the record of a call that a client abandons.</summary>
     private static readonly AsyncLocal<string?> operationLabel = new();
 
+    /// <summary>The coordinator keys of the operation that runs on this flow, or null outside <see cref="Start"/>.</summary>
+    private static readonly AsyncLocal<CoordinatorKeySource?> operationCoordinatorKeys = new();
+
+    /// <summary>Makes the coordinator keys of one operation: a prefix and a count.</summary>
+    private sealed class CoordinatorKeySource(string prefix)
+    {
+        private int count;
+
+        public string Next() => prefix + Interlocked.Increment(ref count).ToString(CultureInfo.InvariantCulture);
+    }
+
+    private string CoordinatorKeyPrefix(string operation) =>
+        string.Create(CultureInfo.InvariantCulture, $"sim-{cluster.Options.Seed}-{operation}-");
+
     /// <summary>Starts an operation in the background and keeps it until <see cref="DrainAsync"/>.</summary>
     public void Start(Func<Task> operation)
     {
@@ -182,10 +212,15 @@ internal sealed class SimulationClient
         // that the plan already started.
         Interlocked.Increment(ref queuedStarts);
 
+        // Numbered here and not in the body: the bodies start on the thread pool in any order.
+        int number = Interlocked.Increment(ref startedOperations);
+        CoordinatorKeySource coordinatorKeys = new(CoordinatorKeyPrefix(number.ToString(CultureInfo.InvariantCulture)));
+
         Task task = StartQueue(async () =>
         {
             Interlocked.Decrement(ref queuedStarts);
             operationLabel.Value = label;
+            operationCoordinatorKeys.Value = coordinatorKeys;
 
             try
             {
@@ -663,8 +698,8 @@ internal sealed class SimulationClient
     /// Moves <paramref name="amount"/> from one account to another, if the source holds it, and records the transfer
     /// with its outcome. A transfer that finds too little in the source rolls back and fails.
     /// </summary>
-    /// <param name="coordinator">The node that coordinates the transaction, or null when the server picks one. The
-    /// server also picks one when this node leads no data partition.</param>
+    /// <param name="coordinator">The node that coordinates the transaction. When it is null, or leads no data partition,
+    /// the repeatable key of the transaction selects the coordinator.</param>
     public async Task TransferAsync(int nodeIndex, int from, int to, long amount, int? coordinator = null)
     {
         if (from == to)
@@ -721,7 +756,7 @@ internal sealed class SimulationClient
             }
         }
 
-        cluster.Record($"node {nodeIndex} leads no data partition: the server picks the coordinator");
+        cluster.Record($"node {nodeIndex} leads no data partition: the repeatable key selects the coordinator");
         return null;
     }
 
@@ -1317,6 +1352,7 @@ internal sealed class SimulationClient
 
         using CancellationTokenSource timeout = Timeout(nodeIndex);
         CancellationToken ct = timeout.Token;
+        coordinatorKey ??= (operationCoordinatorKeys.Value ?? directCoordinatorKeys).Next();
         TransactionHandle handle;
 
         try
@@ -1324,7 +1360,7 @@ internal sealed class SimulationClient
             (KeyValueResponseType started, handle) = await connection.CallAsync(
                 nameof(IKahuna.LocateAndStartTransaction),
                 kahuna => kahuna.LocateAndStartTransaction(
-                    new KeyValueTransactionOptions { CoordinatorKey = coordinatorKey ?? "", Locking = locking, Timeout = 5_000 }, ct),
+                    new KeyValueTransactionOptions { CoordinatorKey = coordinatorKey, Locking = locking, Timeout = 5_000 }, ct),
                 ct).ConfigureAwait(false);
 
             if (started != KeyValueResponseType.Set)

@@ -25,9 +25,9 @@ internal enum KahunaActionKind
 
     /// <summary>
     /// Moves money between two accounts through the target. <c>value</c> is <c>from * 16 + to</c>. The secondary node, when
-    /// there is one, coordinates the transaction while it leads a data partition. Without it the server picks a random
-    /// coordinator, so a plan that needs the fault of one coordinator names it. Plans with waiting transfers or waiting
-    /// locks ignore it.
+    /// there is one, coordinates the transaction while it leads a data partition. Without it the client picks the
+    /// coordinator partition from the seed and the position of the action, so an edit of the plan can change it. A plan
+    /// that needs the fault of one coordinator names it. Plans with waiting transfers or waiting locks ignore it.
     /// </summary>
     Transfer,
 

@@ -12,21 +12,24 @@ clock-skew=True
 keys=3
 accounts=4
 
-000 ReserveRange n2 value=6
-001 Steps value=6
-002 Release n0 value=1
-003 Steps value=8
-004 NextValue n2
-005 Transfer n2 value=35
-006 CrashCoordinator n0
-007 Append n0 value=2
-008 SnapshotWrite n2
-009 LoseReplies n2 -> n1 value=3
-010 Release n0 value=1
-011 Transfer n1 value=33
-012 Restart n0
-013 Crash n1
-014 LoseReplies n2 -> n0 value=1
-015 Append n0
-016 Restart n1
-017 Write n1 value=1
+000 TransferLeader n2 value=1
+001 TransferLeader n1 value=2
+002 Steps value=8
+003 ReserveRange n2 value=6
+004 Steps value=6
+005 Release n0 value=1
+006 Steps value=8
+007 NextValue n2
+008 Transfer n2 value=35
+009 CrashCoordinator n0
+010 Append n0 value=2
+011 SnapshotWrite n2
+012 LoseReplies n2 -> n1 value=3
+013 Release n0 value=1
+014 Transfer n1 -> n2 value=33
+015 Restart n0
+016 Crash n1
+017 LoseReplies n2 -> n0 value=1
+018 Append n0
+019 Restart n1
+020 Write n1 value=1
