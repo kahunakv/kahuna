@@ -436,29 +436,10 @@ internal sealed class LocatorScanOperations
         if (!raft.Joined)
             return (KeyValueResponseType.Get, MintScanSnapshot(partitionIds));
 
-        bool[] confirmed = await ConfirmLeaderships(partitionIds, cancellationToken);
-        List<int>? ledHere = null;
-        Dictionary<string, List<int>>? byLeader = null;
+        if (await GroupByLeader(partitionIds, cancellationToken) is not { } groups)
+            return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero);
 
-        for (int i = 0; i < confirmed.Length; i++)
-        {
-            if (confirmed[i])
-            {
-                (ledHere ??= []).Add(partitionIds[i]);
-                continue;
-            }
-
-            string? leader = await routing.TryWaitForLeader(partitionIds[i], cancellationToken);
-            if (leader is null || leader == raft.GetLocalEndpoint())
-                return (KeyValueResponseType.MustRetry, HLCTimestamp.Zero);
-
-            byLeader ??= [];
-            if (!byLeader.TryGetValue(leader, out List<int>? led))
-                byLeader[leader] = led = [];
-
-            led.Add(partitionIds[i]);
-        }
-
+        (List<int>? ledHere, Dictionary<string, List<int>>? byLeader) = groups;
         HLCTimestamp highest = ledHere is null ? HLCTimestamp.Zero : MintScanSnapshot(ledHere);
 
         if (byLeader is null)
@@ -485,6 +466,40 @@ internal sealed class LocatorScanOperations
         }
 
         return outcome == KeyValueResponseType.Get ? (outcome, highest) : (outcome, HLCTimestamp.Zero);
+    }
+
+    /// <summary>
+    /// Splits <paramref name="partitionIds"/> into the partitions that this node leads, confirmed by a quorum, and the
+    /// others by the node that this node takes for their leader. That node must still confirm. Null when a partition has
+    /// no leader to ask.
+    /// </summary>
+    private async Task<(List<int>? LedHere, Dictionary<string, List<int>>? ByLeader)?> GroupByLeader(
+        List<int> partitionIds, CancellationToken cancellationToken)
+    {
+        bool[] confirmed = await ConfirmLeaderships(partitionIds, cancellationToken);
+        List<int>? ledHere = null;
+        Dictionary<string, List<int>>? byLeader = null;
+
+        for (int i = 0; i < confirmed.Length; i++)
+        {
+            if (confirmed[i])
+            {
+                (ledHere ??= []).Add(partitionIds[i]);
+                continue;
+            }
+
+            string? leader = await routing.TryWaitForLeader(partitionIds[i], cancellationToken);
+            if (leader is null || leader == raft.GetLocalEndpoint())
+                return null;
+
+            byLeader ??= [];
+            if (!byLeader.TryGetValue(leader, out List<int>? led))
+                byLeader[leader] = led = [];
+
+            led.Add(partitionIds[i]);
+        }
+
+        return (ledHere, byLeader);
     }
 
     /// <summary>
@@ -699,140 +714,222 @@ internal sealed class LocatorScanOperations
     }
 
     /// <summary>
-    /// Scans all nodes in the cluster and returns key/value pairs by prefix
+    /// Returns every key that starts with <paramref name="prefixKeyName"/>, from the nodes that hold the partitions of
+    /// the prefix.
+    ///
+    /// <para>The answer needs the leader of each of these partitions. The leader has every acknowledged write, and the
+    /// other nodes can be behind. When a leader refuses, or when a partition has no leader that answers, the scan gives
+    /// that refusal: an answer without the rows is not different from the answer for rows that do not exist. A node
+    /// that leads none of the partitions can refuse or stop, and the scan still has an answer.</para>
     /// </summary>
-    /// <param name="prefixKeyName"></param>
-    /// <param name="durability"></param>
-    /// <param name="cancellationToken"></param>
-    /// <returns></returns>
     public async Task<KeyValueGetByBucketResult> ScanAllByPrefix(string prefixKeyName, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken)
     {
-        // Every per-node view (and the local disk page) can lag the commit frontier: a node that has
-        // not yet applied a committed delete or overwrite still contributes the previous version of
-        // the key. Merging newest-wins by (revision, commit HLC) — with tombstones traveling so a
-        // delete is a mergeable version rather than an absence — lets the freshest contribution
-        // (the key's partition leader applies synchronously before acking, and is always scanned)
-        // suppress the stale copies. First-wins union would resurrect deleted keys and serve stale
-        // values whenever a lagging node happened to be merged first.
+        (List<int> partitionIds, HashSet<string> endpoints) = ResolveScanFanOut(prefixKeyName, durability);
+
+        // Before the nodes read: a leader that confirms has applied every write that was acknowledged before this call.
+        HashSet<string>? leaders = await ConfirmLeaders(partitionIds, cancellationToken);
+        if (leaders is null)
+            return new(KeyValueResponseType.MustRetry, []);
+
+        endpoints.UnionWith(leaders);
+
+        List<(string Endpoint, Task<KeyValueGetByBucketResult> Answer)> asked = new(endpoints.Count);
+
+        foreach (string endpoint in endpoints)
+            asked.Add((endpoint, NodeScanByPrefix(endpoint, prefixKeyName, readTimestamp, durability, cancellationToken)));
+
+        await Task.WhenAll(asked.Select(static ask => ask.Answer));
+
         Dictionary<string, ReadOnlyKeyValueEntry> merged = new(StringComparer.Ordinal);
+        KeyValueResponseType refusal = KeyValueResponseType.Get;
 
-        static void MergeItems(Dictionary<string, ReadOnlyKeyValueEntry> merged, List<(string, ReadOnlyKeyValueEntry)> items)
+        foreach ((string endpoint, Task<KeyValueGetByBucketResult> answer) in asked)
         {
-            foreach ((string key, ReadOnlyKeyValueEntry entry) in items)
-            {
-                if (merged.TryGetValue(key, out ReadOnlyKeyValueEntry? existing)
-                    && (existing.Revision > entry.Revision
-                        || (existing.Revision == entry.Revision && existing.LastModified >= entry.LastModified)))
-                    continue;
-
-                merged[key] = entry;
-            }
-        }
-
-        KeyValueGetByBucketResult items = await manager.ScanByPrefix(prefixKeyName, readTimestamp, durability, includeTombstones: true);
-
-        if (items.Type == KeyValueResponseType.Get)
-            MergeItems(merged, items.Items);
-
-        IReadOnlyList<string> scanEndpoints = ResolveScanFanOutEndpoints(prefixKeyName);
-
-        Task<KeyValueGetByBucketResult>[] tasks = new Task<KeyValueGetByBucketResult>[scanEndpoints.Count];
-        for (int i = 0; i < scanEndpoints.Count; i++)
-            tasks[i] = NodeScanByPrefix(scanEndpoints[i], prefixKeyName, readTimestamp, durability, cancellationToken);
-
-        KeyValueGetByBucketResult[] nodeResults = await Task.WhenAll(tasks);
-
-        foreach (KeyValueGetByBucketResult nodeResult in nodeResults)
-        {
-            if (nodeResult.Type == KeyValueResponseType.Get)
-                MergeItems(merged, nodeResult.Items);
-        }
-
-        if (durability == KeyValueDurability.Persistent)
-        {
-            KeyValueGetByBucketResult result = await manager.ScanByPrefixFromDisk(prefixKeyName, readTimestamp, includeTombstones: true);
+            KeyValueGetByBucketResult result = await answer;
 
             if (result.Type == KeyValueResponseType.Get)
-                MergeItems(merged, result.Items);
+                LocalScanOperations.MergeNewest(merged, result.Items);
+
+            // A transient refusal is reported first: the caller scans again, and then meets any other refusal.
+            else if (leaders.Contains(endpoint)
+                     && (refusal == KeyValueResponseType.Get || result.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication))
+                refusal = result.Type;
         }
 
-        List<(string, ReadOnlyKeyValueEntry)> unionItems = new(merged.Count);
-
-        foreach ((string key, ReadOnlyKeyValueEntry entry) in merged)
-        {
-            if (entry.State != KeyValueState.Deleted)
-                unionItems.Add((key, entry));
-        }
-
-        return new(KeyValueResponseType.Get, unionItems);
+        return refusal == KeyValueResponseType.Get
+            ? new(KeyValueResponseType.Get, LocalScanOperations.RowsOf(merged, includeTombstones: false))
+            : new(refusal, []);
     }
 
     /// <summary>
-    /// Resolves the remote nodes a prefix scan must consult. Ephemeral data is leader-local and
-    /// leadership moves, so the scan must reach every node that may ever have led the prefix's
-    /// partitions. Under legacy full replication (any touched partition with an empty replica
-    /// set) that is every peer — today's broadcast, unchanged. Under replica placement only a
-    /// partition's replicas can ever have led it, so the fan-out narrows to the union of their
-    /// remote endpoints (every role: a replica marked for removal may have led moments ago).
-    /// Narrowing is also the correct filter, not just cheaper: a node that lost its replica may
-    /// still hold stale leftovers until they are purged, and consulting it would resurface data
-    /// that point reads can no longer return. The local node is excluded — its in-memory and
-    /// disk contributions are merged separately by the caller.
+    /// The partitions that can hold a key with the prefix, and the nodes to ask in addition to their leaders.
+    ///
+    /// <para>With replica placement these are the partitions of the key space that the prefix names. An ephemeral row
+    /// stays in the memory of the node that led when it was written, so that scan also asks the replicas of every role: a
+    /// replica that is marked for removal can have led a moment ago. Another node can still hold rows of a replica that
+    /// it lost, and a scan that asks it shows rows that a point read does not return.</para>
+    ///
+    /// <para>Without replica placement every node holds every partition, and the scan asks them all. It then also returns
+    /// the keys of other key spaces that start with the prefix, and a hash space can be on any partition of the pool. A
+    /// split can also add a partition that is not yet in the range map of this node, and its leader is one of the
+    /// nodes.</para>
     /// </summary>
-    private IReadOnlyList<string> ResolveScanFanOutEndpoints(string prefixKeyName)
+    private (List<int> PartitionIds, HashSet<string> Endpoints) ResolveScanFanOut(string prefixKeyName, KeyValueDurability durability)
     {
         // Same prefix classification the bucket fan-out uses: an unsplit/hash space routes whole
         // to one partition; a split key-range space touches each of its descriptors' partitions.
-        List<int> partitions = [];
+        RangeMap rangeMap = manager.RangeMapStore.Current;
+        HashSet<int> partitionIds = [];
 
-        if (RangeRouting.IsPrefixOpSafe(keySpaceRegistry, manager.RangeMapStore.Current, prefixKeyName))
-            partitions.Add(routing.RoutePrefixKey(prefixKeyName));
+        if (RangeRouting.IsPrefixOpSafe(keySpaceRegistry, rangeMap, prefixKeyName))
+            partitionIds.Add(routing.RoutePrefixKey(prefixKeyName));
         else
         {
-            foreach (RangeDescriptor descriptor in manager.RangeMapStore.Current.FindAll(KeyValueKeySpace.OfPrefix(prefixKeyName)))
-                partitions.Add(descriptor.PartitionId);
+            foreach (RangeDescriptor descriptor in rangeMap.FindAll(KeyValueKeySpace.OfPrefix(prefixKeyName)))
+                partitionIds.Add(descriptor.PartitionId);
+
+            // A range-sharded key space with no range holds no key, but a key space nested in it can.
+            if (partitionIds.Count == 0)
+                partitionIds.Add(DataPartitionRouter.FirstUserPartitionId);
         }
 
-        string localEndpoint = raft.GetLocalEndpoint();
         HashSet<string> endpoints = new(StringComparer.Ordinal);
 
-        foreach (int partitionId in partitions)
+        foreach (int partitionId in partitionIds)
         {
             IReadOnlyList<Kommander.System.RaftReplica> replicas = raft.GetPartitionReplicas(partitionId);
 
-            // Legacy full replication: any peer may hold a copy — keep the all-node broadcast. The
-            // phantom witnesses of a standalone node are peers in the roster only; they hold no data.
             if (replicas.Count == 0)
-            {
-                List<string> peers = [];
+                return ([.. EveryPartitionOf(prefixKeyName, rangeMap)], EveryNode());
 
-                foreach (RaftNode node in raft.GetNodes())
-                {
-                    if (!EmbeddedRaftCommunication.IsWitness(node.Endpoint))
-                        peers.Add(node.Endpoint);
-                }
-
-                return peers;
-            }
+            if (durability != KeyValueDurability.Ephemeral)
+                continue;
 
             foreach (Kommander.System.RaftReplica replica in replicas)
+                endpoints.Add(replica.Endpoint);
+        }
+
+        return ([.. partitionIds], endpoints);
+    }
+
+    private HashSet<int> EveryPartitionOf(string prefix, RangeMap rangeMap)
+    {
+        HashSet<int> partitionIds = [.. Enumerable.Range(DataPartitionRouter.FirstUserPartitionId, routing.DataPartitionRouter.PoolSize)];
+
+        foreach (RangeDescriptor descriptor in rangeMap.Descriptors)
+        {
+            if (CanStartWith(descriptor.KeySpace, prefix))
+                partitionIds.Add(descriptor.PartitionId);
+        }
+
+        return partitionIds;
+
+        // A key of the space is its name, or its name with a slash and more text.
+        static bool CanStartWith(string keySpace, string prefix) =>
+            keySpace.StartsWith(prefix, StringComparison.Ordinal)
+            || (prefix.StartsWith(keySpace, StringComparison.Ordinal) && prefix[keySpace.Length] == '/');
+    }
+
+    private HashSet<string> EveryNode()
+    {
+        HashSet<string> endpoints = new(StringComparer.Ordinal) { raft.GetLocalEndpoint() };
+
+        // The phantom witnesses of a standalone node are peers in the roster only; they hold no data.
+        foreach (RaftNode node in raft.GetNodes())
+        {
+            if (!EmbeddedRaftCommunication.IsWitness(node.Endpoint))
+                endpoints.Add(node.Endpoint);
+        }
+
+        return endpoints;
+    }
+
+    /// <summary>
+    /// The nodes that lead <paramref name="partitionIds"/>, each confirmed by a quorum. Null when a partition has no
+    /// leader that confirms. A node of an older version does not know the question; it counts as the leader that this
+    /// node takes it for.
+    /// </summary>
+    private async Task<HashSet<string>?> ConfirmLeaders(List<int> partitionIds, CancellationToken cancellationToken)
+    {
+        HashSet<string> leaders = new(StringComparer.Ordinal);
+
+        if (!raft.Joined)
+        {
+            leaders.Add(raft.GetLocalEndpoint());
+            return leaders;
+        }
+
+        if (await GroupByLeader(partitionIds, cancellationToken) is not { } groups)
+            return null;
+
+        if (groups.LedHere is not null)
+            leaders.Add(raft.GetLocalEndpoint());
+
+        if (groups.ByLeader is null)
+            return leaders;
+
+        List<(string Leader, List<int> Led, Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> Answer)> asked = new(groups.ByLeader.Count);
+        foreach ((string leader, List<int> led) in groups.ByLeader)
+            asked.Add((leader, led, interNodeCommunication.GetScanSnapshot(leader, led, cancellationToken)));
+
+        await Task.WhenAll(asked.Select(static ask => ask.Answer));
+
+        foreach ((string leader, List<int> led, Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> answer) in asked)
+        {
+            if ((await answer).Type is KeyValueResponseType.Get or KeyValueResponseType.DoesNotExist)
             {
-                if (!string.Equals(replica.Endpoint, localEndpoint, StringComparison.Ordinal))
-                    endpoints.Add(replica.Endpoint);
+                leaders.Add(leader);
+                continue;
+            }
+
+            foreach (string? found in await Task.WhenAll(led.Select(partitionId => FindLeader(partitionId, cancellationToken))))
+            {
+                if (found is null)
+                    return null;
+
+                leaders.Add(found);
             }
         }
 
-        return [.. endpoints];
+        return leaders;
     }
 
-    private async Task<KeyValueGetByBucketResult> NodeScanByPrefix(
+    /// <summary>
+    /// Asks each replica of <paramref name="partitionId"/> if it leads the partition, and returns the one that confirms.
+    /// A node that hosts no replica learns the leader from load reports, which can be late or absent. Its first choice is
+    /// then any voter, and it stays the same until a report arrives. Null without replica placement: this node then
+    /// hosts the partition, and it learns the leader from Raft.
+    /// </summary>
+    private async Task<string?> FindLeader(int partitionId, CancellationToken cancellationToken)
+    {
+        string localEndpoint = raft.GetLocalEndpoint();
+        List<(string Endpoint, Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> Answer)> asked = [];
+
+        foreach (Kommander.System.RaftReplica replica in raft.GetPartitionReplicas(partitionId))
+        {
+            if (replica.Endpoint != localEndpoint)
+                asked.Add((replica.Endpoint, interNodeCommunication.GetScanSnapshot(replica.Endpoint, [partitionId], cancellationToken)));
+        }
+
+        await Task.WhenAll(asked.Select(static ask => ask.Answer));
+
+        foreach ((string endpoint, Task<(KeyValueResponseType Type, HLCTimestamp Timestamp)> answer) in asked)
+        {
+            if ((await answer).Type == KeyValueResponseType.Get)
+                return endpoint;
+        }
+
+        return null;
+    }
+
+    private Task<KeyValueGetByBucketResult> NodeScanByPrefix(
         string endpoint,
         string prefixKeyName,
         HLCTimestamp readTimestamp,
         KeyValueDurability durability,
         CancellationToken cancellationToken
-    )
-    {
-        return await interNodeCommunication.ScanByPrefix(endpoint, prefixKeyName, readTimestamp, durability, includeTombstones: true, cancellationToken);
-    }
+    ) =>
+        endpoint == raft.GetLocalEndpoint()
+            ? manager.ScanByPrefix(prefixKeyName, readTimestamp, durability, includeTombstones: true)
+            : interNodeCommunication.ScanByPrefix(endpoint, prefixKeyName, readTimestamp, durability, includeTombstones: true, cancellationToken);
 }

@@ -203,6 +203,13 @@ increments `kahuna.kv.snapshot_installed_history_refused_total`, even for a key 
 This covers point reads, exists, range, bucket and prefix scans, and batched probes. A replica that kept
 its history still answers the timestamp, so the read succeeds again if leadership moves to one.
 
+A prefix scan reads several partitions, and it is refused when the leader of one of them refuses or does not
+answer. The refusal of a follower has no effect on it. With replica placement, the scan reads the partitions of
+the key space that the prefix names. Without replica placement, it reads every partition of the hash pool and
+the partitions of each range-sharded key space that the prefix can match, because it also returns the keys of
+nested key spaces. A reseeded node has an installed copy of every partition. While it leads one of the partitions
+that the scan reads, a prefix scan below its complete-from timestamp is refused.
+
 ### Reads older than the retained history
 
 Revision retention (`PersistentRevisionRetentionCount`, `PersistentRevisionRetentionAge`) removes old

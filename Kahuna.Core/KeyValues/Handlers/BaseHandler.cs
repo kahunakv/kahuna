@@ -287,6 +287,16 @@ internal abstract class BaseHandler
             key);
         return partitionId;
     }
+
+    /// <summary>
+    /// The queue of the read scheduler for a disk scan of <paramref name="prefix"/>: the partition that owns the prefix.
+    /// A key-range space with no range has no such partition. The scan still reads the disk then, because the prefix also
+    /// matches the keys of the key spaces that are nested in it.
+    /// </summary>
+    protected int ResolveScanQueue(string prefix) =>
+        RangeRouting.TryLocate(context.KeySpaceRegistry, context.RangeMapStore.Current, dataPartitionRouter, prefix, out int partitionId)
+            ? partitionId
+            : DataPartitionRouter.FirstUserPartitionId;
     
     /// <summary>
     /// Creates a proposal for a key/value operation and sends it to the proposal actor for replication.

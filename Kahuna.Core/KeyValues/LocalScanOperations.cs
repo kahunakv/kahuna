@@ -90,15 +90,22 @@ internal sealed class LocalScanOperations
     }
 
     /// <summary>
-    /// Scans the current node and returns key/value pairs by prefix
-    /// The returned values aren't consistent, they can contain stale data
+    /// Scans this node: its actors and, for persistent keys, its disk. An actor removes idle rows from memory, and it
+    /// keeps only the last revisions of a row, so the rows in memory are not all the rows that this node holds.
+    ///
+    /// <para>When an actor or the disk refuses, its answer is the answer of the node. The rows of the others do not show
+    /// that some are missing. This node can be behind the leader of a partition, so its rows can be stale.</para>
     /// </summary>
-    /// <param name="prefixKeyName"></param>
-    /// <param name="durability"></param>
-    /// <returns></returns>
     /// <exception cref="KahunaServerException"></exception>
     public async Task<KeyValueGetByBucketResult> ScanByPrefix(string prefixKeyName, HLCTimestamp readTimestamp, KeyValueDurability durability, bool includeTombstones = false)
     {
+        IReadOnlyList<IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse>> instances = durability switch
+        {
+            KeyValueDurability.Ephemeral => ephemeralInstances,
+            KeyValueDurability.Persistent => persistentInstances,
+            _ => throw new KahunaServerException("Unknown durability")
+        };
+
         KeyValueRequest request = new(
             KeyValueRequestType.ScanByPrefix,
             HLCTimestamp.Zero,
@@ -117,51 +124,71 @@ internal sealed class LocalScanOperations
         );
 
         request.ReadTimestamp = readTimestamp;
-        request.IncludeTombstones = includeTombstones;
 
-        List<(string, ReadOnlyKeyValueEntry)> items = [];
-        
-        if (durability == KeyValueDurability.Ephemeral)
+        // A deleted row in memory must hide an older copy of the row on disk, so the tombstones leave after the merge.
+        request.IncludeTombstones = true;
+
+        // The rows of a prefix can be on any actor.
+        List<Task<KeyValueResponse?>> tasks = new(instances.Count);
+
+        foreach (IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actor in instances)
+            tasks.Add(actor.Ask(request));
+
+        Dictionary<string, ReadOnlyKeyValueEntry> merged = new(StringComparer.Ordinal);
+
+        foreach (KeyValueResponse? response in await Task.WhenAll(tasks))
         {
-            List<Task<KeyValueResponse?>> tasks = new(ephemeralInstances.Count);
-            
-            // Ephemeral GetByBucket does a brute force search on every ephemeral actor
-            foreach (IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actor in ephemeralInstances)
-                tasks.Add(actor.Ask(request));
-            
-            KeyValueResponse?[] responses = await Task.WhenAll(tasks);
+            if (response is not { Type: KeyValueResponseType.Get, Items: not null })
+                return new(response?.Type ?? KeyValueResponseType.Errored, []);
 
-            foreach (KeyValueResponse? response in responses)
-            {
-                if (response is { Type: KeyValueResponseType.Get, Items: not null })
-                    items.AddRange(response.Items);    
-            }
-            
-            return new(KeyValueResponseType.Get, items);
+            MergeNewest(merged, response.Items);
         }
 
         if (durability == KeyValueDurability.Persistent)
         {
-            List<Task<KeyValueResponse?>> tasks = new(persistentInstances.Count);
-            
-            // Persistent GetByBucket does a brute force search on every persistent actor
-            foreach (IActorRef<KeyValueActor, KeyValueRequest, KeyValueResponse> actor in persistentInstances)
-                tasks.Add(actor.Ask(request));
-            
-            KeyValueResponse?[] responses = await Task.WhenAll(tasks);
+            KeyValueGetByBucketResult disk = await ScanByPrefixFromDisk(prefixKeyName, readTimestamp, includeTombstones: true);
 
-            foreach (KeyValueResponse? response in responses)
-            {
-                if (response is { Type: KeyValueResponseType.Get, Items: not null })
-                    items.AddRange(response.Items);    
-            }
-            
-            return new(KeyValueResponseType.Get, items);
+            if (disk.Type != KeyValueResponseType.Get)
+                return disk;
+
+            MergeNewest(merged, disk.Items);
         }
 
-        throw new KahunaServerException("Unknown durability");
+        return new(KeyValueResponseType.Get, RowsOf(merged, includeTombstones));
     }
-    
+
+    /// <summary>
+    /// Adds <paramref name="items"/> to <paramref name="merged"/> and keeps the newest version of each key by revision
+    /// and then by commit time. A source that is behind gives an older version of a key, or the row that a later commit
+    /// deleted, so the first version that arrives is not the one to keep. Each source gives its tombstones for this.
+    /// </summary>
+    internal static void MergeNewest(Dictionary<string, ReadOnlyKeyValueEntry> merged, List<(string, ReadOnlyKeyValueEntry)> items)
+    {
+        foreach ((string key, ReadOnlyKeyValueEntry entry) in items)
+        {
+            if (merged.TryGetValue(key, out ReadOnlyKeyValueEntry? existing)
+                && (existing.Revision > entry.Revision
+                    || (existing.Revision == entry.Revision && existing.LastModified >= entry.LastModified)))
+                continue;
+
+            merged[key] = entry;
+        }
+    }
+
+    /// <summary>The rows that <see cref="MergeNewest"/> kept, with or without the deleted ones.</summary>
+    internal static List<(string, ReadOnlyKeyValueEntry)> RowsOf(Dictionary<string, ReadOnlyKeyValueEntry> merged, bool includeTombstones)
+    {
+        List<(string, ReadOnlyKeyValueEntry)> rows = new(merged.Count);
+
+        foreach ((string key, ReadOnlyKeyValueEntry entry) in merged)
+        {
+            if (includeTombstones || entry.State != KeyValueState.Deleted)
+                rows.Add((key, entry));
+        }
+
+        return rows;
+    }
+
     /// <summary>
     /// Scans the current node and returns key/value pairs by prefix
     /// The returned values aren't consistent, they can contain stale data

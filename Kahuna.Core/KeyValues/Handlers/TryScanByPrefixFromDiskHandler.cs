@@ -94,7 +94,7 @@ internal sealed class TryScanByPrefixFromDiskHandler : BaseHandler
             // not message.PartitionId (=0 for scans), matching the point-read path. Enqueuing
             // scans under partition 0 collapses per-partition fairness/back-pressure and ordering.
             readTask = context.BackendReadScheduler.EnqueueTask(
-                ResolvePartition(message.Key),
+                ResolveScanQueue(message.Key),
                 () =>
                 {
                     // The scheduler can run this long after the deadline sweep expired the

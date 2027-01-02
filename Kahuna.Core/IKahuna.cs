@@ -564,8 +564,17 @@ public interface IKahuna
     
     public Task<KeyValueGetByBucketResult> GetByBucket(HLCTimestamp transactionId, string prefixKeyName, HLCTimestamp readTimestamp, KeyValueDurability durability);
 
+    /// <summary>
+    /// The rows of this node that start with the prefix, from memory and from disk. This node can be behind the leader of
+    /// a partition. The type is not <see cref="KeyValueResponseType.Get"/> when a part of the node refuses the read.
+    /// </summary>
     public Task<KeyValueGetByBucketResult> ScanByPrefix(string prefixKeyName, HLCTimestamp readTimestamp, KeyValueDurability durability, bool includeTombstones = false);
 
+    /// <summary>
+    /// The rows of the cluster that start with the prefix. The type is <see cref="KeyValueResponseType.Get"/> only when
+    /// the leader of each partition that the scan reads answered. Otherwise it is the refusal, with no rows. When each
+    /// partition has its own replicas, the scan reads only the partitions of the key space that the prefix names.
+    /// </summary>
     public Task<KeyValueGetByBucketResult> ScanAllByPrefix(string prefixKeyName, HLCTimestamp readTimestamp, KeyValueDurability durability, CancellationToken cancellationToken);
 
     public Task<(KeyValueResponseType, TransactionHandle)> StartTransaction(KeyValueTransactionOptions options);

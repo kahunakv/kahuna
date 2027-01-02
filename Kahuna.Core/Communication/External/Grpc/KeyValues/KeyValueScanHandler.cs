@@ -145,7 +145,7 @@ internal sealed class KeyValueScanHandler
 
         GrpcScanByPrefixResponse response = new()
         {
-            Type = GrpcKeyValueResponseType.TypeGot,
+            Type = (GrpcKeyValueResponseType)result.Type,
         };
         
         AddKeyValueItems(response.Items, result.Items);
@@ -175,7 +175,7 @@ internal sealed class KeyValueScanHandler
 
         GrpcScanAllByPrefixResponse response = new()
         {
-            Type = GrpcKeyValueResponseType.TypeGot,
+            Type = (GrpcKeyValueResponseType)result.Type,
         };
         
         if (result.Items.Count > 0)
