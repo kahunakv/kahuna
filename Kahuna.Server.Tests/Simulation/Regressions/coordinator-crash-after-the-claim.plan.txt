@@ -16,10 +16,10 @@ accounts=4
 001 TransferLeader n2 value=2
 002 Steps value=8
 003 CrashAfterClaim n1
-004 Transfer n0 value=1
-005 Transfer n0 value=35
-006 Transfer n0 value=18
-007 Transfer n0 value=48
+004 Transfer n0 -> n1 value=1
+005 Transfer n0 -> n1 value=35
+006 Transfer n0 -> n1 value=18
+007 Transfer n0 -> n1 value=48
 008 Steps value=8
 009 BankRead n0
 010 Restart n1

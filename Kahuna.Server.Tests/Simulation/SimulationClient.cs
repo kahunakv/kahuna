@@ -8,6 +8,7 @@ using Kahuna.Server.Tests.Simulation.History;
 using Kahuna.Shared.Communication.Rest;
 using Kahuna.Shared.KeyValue;
 using Kahuna.Shared.Locks;
+using Kahuna.Shared.Routing;
 using Kahuna.Shared.Sequences;
 using Kommander;
 using Kommander.Data;
@@ -662,13 +663,16 @@ internal sealed class SimulationClient
     /// Moves <paramref name="amount"/> from one account to another, if the source holds it, and records the transfer
     /// with its outcome. A transfer that finds too little in the source rolls back and fails.
     /// </summary>
-    public async Task TransferAsync(int nodeIndex, int from, int to, long amount)
+    /// <param name="coordinator">The node that coordinates the transaction, or null when the server picks one. The
+    /// server also picks one when this node leads no data partition.</param>
+    public async Task TransferAsync(int nodeIndex, int from, int to, long amount, int? coordinator = null)
     {
         if (from == to)
             return;
 
         int id = NextId();
         long invoke = Tick();
+        string? coordinatorKey = coordinator is { } wanted ? await PickCoordinatorKeyAsync(wanted, id).ConfigureAwait(false) : null;
 
         OpOutcome outcome = await InTransactionAsync(nodeIndex, "transfer", KeyValueTransactionLocking.Optimistic, async (connection, handle, ct) =>
         {
@@ -686,12 +690,39 @@ internal sealed class SimulationClient
 
             return await TransactionalWriteAsync(connection, handle, Accounts[from], (fromBalance - amount).ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false)
                    && await TransactionalWriteAsync(connection, handle, Accounts[to], (toBalance + amount).ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false);
-        }).ConfigureAwait(false);
+        }, coordinatorKey: coordinatorKey).ConfigureAwait(false);
 
         long complete = outcome == OpOutcome.Unknown ? long.MaxValue : Tick();
 
         lock (gate)
             Transfers.Add(new BankTransfer(id, nodeIndex, Accounts[from], Accounts[to], amount, invoke, complete, outcome));
+    }
+
+    /// <summary>
+    /// A coordinator key that hashes to a data partition that <paramref name="nodeIndex"/> leads, so this node
+    /// coordinates the transaction. Null when it leads none. Each operation <paramref name="id"/> gets its own key.
+    /// </summary>
+    private async Task<string?> PickCoordinatorKeyAsync(int nodeIndex, int id)
+    {
+        int partitions = cluster.Options.InitialPartitions;
+
+        for (int bucket = 0; bucket < partitions; bucket++)
+        {
+            // Data partition ids start after the meta partition.
+            if (await cluster.GetLeaderIndexAsync(bucket + 1).ConfigureAwait(false) != nodeIndex)
+                continue;
+
+            for (int i = 0; ; i++)
+            {
+                string key = string.Create(CultureInfo.InvariantCulture, $"coordinator-{id}-{i}");
+
+                if (HashPlacement.BucketOfKey(key, partitions) == bucket)
+                    return key;
+            }
+        }
+
+        cluster.Record($"node {nodeIndex} leads no data partition: the server picks the coordinator");
+        return null;
     }
 
     /// <summary>The wait limit of a write of <see cref="WaitingTransferAsync"/> and of a lock request of
@@ -1276,7 +1307,8 @@ internal sealed class SimulationClient
         string operation,
         KeyValueTransactionLocking locking,
         Func<SimulatedNodeConnection, TransactionHandle, CancellationToken, Task<bool>> body,
-        Action<TransactionCommitAnswer>? onCommitted = null)
+        Action<TransactionCommitAnswer>? onCommitted = null,
+        string? coordinatorKey = null)
     {
         SimulatedNodeConnection? connection = Through(nodeIndex);
 
@@ -1292,7 +1324,7 @@ internal sealed class SimulationClient
             (KeyValueResponseType started, handle) = await connection.CallAsync(
                 nameof(IKahuna.LocateAndStartTransaction),
                 kahuna => kahuna.LocateAndStartTransaction(
-                    new KeyValueTransactionOptions { Locking = locking, Timeout = 5_000 }, ct),
+                    new KeyValueTransactionOptions { CoordinatorKey = coordinatorKey ?? "", Locking = locking, Timeout = 5_000 }, ct),
                 ct).ConfigureAwait(false);
 
             if (started != KeyValueResponseType.Set)

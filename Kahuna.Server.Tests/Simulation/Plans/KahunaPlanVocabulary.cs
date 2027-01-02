@@ -23,7 +23,12 @@ internal enum KahunaActionKind
     /// <summary>Appends a new value to list <c>value</c> and reads the next list, through the target.</summary>
     Append,
 
-    /// <summary>Moves money between two accounts through the target. <c>value</c> is <c>from * 16 + to</c>.</summary>
+    /// <summary>
+    /// Moves money between two accounts through the target. <c>value</c> is <c>from * 16 + to</c>. The secondary node, when
+    /// there is one, coordinates the transaction while it leads a data partition. Without it the server picks a random
+    /// coordinator, so a plan that needs the fault of one coordinator names it. Plans with waiting transfers or waiting
+    /// locks ignore it.
+    /// </summary>
     Transfer,
 
     /// <summary>Reads every account through the target.</summary>

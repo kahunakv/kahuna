@@ -790,7 +790,7 @@ internal static class KahunaPlanRunner
                     int to = (value % 16) % client.Accounts.Count;
 
                     if (!mix.WaitingTransfers && !mix.WaitingLocks)
-                        client.Start(() => client.TransferAsync(target, from, to, 10));
+                        client.Start(() => client.TransferAsync(target, from, to, 10, secondary >= 0 ? secondary : null));
                     else
                         StartWaitingTransfers(cluster, client, mix, target, from, to);
                 }

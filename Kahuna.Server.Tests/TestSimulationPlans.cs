@@ -199,7 +199,8 @@ public sealed class TestSimulationPlans
 
     /// <summary>
     /// Nodes 1 and 2 lead the two data partitions. Node 1 is armed to crash after the claim of the next two-phase
-    /// transaction that it finalizes. The crashed transaction leaves claimed intents, which ignore their lease, on the
+    /// transaction that it finalizes. The plan names node 1 as the coordinator of its transfers, so the first one that
+    /// claims its intents crashes it. The crashed transaction leaves claimed intents, which ignore their lease, on the
     /// keys of node 2, and no node holds its session. Without a release the claims last to the session ceiling (330 s),
     /// and the final reads fail. The orphan check of a claimed key writes the abort of the lost session at the record
     /// anchor and drops the claims, so the final reads succeed.
