@@ -725,15 +725,25 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
         {
             foreach (KeyValueProbeRange seek in seeks)
             {
-                if (!ServableAt(fence, seek.StartKey ?? message.Key, message.ReadTimestamp))
+                if (!ScanServableAt(fence, message.Key, seek.StartKey, message.ReadTimestamp))
                     return false;
             }
 
             return true;
         }
 
-        return ServableAt(fence, message.StartKey ?? message.Key, message.ReadTimestamp);
+        return NamesAPrefix(message.Type)
+            ? ScanServableAt(fence, message.Key, message.StartKey, message.ReadTimestamp)
+            : ServableAt(fence, message.Key, message.ReadTimestamp);
     }
+
+    /// <summary>The snapshot reads whose <see cref="KeyValueRequest.Key"/> is the prefix of a scan, not a key.</summary>
+    private static bool NamesAPrefix(KeyValueRequestType type) =>
+        type is KeyValueRequestType.GetByBucket
+            or KeyValueRequestType.GetByRange
+            or KeyValueRequestType.TryProbeManyRanges
+            or KeyValueRequestType.ScanByPrefix
+            or KeyValueRequestType.ScanByPrefixFromDisk;
 
     /// <summary>
     /// Whether revision retention on this node still keeps the history a snapshot read needs. The store records,
@@ -768,6 +778,29 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
         return false;
     }
 
+    /// <summary>
+    /// <see cref="ServableAt(InstalledHistoryFence, string, HLCTimestamp)"/> for a scan of <paramref name="prefix"/>
+    /// from <paramref name="startKey"/>. It finds the partition by the rule that routed the scan here
+    /// (see <see cref="LocatorRouting.RoutePrefixKey"/>): the prefix names a key space, with or without a trailing
+    /// slash. A bare prefix that is read as a key belongs to the key space above it, which can be on a partition that
+    /// the scan does not touch.
+    ///
+    /// <para>In a key-range space the start key selects the range, because the locator clips each page to one range.
+    /// In a hash space the start key has no effect on the partition, and it can be a bound outside the key space.</para>
+    /// </summary>
+    private bool ScanServableAt(InstalledHistoryFence fence, string prefix, string? startKey, HLCTimestamp readTimestamp)
+    {
+        KeyValueContext context = kvContext!;
+        string keySpace = KeyValueKeySpace.OfPrefix(prefix);
+
+        if (startKey is not null
+            && context.KeySpaceRegistry.GetMode(keySpace) == RoutingMode.KeyRange
+            && context.RangeMapStore.Current.Find(keySpace, startKey) is { } range)
+            return ServableAt(fence, range.PartitionId, range, startKey, readTimestamp);
+
+        return ServableAt(fence, keySpace + "/", readTimestamp);
+    }
+
     private bool ServableAt(InstalledHistoryFence fence, string key, HLCTimestamp readTimestamp)
     {
         KeyValueContext context = kvContext!;
@@ -775,8 +808,15 @@ internal sealed class KeyValueActor : IActor<KeyValueRequest, KeyValueResponse>,
 
         (int partitionId, _) = RangeRouting.Locate(context.KeySpaceRegistry, map, new DataPartitionRouter(context.Raft), key);
 
+        return ServableAt(fence, partitionId, map.FindCovering(key), key, readTimestamp);
+    }
+
+    private bool ServableAt(InstalledHistoryFence fence, int partitionId, RangeDescriptor? range, string key, HLCTimestamp readTimestamp)
+    {
+        KeyValueContext context = kvContext!;
+
         bool installHasIt = fence.IsServable(partitionId, readTimestamp);
-        bool rangeHasIt = map.FindCovering(key) is not { } range || range.IsHistoryServable(readTimestamp);
+        bool rangeHasIt = range is null || range.IsHistoryServable(readTimestamp);
 
         if (installHasIt && rangeHasIt)
             return true;

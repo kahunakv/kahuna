@@ -62,15 +62,21 @@ public sealed class TestSnapshotInstallKeepsHeldHistory : BaseCluster
         return index;
     }
 
-    /// <summary>A key space that hashes onto the partition, so its keys can also be read with one bucket scan.</summary>
+    /// <summary>
+    /// A key space that hashes onto the partition, so its keys can also be read with one bucket scan. Its name has a
+    /// slash, and the key space above it is on another partition, so a scan that takes its bare name for a key looks at
+    /// a partition that no install touched.
+    /// </summary>
     private static string KeySpaceOnPartition(KahunaManager probe)
     {
         string random = Guid.NewGuid().ToString("N")[..8];
 
         for (int i = 0; i < 65_536; i++)
         {
-            string candidate = $"held{i}{random}";
-            if (probe.KeyValues.LocateDurablePartition($"{candidate}/k").PartitionId == Partition)
+            string parent = $"held{i}{random}";
+            string candidate = $"{parent}/rows";
+            if (probe.KeyValues.LocateDurablePartition($"{candidate}/k").PartitionId == Partition
+                && probe.KeyValues.LocateDurablePartition($"{parent}/k").PartitionId != Partition)
                 return candidate;
         }
 
@@ -249,13 +255,19 @@ public sealed class TestSnapshotInstallKeepsHeldHistory : BaseCluster
             Assert.Contains(deleted, bucket.Items.Select(i => i.Item1));
             Assert.DoesNotContain(inserted, bucket.Items.Select(i => i.Item1));
 
-            KeyValueGetByRangeResult range = await promoted.LocateAndGetByRange(
-                HLCTimestamp.Zero, $"{space}/", null, true, null, false, 100, held, KeyValueDurability.Persistent, ct);
-            Assert.Equal(KeyValueResponseType.Get, range.Type);
-            Assert.Equal(
-                new[] { deleted, untouched, updated }.Order(StringComparer.Ordinal),
-                range.Items.Select(i => i.Item1).Where(key => key != warm).Order(StringComparer.Ordinal));
-            Assert.Equal("held", Encoding.UTF8.GetString(range.Items.Single(i => i.Item1 == updated).Item2.Value!));
+            // A scan names the key space with or without the trailing slash.
+            string[] spellings = [space, $"{space}/"];
+
+            foreach (string prefix in spellings)
+            {
+                KeyValueGetByRangeResult range = await promoted.LocateAndGetByRange(
+                    HLCTimestamp.Zero, prefix, null, true, null, false, 100, held, KeyValueDurability.Persistent, ct);
+                Assert.Equal(KeyValueResponseType.Get, range.Type);
+                Assert.Equal(
+                    new[] { deleted, untouched, updated }.Order(StringComparer.Ordinal),
+                    range.Items.Select(i => i.Item1).Where(key => key != warm).Order(StringComparer.Ordinal));
+                Assert.Equal("held", Encoding.UTF8.GetString(range.Items.Single(i => i.Item1 == updated).Item2.Value!));
+            }
 
             // Current state is untouched by any of this.
             await AssertValueAt(promoted, updated, HLCTimestamp.Zero, "after-7", ct);
@@ -269,10 +281,18 @@ public sealed class TestSnapshotInstallKeepsHeldHistory : BaseCluster
                 HLCTimestamp.Zero, updated, -1, notHeld, KeyValueDurability.Persistent, ct);
             Assert.Equal(KeyValueResponseType.MustRetry, refused);
 
-            KeyValueGetByRangeResult refusedRange = await promoted.LocateAndGetByRange(
-                HLCTimestamp.Zero, $"{space}/", null, true, null, false, 100, notHeld, KeyValueDurability.Persistent, ct);
-            Assert.Equal(KeyValueResponseType.MustRetry, refusedRange.Type);
-            Assert.Empty(refusedRange.Items);
+            foreach (string prefix in spellings)
+            {
+                KeyValueGetByRangeResult refusedRange = await promoted.LocateAndGetByRange(
+                    HLCTimestamp.Zero, prefix, null, true, null, false, 100, notHeld, KeyValueDurability.Persistent, ct);
+                Assert.Equal(KeyValueResponseType.MustRetry, refusedRange.Type);
+                Assert.Empty(refusedRange.Items);
+
+                KeyValueGetByBucketResult refusedBucket = await promoted.LocateAndGetByBucket(
+                    HLCTimestamp.Zero, prefix, notHeld, KeyValueDurability.Persistent, ct);
+                Assert.Equal(KeyValueResponseType.MustRetry, refusedBucket.Type);
+                Assert.Empty(refusedBucket.Items);
+            }
 
             // The replica that kept its history still answers it.
             await MoveLeadership(rafts, installee, leader, ct);
