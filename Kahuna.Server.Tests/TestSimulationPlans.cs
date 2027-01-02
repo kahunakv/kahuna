@@ -33,6 +33,11 @@ public sealed class TestSimulationPlans
         // The intents of an abandoned transfer block the final bank read for about 15 simulated seconds. The read runs
         // once in each second, and each refused read writes one line.
         ["staged-intent-of-a-lost-session-holds-its-lease.plan.txt"] = ("Concurrent write intent detected on read key bank", 10),
+
+        // Node 1 is cut off from node 2 and coordinates a transfer that stages a write on node 2, is refused on its own
+        // key, and rolls back. The rollback cannot reach node 2, and the client does not send it again. The staged intent
+        // then blocks the final bank read after the links heal, until its lease of 15 seconds ends.
+        ["rollback-of-a-cut-off-coordinator-leaves-a-staged-intent.plan.txt"] = ("Concurrent write intent detected on read key bank", 10),
     };
 
     private readonly ITestOutputHelper output;

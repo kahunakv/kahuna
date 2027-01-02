@@ -1,0 +1,27 @@
+seed=17
+registers=False
+appends=False
+bank=True
+snapshots=False
+locks=False
+sequences=False
+node-faults=True
+call-faults=False
+storage-faults=False
+clock-skew=False
+keys=3
+accounts=4
+
+000 TransferLeader n1 value=1
+001 TransferLeader n2 value=2
+002 Steps value=8
+003 CutAfterClaim n1 -> n2
+004 Transfer n0 -> n1 value=1
+005 Steps value=100
+006 Transfer n0 -> n2 value=1
+007 Steps value=8
+008 Transfer n0 -> n1 value=1
+009 Steps value=40
+010 Heal n1
+011 Steps value=80
+012 BankRead n1
